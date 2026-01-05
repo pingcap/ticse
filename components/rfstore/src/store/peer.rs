@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
+    time::{Duration, Instant as StdInstant},
 };
 
 use bitflags::bitflags;
@@ -59,7 +59,7 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
-    time::{duration_to_sec, monotonic_raw_now, InstantExt},
+    time::{duration_to_sec, monotonic_raw_now, Instant, InstantExt},
     warn,
     worker::Scheduler,
     Either,
@@ -70,13 +70,14 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{errors::*, RaftRouter};
+use crate::{errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, RaftRouter};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
+pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -232,7 +233,7 @@ impl ProposalContext {
 
 /// `ConsistencyState` is used for consistency check.
 pub struct ConsistencyState {
-    pub last_check_time: Instant,
+    pub last_check_time: StdInstant,
     // (computed_result_or_to_be_verified, index, hash)
     pub index: u64,
     pub context: Vec<u8>,
@@ -438,15 +439,40 @@ pub(crate) struct Peer {
     pub(crate) peer: metapb::Peer,
     /// The Raft state machine of this Peer.
     pub(crate) raft_group: raft::RawNode<PeerStorage>,
+    /// The online configurable Raft configurations
+    raft_max_inflight_msgs: usize,
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
-    pub(crate) peer_heartbeats: HashMap<u64, Instant>,
+    pub(crate) peer_heartbeats: HashMap<u64, StdInstant>,
 
     pub(crate) proposals: ProposalQueue,
     pub(crate) pending_reads: ReadIndexQueue,
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
+
+    // =====================================================================
+    // Configurations for "early-apply" feature.
+    // =====================================================================
+    pub max_apply_unpersisted_log_limit: u64,
+    /// A flag used to track whether `max_apply_unpersisted_log_limit` is set
+    /// to the Peer in raft-rs. We need this flag to handle the metrics
+    /// `RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE` correctly because raft-rs can
+    /// reset `max_apply_unpersisted_log_limit` to 0 when it demotes from
+    /// leader.
+    enable_apply_unpersisted_log_state: bool,
+    /// The minimum raft index after which apply unpersisted raft log can be
+    /// enabled. We force disable apply unpersisted raft log in following 2
+    /// situation:
+    /// 1) Raft term changes. In this case, the min index is set to the current
+    ///    last index. This is to let apply unpersisted log only happen within
+    ///    the same term so it's easier to if any applied but not persisted logs
+    ///    has changed in which case we should just panic to avoid data
+    ///    inconsistency.
+    /// 2) Propose PrepareMerge. In this case, the min index is set to that raft
+    ///    log's index. This is to make online unsafe recovery easier when
+    ///    region state is PrepareMerge.
+    pub min_safe_index_for_unpersisted_apply: u64,
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
@@ -456,6 +482,12 @@ pub(crate) struct Peer {
     pub(crate) last_committed_split_idx: u64,
     /// The index of last sent snapshot
     last_sent_snapshot_idx: u64,
+    /// Track snapshots we have sent but not yet acknowledged by the follower.
+    /// peer_id -> (snapshot_index, sent_at).
+    pending_snapshot_acks: HashMap<u64, (u64, Instant)>,
+    /// Timeout duration to wait for snapshot ack from follower.
+    wait_snapshot_ack_timeout: Duration,
+
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
@@ -480,14 +512,14 @@ pub(crate) struct Peer {
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
-    pub peers_start_pending_time: Vec<(u64, Instant)>,
+    pub peers_start_pending_time: Vec<(u64, StdInstant)>,
 
     /// A inaccurate cache about which peer is marked as down.
     pub(crate) down_peer_ids: Vec<u64>,
 
     pub(crate) need_campaign: bool,
 
-    leader_missing_time: Option<Instant>,
+    leader_missing_time: Option<StdInstant>,
     leader_lease: Lease,
 
     pub(crate) peer_stat: PeerStat,
@@ -562,21 +594,21 @@ impl Peer {
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
-        let last = ps.last_index();
+        let last_index = ps.last_index();
         let last_term = ps.last_term();
-        let commit = ps.commit_index();
+        let committed_index = ps.commit_index();
 
         let applied_index = ps.applied_index();
         info!(
-            "{} new peer storage first:{} truncated:{} trunc_term:{} last:{}, last_term:{}, applied: {}, commit: {}",
+            "{} new peer storage first:{} truncated:{} trunc_term:{} last_index:{}, last_term:{}, applied_index: {}, committed_index: {}",
             ps.tag(),
             first,
             truncated,
             truncated_term,
-            last,
+            last_index,
             last_term,
             applied_index,
-            commit,
+            committed_index,
         );
 
         let raft_cfg = raft::Config {
@@ -592,6 +624,9 @@ impl Peer {
             skip_bcast_commit: true,
             pre_vote: cfg.prevote,
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
+            // always disable applying unpersisted log at initialization,
+            // will enable it after applying to the current last_index.
+            max_apply_unpersisted_log_limit: 0,
             ..Default::default()
         };
 
@@ -599,10 +634,12 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
+        let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
         let mut peer = Peer {
             peer,
             region_id: region.get_id(),
             raft_group,
+            raft_max_inflight_msgs: cfg.raft_max_inflight_msgs,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
             pending_apply_results: Default::default(),
@@ -613,11 +650,16 @@ impl Peer {
             pending_remove: false,
             delay_destroy: false,
             delay_destroy_merged_target: None,
-            leader_missing_time: Some(Instant::now()),
+            leader_missing_time: Some(StdInstant::now()),
+            max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
+            enable_apply_unpersisted_log_state: false,
+            min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
+            pending_snapshot_acks: HashMap::default(),
+            wait_snapshot_ack_timeout,
             preprocessed_index: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
@@ -730,7 +772,7 @@ impl Peer {
         raft_wb: &mut rfengine::WriteBatch,
         merged_target: Option<Region>,
     ) -> Result<()> {
-        let t = Instant::now();
+        let t = StdInstant::now();
 
         let mut region = self.get_preprocessed_region().clone();
         info!(
@@ -947,6 +989,8 @@ impl Peer {
                     self.last_sent_snapshot_idx = snap_index;
                 }
                 let to_peer_id = msg.get_to_peer().get_id();
+                self.pending_snapshot_acks
+                    .insert(to_peer_id, (snap_index, Instant::now_coarse()));
                 let pr = self.raft_group.raft.prs().get(to_peer_id).unwrap();
                 let store = self.get_store();
                 let truncated_idx = store.truncated_index();
@@ -1013,15 +1057,12 @@ impl Peer {
                 // unreachable store
                 self.raft_group.report_unreachable(to_peer_id);
                 if msg_type == eraftpb::MessageType::MsgSnapshot {
+                    self.pending_snapshot_acks.remove(&to_peer_id);
                     self.raft_group
                         .report_snapshot(to_peer_id, SnapshotStatus::Failure);
                 }
                 ctx.raft_metrics.send_message.add(msg_type, false);
             } else {
-                if msg_type == MessageType::MsgSnapshot {
-                    self.raft_group
-                        .report_snapshot(to_peer_id, SnapshotStatus::Finish);
-                }
                 ctx.raft_metrics.send_message.add(msg_type, true);
             }
         }
@@ -1087,8 +1128,9 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
+        self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
-            self.peer_heartbeats.insert(m.get_from(), Instant::now());
+            self.peer_heartbeats.insert(m.get_from(), StdInstant::now());
             // As the leader we know we are not missing.
             self.leader_missing_time.take();
         } else if m.get_from() == self.leader_id() {
@@ -1130,6 +1172,53 @@ impl Peer {
         Ok(())
     }
 
+    fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
+        if self.pending_snapshot_acks.is_empty()
+            || !self.is_leader()
+            || m.get_msg_type() != MessageType::MsgAppendResponse
+        {
+            return;
+        }
+        let from = m.get_from();
+        let Some(&(snap_index, _)) = self.pending_snapshot_acks.get(&from) else {
+            return;
+        };
+        if (m.get_term(), m.get_index()) < (self.term(), snap_index) {
+            // stale message
+            return;
+        }
+        let status = if m.get_reject() {
+            SnapshotStatus::Failure
+        } else {
+            SnapshotStatus::Finish
+        };
+        self.pending_snapshot_acks.remove(&from);
+        self.raft_group.report_snapshot(from, status);
+        info!("{} snapshot {:?} from peer {}", self.tag(), status, from);
+    }
+
+    /// Report snapshot failure if follower never acknowledges within timeout.
+    pub(crate) fn check_snapshot_ack_timeout(&mut self) {
+        if self.pending_snapshot_acks.is_empty() {
+            return;
+        }
+        let now = Instant::now_coarse();
+        let expired_peers: Vec<u64> = self
+            .pending_snapshot_acks
+            .iter()
+            .filter_map(|(&peer_id, &(_, sent_at))| {
+                (now.saturating_duration_since(sent_at) > self.wait_snapshot_ack_timeout)
+                    .then_some(peer_id)
+            })
+            .collect();
+        for peer_id in expired_peers {
+            self.pending_snapshot_acks.remove(&peer_id);
+            self.raft_group
+                .report_snapshot(peer_id, SnapshotStatus::Failure);
+            info!("{} snapshot timeout for peer {}", self.tag(), peer_id);
+        }
+    }
+
     /// Checks and updates `peer_heartbeats` for the peer.
     pub fn check_peers(&mut self) {
         if !self.is_leader() {
@@ -1147,7 +1236,7 @@ impl Peer {
         for peer in region.get_peers() {
             self.peer_heartbeats
                 .entry(peer.get_id())
-                .or_insert_with(Instant::now);
+                .or_insert_with(StdInstant::now);
         }
     }
 
@@ -1208,7 +1297,7 @@ impl Peer {
                         .iter()
                         .any(|&(pid, _)| pid == id)
                     {
-                        let now = Instant::now();
+                        let now = StdInstant::now();
                         self.peers_start_pending_time.push((id, now));
                         debug!(
                             "peer start pending";
@@ -1287,13 +1376,13 @@ impl Peer {
         // longer than it should be.
         match self.leader_missing_time {
             None => {
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::Valid
             }
             Some(instant) if instant.saturating_elapsed() >= cfg.max_leader_missing_duration.0 => {
                 // Resets the `leader_missing_time` to avoid sending the same tasks to
                 // PD worker continuously during the leader missing timeout.
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::ToValidate
             }
             Some(instant)
@@ -1419,6 +1508,9 @@ impl Peer {
                 }
                 _ => {}
             }
+            if ss.raft_state != StateRole::Leader {
+                self.pending_snapshot_acks.clear();
+            }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
             self.on_leader_changed(ss.leader_id, self.term());
@@ -1457,6 +1549,10 @@ impl Peer {
 
         self.read_progress
             .update_leader_info(leader_id, term, self.region());
+
+        // TODO: Set last_index as the min_index may not be correct on follower,
+        // need to further consider a better solution.
+        self.disable_apply_unpersisted_log(self.raft_group.raft.raft_log.last_index());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -2620,6 +2716,7 @@ impl Peer {
             let progress = ReadProgress::applied_index_term(applied_index_term);
             let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
             self.maybe_update_read_progress(reader.value_mut(), progress);
+            self.maybe_update_apply_unpersisted_log_state(applied_index);
         }
     }
 
@@ -2975,6 +3072,9 @@ impl Peer {
                         .post_propose(cmd_type, idx, self.term());
                 }
                 self.push_proposal(ctx, p);
+                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+                    self.disable_apply_unpersisted_log(idx);
+                }
                 true
             }
         }
@@ -3876,6 +3976,70 @@ impl Peer {
 
     pub fn needs_update_last_leader_committed_idx(&self) -> bool {
         self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
+    }
+
+    #[inline]
+    pub fn maybe_update_apply_unpersisted_log_state(&mut self, applied_index: u64) {
+        if self.min_safe_index_for_unpersisted_apply > 0
+            && self.min_safe_index_for_unpersisted_apply <= applied_index
+        {
+            if self.max_apply_unpersisted_log_limit > 0
+                && self
+                    .raft_group
+                    .raft
+                    .raft_log
+                    .max_apply_unpersisted_log_limit
+                    == 0
+            {
+                STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.inc();
+                self.enable_apply_unpersisted_log_state = true;
+            }
+            self.raft_group
+                .raft
+                .set_max_apply_unpersisted_log_limit(self.max_apply_unpersisted_log_limit);
+            self.min_safe_index_for_unpersisted_apply = 0;
+        }
+    }
+
+    #[inline]
+    pub fn disable_apply_unpersisted_log(&mut self, min_enable_index: u64) {
+        self.min_safe_index_for_unpersisted_apply =
+            std::cmp::max(self.min_safe_index_for_unpersisted_apply, min_enable_index);
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            > 0
+        {
+            self.raft_group.raft.set_max_apply_unpersisted_log_limit(0);
+        }
+        // NOTE: `max_apply_unpersisted_log_limit` can be reset in raft-rs when leader
+        // demote to follower, in this case, we should still decrease the
+        // metrics counter.
+        if self.enable_apply_unpersisted_log_state {
+            self.enable_apply_unpersisted_log_state = false;
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
+        }
+    }
+
+    #[allow(unused)]
+    // TODO: support dynamic configuration changes.
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
+        if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
+            let peers: Vec<_> = self.region().get_peers().into();
+            for p in peers {
+                if p != self.peer {
+                    self.raft_group
+                        .raft
+                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                }
+            }
+            self.raft_max_inflight_msgs = raft_max_inflight_msgs;
+        }
+        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
     }
 }
 

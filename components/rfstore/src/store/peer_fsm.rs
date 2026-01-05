@@ -5,10 +5,7 @@ use std::{
     collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     u64,
 };
 
@@ -40,7 +37,6 @@ use raftstore::store::{
     fsm::{new_read_index_request, ChangeObserver},
     util,
 };
-use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
 use strum::{EnumCount, VariantNames};
 use tikv_util::{
@@ -68,12 +64,14 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK, RAFT_INIT_LOG_INDEX,
+        util as _util,
+        util::KeysInfoFormatter,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
+        MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
+        ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
+        PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        RAFT_INIT_LOG_INDEX,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -88,17 +86,6 @@ const _MAX_REGIONS_IN_ERROR: usize = 10;
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
-    // leader_apply_worker_idx and follower_apply_worker_idx are initialized randomly,
-    // and apply_worker_idx can use the corresponding worker index based on the role.
-    pub(crate) apply_worker_idx: usize,
-    leader_apply_worker_idx: usize,
-    // If follower_apply_worker_idx is non-zero,
-    // the follower's apply batch is sent to follower apply worker,
-    // otherwise follower and leader share the apply worker.
-    follower_apply_worker_idx: usize,
-    // applying_cnt is increased by raft worker and decreased by apply worker.
-    // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
-    pub(crate) applying_cnt: Arc<AtomicU64>,
     ticker: Ticker,
 }
 
@@ -129,21 +116,9 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
         })
     }
@@ -173,38 +148,11 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    #[inline]
-    pub fn may_change_apply_worker(&mut self) {
-        if self.follower_apply_worker_idx == 0 {
-            return;
-        }
-        if self.applying_cnt.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        self.apply_worker_idx = if self.peer.is_leader() {
-            self.leader_apply_worker_idx
-        } else {
-            self.follower_apply_worker_idx
-        };
     }
 
     #[inline]
@@ -376,6 +324,8 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "tag" => self.peer.tag(),
         );
+        self.fsm.peer.adjust_cfg_if_changed(self.ctx);
+        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
         self.ticker.tick_clock();
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
@@ -559,6 +509,7 @@ impl<'a> PeerMsgHandler<'a> {
             let _ = peer.raft_group.campaign();
             peer.need_campaign = false;
         }
+        peer.check_snapshot_ack_timeout();
     }
 
     fn on_apply_result(&mut self, res: MsgApplyResult) {
@@ -1371,6 +1322,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
+        fail::fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
@@ -1525,7 +1477,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
-                "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+                "split_keys" => %KeysInfoFormatter(split_keys.iter()),
                 "source" => source,
                 "error" => ?e,
             );
@@ -1537,7 +1489,7 @@ impl<'a> PeerMsgHandler<'a> {
             "on split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
-            "split_keys" => %util::KeysInfoFormatter(split_keys.iter()),
+            "split_keys" => %KeysInfoFormatter(split_keys.iter()),
             "source" => source,
         );
         let task = PdTask::AskBatchSplit {
@@ -1945,6 +1897,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail::fail_point!("on_pd_heartbeat_tick");
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -2394,6 +2347,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_long_tick(&mut self) {
+        fail::fail_point!("on_check_long_tick");
         if self.fsm.peer.pending_remove {
             return;
         }
