@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
 use engine_traits::GetObjectOptions;
-use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
+use kvengine::dfs::{self, CloudFs, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
 use kvenginepb::PackedBackup;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -186,14 +186,7 @@ pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_conf = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    ));
+    let s3fs = Arc::new(CloudFs::from_config(dfs_conf));
     let expiration_date = NaiveDate::parse_from_str(
         config.expiration_date.as_str(),
         INCREMENTAL_BACKUP_FOLDER_FORMAT,
@@ -293,7 +286,7 @@ impl ArchiveBackup {
 pub fn archive_cluster_backup(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
 ) -> Result<()> {
@@ -412,7 +405,7 @@ pub fn archive_cluster_backup(
 fn archive_backup_files(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     cluster_id: u64,
     path: PathBuf,
     backup_date: NaiveDate,
@@ -469,7 +462,7 @@ fn archive_backup_files(
 fn write_archive_packages_and_index(
     config: ArchiveConfig,
     pd_client: &Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     archive_backup: ArchiveBackup,
     next_day_files: &HashMap<u64, FileType>,
 ) -> Result<()> {
@@ -557,7 +550,7 @@ fn get_sorted_deleted_files(
 
 pub(crate) fn get_cluster_backup_files(
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     cluster_id: u64,
     backup_name: String,
     cluster_backup: ClusterBackupMeta,
@@ -617,7 +610,7 @@ pub(crate) fn get_cluster_backup_files(
 
 /// Return full path of daily incremental backups in S3.
 pub async fn get_daily_incremental_backups(
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     date: &chrono::NaiveDate,
     max_count: usize,
 ) -> dfs::Result<(Vec<IncrementalBackupFile>, bool)> {
@@ -659,7 +652,7 @@ pub fn get_incremental_backup_with_name(
 }
 
 pub async fn get_cluster_backup_file_and_meta(
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     name: String,
 ) -> dfs::Result<(Bytes, ClusterBackupMeta)> {
     let key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
@@ -686,7 +679,7 @@ pub async fn get_cluster_backup_file_and_meta(
     Ok((data, cluster_backup))
 }
 
-pub fn get_packed_backup_meta(s3fs: &S3Fs, name: String) -> dfs::Result<PackedBackup> {
+pub fn get_packed_backup_meta(s3fs: &CloudFs, name: String) -> dfs::Result<PackedBackup> {
     let key = packed_backup_prefixed(&s3fs.get_prefix(), &name);
     let runtime = s3fs.get_runtime();
     let data = runtime.block_on(s3fs.get_object(
@@ -705,7 +698,7 @@ pub fn get_packed_backup_meta(s3fs: &S3Fs, name: String) -> dfs::Result<PackedBa
 }
 
 pub async fn get_all_archive_index_paths(
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     start_date: String,
     max_count: usize,
 ) -> dfs::Result<(Vec<String>, bool)> {
@@ -740,7 +733,7 @@ pub async fn get_all_archive_index_paths(
     Ok((indexes, reach_limit))
 }
 
-pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> Result<NaiveDate> {
+pub fn get_latest_archive_date(s3fs: &CloudFs, start_date: &chrono::NaiveDate) -> Result<NaiveDate> {
     let (indexes, _) = s3fs
         .get_runtime()
         .block_on(get_all_archive_index_paths(
@@ -771,14 +764,14 @@ pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> R
     Ok(latest_archive_date)
 }
 
-pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
+pub fn get_archive_index(s3fs: &CloudFs, date: String) -> Result<(ArchiveIndex, Bytes)> {
     s3fs.get_runtime()
         .handle()
         .clone()
         .block_on(get_archive_index_async(s3fs, date))
 }
 
-pub async fn get_archive_index_async(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
+pub async fn get_archive_index_async(s3fs: &CloudFs, date: String) -> Result<(ArchiveIndex, Bytes)> {
     let index_key = archive_index_key(s3fs.get_prefix(), date.clone());
     let data = s3fs
         .get_object(
@@ -804,7 +797,7 @@ pub async fn get_archive_index_async(s3fs: &S3Fs, date: String) -> Result<(Archi
     Ok((archive_index, data))
 }
 
-pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> Result<Bytes> {
+pub async fn get_archived_object(s3fs: &CloudFs, archive_addr: ArchiveAddress) -> Result<Bytes> {
     if archive_addr.object_addr.length == 0 {
         return Ok(Bytes::new());
     }
@@ -865,7 +858,7 @@ pub fn get_archived_wal_addresses(
 }
 
 pub fn get_archived_wals_from_addresses(
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     date: &str,
     addrs: Vec<ObjectAddress>,
 ) -> Result<Vec<WalChunkData>> {
@@ -905,7 +898,7 @@ pub fn get_archived_wals_from_addresses(
 }
 
 pub fn get_archived_wals(
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     date: &str,
     store_meta: &StoreMeta,
 ) -> Result<Vec<(u32, Vec<WalChunkData>)>> {
@@ -918,7 +911,7 @@ pub fn get_archived_wals(
     Ok(wals)
 }
 
-pub fn get_not_found_files(s3fs: &S3Fs, files: Vec<TableFile>) -> Result<Vec<TableFile>> {
+pub fn get_not_found_files(s3fs: &CloudFs, files: Vec<TableFile>) -> Result<Vec<TableFile>> {
     let (result_tx, result_rx) = tikv_util::mpsc::bounded(files.len());
     let mut not_found_files = Vec::default();
     let recv_sst_existence = |not_found_files: &mut Vec<TableFile>,
@@ -1277,7 +1270,7 @@ struct ArchiveWriter {
     package_id: u32,
     index: ArchiveIndex,
     buf: Vec<u8>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     date: String,
 }
 
@@ -1285,7 +1278,7 @@ impl ArchiveWriter {
     fn new(
         max_size: u64,
         concurrency: usize,
-        s3fs: Arc<S3Fs>,
+        s3fs: Arc<CloudFs>,
         date: String,
         meta_data: Bytes,
     ) -> Self {
@@ -1436,18 +1429,18 @@ pub struct ArchiveReader {
     meta_archive_address: Option<ArchiveAddress>,
     store_metas: Vec<StoreMeta>,
     archive_addresses: HashMap<u64, ArchiveAddress>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
 }
 
 impl ArchiveReader {
-    pub fn new(s3fs: Arc<S3Fs>, date: &NaiveDate) -> Result<Self> {
+    pub fn new(s3fs: Arc<CloudFs>, date: &NaiveDate) -> Result<Self> {
         s3fs.get_runtime()
             .handle()
             .clone()
             .block_on(Self::new_async(s3fs, date))
     }
 
-    pub async fn new_async(s3fs: Arc<S3Fs>, date: &NaiveDate) -> Result<Self> {
+    pub async fn new_async(s3fs: Arc<CloudFs>, date: &NaiveDate) -> Result<Self> {
         let start_date = archive_format_date(date);
         let (index_keys, _) =
             get_all_archive_index_paths(&s3fs, start_date.clone(), usize::MAX).await?;
@@ -1537,7 +1530,7 @@ impl ArchiveReader {
     }
 
     pub fn read_store_rlog_files(
-        s3fs: &S3Fs,
+        s3fs: &CloudFs,
         date: &str,
         store_meta: &StoreMeta,
     ) -> Result<StoreRlog> {
@@ -1717,14 +1710,14 @@ mod tests {
         let mut oss = ObjectStorageService::new(base_dir.path());
         oss.start_server();
 
-        let s3fs = Arc::new(S3Fs::new(
+        let s3fs = Arc::new(CloudFs::S3(S3Fs::new(
             "pfx".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
-        ));
+        )));
         let get_file_id = |i: u64| i;
         let get_file_data =
             |file_id: u64| Bytes::from(b"x".repeat(100 + file_id as usize).to_vec());
@@ -1853,14 +1846,14 @@ mod tests {
         let mut oss = ObjectStorageService::new(base_dir.path().join("oss").as_path());
         oss.start_server();
 
-        let s3fs = Arc::new(S3Fs::new(
+        let s3fs = Arc::new(CloudFs::S3(S3Fs::new(
             "pfx".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
-        ));
+        )));
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_DATES as i64);
         let get_date = |j: u64| first_date + chrono::Duration::days(j as i64);
         let get_num_stores = |j: u64| j + 8;
@@ -1986,14 +1979,14 @@ mod tests {
         let mut oss = ObjectStorageService::new(base_dir.path());
         oss.start_server();
 
-        let s3fs = Arc::new(S3Fs::new(
+        let s3fs = Arc::new(CloudFs::S3(S3Fs::new(
             "pfx".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
-        ));
+        )));
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_INDEXES);
         let get_date = |i: i64| first_date + chrono::Duration::days(i);
         s3fs.get_runtime().block_on(async {

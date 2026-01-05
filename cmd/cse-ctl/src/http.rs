@@ -6,7 +6,6 @@ use bytes::Bytes;
 use clap::Args;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
-use kvengine::dfs::Dfs;
 use kvproto::metapb::Store;
 
 use crate::common::{CommonConfig, CtlContext};

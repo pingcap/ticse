@@ -12,7 +12,7 @@ use chrono::Utc;
 use engine_traits::ObjectCache;
 use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
+    dfs::{CloudFs, DFSConfig, Dfs, FileType, OverlaidFs},
     util::TxnFileRefPropertyHelper,
     IdAllocator, TXN_FILE_REF,
 };
@@ -114,8 +114,8 @@ pub fn pack_backup_with_cfg(
 
 pub struct PackEnv {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
-    pub tmpfs: Arc<S3Fs>,
+    pub dfs: Arc<CloudFs>,
+    pub tmpfs: Arc<CloudFs>,
     pub offline: bool,
 
     pub work_path: PathBuf,
@@ -157,7 +157,7 @@ impl PackContext {
         config: &PackConfig,
         object_cache: Option<ObjectCache>,
     ) -> Result<Self> {
-        let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
+        let dfs = Arc::new(CloudFs::from_config(config.dfs.clone()));
         let hnd = dfs.get_runtime().handle();
 
         let (backup_meta, archive_reader) =
@@ -207,7 +207,7 @@ impl PackContext {
             &tmpfs_config.prefix,
             &format!("native/{}/new_tables", config.backup_name),
         );
-        let tmpfs = Arc::new(S3Fs::new_from_config(tmpfs_config));
+        let tmpfs = Arc::new(CloudFs::from_config(tmpfs_config));
 
         let env = PackEnv {
             pd_client,
@@ -388,7 +388,7 @@ impl PackContext {
 }
 
 pub struct MigratePackEnv {
-    dfs: Arc<S3Fs>,
+    dfs: Arc<CloudFs>,
     packed: PackedBackup,
     exotic_path: String,
 }
@@ -429,7 +429,7 @@ impl MigratePackEnv {
         self.save_patched_meta_to(&key, patch).await
     }
 
-    pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
+    pub async fn load_exotic(s3fs: Arc<CloudFs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
         let tmp = packed_backup_prefixed(
@@ -460,7 +460,7 @@ impl MigratePackEnv {
 }
 
 pub struct RestorePackEnv<'a> {
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<CloudFs>,
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,

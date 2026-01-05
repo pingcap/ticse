@@ -26,7 +26,7 @@ use http::{header, Request};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::{self, Dfs, FileType, S3Fs},
+    dfs::{self, CloudFs, Dfs, FileType},
     encryption_key_from_shard_properties,
     ia::util::IaConfig,
     limiter::StoreLimiter,
@@ -153,7 +153,7 @@ pub fn restore_keyspace_with_cfg(
     target_keyspace_name: &str,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
@@ -208,7 +208,7 @@ pub fn restore_keyspace_with_cfg(
 }
 
 pub async fn load_norm_backup_meta(
-    s3fs: &Arc<S3Fs>,
+    s3fs: &Arc<CloudFs>,
     backup_name: &str,
 ) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
     match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()).await {
@@ -246,7 +246,7 @@ pub fn restore_keyspace(
     target_keyspace_id: u32,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<CloudFs>,
     config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
     pd_control: Option<PdControl>,
@@ -652,7 +652,7 @@ pub struct BackupClusterOptions {
     pub path: PathBuf,
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<CloudFs>,
     pub restore_conf: RestoreConfig,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
@@ -670,7 +670,7 @@ pub struct BackupCluster {
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     pd_control: Option<PdControl>,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<CloudFs>,
     security_conf: SecurityConfig,
     master_key: MasterKey,
     keyspace_id: u32,
@@ -769,7 +769,7 @@ impl BackupCluster {
         cluster_meta: &ClusterBackupMeta,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<CloudFs>,
         restore_conf: RestoreConfig,
         keyspace_id: u32,
         target_keyspace_id: u32,
@@ -1001,7 +1001,7 @@ impl BackupCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<CloudFs>,
         restore_conf: RestoreConfig,
         target_keyspace_id: u32,
         truncate_ts: u64,
@@ -1118,7 +1118,7 @@ impl BackupCluster {
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<CloudFs>,
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
@@ -1189,7 +1189,7 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<CloudFs>,
     ) -> Result<RfEngine> {
         rfengine::restore(
             dfs.clone(),
@@ -1209,7 +1209,7 @@ impl BackupCluster {
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<CloudFs>,
         fetch_wal_timeout: Duration,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta

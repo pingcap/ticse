@@ -11,7 +11,7 @@ use fail::fail_point;
 use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::{CloudFs, DFSConfig};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -291,14 +291,7 @@ pub fn backup_cluster_with_ts(
         .unwrap();
 
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = CloudFs::from_config(dfs_conf);
     let mut cluster_backup_meta = match backup_type {
         BackupType::Full => ClusterBackupMeta::new(),
         BackupType::Incremental => {

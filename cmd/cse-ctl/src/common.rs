@@ -2,7 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::{DFSConfig, S3Fs, CloudFs};
 use kvproto::metapb::Store;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 
@@ -34,7 +34,7 @@ impl CommonConfig {
     }
 
     pub fn create_context(&self) -> CtlContext {
-        let s3fs = S3Fs::new_from_config(self.dfs.clone());
+        let s3fs = CloudFs::S3(S3Fs::new_from_config(self.dfs.clone()));
         let pd_client = Arc::new(native_br::common::create_pd_client(
             &self.security,
             &self.pd,
@@ -52,7 +52,7 @@ impl CommonConfig {
 
 #[derive(Clone)]
 pub struct CtlContext {
-    pub s3fs: S3Fs,
+    pub s3fs: CloudFs,
     pub security_mgr: Arc<SecurityManager>,
     pub pd_client: Arc<pd_client::RpcClient>,
     pub http_client: security::HttpClient,

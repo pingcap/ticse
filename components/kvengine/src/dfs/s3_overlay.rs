@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use dashmap::DashSet;
 
-use crate::dfs::{Dfs, Error, FileType, Options, Result, S3Fs};
+use crate::dfs::{CloudFs, Dfs, Error, FileType, Options, Result};
 
 /// An DFS with an "overlay".
 ///
@@ -16,14 +16,14 @@ use crate::dfs::{Dfs, Error, FileType, Options, Result, S3Fs};
 /// Useful when performing light-weight forking write opreations like packing
 /// backup.
 pub struct OverlaidFs {
-    base: Arc<S3Fs>,
-    overlay: Arc<S3Fs>,
+    base: Arc<CloudFs>,
+    overlay: Arc<CloudFs>,
     overlay_written: DashSet<(FileType, u64)>,
 }
 
 impl OverlaidFs {
     /// Create a new OverlaidFs with the given base and overlay S3Fs.
-    pub fn new(base: Arc<S3Fs>, overlay: Arc<S3Fs>) -> Self {
+    pub fn new(base: Arc<CloudFs>, overlay: Arc<CloudFs>) -> Self {
         Self {
             base,
             overlay,
@@ -32,12 +32,12 @@ impl OverlaidFs {
     }
 
     /// Get the base S3Fs.
-    pub fn base_fs(&self) -> &Arc<S3Fs> {
+    pub fn base_fs(&self) -> &Arc<CloudFs> {
         &self.base
     }
 
     /// Get the overlay S3Fs.
-    pub fn overlay_fs(&self) -> &Arc<S3Fs> {
+    pub fn overlay_fs(&self) -> &Arc<CloudFs> {
         &self.overlay
     }
 
@@ -142,8 +142,8 @@ mod tests {
         let base_data = "base_layer_data".to_string().into_bytes();
         let write_data = "write_layer_data".to_string().into_bytes();
         // Create mock instances that return the appropriate data
-        let base_s3fs = Arc::new(new_test_s3fs(&base_data));
-        let write_s3fs = Arc::new(new_test_s3fs(&write_data));
+        let base_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&base_data)));
+        let write_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&write_data)));
         let overlay_fs = OverlaidFs::new(base_s3fs.clone(), write_s3fs.clone());
 
         let file_id1 = 456u64;
@@ -179,8 +179,8 @@ mod tests {
         ::test_util::init_log_for_test();
 
         let file_data = "overlay_create_test".to_string().into_bytes();
-        let base_s3fs = Arc::new(new_test_s3fs(&file_data));
-        let write_s3fs = Arc::new(new_test_s3fs(&file_data));
+        let base_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&file_data)));
+        let write_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&file_data)));
         let overlay_fs = OverlaidFs::new(base_s3fs.clone(), write_s3fs.clone());
 
         let file_id = 789u64;
@@ -214,8 +214,8 @@ mod tests {
     #[should_panic(expected = "Call `remove` in OverlayS3Fs isn't allowed.")]
     fn test_overlay_fs_remove_panics() {
         let file_data = "panic_test_data".to_string().into_bytes();
-        let base_s3fs = Arc::new(new_test_s3fs(&file_data));
-        let write_s3fs = Arc::new(new_test_s3fs(&file_data));
+        let base_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&file_data)));
+        let write_s3fs = Arc::new(CloudFs::S3(new_test_s3fs(&file_data)));
         let overlay_fs = OverlaidFs::new(base_s3fs, write_s3fs);
 
         let file_id = 999u64;

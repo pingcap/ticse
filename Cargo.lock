@@ -1974,7 +1974,7 @@ dependencies = [
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
- "hyper-rustls",
+ "hyper-rustls 0.24.2",
  "k8s-openapi",
  "kube",
  "kvengine",
@@ -4143,6 +4143,21 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f9f7a97316d44c0af9b0301e65010573a853a9fc97046d7331d7f6bc0fd5a64"
+dependencies = [
+ "futures-util",
+ "hyper",
+ "log",
+ "rustls 0.19.1",
+ "tokio",
+ "tokio-rustls 0.22.0",
+ "webpki",
+]
+
+[[package]]
+name = "hyper-rustls"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
@@ -4568,6 +4583,9 @@ dependencies = [
  "async-recursion 1.1.1",
  "async-trait",
  "aws",
+ "azure_core",
+ "azure_identity",
+ "azure_storage",
  "backtrace",
  "base64 0.13.0",
  "bincode",
@@ -4595,7 +4613,7 @@ dependencies = [
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
- "hyper-rustls",
+ "hyper-rustls 0.24.2",
  "hyper-tls",
  "itertools",
  "keys",
@@ -4619,6 +4637,7 @@ dependencies = [
  "rand 0.8.5",
  "recovery",
  "regex",
+ "reqwest",
  "rocksdb",
  "rstest",
  "rusoto_core",
@@ -7231,6 +7250,7 @@ dependencies = [
  "http 0.2.9",
  "http-body 0.4.5",
  "hyper",
+ "hyper-rustls 0.22.1",
  "hyper-tls",
  "ipnet",
  "js-sys",
@@ -7240,15 +7260,18 @@ dependencies = [
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
+ "rustls 0.19.1",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "tokio",
  "tokio-native-tls",
+ "tokio-rustls 0.22.0",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots",
  "winreg",
 ]
 
@@ -8008,7 +8031,7 @@ dependencies = [
  "grpcio",
  "http 0.2.9",
  "hyper",
- "hyper-rustls",
+ "hyper-rustls 0.24.2",
  "kvproto",
  "rustls 0.21.11",
  "rustls-pemfile",
@@ -9881,7 +9904,7 @@ dependencies = [
  "http 0.2.9",
  "hyper",
  "hyper-openssl",
- "hyper-rustls",
+ "hyper-rustls 0.24.2",
  "hyper-tls",
  "into_other",
  "itertools",

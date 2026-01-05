@@ -33,7 +33,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
     context::IaCtx,
-    dfs::{DFSConfig, Dfs, S3Fs},
+    dfs::{DFSConfig, CloudFs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         sstable::{BlockCache, BlockCacheType},
@@ -174,14 +174,14 @@ fn start_server(
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>) {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
+    let s3fs = Arc::new(kvengine::dfs::CloudFs::S3(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
         dfs_config.s3_endpoint,
         dfs_config.s3_key_id,
         dfs_config.s3_secret_key,
         dfs_config.s3_region,
         dfs_config.s3_bucket,
-    ));
+    )));
 
     init_keyspace_manager(pd.clone());
 
@@ -474,7 +474,7 @@ fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duratio
 
 fn create_ia_ctx(
     config: &Config,
-    s3fs: &S3Fs,
+    s3fs: &CloudFs,
     runtime: &tokio::runtime::Handle,
 ) -> Result<IaCtx, String> {
     if config.is_ia_enabled() {
@@ -711,7 +711,7 @@ pub(crate) fn get_all_stores_except_tiflash(
 
 fn register_compactor_to_all_stores(
     pd: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<CloudFs>,
     remote_url: String,
     security_mgr: Arc<SecurityManager>,
 ) {

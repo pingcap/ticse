@@ -17,7 +17,7 @@ use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
     context::{IaCtx, PrepareType, SnapCtx},
-    dfs::{DFSConfig, Dfs, S3Fs},
+    dfs::{DFSConfig, S3Fs, CloudFs},
     table::sstable::BlockCache,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
@@ -127,14 +127,14 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let config = CheckTableConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new(
+    let s3fs = Arc::new(CloudFs::S3(S3Fs::new(
         dfs_cfg.prefix,
         dfs_cfg.s3_endpoint,
         dfs_cfg.s3_key_id,
         dfs_cfg.s3_secret_key,
         dfs_cfg.s3_region,
         dfs_cfg.s3_bucket,
-    ));
+    )));
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
@@ -560,7 +560,7 @@ impl BackupReader {
         ts: u64,
         kv: Engine,
         metas: Vec<ShardMeta>,
-        s3fs: Arc<S3Fs>,
+        s3fs: Arc<CloudFs>,
         master_key: MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {

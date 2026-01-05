@@ -19,7 +19,7 @@ use hyper::{
 use kvengine::{
     context::{IaCtx, PrepareType, SnapCtx},
     dfs,
-    dfs::{CacheFs, S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
+    dfs::{CacheFs, CloudFs, DFS_REMOTE_CACHE_ADDR_HEADER},
     table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
     CompactionRequest, SnapAccess,
@@ -69,7 +69,7 @@ pub(crate) struct Context {
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
-    pub s3fs: Arc<S3Fs>,
+    pub s3fs: Arc<CloudFs>,
     pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,

@@ -18,6 +18,14 @@ pub struct Config {
 
     pub s3_region: String,
 
+    pub az_endpoint: String,
+
+    pub az_account_name: String,
+
+    pub az_shared_key: String,
+
+    pub az_container: String,
+
     pub remote_compactor_addr: String,
 
     pub zstd_compression_level: String,
@@ -34,6 +42,10 @@ impl Default for Config {
             s3_secret_key: "".to_string(),
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
+            az_endpoint: "".to_string(),
+            az_account_name: "".to_string(),
+            az_shared_key: "".to_string(),
+            az_container: "".to_string(),
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
@@ -67,6 +79,10 @@ impl Config {
         Self::env_or_default("DFS_S3_KEY_ID", &mut self.s3_key_id);
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
+        Self::env_or_default("DFS_AZ_ENDPOINT", &mut self.az_endpoint);
+        Self::env_or_default("DFS_AZ_ACCOUNT_NAME", &mut self.az_account_name);
+        Self::env_or_default("DFS_AZ_SHARED_KEY", &mut self.az_shared_key);
+        Self::env_or_default("DFS_AZ_CONTAINER", &mut self.az_container);
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default(
             "DFS_ZSTD_COMPRESSION_LEVEL",

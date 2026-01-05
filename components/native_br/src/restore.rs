@@ -9,7 +9,7 @@ use std::{
 
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{CloudFs, DFSConfig, Dfs, S3Fs};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -68,14 +68,14 @@ pub fn restore_tikv(
 ) {
     let tag = format!("restore_tikv:{store_id}");
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
+    let s3fs = CloudFs::S3(S3Fs::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,
         dfs_conf.s3_key_id,
         dfs_conf.s3_secret_key,
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
-    );
+    ));
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     let s3fs_clone = s3fs.clone();
     // Get the alloc_id in the cluster latest backup meta.
@@ -254,7 +254,7 @@ fn setup_raft_engine(
     lightweight: bool,
     conf: &TikvConfig,
     path: &str,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<CloudFs>,
     lower_memory: bool,
 ) -> Result<()> {
     let snap_epoch_opt = if lightweight {
@@ -320,14 +320,7 @@ fn setup_raft_engine(
 
 pub fn restore_pd(config: RestoreConfig, name: String) {
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = CloudFs::from_config(dfs_conf);
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     // Get the alloc_id in the cluster latest backup meta.
     let latest_cluster_backup = s3fs
@@ -353,12 +346,12 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
     ));
 }
 
-pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
+pub fn get_cluster_backup_meta(s3fs: &CloudFs, name: String) -> ClusterBackupMeta {
     let runtime = s3fs.get_runtime();
     runtime.block_on(get_cluster_backup_meta_async(s3fs, name))
 }
 
-pub async fn get_cluster_backup_meta_async(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
+pub async fn get_cluster_backup_meta_async(s3fs: &CloudFs, name: String) -> ClusterBackupMeta {
     let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
     let data = s3fs
         .get_object(backup_key, name, engine_traits::GetObjectOptions::default())

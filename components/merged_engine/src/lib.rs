@@ -19,7 +19,7 @@ use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
-    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
+    dfs::CloudFs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -64,7 +64,7 @@ const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub struct MergedEngineContext {
     pub pd: Arc<dyn PdClient>,
-    pub fs: Arc<S3Fs>,
+    pub fs: Arc<CloudFs>,
     pub local_dir: PathBuf,
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,

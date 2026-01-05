@@ -4,6 +4,8 @@ mod config;
 mod metrics;
 mod remote_cached;
 mod s3;
+mod azure;
+mod cloud_fs;
 mod s3_overlay;
 
 use std::{
@@ -31,6 +33,8 @@ use metrics::*;
 use moka::future::ConcurrentCacheExt;
 pub use remote_cached::*;
 pub use s3::*;
+pub use azure::*;
+pub use cloud_fs::*;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
@@ -240,11 +244,11 @@ impl TryFrom<&str> for FileType {
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
-    s3_fs: Arc<S3Fs>,
+    s3_fs: Arc<CloudFs>,
 }
 
 impl CacheFs {
-    pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
+    pub fn new(cache_size: u64, s3_fs: Arc<CloudFs>) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
         // Do not set TTL to make the memory usage stable over time.
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);

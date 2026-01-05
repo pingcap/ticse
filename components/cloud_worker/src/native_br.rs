@@ -18,7 +18,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode};
 use hyper::{Body, Response};
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::CloudFs;
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -677,7 +677,7 @@ type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
-    pub s3fs: Arc<S3Fs>,
+    pub s3fs: Arc<CloudFs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -1088,7 +1088,7 @@ impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         pd_client: Arc<dyn PdClient>,
-        s3fs: Arc<S3Fs>,
+        s3fs: Arc<CloudFs>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -1322,7 +1322,7 @@ pub mod v1x {
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
-    use kvengine::dfs::{DFSConfig, S3Fs};
+    use kvengine::dfs::{DFSConfig, CloudFs};
     use native_br::{
         backup::IncrementalBackupFile,
         common::{get_all_incremental_backups, send_request_to_store},
@@ -1365,22 +1365,22 @@ pub mod v1x {
             .and_utc()
     }
 
-    struct AsyncDropS3Fs(Option<Arc<S3Fs>>);
+    struct AsyncDropCloudFs(Option<Arc<CloudFs>>);
 
-    impl From<Arc<S3Fs>> for AsyncDropS3Fs {
-        fn from(s3fs: Arc<S3Fs>) -> Self {
+    impl From<Arc<CloudFs>> for AsyncDropCloudFs {
+        fn from(s3fs: Arc<CloudFs>) -> Self {
             Self(Some(s3fs))
         }
     }
 
-    impl std::ops::Deref for AsyncDropS3Fs {
-        type Target = Arc<S3Fs>;
+    impl std::ops::Deref for AsyncDropCloudFs {
+        type Target = Arc<CloudFs>;
         fn deref(&self) -> &Self::Target {
             self.0.as_ref().unwrap()
         }
     }
 
-    impl Drop for AsyncDropS3Fs {
+    impl Drop for AsyncDropCloudFs {
         fn drop(&mut self) {
             let ptr = self.0.take().unwrap();
             if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -2082,11 +2082,11 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
+        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropCloudFs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
-                Arc::new(S3Fs::new_from_config(cfg)).into()
+                Arc::new(CloudFs::S3(kvengine::dfs::S3Fs::new_from_config(cfg))).into()
             } else {
                 self.context.s3fs.clone().into()
             }
@@ -2589,7 +2589,7 @@ pub mod v1x {
         Ok(FlushResult::default())
     }
 
-    async fn fetch_backup_details(s3fs: &Arc<S3Fs>, backup_name: &str) -> Result<BackupDetails> {
+    async fn fetch_backup_details(s3fs: &Arc<CloudFs>, backup_name: &str) -> Result<BackupDetails> {
         let (backup_meta, _) = load_norm_backup_meta(s3fs, backup_name).await?;
 
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;

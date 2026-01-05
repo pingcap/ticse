@@ -3,7 +3,6 @@
 use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
-use kvengine::dfs::Dfs;
 use native_br::packing::{MigratePackEnv, NoopReporter, UnpackRun};
 use tikv_util::info;
 
