@@ -9,7 +9,7 @@ use kvenginepb::fts::FullTextIndexDef;
 use rstest::rstest;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::ReadableSize;
-use tipb::{AnnQueryInfo, Executor, KeyRange, TableScan};
+use tipb::{Executor, KeyRange, TableScan};
 
 use crate::{
     compaction::CompactionPriority,
@@ -1874,8 +1874,6 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         executor.set_tbl_scan(tbl_scan);
         TableScanCtx::new(executor, vec![])
     };
-    let ann_query = Arc::new(AnnQueryInfo::default());
-
     // ========================
     // WithScore + text
     // ========================
@@ -1900,8 +1898,8 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         ranges_for_cloud.clone(),
         &scored_schema.columns,
         &scan_ctx,
-        Arc::clone(&ann_query),
-        Some(scored_query.info().clone()),
+        None,
+        Some(scored_query.clone()),
         read_ts,
     )
     .unwrap();
@@ -1954,8 +1952,8 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         ranges_for_cloud,
         &noscore_schema.columns,
         &scan_ctx,
-        ann_query,
-        Some(noscore_query.info().clone()),
+        None,
+        Some(noscore_query.clone()),
         read_ts,
     )
     .unwrap();

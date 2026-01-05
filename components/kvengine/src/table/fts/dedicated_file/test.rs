@@ -208,6 +208,44 @@ async fn test_handle_rank() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_rank_stride = 10;
+    // For Int handle, each PK contributes 8(pk)+8(ver)+1(del)=17 bytes to current_size.
+    // 11 * 17 = 187 < 200, 12 * 17 = 204 >= 200, so the first handle block will flush
+    // right after writing doc_id=11, and doc_id=12.. will be in the next block.
+    options.handle_block_size = 200;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"rank_stride_boundary",
+    )?;
+
+    // total_pk must be > (rank_idx+1)*stride so that `hi` is not the sentinel.
+    for i in 0..25 {
+        builder.add_pk(i, 100, false)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+
+    // doc_id=15 falls into rank bucket [10, 20), while the handle block boundary
+    // happens at doc_id=12. This used to select the wrong handle block and could
+    // panic by slicing past pk_data.
+    let (pk_bytes, version, is_deleted) = dedicated_file.async_at(15).await?;
+    assert_eq!(version, 100);
+    assert_eq!(is_deleted, 0u8);
+    let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+    assert_eq!(decoded_pk, 15);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_docid_accessors() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();

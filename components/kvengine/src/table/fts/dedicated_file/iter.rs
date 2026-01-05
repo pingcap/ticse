@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use xorf::Filter;
 
@@ -52,6 +52,16 @@ impl<Pk: PkType> PkReader<Pk> for DedicatedFile<Pk> {
     async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
         let (block_idx, local_doc_id) = self.find_hblock_offset_docid(doc_id)?;
         let accessor = self.cached_hblock_at(block_idx).await?;
+        if local_doc_id >= accessor.n_pk as usize {
+            bail!(
+                "dedicated_file.async_at OOB: file_id={}, doc_id={}, block_idx={}, local_doc_id={}, block_n_pk={}",
+                self.id(),
+                doc_id,
+                block_idx,
+                local_doc_id,
+                accessor.n_pk
+            );
+        }
         let pk = accessor.encoded_pk_at(local_doc_id);
         let version = accessor.version_at(local_doc_id);
         let is_deleted = accessor.is_deleted_at(local_doc_id);

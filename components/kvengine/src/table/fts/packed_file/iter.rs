@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use xorf::Filter;
 
@@ -45,6 +45,16 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
 
     #[inline]
     async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+        let n_pk = self.0.props.get_n_pk() as usize;
+        if doc_id >= n_pk {
+            bail!(
+                "packed_file_lp.async_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
+                self.0.file_id,
+                self.lp_key(),
+                doc_id,
+                n_pk
+            );
+        }
         let pk = self.encoded_pk_at(doc_id);
         let version = self.version_at(doc_id);
         let is_deleted = self.is_deleted_at(doc_id);
