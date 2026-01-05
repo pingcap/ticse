@@ -284,6 +284,42 @@ async fn test_docid_accessors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_handle_block_flush_does_not_split_pk_versions() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 50;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"lp")?;
+
+    builder.add_pk(1, 100, false)?;
+    builder.add_pk(2, 100, false)?;
+    builder.add_pk(3, 100, false)?;
+    builder.add_pk(3, 99, false)?;
+    builder.add_pk(4, 100, false)?;
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+    let iblock = dedicated_file.get_iblock()?;
+
+    // 4 triggers a new handle block flush, so the second block should start at pk=4.
+    assert_eq!(iblock.hblock_start_key.len(), 2);
+    assert_eq!(IntPk::decode(iblock.hblock_start_key[0].as_slice())?, 1);
+    assert_eq!(IntPk::decode(iblock.hblock_start_key[1].as_slice())?, 4);
+
+    // doc_id=3 is (pk=3, version=99), which should be shadowed by doc_id=2 (pk=3, version=100).
+    assert!(dedicated_file.async_at(3, u64::MAX).await?.is_none());
+    assert!(
+        dedicated_file
+            .has_newer_version(&IntPk::encode(3), 99, 100)
+            .await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_int_handle_newer_version() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
