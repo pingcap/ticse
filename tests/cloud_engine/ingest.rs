@@ -787,7 +787,7 @@ fn test_ingest_when_compaction_fails() {
 ///
 /// Execution:
 /// 1. Start major compaction, pause at major_compaction_after_input_determined
-///    (after input selection)
+///    (after input seletion)
 /// 2. While compaction is paused, ingest [50, 100) starts and completes
 /// 3. Resume compaction, which proposes using outdated input selection
 ///
