@@ -8,6 +8,7 @@
 ///
 /// Currently there is no partitioned indexes yet. It is reserved for future
 /// impl.
+#[allow(dead_code)]
 pub fn lp_key(table_id: i64, index_id: i64) -> [u8; 16] {
     use codec::number::NumberCodec;
     let mut key = [0u8; 16];
