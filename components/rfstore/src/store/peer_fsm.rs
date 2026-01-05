@@ -1832,8 +1832,6 @@ impl<'a> PeerMsgHandler<'a> {
         let ingest_files = cs.mut_ingest_files();
 
         // Adjust the ingest level to avoid overlap with existing files.
-        // Note: Only table_creates are processed here. l0_creates should only be used
-        // internally (e.g., restore/snapshot) and will be applied without validation.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
