@@ -775,9 +775,10 @@ fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
     buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
 
     let err = PackedFile::from_buffer(&buffer).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("PackedFile footer offsets not monotonic"));
+    assert!(
+        err.to_string()
+            .contains("PackedFile footer offsets not monotonic")
+    );
     Ok(())
 }
 
@@ -808,8 +809,9 @@ fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
     buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
 
     let err = PackedFile::from_buffer(&buffer).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("PackedFile footer offsets out of bounds"));
+    assert!(
+        err.to_string()
+            .contains("PackedFile footer offsets out of bounds")
+    );
     Ok(())
 }

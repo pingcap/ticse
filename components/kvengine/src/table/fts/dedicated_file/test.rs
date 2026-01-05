@@ -604,14 +604,13 @@ async fn test_last_common_handle_block_access() -> Result<()> {
 #[test]
 fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            builder::DedicatedFileBuilderOptions::default(),
-            1,
-            0,
-            b"test_lp",
-        )?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
@@ -627,23 +626,23 @@ fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
     buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
 
     let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("DedicatedFile footer offsets not monotonic"));
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets not monotonic")
+    );
     Ok(())
 }
 
 #[test]
 fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            builder::DedicatedFileBuilderOptions::default(),
-            1,
-            0,
-            b"test_lp",
-        )?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
@@ -659,23 +658,23 @@ fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
     buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
 
     let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("DedicatedFile footer offsets out of bounds"));
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets out of bounds")
+    );
     Ok(())
 }
 
 #[test]
 fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
     let mut buffer = Vec::new();
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            builder::DedicatedFileBuilderOptions::default(),
-            1,
-            0,
-            b"test_lp",
-        )?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
 
@@ -691,8 +690,9 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
     buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
 
     let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("DedicatedFile footer offsets not monotonic"));
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets not monotonic")
+    );
     Ok(())
 }
