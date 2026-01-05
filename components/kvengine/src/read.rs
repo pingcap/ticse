@@ -2640,9 +2640,11 @@ impl CloudColumnarReaders {
             let ia_ctx = self.ia_ctx.clone();
             let scan_ctx = self.scan_ctx.clone();
             let active_workers = Arc::clone(&active_workers);
+            let runtime = self.runtime.clone();
 
             self.runtime.spawn_blocking(move || {
                 let send_finished = Self::worker_loop(
+                    &runtime,
                     &queue_clone,
                     &tx_clone,
                     &snap_access,
@@ -2667,6 +2669,7 @@ impl CloudColumnarReaders {
     }
 
     fn worker_loop(
+        runtime: &Handle,
         queue: &Arc<Mutex<VecDeque<TableCtx>>>,
         tx: &mpsc::Sender<ReadResult>,
         snap_access: &SnapAccess,
@@ -2680,6 +2683,7 @@ impl CloudColumnarReaders {
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
             if !Self::process_table(
+                runtime,
                 table_ctx,
                 read_limit,
                 tx,
@@ -2703,6 +2707,7 @@ impl CloudColumnarReaders {
     }
 
     fn process_table(
+        runtime: &Handle,
         table_ctx: TableCtx,
         read_limit: usize,
         tx: &mpsc::Sender<ReadResult>,
@@ -2715,6 +2720,7 @@ impl CloudColumnarReaders {
         start_ts: u64,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
+            runtime.clone(),
             snap_access.clone(),
             ia_ctx.clone(),
             table_ctx.table_id,
@@ -2770,6 +2776,7 @@ impl CloudColumnarReaders {
             let table_ctx = self.tables.remove(0);
             self.reader = Some(
                 CloudColumnarReader::new(
+                    self.runtime.clone(),
                     self.snap_access.clone(),
                     self.ia_ctx.clone(),
                     table_ctx.table_id,
@@ -2793,6 +2800,7 @@ impl CloudColumnarReaders {
                 let table_ctx = self.tables.remove(0);
                 self.reader = Some(
                     CloudColumnarReader::new(
+                        self.runtime.clone(),
                         self.snap_access.clone(),
                         self.ia_ctx.clone(),
                         table_ctx.table_id,
@@ -2876,6 +2884,7 @@ enum ReadResult {
 }
 
 pub struct CloudColumnarReader {
+    runtime: Handle,
     tag: String,
     reader: Box<dyn ColumnarFilterReader>,
     ranges: Vec<tipb::KeyRange>,
@@ -2891,6 +2900,7 @@ pub struct CloudColumnarReader {
 
 impl CloudColumnarReader {
     pub fn new(
+        runtime: Handle,
         snap_access: SnapAccess,
         ia_ctx: IaCtx,
         table_id: i64,
@@ -2901,6 +2911,8 @@ impl CloudColumnarReader {
         fts_query: Option<clara_fts::Query>,
         start_ts: u64,
     ) -> Result<Self> {
+        let rt = runtime.clone();
+        let _enter = rt.enter();
         let reader: Box<dyn ColumnarFilterReader> = if let Some(query) = fts_query {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
@@ -3033,6 +3045,7 @@ impl CloudColumnarReader {
         let block = Block::new(&schema);
 
         let reader = Self {
+            runtime,
             tag: snap_access.get_tag().to_string(),
             reader,
             ranges,
@@ -3049,9 +3062,10 @@ impl CloudColumnarReader {
     }
 
     fn init(&mut self) -> Result<()> {
+        let rt = self.runtime.clone();
+        let _enter = rt.enter();
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
-            let _enter = ia_mgr.enter_runtime();
             let start = Instant::now_coarse();
             let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
                 &self.tag,
@@ -3064,10 +3078,8 @@ impl CloudColumnarReader {
             })?;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
-            futures::executor::block_on(self.update_range_handle());
-        } else {
-            futures::executor::block_on(self.update_range_handle());
         }
+        futures::executor::block_on(self.update_range_handle());
         self.inited = true;
         Ok(())
     }
@@ -3115,13 +3127,9 @@ impl CloudColumnarReader {
         }
         self.block.reset();
         let start = Instant::now_coarse();
-        let ret = if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
-            let ia_mgr = ia_mgr.clone();
-            let _enter = ia_mgr.enter_runtime();
-            futures::executor::block_on(self.read_block_with_range(read_limit))
-        } else {
-            futures::executor::block_on(self.read_block_with_range(read_limit))
-        };
+        let rt = self.runtime.clone();
+        let _enter = rt.enter();
+        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
         self.read_block_cost += start.saturating_elapsed_secs();
         ret
     }
@@ -3205,6 +3213,8 @@ impl CloudColumnarReader {
 
     #[cfg(any(test, feature = "testexport"))]
     pub fn read_all_for_test(&mut self) -> Result<Block> {
+        let rt = self.runtime.clone();
+        let _enter = rt.enter();
         if !self.inited {
             self.init()?;
         }
