@@ -668,27 +668,135 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
             _ => None,
         }
     };
+
+    // Extract peer ID to raft index range mapping from an IoWorkerTask.
+    // Returns a map from peer_id to (first_index, last_index) tuple.
+    // Returns empty map for config updates.
+    let extract_peer_index_ranges = |task: &IoWorkerTask| -> HashMap<u64, (u64, u64)> {
+        match task {
+            IoWorkerTask::IoTask(io_task) => {
+                let mut ranges = HashMap::new();
+                for ready in &io_task.readies {
+                    let peer_id = ready.peer_id;
+                    // Extract raft index range from WriteBatch for this peer.
+                    let mut first_index = 0;
+                    let mut last_index = 0;
+                    io_task.raft_wb.read_peer_logs(peer_id, |logs| {
+                        if let (Some(first), Some(last)) = (logs.front(), logs.back()) {
+                            first_index = first.index;
+                            last_index = last.index;
+                        }
+                    });
+                    if first_index > 0 {
+                        ranges.insert(peer_id, (first_index, last_index));
+                    }
+                }
+                ranges
+            }
+            IoWorkerTask::UpdateConfig { .. } => HashMap::new(),
+        }
+    };
+
+    // Check if the task can be sent based on per-peer raft index ordering.
+    // Returns true if the task should be stashed (ordering conflict).
+    // A task can be sent only if for each peer, its first_index equals last_sent_index + 1.
+    let check_peer_ordering = |task: &IoWorkerTask, tracker: &Arc<Mutex<HashMap<u64, u64>>>| -> bool {
+        let peer_ranges = extract_peer_index_ranges(task);
+        if peer_ranges.is_empty() {
+            return false; // Config updates don't need ordering, no conflict
+        }
+        let tracker = tracker.lock().unwrap();
+        for (peer_id, (first_index, _)) in peer_ranges {
+            let last_sent = tracker.get(&peer_id).copied().unwrap_or(0);
+            // Check if first_index is sequential (equals last_sent + 1).
+            // If not, we need to stash this task to maintain ordering.
+            if first_index != last_sent + 1 {
+                return true; // Ordering conflict, need to stash
+            }
+        }
+        false // No conflict, can send
+    };
+
     // Drain any previously stashed tasks first, so older task can be handled in
-    // order. Stop early if the channel is full again and re-stash the unsent
-    // task.
+    // order. Stop early if the channel is full again, if per-peer ordering
+    // prevents sending, or re-stash the unsent task.
     while let Some(task) = ctx.pending_flushes.pop_front() {
-        if let Some(task) = try_send_io_task(io_sender, task) {
+        // Check per-peer ordering before attempting to send.
+        if check_peer_ordering(&task, &ctx.global.peer_io_task_tracker) {
+            // A peer in this task has non-sequential raft indexes, re-stash it.
             ctx.pending_flushes.push_back(task);
             return;
         }
+        let peer_ranges = extract_peer_index_ranges(&task);
+        if let Some(task) = try_send_io_task(io_sender, task) {
+            ctx.pending_flushes.push_front(task);
+            return;
+        }
+        // Task was sent successfully, update last sent index for each peer.
+        if !peer_ranges.is_empty() {
+            let mut tracker = ctx.global.peer_io_task_tracker.lock().unwrap();
+            for (peer_id, (_, last_index)) in peer_ranges {
+                tracker.insert(peer_id, last_index);
+            }
+        }
     }
+
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     ctx.global.engines.raft.apply(&mut raft_wb);
     let readies = mem::take(&mut ctx.persist_readies);
+    
+    // Extract peer ID to raft index range mapping before creating the task.
+    let mut peer_ranges = HashMap::new();
+    for ready in &readies {
+        let peer_id = ready.peer_id;
+        // Extract raft index range from WriteBatch for this peer.
+        let mut first_index = 0;
+        let mut last_index = 0;
+        raft_wb.read_peer_logs(peer_id, |logs| {
+            if let (Some(first), Some(last)) = (logs.front(), logs.back()) {
+                first_index = first.index;
+                last_index = last.index;
+            }
+        });
+        if first_index > 0 {
+            peer_ranges.insert(peer_id, (first_index, last_index));
+        }
+    }
+    
+    // Check if the task can be sent based on per-peer raft index ordering.
+    let should_stash = {
+        let tracker = ctx.global.peer_io_task_tracker.lock().unwrap();
+        peer_ranges.iter().any(|(peer_id, (first_index, _))| {
+            let last_sent = tracker.get(peer_id).copied().unwrap_or(0);
+            // Check if first_index is sequential (equals last_sent + 1).
+            *first_index != last_sent + 1
+        })
+    };
+
     let io_task = IoWorkerTask::IoTask(IoTask {
         raft_wb,
         readies,
         remove_dependents,
     });
-    // If the new task couldn't be enqueued, stash it for the next attempt.
+
+    // If any peer has non-sequential raft indexes, stash this task to maintain ordering.
+    if should_stash {
+        ctx.pending_flushes.push_back(io_task);
+        return;
+    }
+
+    // Try to send the task.
     if let Some(task) = try_send_io_task(io_sender, io_task) {
         ctx.pending_flushes.push_back(task);
+    } else {
+        // Task was sent successfully, update last sent index for each peer.
+        if !peer_ranges.is_empty() {
+            let mut tracker = ctx.global.peer_io_task_tracker.lock().unwrap();
+            for (peer_id, (_, last_index)) in peer_ranges {
+                tracker.insert(peer_id, last_index);
+            }
+        }
     }
 }
 
