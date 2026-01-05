@@ -60,7 +60,7 @@ pub enum EncryptionKeyError {
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
 
-    #[error("Cloud error: {0}")]
+    #[error(transparent)]
     Cloud(#[from] cloud::Error),
 }
 
