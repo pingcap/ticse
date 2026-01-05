@@ -1888,16 +1888,17 @@ impl<'a> PeerMsgHandler<'a> {
     ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
     ///      monitoring
     /// 3. Race condition: Multiple concurrent requests may all propose
-    ///    compaction within the time window between the first proposal and when
-    ///    the MANUAL_MAJOR_COMPACTION property becomes visible in shard_meta.
-    ///    This is acceptable because: (a) the compaction runner only runs one
-    ///    compaction per shard at a time (checked via shard.compacting flag),
-    ///    (b) duplicate proposals become no-op once compaction completes and
-    ///    clears the property, (c) if compaction is already in progress, later
-    ///    requests see already_compacting=true and return ServerIsBusy
-    ///    immediately. For sequential triggers after compaction completes, the
-    ///    second trigger will propose a new compaction (which is correct if L0
-    ///    fills up again).
+    ///    compaction within the short time window between the first proposal
+    ///    and when the MANUAL_MAJOR_COMPACTION property becomes visible in
+    ///    shard_meta (typically milliseconds). This is acceptable because: (a)
+    ///    the compaction runner only runs one compaction per shard at a time
+    ///    (checked via shard.compacting flag), (b) duplicate proposals become
+    ///    no-op once compaction completes and clears the property, (c) if
+    ///    compaction is already in progress, later requests see
+    ///    already_compacting=true and return ServerIsBusy immediately. For
+    ///    sequential triggers after compaction completes, the second trigger
+    ///    will propose a new compaction (which is correct if L0 fills up
+    ///    again).
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
