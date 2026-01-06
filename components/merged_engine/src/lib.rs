@@ -57,11 +57,11 @@ use rfengine::{
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
-        get_preprocess_cmd, is_region_initialized, load_last_raft_state_from_wb,
+        get_preprocess_cmd, is_region_initialized, load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
-        write_engine_meta, AffectMemtable, Applier, ApplyContext, ApplyMsgs, CustomRaftLog,
-        MetaChangeListener, PdIdAllocator, PeerMsg, PeerTag, PreprocessContext, PreprocessRef,
-        RecoverHandler, RegionIdVer, StoreMsg, RAFT_INIT_LOG_INDEX,
+        write_engine_meta, AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener,
+        PdIdAllocator, PeerMsg, PeerTag, PreprocessContext, PreprocessRef, RecoverHandler,
+        RegionIdVer, StoreMsg, RAFT_INIT_LOG_INDEX,
     },
     RaftRouter,
 };
@@ -1555,8 +1555,8 @@ impl MergedEngine {
                 break;
             };
             let mut entry = raft_log.to_entry();
-            let mut cmd_req = update_entry(&mut entry, merged_store_id);
-            let mut admin_req = cmd_req
+            let mut preprocess_cmd = update_entry(&mut entry, merged_store_id);
+            let mut admin_req = preprocess_cmd
                 .as_mut()
                 .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
             if let Some(admin) = admin_req.as_ref() {
@@ -1613,12 +1613,20 @@ impl MergedEngine {
                     ctx.destroyed_regions.insert(source.shard_id, keyspace_id);
                 }
             }
+            let entry_is_empty = entry.get_data().is_empty();
             entries.push(entry);
 
             progress.synced_index = log_index;
 
             let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
-            Self::update_persist_progress(tag, progress, cmd_req.as_ref(), log_index, base_version);
+            Self::update_persist_progress(
+                tag,
+                progress,
+                entry_is_empty,
+                preprocess_cmd.as_ref(),
+                log_index,
+                base_version,
+            );
 
             if log_index + 1 < high
                 && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
@@ -1793,41 +1801,57 @@ impl MergedEngine {
     fn update_persist_progress(
         tag: PeerTag,
         progress: &mut RegionProgress,
+        entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
         log_idx: u64,
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let Some(cmd) = cmd else {
-            return;
-        };
-        if !cmd.has_custom_request() {
-            return;
-        }
+        let affect_memtable =
+            Self::get_affect_memtable(tag, entry_is_empty, cmd, log_idx, base_version);
+        progress.persist_progress.update(log_idx, affect_memtable);
+    }
 
-        let custom_req = cmd.get_custom_request();
-        let custom = CustomRaftLog::new_from_data(custom_req.get_data());
-        let affect_memtable = match custom.is_affect_memtable() {
+    fn get_affect_memtable(
+        tag: PeerTag,
+        entry_is_empty: bool,
+        cmd: Option<&RaftCmdRequest>,
+        log_idx: u64,
+        base_version: Option<u64>,
+    ) -> AffectMemtable {
+        if entry_is_empty {
+            // Conf changes or failed commands.
+            return AffectMemtable::None;
+        }
+        let Some(cmd) = cmd else {
+            // Normal writes (no preprocess).
+            return AffectMemtable::Write;
+        };
+        let Some(custom) = rlog::get_custom_log(cmd) else {
+            // Admin requests.
+            return AffectMemtable::None;
+        };
+        match custom.is_affect_memtable() {
             AffectMemtable::PersistForVersion(snap_version) => {
                 // Convert snap_version to data_sequence.
                 let Some(base_version) = base_version else {
-                    warn!("{} update_persisted_progress: no base version", tag;
-                        "log_index" => log_idx);
+                    warn!("{} update_persist_progress: no base version", tag;
+                        "log_idx" => log_idx);
                     debug_assert!(false);
-                    return;
+                    // Return Write for safety.
+                    return AffectMemtable::Write;
                 };
                 let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
-                    warn!("{} update_persisted_progress: invalid snap version", tag;
-                        "log_index" => log_idx, "snap_ver" => snap_version, "base_ver" => base_version);
+                    warn!("{} update_persist_progress: invalid snap version", tag;
+                        "log_idx" => log_idx, "snap_ver" => snap_version, "base_ver" => base_version);
                     debug_assert!(false);
-                    return;
+                    // Return Write for safety.
+                    return AffectMemtable::Write;
                 };
                 AffectMemtable::PersistForIndex(data_seq)
             }
             x => x,
-        };
-
-        progress.persist_progress.update(log_idx, affect_memtable);
+        }
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
