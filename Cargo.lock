@@ -922,6 +922,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "builtin_dfs"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "pd_client",
+ "rand 0.8.5",
+ "security",
+ "slog",
+ "slog-global",
+ "tikv_util",
+ "tokio",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5901,6 +5920,7 @@ dependencies = [
  "backtrace",
  "backup",
  "backup-stream",
+ "builtin_dfs",
  "causal_ts",
  "chrono",
  "clap",
