@@ -673,6 +673,8 @@ impl WorkerLimiter {
             callback(cpu_util, queue_len as usize, current, new_concurrency);
         }
 
+        // Early return if no adjustment needed: CPU/utilization conditions don't
+        // require a concurrency change, or calculated value equals current.
         if new_concurrency == current {
             return Ok(());
         }
@@ -680,7 +682,10 @@ impl WorkerLimiter {
         self.execute_resize_with_metrics(new_concurrency, current)
             .await?;
 
-        debug!(
+        // Use info! level for visibility: concurrency adjustment is an important
+        // configuration change. Only logs when adjustment actually occurs (conditions
+        // met), so frequency is low and won't flood logs.
+        info!(
             "concurrency adjusted";
             "old" => current,
             "new" => new_concurrency,
