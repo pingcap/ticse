@@ -9,7 +9,7 @@ use kvenginepb::fts::FullTextIndexDef;
 use rstest::rstest;
 use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
 use tikv_util::config::ReadableSize;
-use tipb::{AnnQueryInfo, Executor, KeyRange, TableScan};
+use tipb::{Executor, KeyRange, TableScan};
 
 use crate::{
     compaction::CompactionPriority,
@@ -1593,6 +1593,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
 
     let snap = SnapAccess::new(&shard);
     let read_ts = 20;
+    let runtime = engine.fs.get_runtime().handle().clone();
 
     // ========================
     // WithScore (output schema excludes text column).
@@ -1611,6 +1612,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     crate::table::fts::validate_schema(&scored_schema_no_text, &scored_query).unwrap();
     let mut reader = snap
         .new_fts_reader(
+            &runtime,
             table_id,
             scored_query.clone(),
             scored_schema_no_text.clone(),
@@ -1656,6 +1658,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     crate::table::fts::validate_schema(&scored_schema_with_text, &scored_query).unwrap();
     let mut reader = snap
         .new_fts_reader(
+            &runtime,
             table_id,
             scored_query.clone(),
             scored_schema_with_text.clone(),
@@ -1709,6 +1712,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     crate::table::fts::validate_schema(&noscore_schema_no_text, &noscore_query).unwrap();
     let mut reader = snap
         .new_fts_reader(
+            &runtime,
             table_id,
             noscore_query.clone(),
             noscore_schema_no_text.clone(),
@@ -1745,6 +1749,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     crate::table::fts::validate_schema(&noscore_schema_with_text, &noscore_query).unwrap();
     let mut reader = snap
         .new_fts_reader(
+            &runtime,
             table_id,
             noscore_query.clone(),
             noscore_schema_with_text.clone(),
@@ -1874,8 +1879,6 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         executor.set_tbl_scan(tbl_scan);
         TableScanCtx::new(executor, vec![])
     };
-    let ann_query = Arc::new(AnnQueryInfo::default());
-
     // ========================
     // WithScore + text
     // ========================
@@ -1893,15 +1896,24 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-fts-reader")
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let runtime_handle = runtime.handle().clone();
+
     let mut reader = CloudColumnarReader::new(
+        runtime_handle.clone(),
         snap.clone(),
         IaCtx::Disabled,
         table_id,
         ranges_for_cloud.clone(),
         &scored_schema.columns,
         &scan_ctx,
-        Arc::clone(&ann_query),
-        Some(scored_query.info().clone()),
+        None,
+        Some(scored_query.clone()),
         read_ts,
     )
     .unwrap();
@@ -1948,14 +1960,15 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     crate::table::fts::validate_schema(&noscore_schema, &noscore_query).unwrap();
 
     let mut reader = CloudColumnarReader::new(
+        runtime_handle.clone(),
         snap,
         IaCtx::Disabled,
         table_id,
         ranges_for_cloud,
         &noscore_schema.columns,
         &scan_ctx,
-        ann_query,
-        Some(noscore_query.info().clone()),
+        None,
+        Some(noscore_query.clone()),
         read_ts,
     )
     .unwrap();
@@ -2020,6 +2033,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
+    let runtime = engine.fs.get_runtime().handle().clone();
 
     // Keep an older version in an "old" memtable so tombstones are preserved and
     // can shadow it later.
@@ -2085,6 +2099,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
+                &runtime,
                 table_id,
                 scored_query.clone(),
                 scored_schema.clone(),
@@ -2165,6 +2180,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
+                &runtime,
                 table_id,
                 noscore_query.clone(),
                 noscore_schema.clone(),
@@ -2382,6 +2398,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
         FtsDeltaCache::disabled()
     };
     let snap = SnapAccess::new_with_fts_delta_cache(&shard, fts_delta_cache.clone());
+    let runtime = engine.fs.get_runtime().handle().clone();
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
     // `CfTable::put_batch` needs a snapshot to decide whether to keep a tombstone
@@ -2444,6 +2461,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
+                &runtime,
                 table_id,
                 scored_query.clone(),
                 scored_schema.clone(),
@@ -2556,6 +2574,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
+                &runtime,
                 table_id,
                 noscore_query.clone(),
                 noscore_schema.clone(),

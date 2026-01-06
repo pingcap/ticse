@@ -27,9 +27,13 @@ message PackedFileIndexBlock {
   repeated bytes data_block_start_keys = 1;
 
   // The absolute offset of the data block in the packed file.
-  // It contains N+1 data blocks. The last offset is the end of the last data
-  // block. Note that data block may contain padding bytes at the beginning. For
-  // this reason, do not read data block from the beginning of the offset.
+  // Contains N+1 offsets, where offsets[i] is the start offset of the i-th data
+  // block, and offsets[N] is the end offset of the last data block (i.e. the
+  // start offset of the metadata section).
+  //
+  // Each data block range [offsets[i], offsets[i+1]) can be mmap'd directly.
+  // All offsets are guaranteed to be 8-byte aligned to support IA segmented
+  // mmap and zero-copy `u64` parsing.
   repeated uint32 data_block_offsets = 2;
 }
 
@@ -126,8 +130,8 @@ message DedFileIBlock {
   // last entry is the exclusive end doc id (total number of docs).
   repeated uint32 hblock_start_docid = 3;
 
-  // The stride of the handle rank (0 disables the fast path). Every stride of
-  // handles maps to the recorded handle block range.
+  // The stride of the handle rank. Must be greater than 0.
+  // Every stride of handles maps to the recorded handle block range.
   uint32 hblock_handle_rank_stride = 4;
 
   // Handle rank entries; always has X+1 elements where the last value is the

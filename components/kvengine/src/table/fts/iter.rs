@@ -69,7 +69,11 @@ pub trait PkReader<Pk: PkType> {
 
     fn pk_iter(&self) -> Result<Self::Iterator>;
 
-    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)>;
+    /// This function also performs a version check: whether there are higher
+    /// version that is <= read_ts for the same PK as the doc at doc_id. If
+    /// found, None will be returned, indicating this doc id is shadowed by a
+    /// newer version.
+    async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>>;
 }
 
 /// Iterator trait for iterating over sorted primary keys for **FTS files**.

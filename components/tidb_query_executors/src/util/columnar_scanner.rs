@@ -370,6 +370,14 @@ fn build_columnar_scanner_internal(
     check_locks(&mut lock_iter, start_ts)?;
 
     if let Some(fts_query) = fts_query {
+        // `SnapAccessCore::new_fts_reader` blocks on a small async stub (to cooperate
+        // with `maybe_async`), so we must have a Tokio runtime handle here. If
+        // there is no runtime in the current context, fall back to row-based
+        // scan by returning `None`.
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(rt) => rt,
+            Err(_) => return Ok(None),
+        };
         let query = fts::wrap_fts_pb(fts_query.clone())
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         fts::validate_schema(&schema, &query)
@@ -386,6 +394,7 @@ fn build_columnar_scanner_internal(
             .filter(|pk| !pk.is_empty())
             .map(Bytes::copy_from_slice);
         let reader = snap.new_fts_reader(
+            &runtime,
             table_id,
             query,
             schema.clone(),

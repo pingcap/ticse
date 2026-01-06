@@ -168,7 +168,13 @@ pub trait File: std::any::Any + Sync + Send {
 }
 
 pub enum MmapData {
-    Local(Arc<Mmap>),
+    /// Data backed by a memory-mapped local file.
+    ///
+    /// Note: this variant is **not** considered "in-memory" for cache
+    /// invalidation and cache weight calculation. The OS pages the data in/out
+    /// on demand.
+    Local(Bytes),
+    /// Data backed by an in-memory buffer.
     InMem(Bytes),
     AlignedInMem(AVec<u8, ConstAlign<8>>),
 }
@@ -184,7 +190,7 @@ impl Deref for MmapData {
 
     fn deref(&self) -> &[u8] {
         match self {
-            MmapData::Local(mmap) => mmap.deref(),
+            MmapData::Local(data) => data.deref(),
             MmapData::InMem(data) => data.deref(),
             MmapData::AlignedInMem(data) => data.deref(),
         }
@@ -255,7 +261,10 @@ impl LocalFile {
     }
 
     pub fn from_file(id: u64, path: PathBuf, file: Arc<std::fs::File>) -> table::Result<LocalFile> {
-        let meta = std::fs::metadata(&path).table_ctx(id, "local.from_file.metadata")?;
+        // The file may have been unlinked after it was opened (e.g. due to cache
+        // eviction), while the file descriptor is still valid. Use fd metadata
+        // instead of path metadata to avoid spurious ENOENT.
+        let meta = file.metadata().table_ctx(id, "local.from_file.metadata")?;
         let fd_cache = FdCache::new(2);
         fd_cache.insert(id, file);
         let local_file = LocalFile {
@@ -316,7 +325,7 @@ impl File for LocalFile {
 
     fn mmap(&self) -> table::Result<MmapData> {
         let bytes = self.mmap_cached()?;
-        Ok(MmapData::InMem(bytes))
+        Ok(MmapData::Local(bytes))
     }
 
     fn mmap2(&self) -> table::Result<Bytes> {

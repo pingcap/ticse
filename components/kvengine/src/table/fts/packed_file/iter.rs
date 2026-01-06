@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use xorf::Filter;
 
@@ -43,12 +43,37 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
         })
     }
 
-    #[inline]
-    async fn async_at(&self, doc_id: usize) -> Result<(Bytes, u64, u8)> {
+    async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
+        let n_pk = self.0.props.get_n_pk() as usize;
+        if doc_id >= n_pk {
+            bail!(
+                "packed_file_lp.async_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
+                self.0.file_id,
+                self.lp_key(),
+                doc_id,
+                n_pk
+            );
+        }
+
         let pk = self.encoded_pk_at(doc_id);
         let version = self.version_at(doc_id);
         let is_deleted = self.is_deleted_at(doc_id);
-        Ok((pk, version, is_deleted))
+
+        if version > read_ts || is_deleted != 0 {
+            return Ok(None);
+        }
+
+        // Versions for the same PK are ordered from newest to oldest, and they
+        // are stored contiguously, so we only need to check `doc_id - 1`.
+        if doc_id > 0 {
+            let p_i = doc_id - 1;
+            let p_pk = self.encoded_pk_at(p_i);
+            if pk == p_pk && self.version_at(p_i) <= read_ts {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some((pk, version, is_deleted)))
     }
 }
 

@@ -1772,6 +1772,7 @@ impl SnapAccessCore {
 
     fn new_fts_reader_inner(
         &self,
+        runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
         output_schema: Schema,
@@ -1845,9 +1846,8 @@ impl SnapAccessCore {
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
         let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
 
-        let row_iter = futures::executor::block_on(
-            self.new_table_iterator_async(WRITE_CF, false, false, None),
-        );
+        let row_iter =
+            runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
         let join = FtsJoinReader::new(
             drop_score_null,
             vec![row_iter],
@@ -1861,6 +1861,7 @@ impl SnapAccessCore {
 
     pub fn new_fts_reader(
         &self,
+        runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
         schema: Schema,
@@ -1874,6 +1875,7 @@ impl SnapAccessCore {
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
         if let Some(fts_reader) = self.new_fts_reader_inner(
+            runtime,
             table_id,
             query.clone(),
             schema.clone(),
@@ -2435,8 +2437,8 @@ pub struct CloudColumnarReaders {
     tables: Vec<TableCtx>,
     columns: Arc<Vec<ColumnInfo>>,
     scan_ctx: TableScanCtx,
-    ann_query_info: Arc<tipb::AnnQueryInfo>,
-    fts_query_info: Option<FtsQueryInfo>,
+    ann_query: Option<Arc<tipb::AnnQueryInfo>>,
+    fts_query: Option<clara_fts::Query>,
     ia_ctx: IaCtx,
     start_ts: u64,
     concurrency: usize,
@@ -2454,12 +2456,12 @@ impl CloudColumnarReaders {
         tables: Vec<TableCtx>,
         columns: Vec<ColumnInfo>,
         scan_ctx: TableScanCtx,
-        ann_query_info: tipb::AnnQueryInfo,
+        ann_query_info: Option<tipb::AnnQueryInfo>,
         fts_query_info: Option<FtsQueryInfo>,
         ia_ctx: IaCtx,
         start_ts: u64,
         concurrency: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut table_ids = tables
             .iter()
             .map(|table| table.table_id)
@@ -2475,14 +2477,23 @@ impl CloudColumnarReaders {
         } else {
             0
         };
-        Self {
+
+        let ann_query = ann_query_info.map(Arc::new);
+        let fts_query = fts_query_info
+            .map(crate::table::fts::wrap_fts_pb)
+            .transpose()
+            .map_err(|e| {
+                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
+            })?;
+
+        Ok(Self {
             runtime,
             snap_access,
             tables,
             columns: Arc::new(columns),
             scan_ctx,
-            ann_query_info: Arc::new(ann_query_info),
-            fts_query_info,
+            ann_query,
+            fts_query,
             ia_ctx,
             start_ts,
             concurrency,
@@ -2491,7 +2502,7 @@ impl CloudColumnarReaders {
             current_block: None,
             read_limit: None,
             finished: false,
-        }
+        })
     }
 
     fn need_concurrency(&self) -> bool {
@@ -2617,23 +2628,25 @@ impl CloudColumnarReaders {
         let queue = Arc::new(Mutex::new(VecDeque::from(tables)));
         let worker_count = std::cmp::min(self.concurrency, table_count);
         let active_workers = Arc::new(AtomicUsize::new(worker_count));
-        let ann_query_info = Arc::clone(&self.ann_query_info);
+        let ann_query = self.ann_query.clone();
         let columns = Arc::clone(&self.columns);
         let start_ts = self.start_ts;
 
         for _ in 0..worker_count {
             let tx_clone = tx.clone();
             let queue_clone = Arc::clone(&queue);
-            let ann_query = Arc::clone(&ann_query_info);
-            let fts_query_info = self.fts_query_info.clone();
+            let ann_query = ann_query.clone();
+            let fts_query = self.fts_query.clone();
             let columns = Arc::clone(&columns);
             let snap_access = self.snap_access.clone();
             let ia_ctx = self.ia_ctx.clone();
             let scan_ctx = self.scan_ctx.clone();
             let active_workers = Arc::clone(&active_workers);
+            let runtime = self.runtime.clone();
 
             self.runtime.spawn_blocking(move || {
                 let send_finished = Self::worker_loop(
+                    &runtime,
                     &queue_clone,
                     &tx_clone,
                     &snap_access,
@@ -2641,7 +2654,7 @@ impl CloudColumnarReaders {
                     &columns,
                     &scan_ctx,
                     &ann_query,
-                    &fts_query_info,
+                    &fts_query,
                     start_ts,
                     read_limit,
                 );
@@ -2658,19 +2671,21 @@ impl CloudColumnarReaders {
     }
 
     fn worker_loop(
+        runtime: &Handle,
         queue: &Arc<Mutex<VecDeque<TableCtx>>>,
         tx: &mpsc::Sender<ReadResult>,
         snap_access: &SnapAccess,
         ia_ctx: &IaCtx,
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
-        ann_query: &Arc<tipb::AnnQueryInfo>,
-        fts_query_info: &Option<FtsQueryInfo>,
+        ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
+        fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
         read_limit: usize,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
             if !Self::process_table(
+                runtime,
                 table_ctx,
                 read_limit,
                 tx,
@@ -2679,7 +2694,7 @@ impl CloudColumnarReaders {
                 columns,
                 scan_ctx,
                 ann_query,
-                fts_query_info,
+                fts_query,
                 start_ts,
             ) {
                 return false;
@@ -2694,6 +2709,7 @@ impl CloudColumnarReaders {
     }
 
     fn process_table(
+        runtime: &Handle,
         table_ctx: TableCtx,
         read_limit: usize,
         tx: &mpsc::Sender<ReadResult>,
@@ -2701,19 +2717,20 @@ impl CloudColumnarReaders {
         ia_ctx: &IaCtx,
         columns: &Arc<Vec<ColumnInfo>>,
         scan_ctx: &TableScanCtx,
-        ann_query: &Arc<tipb::AnnQueryInfo>,
-        fts_query_info: &Option<FtsQueryInfo>,
+        ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
+        fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
+            runtime.clone(),
             snap_access.clone(),
             ia_ctx.clone(),
             table_ctx.table_id,
             table_ctx.ranges.clone(),
             columns,
             scan_ctx,
-            Arc::clone(ann_query),
-            fts_query_info.clone(),
+            ann_query.clone(),
+            fts_query.clone(),
             start_ts,
         ) {
             Ok(reader) => reader,
@@ -2761,14 +2778,15 @@ impl CloudColumnarReaders {
             let table_ctx = self.tables.remove(0);
             self.reader = Some(
                 CloudColumnarReader::new(
+                    self.runtime.clone(),
                     self.snap_access.clone(),
                     self.ia_ctx.clone(),
                     table_ctx.table_id,
                     table_ctx.ranges.clone(),
                     &self.columns,
                     &self.scan_ctx,
-                    Arc::clone(&self.ann_query_info),
-                    self.fts_query_info.clone(),
+                    self.ann_query.clone(),
+                    self.fts_query.clone(),
                     self.start_ts,
                 )
                 .map_err(|e| crate::table::Error::Other(e.to_string()))?,
@@ -2784,14 +2802,15 @@ impl CloudColumnarReaders {
                 let table_ctx = self.tables.remove(0);
                 self.reader = Some(
                     CloudColumnarReader::new(
+                        self.runtime.clone(),
                         self.snap_access.clone(),
                         self.ia_ctx.clone(),
                         table_ctx.table_id,
                         table_ctx.ranges.clone(),
                         &self.columns,
                         &self.scan_ctx,
-                        self.ann_query_info.clone(),
-                        self.fts_query_info.clone(),
+                        self.ann_query.clone(),
+                        self.fts_query.clone(),
                         self.start_ts,
                     )
                     .map_err(|e| crate::table::Error::Other(e.to_string()))?,
@@ -2867,6 +2886,7 @@ enum ReadResult {
 }
 
 pub struct CloudColumnarReader {
+    runtime: Handle,
     tag: String,
     reader: Box<dyn ColumnarFilterReader>,
     ranges: Vec<tipb::KeyRange>,
@@ -2882,25 +2902,23 @@ pub struct CloudColumnarReader {
 
 impl CloudColumnarReader {
     pub fn new(
+        runtime: Handle,
         snap_access: SnapAccess,
         ia_ctx: IaCtx,
         table_id: i64,
         ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
-        ann_query: Arc<tipb::AnnQueryInfo>,
-        fts_query_info: Option<FtsQueryInfo>,
+        ann_query: Option<Arc<tipb::AnnQueryInfo>>,
+        fts_query: Option<clara_fts::Query>,
         start_ts: u64,
     ) -> Result<Self> {
-        let reader: Box<dyn ColumnarFilterReader> = if let Some(fts_query_info) = fts_query_info {
+        let reader: Box<dyn ColumnarFilterReader> = if let Some(query) = fts_query {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            let query = crate::table::fts::wrap_fts_pb(fts_query_info).map_err(|e| {
-                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
-            })?;
             validate_schema(&schema, &query).map_err(|e| {
                 crate::Error::Other(format!("validate_schema failed: {e}").to_string().into())
             })?;
@@ -2942,6 +2960,7 @@ impl CloudColumnarReader {
                 .map(Bytes::copy_from_slice);
 
             snap_access.new_fts_reader(
+                &runtime,
                 table_id,
                 query,
                 schema,
@@ -2949,7 +2968,7 @@ impl CloudColumnarReader {
                 fts_start_handle,
                 fts_end_handle,
             )?
-        } else if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
+        } else if let Some(ann_query) = ann_query {
             let index_id = ann_query.get_index_id();
             let target = ann_query
                 .get_ref_vec_f32()
@@ -3027,6 +3046,7 @@ impl CloudColumnarReader {
         let block = Block::new(&schema);
 
         let reader = Self {
+            runtime,
             tag: snap_access.get_tag().to_string(),
             reader,
             ranges,
@@ -3044,20 +3064,26 @@ impl CloudColumnarReader {
 
     fn init(&mut self) -> Result<()> {
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
+            let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
-                &self.tag,
-                ia_mgr,
-                self.keyspace_id,
-                Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
-            ))
-            .map_err(|e| {
-                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
-            })?;
+            let prefetch = self
+                .runtime
+                .block_on(self.reader.prefetch_ia_remote_segments(
+                    &self.tag,
+                    &ia_mgr,
+                    self.keyspace_id,
+                    Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
+                ))
+                .map_err(|e| {
+                    crate::Error::Other(
+                        format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
+                    )
+                })?;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
-        futures::executor::block_on(self.update_range_handle());
+        let rt = self.runtime.clone();
+        rt.block_on(self.update_range_handle());
         self.inited = true;
         Ok(())
     }
@@ -3105,7 +3131,8 @@ impl CloudColumnarReader {
         }
         self.block.reset();
         let start = Instant::now_coarse();
-        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
+        let rt = self.runtime.clone();
+        let ret = rt.block_on(self.read_block_with_range(read_limit));
         self.read_block_cost += start.saturating_elapsed_secs();
         ret
     }
@@ -3194,9 +3221,10 @@ impl CloudColumnarReader {
         }
         let schema = self.schema.clone();
         let mut out = Block::new(&schema);
+        let rt = self.runtime.clone();
         loop {
             self.block.reset();
-            let read = futures::executor::block_on(self.read_block_with_range(1024))?;
+            let read = rt.block_on(self.read_block_with_range(1024))?;
             if read == 0 {
                 break;
             }

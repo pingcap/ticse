@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     io::Cursor,
     path::Path,
     sync::{
@@ -197,12 +198,52 @@ async fn test_handle_rank() -> Result<()> {
     );
 
     for doc_id in 0..1000 {
-        let (pk_bytes, version, is_deleted) = dedicated_file.async_at(doc_id).await?;
+        let (pk_bytes, version, is_deleted) =
+            dedicated_file.async_at(doc_id, u64::MAX).await?.unwrap();
         assert_eq!(version, 100);
         assert_eq!(is_deleted, 0u8);
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
         assert_eq!(decoded_pk, (doc_id * 5) as i64);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_rank_stride = 10;
+    // For Int handle, each PK contributes 8(pk)+8(ver)+1(del)=17 bytes to
+    // current_size. 11 * 17 = 187 < 200, 12 * 17 = 204 >= 200, so the first
+    // handle block will flush right after writing doc_id=11, and doc_id=12..
+    // will be in the next block.
+    options.handle_block_size = 200;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"rank_stride_boundary",
+    )?;
+
+    // total_pk must be > (rank_idx+1)*stride so that `hi` is not the sentinel.
+    for i in 0..25 {
+        builder.add_pk(i, 100, false)?;
+    }
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+
+    // doc_id=15 falls into rank bucket [10, 20), while the handle block boundary
+    // happens at doc_id=12. This used to select the wrong handle block and could
+    // panic by slicing past pk_data.
+    let (pk_bytes, version, is_deleted) = dedicated_file.async_at(15, u64::MAX).await?.unwrap();
+    assert_eq!(version, 100);
+    assert_eq!(is_deleted, 0u8);
+    let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
+    assert_eq!(decoded_pk, 15);
 
     Ok(())
 }
@@ -225,14 +266,57 @@ async fn test_docid_accessors() -> Result<()> {
     let dedicated_file = dedicated_file.as_int().unwrap();
 
     for doc_id in 0..6 {
-        let expected_deleted = if doc_id % 2 == 1 { 1u8 } else { 0u8 };
+        let got = dedicated_file.async_at(doc_id, u64::MAX).await?;
 
-        let (pk_bytes, version, deleted) = dedicated_file.async_at(doc_id).await?;
+        if doc_id % 2 == 1 {
+            assert!(got.is_none());
+            continue;
+        }
+
+        let (pk_bytes, version, deleted) = got.unwrap();
         let decoded_pk = IntPk::decode(pk_bytes.as_ref())?;
         assert_eq!(decoded_pk, doc_id as i64);
         assert_eq!(version, 100 - doc_id as u64);
-        assert_eq!(deleted, expected_deleted);
+        assert_eq!(deleted, 0u8);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_handle_block_flush_does_not_split_pk_versions() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    options.handle_block_size = 50;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"lp")?;
+
+    builder.add_pk(1, 100, false)?;
+    builder.add_pk(2, 100, false)?;
+    builder.add_pk(3, 100, false)?;
+    builder.add_pk(3, 99, false)?;
+    builder.add_pk(4, 100, false)?;
+
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+    let iblock = dedicated_file.get_iblock()?;
+
+    // 4 triggers a new handle block flush, so the second block should start at
+    // pk=4.
+    assert_eq!(iblock.hblock_start_key.len(), 2);
+    assert_eq!(IntPk::decode(iblock.hblock_start_key[0].as_slice())?, 1);
+    assert_eq!(IntPk::decode(iblock.hblock_start_key[1].as_slice())?, 4);
+
+    // doc_id=3 is (pk=3, version=99), which should be shadowed by doc_id=2 (pk=3,
+    // version=100).
+    assert!(dedicated_file.async_at(3, u64::MAX).await?.is_none());
+    assert!(
+        dedicated_file
+            .has_newer_version(&IntPk::encode(3), 99, 100)
+            .await?
+    );
 
     Ok(())
 }
@@ -552,5 +636,101 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         assert!(result.is_ok());
         assert!(!result.unwrap());
     }
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+    assert!(footer.iblock_offset > 0);
+
+    let mut bad_footer = footer;
+    bad_footer.pk_filter_block_offset = footer.iblock_offset - 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets not monotonic")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u64::try_from(footer_start)?;
+    bad_footer.prop_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets out of bounds")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        builder::DedicatedFileBuilderOptions::default(),
+        1,
+        0,
+        b"test_lp",
+    )?;
+    builder.add_pk(1, 10, false)?;
+    let _summary = builder.finish(&dummy_tantivy_dir())?;
+
+    let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
+    let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u64::try_from(footer_start)?;
+    bad_footer.iblock_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = DedicatedFile::from_buffer(&buffer).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DedicatedFile footer offsets not monotonic")
+    );
     Ok(())
 }

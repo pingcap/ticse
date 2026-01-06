@@ -8834,6 +8834,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "tipb_helper",
+ "tokio",
  "txn_types",
  "yatp",
 ]
