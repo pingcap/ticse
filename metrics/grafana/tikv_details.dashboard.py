@@ -6683,10 +6683,6 @@ def CloudWorkerService() -> RowPanel:
                     ),
                 ],
             ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel(
                 title="Global Concurrency Adjustment Activity",
                 description="Total number of global concurrency adjustments (success and error)",
