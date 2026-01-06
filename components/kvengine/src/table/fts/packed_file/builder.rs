@@ -727,6 +727,11 @@ impl<W: Write> PackedFileBuilder<W> {
 
         // --- Write LP Filter Block ---
         self.footer.lp_filter_block_offset = u32::try_from(self.offset)?;
+        // XORF filter construction expects unique keys. LP keys are unique, but
+        // their hashes might collide in extremely rare cases, so we deduplicate
+        // hashes to avoid construction failures.
+        self.lp_key_hashes.sort_unstable();
+        self.lp_key_hashes.dedup();
         let lp_filter = BinaryFuse8::try_from(&self.lp_key_hashes)
             .map_err(|e| anyhow!("Failed to build LP filter: {}", e))?;
         let filter_data = lp_filter.to_vec();
