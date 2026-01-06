@@ -296,8 +296,11 @@ fn start_server(
     );
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
-        0.0, // keyspace_concurrency_factor is not supported (0.0 means disabled).
-        config.compaction_limiter.wait_timeout.into(),
+        // keyspace_concurrency_factor is not supported for compaction limiter.
+        // Use a safe value that won't cause overflow when calculating the permit by multiplying
+        // number of cpu cores.
+        1_000_000.0,
+        config.compaction_limiter.wait_timeout.0,
         config.compaction_limiter.max_queue_size as u64,
         WorkerType::Compaction,
         false,                  // Dynamic adjustment is not supported for this worker type.
@@ -309,8 +312,11 @@ fn start_server(
     );
     let write_sst_limiter = WorkerLimiter::new(
         config.write_sst_limiter.global_concurrency_factor,
-        0.0, // keyspace_concurrency_factor is not supported (0.0 means disabled).
-        config.write_sst_limiter.wait_timeout.into(),
+        // keyspace_concurrency_factor is not supported for write sst limiter.
+        // Use a safe value that won't cause overflow when calculating the permit by multiplying
+        // number of cpu cores.
+        1_000_000.0,
+        config.write_sst_limiter.wait_timeout.0,
         config.write_sst_limiter.max_queue_size as u64,
         WorkerType::WriteSst,
         false,                  // Dynamic adjustment is not supported for this worker type.

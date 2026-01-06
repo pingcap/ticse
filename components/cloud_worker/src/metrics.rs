@@ -146,7 +146,6 @@ lazy_static! {
         &["type", "kind"]
     ).unwrap();
 
-
     pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_limiter_global_concurrency_adjustment_total",
         "Total number of global concurrency adjustments (success and error)",
