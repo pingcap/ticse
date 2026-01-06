@@ -6,11 +6,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use aligned_vec::{AVec, ConstAlign};
 use bytes::Bytes;
+use schema::schema::StorageClass;
 
 use super::*;
 use crate::table::{
-    file::{InMemFile, LocalFile},
+    file::{File, FileMmapGuard, InMemFile, LocalFile, MmapData},
     fts::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
@@ -27,6 +29,114 @@ impl PackedFile {
         let bytes = Bytes::copy_from_slice(buf);
         let file = Arc::new(InMemFile::new(file_id, bytes));
         PackedFile::new(file, FtsCache::disabled())
+    }
+}
+
+#[derive(Clone)]
+struct SegmentedMmapFile {
+    id: u64,
+    data: Bytes,
+    // Must contain N+1 monotonically increasing offsets, where the last one is
+    // the end offset of the last segment.
+    segment_offsets: Arc<Vec<u64>>,
+}
+
+impl SegmentedMmapFile {
+    fn new(id: u64, data: Bytes, segment_offsets: Vec<u64>) -> Self {
+        Self {
+            id,
+            data,
+            segment_offsets: Arc::new(segment_offsets),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl File for SegmentedMmapFile {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+        if off
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size())
+        {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        Ok(self.data.slice(off as usize..off as usize + length))
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+        let data = self.read(offset, buf.len())?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn mmap(&self) -> crate::table::Result<MmapData> {
+        Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn mmap2(&self) -> crate::table::Result<Bytes> {
+        Ok(self.data.clone())
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> crate::table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size())
+        {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        if length == 0 {
+            return Ok((Bytes::new(), FileMmapGuard::None));
+        }
+
+        // Mimic IA: mmap from a per-segment file, where the in-memory address
+        // alignment depends on the offset within the segment (not the absolute
+        // file offset).
+        let end = offset + length as u64;
+        let segment_len = self.segment_offsets.len();
+        if segment_len < 2 {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        let pos = crate::table::search(segment_len, |i| offset < self.segment_offsets[i]) - 1;
+        if self.segment_offsets[pos + 1] < end {
+            return Err(crate::table::Error::Other(format!(
+                "read more than one segment: start {}, end {}",
+                offset, end
+            )));
+        }
+        let seg_start = self.segment_offsets[pos];
+        let seg_end = self.segment_offsets[pos + 1];
+
+        let segment_view = self.data.slice(seg_start as usize..seg_end as usize);
+        let segment_data = segment_view.as_ref();
+        let mut aligned = AVec::<u8, ConstAlign<8>>::with_capacity(8, segment_data.len());
+        aligned.extend_from_slice(segment_data);
+        let segment_bytes = Bytes::from_owner(aligned);
+
+        let offset_in_segment = (offset - seg_start) as usize;
+        Ok((
+            segment_bytes.slice(offset_in_segment..offset_in_segment + length),
+            FileMmapGuard::None,
+        ))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Unspecified
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
 
@@ -668,7 +778,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_data_block_start_padding_and_index_offsets_roundtrip() -> Result<()> {
+async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Result<()> {
     // Measure the serialized entry length of a single LP so we can choose a
     // block size that deterministically flushes after exactly 2 entries.
     let entry_len = {
@@ -689,8 +799,7 @@ async fn test_data_block_start_padding_and_index_offsets_roundtrip() -> Result<(
     assert!(entry_len > 0);
 
     // Ensure: entry_len < block_size <= 2 * entry_len, so the first data block
-    // contains exactly 2 entries (even), which makes its metadata length 20B
-    // and forces the next data block to start with a 4B padding.
+    // contains exactly 2 entries and the second data block contains 1 entry.
     let block_size = entry_len * 2;
     let options = PackedFileBuilderOptions {
         block_size,
@@ -725,18 +834,34 @@ async fn test_data_block_start_padding_and_index_offsets_roundtrip() -> Result<(
     );
     assert_eq!(
         offsets[1] % 8,
-        4,
-        "expected second data block to start at an unaligned offset (4B), so it can include a 4B leading padding"
+        0,
+        "expected data block offsets to always be 8-byte aligned"
     );
 
-    // The second data block should start with 4B zero padding and its first
-    // entry should start at offset=4 within the data block bytes.
+    // No leading padding in a data block. The first entry starts at offset=0.
     let data_block_1 = packed_file.cached_data_block_at(1).await?;
-    assert_eq!(data_block_1.unsafe_offsets[0], 4);
-    assert_eq!(&data_block_1.data_block.as_ref()[..4], &[0u8; 4]);
+    assert_eq!(data_block_1.unsafe_offsets[0], 0);
+
+    // "Segment shift" simulation: put each data block in its own mmap segment,
+    // so the returned bytes do not share the same base address as the file.
+    let segment_offsets = index_block
+        .get_data_block_offsets()
+        .iter()
+        .map(|&x| x as u64)
+        .collect::<Vec<_>>();
+    for &off in &segment_offsets {
+        assert_eq!(off % 8, 0, "segment boundary must be 8-byte aligned");
+    }
+    let file_id = 1;
+    let segmented_file = Arc::new(SegmentedMmapFile::new(
+        file_id,
+        Bytes::copy_from_slice(&buffer),
+        segment_offsets,
+    ));
+    let packed_file = PackedFile::new(segmented_file, FtsCache::disabled())?;
 
     // Roundtrip: all LPs should be readable, including the one in the second
-    // data block (which requires the start padding to be included).
+    // data block.
     for lp_key in [b"lp_a".as_slice(), b"lp_b".as_slice(), b"lp_c".as_slice()] {
         let lp = packed_file.cached_get_lp(lp_key).await?.unwrap();
         let lp = lp.as_int_lp().unwrap();

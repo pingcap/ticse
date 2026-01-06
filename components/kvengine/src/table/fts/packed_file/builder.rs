@@ -109,7 +109,7 @@ struct CurrentDataBlock {
     checksum: u32,
 
     // n_entries + 1 elements. For a blank data block it always have one element,
-    // which is the (supposed) offset of the first entry (0).
+    // which is the offset of the first entry (0).
     // For each new entry, the end offset is added.
     entry_offsets: Vec<u32>,
 
@@ -536,10 +536,9 @@ impl<W: Write> PackedFileBuilder<W> {
             self.start_data_block(self.this_lp.lp_key.to_vec())?;
         }
 
-        // At this moment we expect paddings have already been added properly.
-        // The Padding before entry should be added in try_start_data_block
-        // and maintained by each finish_lp() call.
-        // The Padding after entry should be added in serialize_lp_entry.
+        // At this moment we expect the file offset and entry length are already
+        // aligned to 8 bytes.
+        // The padding after entry should be added in serialize_lp_entry.
         if self.offset % 8 != 0 {
             bail!(
                 "Runtime error: Unexpected file offset alignment: offset={}",
@@ -584,29 +583,15 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 
     /// Starts a new data block.
-    /// It will write initial padding to the underlying writer to make sure
-    /// inner entries are aligned to 8 bytes.
     /// It will also record this data block in the index block.
     fn start_data_block(&mut self, lp_key: Vec<u8>) -> Result<()> {
-        // Record the start offset before writing any initial padding.
-        // A data block may contain a small (0 or 4 bytes) leading padding to make
-        // the first entry 8-byte aligned in the file. This padding is part of the
-        // data block content and is covered by the data block checksum.
         let block_offset = self.offset;
-
-        // Align the first entry in this data block to 8 bytes in the file.
-        // Entry offsets are relative to `block_offset`, so the first entry offset
-        // equals `pad_len`.
-        let padding = [0u8; 8];
-        let pad_len = next_aligned_offset(self.offset as usize, 8) - (self.offset as usize);
-        self.writer.write_all(&padding[..pad_len])?;
-        self.offset += pad_len as u64;
-
-        self.this_data_block.offset += pad_len as u64;
-        self.this_data_block.checksum = self
-            .options
-            .checksum_type
-            .append(self.this_data_block.checksum, &padding[..pad_len]);
+        if block_offset % 8 != 0 {
+            bail!(
+                "Runtime error: Unexpected data block start alignment: offset={}",
+                block_offset
+            );
+        }
         self.this_data_block
             .entry_offsets
             .push(u32::try_from(self.this_data_block.offset)?);
@@ -643,10 +628,31 @@ impl<W: Write> PackedFileBuilder<W> {
         // --- Entry Offsets ---
         buf.put_slice(bytemuck::cast_slice(&self.this_data_block.entry_offsets));
 
-        // --- Entry Count ---
+        // --- Metadata Padding & Entry Count ---
         // There are n+1 elements in entry_offsets
         let n_entries = self.this_data_block.entry_offsets.len() - 1;
-        buf.put_u32_le(u32::try_from(n_entries)?);
+        let n_entries = u32::try_from(n_entries)?;
+
+        // --- Metadata Padding ---
+        // PackedFile data blocks are segmented and mmap'd by IA. The alignment of
+        // returned bytes depends on the segment start offset. To make `u64` casts
+        // safe (e.g. versions array), each data block must start at an 8-byte
+        // aligned offset, thus each data block must end at an 8-byte aligned
+        // offset.
+        //
+        // Entries are always padded to 8 bytes, so we only need to ensure the
+        // data block metadata has a length aligned to 8. The metadata length is:
+        //   (n_entries + 1) * sizeof(u32) + sizeof(u32) + sizeof(u32)
+        // which is 4 mod 8 when n_entries is even. So we insert an extra u32=0
+        // padding only for even n_entries.
+        //
+        // Note: The padding is written before `n_entries`, so the reader can
+        // always decode (checksum, n_entries) from the end and conditionally
+        // skip the padding.
+        if n_entries % 2 == 0 {
+            buf.put_u32_le(0);
+        }
+        buf.put_u32_le(n_entries);
 
         // --- Checksum ---
         // Checksum should include everything before the checksum field, including the
@@ -660,6 +666,12 @@ impl<W: Write> PackedFileBuilder<W> {
         // --- Write the data block metadata to the writer ---
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;
+        if self.offset % 8 != 0 {
+            bail!(
+                "Runtime error: Unexpected file offset alignment after finishing data block: offset={}",
+                self.offset
+            );
+        }
 
         // Clear the current data block.
         self.this_data_block.clear();

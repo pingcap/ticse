@@ -189,8 +189,7 @@ impl PackedFileFooter {
 ///
 /// FtsPackedFile layout:
 /// - Data blocks:     Each data block contains several LP entries
-///                    > Data block is aligned to 8 bytes, paddings may be added
-///                    > at the *beginning*
+///                    > Data block start offset is always 8-byte aligned
 /// - Index block:     For quickly seeking a data block
 /// - LP filter block: For checking whether LPKey must not exist
 /// - Property block:  Some additional properties (in Protobuf)
@@ -639,8 +638,8 @@ impl PackedFile {
 ///        > Each entry is aligned to 8 bytes
 ///        > Entries are ordered by LPKey
 /// ...    (Align to 8 bytes)
-/// [u32]  Entry Offsets (n=Entries Count)
-/// u32    (Additional) Last Entry End Offset
+/// [u32]  Entry Offsets (n=Entries Count+1)
+/// u32    (Optional) Padding (only when Entries Count is even)
 /// u32    Entries Count
 /// u32    Checksum (start from 0 byte including paddings)
 pub(in crate::table::fts) struct PackedFileDataBlockAccessor {
@@ -670,6 +669,17 @@ impl PackedFileDataBlockAccessor {
         let data_block_clone = data_block.clone();
         let checksum = data_block.try_get_last_u32_le()?;
         let n_entries = data_block.try_get_last_u32_le()?;
+        // Data block metadata contains a u32 padding before `n_entries` when
+        // n_entries is even, so the data block ends at an 8-byte aligned offset.
+        if n_entries % 2 == 0 {
+            let padding = data_block.try_get_last_u32_le()?;
+            if padding != 0 {
+                bail!(
+                    "Broken data block, expected 0 padding before n_entries, got {}",
+                    padding
+                );
+            }
+        }
         let offsets_data = data_block.try_get_last((n_entries + 1) as usize * 4)?;
         let offsets = offsets_data.try_as_slice::<u32>()?;
         Ok(PackedFileDataBlockAccessor {
