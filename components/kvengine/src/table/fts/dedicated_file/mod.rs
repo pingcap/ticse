@@ -194,10 +194,11 @@ impl DedicatedFileFooter {
         })
     }
 
-    /// Returns the starting offset of the metadata blocks in the PackedFile
+    /// Returns the starting offset of the metadata blocks in the DedicatedFile
     /// indicated by this footer.
     ///
-    /// As undex Block is the first metadata block, its offset is returned.
+    /// As Handle Index Block is the first metadata block, its offset is
+    /// returned.
     pub fn metadata_offset(&self) -> u64 {
         self.iblock_offset
     }
@@ -252,6 +253,7 @@ impl DedicatedFile<()> {
     fn load_footer(file: &dyn File) -> Result<DedicatedFileFooter> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
+        Self::validate_footer_offsets(file, &footer)?;
         Self::verify_meta_checksum(file, &footer)?;
         Ok(footer)
     }
@@ -304,9 +306,23 @@ impl DedicatedFile<()> {
         let mut meta_checksum = 0u32;
 
         let file_size = file.size();
-        let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
+        let footer_start = file_size
+            .checked_sub(FTS_DEDICATED_FILE_FOOTER_SIZE as u64)
+            .ok_or_else(|| {
+                anyhow!(
+                    "DedicatedFile size {} smaller than footer size {}",
+                    file_size,
+                    FTS_DEDICATED_FILE_FOOTER_SIZE
+                )
+            })?;
         let meta_start = footer.metadata_offset();
-        let meta_len = footer_start - meta_start;
+        let meta_len = footer_start.checked_sub(meta_start).ok_or_else(|| {
+            anyhow!(
+                "DedicatedFile metadata offset {:#x} out of bounds for footer start {:#x}",
+                meta_start,
+                footer_start
+            )
+        })?;
         let meta_data = file.read_table_meta(meta_start, meta_len as usize)?;
         meta_checksum = footer.checksum_type.append(meta_checksum, &meta_data);
 
@@ -319,6 +335,43 @@ impl DedicatedFile<()> {
                 footer.checksum_type
             );
         }
+        Ok(())
+    }
+
+    fn validate_footer_offsets(file: &dyn File, footer: &DedicatedFileFooter) -> Result<()> {
+        let file_size = file.size();
+        let footer_start = file_size
+            .checked_sub(FTS_DEDICATED_FILE_FOOTER_SIZE as u64)
+            .ok_or_else(|| {
+                anyhow!(
+                    "DedicatedFile size {} smaller than footer size {}",
+                    file_size,
+                    FTS_DEDICATED_FILE_FOOTER_SIZE
+                )
+            })?;
+
+        let data_off = footer.data_block_offset;
+        let iblock_off = footer.iblock_offset;
+        let filter_off = footer.pk_filter_block_offset;
+        let prop_off = footer.prop_offset;
+
+        if !(data_off <= iblock_off && iblock_off <= filter_off && filter_off <= prop_off) {
+            bail!(
+                "DedicatedFile footer offsets not monotonic: data_block_offset={:#x}, iblock_offset={:#x}, pk_filter_block_offset={:#x}, prop_offset={:#x}",
+                data_off,
+                iblock_off,
+                filter_off,
+                prop_off
+            );
+        }
+        if prop_off > footer_start {
+            bail!(
+                "DedicatedFile footer offsets out of bounds: prop_offset={:#x} > footer_start={:#x}",
+                prop_off,
+                footer_start
+            );
+        }
+
         Ok(())
     }
 
@@ -343,7 +396,16 @@ impl DedicatedFile<()> {
     /// Load the handle index block from the dedicated file.
     fn load_iblock(file: &dyn File, footer: &DedicatedFileFooter) -> Result<ftspb::DedFileIBlock> {
         let offset = footer.iblock_offset;
-        let length = footer.pk_filter_block_offset - footer.iblock_offset;
+        let length = footer
+            .pk_filter_block_offset
+            .checked_sub(footer.iblock_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "iblock broken: pk_filter_block_offset {:#x} smaller than iblock_offset {:#x}",
+                    footer.pk_filter_block_offset,
+                    footer.iblock_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let mut iblock = ftspb::DedFileIBlock::new();
@@ -402,7 +464,16 @@ impl DedicatedFile<()> {
     /// Load the PK filter block from the dedicated file.
     fn load_pk_filter(file: &dyn File, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.pk_filter_block_offset;
-        let length = footer.prop_offset - footer.pk_filter_block_offset;
+        let length = footer
+            .prop_offset
+            .checked_sub(footer.pk_filter_block_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "pk filter block broken: prop_offset {:#x} smaller than pk_filter_block_offset {:#x}",
+                    footer.prop_offset,
+                    footer.pk_filter_block_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let filter =
@@ -612,7 +683,7 @@ impl EDedicatedFile {
         }
     }
 
-    /// Returns the PackedFileLp as the specified Pk type.
+    /// Returns this dedicated file as the specified `Pk` type.
     #[inline]
     pub fn as_pk<Pk: PkType>(&self) -> Result<&DedicatedFile<Pk>> {
         // This `if` will be eliminated during compilation because TypeId::of()
@@ -820,7 +891,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         };
 
         if need_checksum {
-            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
+            let checksum_type = self.0.footer.checksum_type;
             block_accessor.verify_checksum(checksum_type)?;
 
             // Mark this handle block as verified
@@ -941,7 +1012,7 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
     /// [u64]  Versions (mmap mapped)
     /// [u8]   Delete Mark (mmap mapped)
     /// ...    Align to 8 bytes
-    /// [u32]  Common Handle Offsets (only exists for Common Handle, mmap
+    /// [u64]  Common Handle Offsets (only exists for Common Handle, mmap
     /// mapped, has n+1 items) ...    Align to 8 bytes
     /// ...    Primary Key Data Bytes (mmap mapped)
     /// u32    Checksum (checksum of all above fields)

@@ -1,15 +1,18 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     io::Cursor,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use aligned_vec::{AVec, ConstAlign};
 use bytes::Bytes;
+use schema::schema::StorageClass;
 
 use super::*;
 use crate::table::{
-    file::{InMemFile, LocalFile},
+    file::{File, FileMmapGuard, InMemFile, LocalFile, MmapData},
     fts::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
@@ -26,6 +29,114 @@ impl PackedFile {
         let bytes = Bytes::copy_from_slice(buf);
         let file = Arc::new(InMemFile::new(file_id, bytes));
         PackedFile::new(file, FtsCache::disabled())
+    }
+}
+
+#[derive(Clone)]
+struct SegmentedMmapFile {
+    id: u64,
+    data: Bytes,
+    // Must contain N+1 monotonically increasing offsets, where the last one is
+    // the end offset of the last segment.
+    segment_offsets: Arc<Vec<u64>>,
+}
+
+impl SegmentedMmapFile {
+    fn new(id: u64, data: Bytes, segment_offsets: Vec<u64>) -> Self {
+        Self {
+            id,
+            data,
+            segment_offsets: Arc::new(segment_offsets),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl File for SegmentedMmapFile {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+        if off
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size())
+        {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        Ok(self.data.slice(off as usize..off as usize + length))
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+        let data = self.read(offset, buf.len())?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    fn mmap(&self) -> crate::table::Result<MmapData> {
+        Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn mmap2(&self) -> crate::table::Result<Bytes> {
+        Ok(self.data.clone())
+    }
+
+    async fn mmap_range(
+        &self,
+        offset: u64,
+        length: usize,
+    ) -> crate::table::Result<(Bytes, FileMmapGuard)> {
+        if offset
+            .checked_add(length as u64)
+            .map_or(true, |end| end > self.size())
+        {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        if length == 0 {
+            return Ok((Bytes::new(), FileMmapGuard::None));
+        }
+
+        // Mimic IA: mmap from a per-segment file, where the in-memory address
+        // alignment depends on the offset within the segment (not the absolute
+        // file offset).
+        let end = offset + length as u64;
+        let segment_len = self.segment_offsets.len();
+        if segment_len < 2 {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        let pos = crate::table::search(segment_len, |i| offset < self.segment_offsets[i]) - 1;
+        if self.segment_offsets[pos + 1] < end {
+            return Err(crate::table::Error::Other(format!(
+                "read more than one segment: start {}, end {}",
+                offset, end
+            )));
+        }
+        let seg_start = self.segment_offsets[pos];
+        let seg_end = self.segment_offsets[pos + 1];
+
+        let segment_view = self.data.slice(seg_start as usize..seg_end as usize);
+        let segment_data = segment_view.as_ref();
+        let mut aligned = AVec::<u8, ConstAlign<8>>::with_capacity(8, segment_data.len());
+        aligned.extend_from_slice(segment_data);
+        let segment_bytes = Bytes::from_owner(aligned);
+
+        let offset_in_segment = (offset - seg_start) as usize;
+        Ok((
+            segment_bytes.slice(offset_in_segment..offset_in_segment + length),
+            FileMmapGuard::None,
+        ))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Unspecified
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
 
@@ -663,5 +774,169 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     let lp3 = packed_file.cached_get_lp(&lp3).await?.unwrap();
     assert_eq!(lp3.as_int_lp().unwrap().props().get_table_id(), 300);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Result<()> {
+    // Measure the serialized entry length of a single LP so we can choose a
+    // block size that deterministically flushes after exactly 2 entries.
+    let entry_len = {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions {
+                block_size: 1024 * 1024,
+                checksum_type: ChecksumType::Crc32c,
+            },
+        );
+        builder.start_lp(1, 0, true, b"lp_a")?;
+        builder.add_pk_int(1, 10, false)?;
+        builder.add_pk_int(2, 9, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+        builder.written_size() as usize
+    };
+    assert!(entry_len > 0);
+
+    // Ensure: entry_len < block_size <= 2 * entry_len, so the first data block
+    // contains exactly 2 entries and the second data block contains 1 entry.
+    let block_size = entry_len * 2;
+    let options = PackedFileBuilderOptions {
+        block_size,
+        checksum_type: ChecksumType::Crc32c,
+    };
+
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
+
+    for lp_key in [b"lp_a".as_slice(), b"lp_b".as_slice(), b"lp_c".as_slice()] {
+        builder.start_lp(1, 0, true, lp_key)?;
+        builder.add_pk_int(1, 10, false)?;
+        builder.add_pk_int(2, 9, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+    }
+    builder.finish(SnapVersion::zero())?;
+
+    let packed_file = PackedFile::from_buffer(&buffer)?;
+    assert_eq!(packed_file.n_data_blocks()?, 2);
+
+    let index_block = packed_file.get_index_block()?;
+    let offsets = index_block.get_data_block_offsets();
+    assert_eq!(offsets.len(), 3);
+    assert_eq!(offsets[0], 0);
+    assert_eq!(
+        index_block.get_data_block_start_keys()[0].as_slice(),
+        b"lp_a"
+    );
+    assert_eq!(
+        index_block.get_data_block_start_keys()[1].as_slice(),
+        b"lp_c"
+    );
+    assert_eq!(
+        offsets[1] % 8,
+        0,
+        "expected data block offsets to always be 8-byte aligned"
+    );
+
+    // No leading padding in a data block. The first entry starts at offset=0.
+    let data_block_1 = packed_file.cached_data_block_at(1).await?;
+    assert_eq!(data_block_1.unsafe_offsets[0], 0);
+
+    // "Segment shift" simulation: put each data block in its own mmap segment,
+    // so the returned bytes do not share the same base address as the file.
+    let segment_offsets = index_block
+        .get_data_block_offsets()
+        .iter()
+        .map(|&x| x as u64)
+        .collect::<Vec<_>>();
+    for &off in &segment_offsets {
+        assert_eq!(off % 8, 0, "segment boundary must be 8-byte aligned");
+    }
+    let file_id = 1;
+    let segmented_file = Arc::new(SegmentedMmapFile::new(
+        file_id,
+        Bytes::copy_from_slice(&buffer),
+        segment_offsets,
+    ));
+    let packed_file = PackedFile::new(segmented_file, FtsCache::disabled())?;
+
+    // Roundtrip: all LPs should be readable, including the one in the second
+    // data block.
+    for lp_key in [b"lp_a".as_slice(), b"lp_b".as_slice(), b"lp_c".as_slice()] {
+        let lp = packed_file.cached_get_lp(lp_key).await?.unwrap();
+        let lp = lp.as_int_lp().unwrap();
+        assert_eq!(lp.lp_key().as_ref(), lp_key);
+        assert_eq!(lp.props().get_n_pk(), 2);
+        assert!(lp.has_newer_version(&IntPk::encode(1), 0, 20).await?);
+        assert!(lp.has_newer_version(&IntPk::encode(2), 0, 20).await?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions {
+            block_size: 1024,
+            checksum_type: ChecksumType::Crc32c,
+        },
+    );
+    builder.start_lp(1, 0, true, b"lp")?;
+    builder.add_pk_int(1, 10, false)?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish(SnapVersion::zero())?;
+
+    let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
+    let footer = PackedFileFooter::unmarshal(&buffer[footer_start..])?;
+    assert!(footer.index_block_offset > 0);
+
+    let mut bad_footer = footer;
+    bad_footer.lp_filter_block_offset = footer.index_block_offset - 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = PackedFile::from_buffer(&buffer).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PackedFile footer offsets not monotonic")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions {
+            block_size: 1024,
+            checksum_type: ChecksumType::Crc32c,
+        },
+    );
+    builder.start_lp(1, 0, true, b"lp")?;
+    builder.add_pk_int(1, 10, false)?;
+    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish(SnapVersion::zero())?;
+
+    let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
+    let footer = PackedFileFooter::unmarshal(&buffer[footer_start..])?;
+
+    let mut bad_footer = footer;
+    let footer_start_off = u32::try_from(footer_start)?;
+    bad_footer.prop_offset = footer_start_off + 1;
+
+    let mut bad_footer_bytes = Vec::new();
+    bad_footer.marshal(&mut bad_footer_bytes)?;
+    buffer[footer_start..].copy_from_slice(&bad_footer_bytes);
+
+    let err = PackedFile::from_buffer(&buffer).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PackedFile footer offsets out of bounds")
+    );
     Ok(())
 }
