@@ -140,6 +140,41 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_global_concurrency",
+        "Global concurrency limit (limit: dynamically adjusted, base/max: configured)",
+        &["type", "kind"]
+    ).unwrap();
+
+    // Queue utilization metrics for global concurrency adjustment.
+    // Note: Dashboard panel is not enabled yet because coprocessor limiter
+    // max_queue_size is not supported (shows i64::MAX). Will be enabled in
+    // dashboard when max_queue_size support is added.
+    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_UTILIZATION: GaugeVec = register_gauge_vec!(
+        "tikv_worker_limiter_global_concurrency_queue_utilization",
+        "Queue utilization ratio (0.0-1.0) for global concurrency adjustment",
+        &["type"]
+    ).unwrap();
+
+    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_MAX_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_limiter_global_concurrency_queue_max_size",
+        "Maximum queue size for global concurrency adjustment",
+        &["type"]
+    ).unwrap();
+
+    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_limiter_global_concurrency_adjustment_total",
+        "Total number of global concurrency adjustments (success and error)",
+        &["type", "result", "detail"]
+    ).unwrap();
+
+    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_RESIZE_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_worker_limiter_global_concurrency_resize_duration_seconds",
+        "Duration of semaphore resize operations for global concurrency",
+        &["type", "direction"],
+        exponential_buckets(0.01, 2.0, 10).unwrap()
+    ).unwrap();
+
     pub static ref REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC: RemoteCompactFailedRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCompactFailedRequestsCounterVec,
         "tikv_worker_remote_compact_failed_requests_counter",
@@ -172,4 +207,5 @@ lazy_static! {
         "The running tasks of v1x API",
         &["type"]
     ).unwrap();
+
 }
