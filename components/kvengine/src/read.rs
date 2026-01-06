@@ -1772,6 +1772,7 @@ impl SnapAccessCore {
 
     fn new_fts_reader_inner(
         &self,
+        runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
         output_schema: Schema,
@@ -1845,9 +1846,8 @@ impl SnapAccessCore {
         let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
         let drop_score_null = FtsDropScoreNullableReader::new(cond)?;
 
-        let row_iter = futures::executor::block_on(
-            self.new_table_iterator_async(WRITE_CF, false, false, None),
-        );
+        let row_iter =
+            runtime.block_on(self.new_table_iterator_async(WRITE_CF, false, false, None));
         let join = FtsJoinReader::new(
             drop_score_null,
             vec![row_iter],
@@ -1861,6 +1861,7 @@ impl SnapAccessCore {
 
     pub fn new_fts_reader(
         &self,
+        runtime: &Handle,
         table_id: i64,
         query: clara_fts::Query,
         schema: Schema,
@@ -1874,6 +1875,7 @@ impl SnapAccessCore {
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
         if let Some(fts_reader) = self.new_fts_reader_inner(
+            runtime,
             table_id,
             query.clone(),
             schema.clone(),
@@ -2911,8 +2913,6 @@ impl CloudColumnarReader {
         fts_query: Option<clara_fts::Query>,
         start_ts: u64,
     ) -> Result<Self> {
-        let rt = runtime.clone();
-        let _enter = rt.enter();
         let reader: Box<dyn ColumnarFilterReader> = if let Some(query) = fts_query {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
@@ -2960,6 +2960,7 @@ impl CloudColumnarReader {
                 .map(Bytes::copy_from_slice);
 
             snap_access.new_fts_reader(
+                &runtime,
                 table_id,
                 query,
                 schema,
@@ -3062,24 +3063,27 @@ impl CloudColumnarReader {
     }
 
     fn init(&mut self) -> Result<()> {
-        let rt = self.runtime.clone();
-        let _enter = rt.enter();
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
-            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
-                &self.tag,
-                &ia_mgr,
-                self.keyspace_id,
-                Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
-            ))
-            .map_err(|e| {
-                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e).into())
-            })?;
+            let prefetch = self
+                .runtime
+                .block_on(self.reader.prefetch_ia_remote_segments(
+                    &self.tag,
+                    &ia_mgr,
+                    self.keyspace_id,
+                    Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
+                ))
+                .map_err(|e| {
+                    crate::Error::Other(
+                        format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
+                    )
+                })?;
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
-        futures::executor::block_on(self.update_range_handle());
+        let rt = self.runtime.clone();
+        rt.block_on(self.update_range_handle());
         self.inited = true;
         Ok(())
     }
@@ -3128,8 +3132,7 @@ impl CloudColumnarReader {
         self.block.reset();
         let start = Instant::now_coarse();
         let rt = self.runtime.clone();
-        let _enter = rt.enter();
-        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
+        let ret = rt.block_on(self.read_block_with_range(read_limit));
         self.read_block_cost += start.saturating_elapsed_secs();
         ret
     }
@@ -3213,16 +3216,15 @@ impl CloudColumnarReader {
 
     #[cfg(any(test, feature = "testexport"))]
     pub fn read_all_for_test(&mut self) -> Result<Block> {
-        let rt = self.runtime.clone();
-        let _enter = rt.enter();
         if !self.inited {
             self.init()?;
         }
         let schema = self.schema.clone();
         let mut out = Block::new(&schema);
+        let rt = self.runtime.clone();
         loop {
             self.block.reset();
-            let read = futures::executor::block_on(self.read_block_with_range(1024))?;
+            let read = rt.block_on(self.read_block_with_range(1024))?;
             if read == 0 {
                 break;
             }

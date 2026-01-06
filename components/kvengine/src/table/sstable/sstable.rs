@@ -1187,8 +1187,6 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
     dir.join(id_to_filename(id))
 }
 
-#[cfg(any(test, feature = "testexport"))]
-#[cfg_attr(feature = "testexport", allow(unused))]
 #[derive(Default)]
 pub struct NewSsTableCtx {
     // Input
