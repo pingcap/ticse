@@ -126,8 +126,8 @@ message DedFileIBlock {
   // last entry is the exclusive end doc id (total number of docs).
   repeated uint32 hblock_start_docid = 3;
 
-  // The stride of the handle rank (0 disables the fast path). Every stride of
-  // handles maps to the recorded handle block range.
+  // The stride of the handle rank. Must be greater than 0.
+  // Every stride of handles maps to the recorded handle block range.
   uint32 hblock_handle_rank_stride = 4;
 
   // Handle rank entries; always has X+1 elements where the last value is the

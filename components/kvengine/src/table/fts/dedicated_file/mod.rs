@@ -194,10 +194,11 @@ impl DedicatedFileFooter {
         })
     }
 
-    /// Returns the starting offset of the metadata blocks in the PackedFile
+    /// Returns the starting offset of the metadata blocks in the DedicatedFile
     /// indicated by this footer.
     ///
-    /// As undex Block is the first metadata block, its offset is returned.
+    /// As Handle Index Block is the first metadata block, its offset is
+    /// returned.
     pub fn metadata_offset(&self) -> u64 {
         self.iblock_offset
     }
@@ -682,7 +683,7 @@ impl EDedicatedFile {
         }
     }
 
-    /// Returns the PackedFileLp as the specified Pk type.
+    /// Returns this dedicated file as the specified `Pk` type.
     #[inline]
     pub fn as_pk<Pk: PkType>(&self) -> Result<&DedicatedFile<Pk>> {
         // This `if` will be eliminated during compilation because TypeId::of()
@@ -890,7 +891,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         };
 
         if need_checksum {
-            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
+            let checksum_type = self.0.footer.checksum_type;
             block_accessor.verify_checksum(checksum_type)?;
 
             // Mark this handle block as verified
@@ -1011,7 +1012,7 @@ impl<Pk: PkType> HBlockAccessor<Pk> {
     /// [u64]  Versions (mmap mapped)
     /// [u8]   Delete Mark (mmap mapped)
     /// ...    Align to 8 bytes
-    /// [u32]  Common Handle Offsets (only exists for Common Handle, mmap
+    /// [u64]  Common Handle Offsets (only exists for Common Handle, mmap
     /// mapped, has n+1 items) ...    Align to 8 bytes
     /// ...    Primary Key Data Bytes (mmap mapped)
     /// u32    Checksum (checksum of all above fields)

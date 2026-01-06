@@ -177,7 +177,7 @@ impl PackedFileFooter {
     /// Returns the starting offset of the metadata blocks in the PackedFile
     /// indicated by this footer.
     ///
-    /// As undex Block is the first metadata block, its offset is returned.
+    /// As Index Block is the first metadata block, its offset is returned.
     pub fn metadata_offset(&self) -> u64 {
         self.index_block_offset as u64
     }
@@ -555,7 +555,7 @@ impl PackedFile {
             data_block_checked.is_empty() || !data_block_checked[data_block_idx]
         };
         if need_checksum {
-            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
+            let checksum_type = self.0.footer.checksum_type;
             data_block.verify_checksum(checksum_type)?;
             {
                 let mut data_block_checked = self.0.data_block_checked.write().unwrap();
@@ -909,8 +909,7 @@ impl EPackedFileLp {
         }
     }
 
-    /// Creates a new PackedFileEntryDataAccessor from the given entry data.
-    /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
+    /// Parses entry bytes and builds an [`EPackedFileLp`] backed by them.
     fn new(
         file_id: u64,
         cache: FtsCache,
