@@ -219,9 +219,17 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         if pk_encoded.is_empty() {
             bail!("PK cannot be empty.");
         }
-        // Check ordering constraints
+
+        // A handle block can only be flushed after all versions of its last PK
+        // have been added. We only know a PK is complete when we observe a new PK
+        // is about to be written.
+        //
+        // Therefore, flush the current handle block *before* writing a new PK,
+        // so all versions of the new PK stay in the same block.
         if self.this_handle_block.pk_count > 0 {
             let last_pk_encoded = self.this_handle_block.last_pk_encoded.as_slice();
+
+            // Check ordering constraints.
             if pk_encoded < last_pk_encoded {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
@@ -232,8 +240,15 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             if pk_encoded == last_pk_encoded && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        } else {
-            // First PK in the block, record it as start_key
+
+            let is_new_pk = pk_encoded != last_pk_encoded;
+            if is_new_pk && self.this_handle_block.current_size >= self.options.handle_block_size {
+                self.finish_handle_block()?;
+            }
+        }
+
+        // First PK in the (possibly new) block, record it as start_key.
+        if self.this_handle_block.pk_count == 0 {
             self.this_handle_block
                 .start_key
                 .extend_from_slice(pk_encoded);
@@ -274,7 +289,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
                 .checked_add(1)
                 .ok_or_else(|| anyhow!("Too many live PKs in DedicatedFile"))?;
         }
-        let should_flush = is_new_pk && block.current_size >= self.options.handle_block_size;
 
         self.pk_hashes.insert(farmhash::fingerprint64(pk_encoded));
 
@@ -282,12 +296,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         block.last_pk_encoded.clear();
         block.last_pk_encoded.extend_from_slice(pk_encoded);
         block.last_version = version;
-
-        // A handle block can only be flushed after all versions of a PK have been
-        // added.
-        if should_flush {
-            self.finish_handle_block()?;
-        }
 
         Ok(())
     }

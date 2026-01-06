@@ -177,7 +177,7 @@ impl PackedFileFooter {
     /// Returns the starting offset of the metadata blocks in the PackedFile
     /// indicated by this footer.
     ///
-    /// As undex Block is the first metadata block, its offset is returned.
+    /// As Index Block is the first metadata block, its offset is returned.
     pub fn metadata_offset(&self) -> u64 {
         self.index_block_offset as u64
     }
@@ -189,8 +189,7 @@ impl PackedFileFooter {
 ///
 /// FtsPackedFile layout:
 /// - Data blocks:     Each data block contains several LP entries
-///                    > Data block is aligned to 8 bytes, paddings may be added
-///                    > at the *beginning*
+///                    > Data block start offset is always 8-byte aligned
 /// - Index block:     For quickly seeking a data block
 /// - LP filter block: For checking whether LPKey must not exist
 /// - Property block:  Some additional properties (in Protobuf)
@@ -266,6 +265,7 @@ impl PackedFile {
         let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
         let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
         Self::verify_meta_checksum(file, &footer)?;
+        Self::validate_footer_offsets(file, &footer)?;
         Ok(footer)
     }
 
@@ -327,7 +327,16 @@ impl PackedFile {
         footer: &PackedFileFooter,
     ) -> Result<ftspb::PackedFileIndexBlock> {
         let offset = footer.index_block_offset as u64;
-        let length = footer.lp_filter_block_offset - footer.index_block_offset;
+        let length = footer
+            .lp_filter_block_offset
+            .checked_sub(footer.index_block_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Index block broken: lp_filter_block_offset {:#x} smaller than index_block_offset {:#x}",
+                    footer.lp_filter_block_offset,
+                    footer.index_block_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let mut index_block = ftspb::PackedFileIndexBlock::new();
@@ -350,12 +359,55 @@ impl PackedFile {
     /// Load the LP filter block from the packed file.
     fn load_lp_filter(file: &dyn File, footer: &PackedFileFooter) -> Result<BinaryFuse8> {
         let offset = footer.lp_filter_block_offset as u64;
-        let length = footer.prop_offset - footer.lp_filter_block_offset;
+        let length = footer
+            .prop_offset
+            .checked_sub(footer.lp_filter_block_offset)
+            .ok_or_else(|| {
+                anyhow!(
+                    "LP filter block broken: prop_offset {:#x} smaller than lp_filter_block_offset {:#x}",
+                    footer.prop_offset,
+                    footer.lp_filter_block_offset
+                )
+            })?;
         let data = file.read_table_meta(offset, length as usize)?;
 
         let filter =
             BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad LPKey filter: {}", e))?;
         Ok(filter)
+    }
+
+    fn validate_footer_offsets(file: &dyn File, footer: &PackedFileFooter) -> Result<()> {
+        let file_size = file.size();
+        if file_size < FTS_PACKED_FILE_FOOTER_SIZE as u64 {
+            bail!(
+                "PackedFile size {} smaller than footer size {}",
+                file_size,
+                FTS_PACKED_FILE_FOOTER_SIZE
+            );
+        }
+        let footer_start = file_size - FTS_PACKED_FILE_FOOTER_SIZE as u64;
+
+        let index_off = footer.index_block_offset as u64;
+        let filter_off = footer.lp_filter_block_offset as u64;
+        let prop_off = footer.prop_offset as u64;
+
+        if !(index_off <= filter_off && filter_off <= prop_off) {
+            bail!(
+                "PackedFile footer offsets not monotonic: index_block_offset={:#x}, lp_filter_block_offset={:#x}, prop_offset={:#x}",
+                index_off,
+                filter_off,
+                prop_off
+            );
+        }
+        if prop_off > footer_start {
+            bail!(
+                "PackedFile footer offsets out of bounds: prop_offset={:#x} > footer_start={:#x}",
+                prop_off,
+                footer_start
+            );
+        }
+
+        Ok(())
     }
 }
 
@@ -502,7 +554,7 @@ impl PackedFile {
             data_block_checked.is_empty() || !data_block_checked[data_block_idx]
         };
         if need_checksum {
-            let checksum_type = ChecksumType::from(self.0.footer.checksum_type as u8);
+            let checksum_type = self.0.footer.checksum_type;
             data_block.verify_checksum(checksum_type)?;
             {
                 let mut data_block_checked = self.0.data_block_checked.write().unwrap();
@@ -586,8 +638,8 @@ impl PackedFile {
 ///        > Each entry is aligned to 8 bytes
 ///        > Entries are ordered by LPKey
 /// ...    (Align to 8 bytes)
-/// [u32]  Entry Offsets (n=Entries Count)
-/// u32    (Additional) Last Entry End Offset
+/// [u32]  Entry Offsets (n=Entries Count+1)
+/// u32    (Optional) Padding (only when Entries Count is even)
 /// u32    Entries Count
 /// u32    Checksum (start from 0 byte including paddings)
 pub(in crate::table::fts) struct PackedFileDataBlockAccessor {
@@ -617,6 +669,17 @@ impl PackedFileDataBlockAccessor {
         let data_block_clone = data_block.clone();
         let checksum = data_block.try_get_last_u32_le()?;
         let n_entries = data_block.try_get_last_u32_le()?;
+        // Data block metadata contains a u32 padding before `n_entries` when
+        // n_entries is even, so the data block ends at an 8-byte aligned offset.
+        if n_entries % 2 == 0 {
+            let padding = data_block.try_get_last_u32_le()?;
+            if padding != 0 {
+                bail!(
+                    "Broken data block, expected 0 padding before n_entries, got {}",
+                    padding
+                );
+            }
+        }
         let offsets_data = data_block.try_get_last((n_entries + 1) as usize * 4)?;
         let offsets = offsets_data.try_as_slice::<u32>()?;
         Ok(PackedFileDataBlockAccessor {
@@ -856,8 +919,7 @@ impl EPackedFileLp {
         }
     }
 
-    /// Creates a new PackedFileEntryDataAccessor from the given entry data.
-    /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
+    /// Parses entry bytes and builds an [`EPackedFileLp`] backed by them.
     fn new(
         file_id: u64,
         cache: FtsCache,
