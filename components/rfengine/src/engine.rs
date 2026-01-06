@@ -430,7 +430,8 @@ impl RfEngineCore {
         let old_file_off = writer.get_file_off();
 
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
-        let last_rotation_gap = Duration::from_millis((now_unix_millis() - last_rotation) as u64);
+        let last_rotation_gap =
+            Duration::from_millis(now_unix_millis().saturating_sub(last_rotation) as u64);
         let need_rotate = self
             .force_rotation_interval
             .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);

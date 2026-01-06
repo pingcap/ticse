@@ -111,7 +111,7 @@ pub struct Config {
     /// This can prevent archiving lightweight backups failed due to the latter
     /// references to an expired snapshot.
     ///
-    /// Default: Disabled
+    /// Default: None
     pub force_rotate_interval: Option<ReadableDuration>,
 }
 
