@@ -333,7 +333,7 @@ pub(crate) struct WorkerLimiter {
     cpu_sampler: CpuSampler,
 }
 
-const MIN_CONCURRENCY: usize = 1;
+const MIN_CONCURRENCY: usize = 2;
 // Default base concurrency factor
 const DEFAULT_GLOBAL_CONCURRENCY_FACTOR: f64 = 6.0;
 // Threshold for high concurrency factor warning (default
