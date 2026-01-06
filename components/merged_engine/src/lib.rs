@@ -5,6 +5,7 @@
 mod error;
 mod manifest;
 mod preprocessor;
+mod util;
 
 use std::{
     cmp,
@@ -79,6 +80,7 @@ use txn_types::TimeStamp;
 use crate::{
     manifest::{Manifest, UncommittedEntries},
     preprocessor::Preprocessor,
+    util::RegionPersistProgress,
 };
 
 macro_rules! try_force_stop {
@@ -185,7 +187,7 @@ pub struct RegionProgress {
     // The original commit index sync from upstream TiKV to associate with the truncated index. As
     // these two may not be in the same write batch.
     pub origin_commit_indexes: HashMap<u64 /* store_id */, u64 /* commit_index */>,
-    persisted: RegionPersistedProgress,
+    persist_progress: RegionPersistProgress,
 
     safe_target_ts: TimeStamp,
     pending_targets: VecDeque<PendingTargetItem>,
@@ -202,7 +204,7 @@ impl fmt::Debug for RegionProgress {
             .field("last", &self.last_index)
             .field("truncated", &self.truncated_index)
             .field("origin_commits", &self.origin_commit_indexes)
-            .field("persisted", &self.persisted)
+            .field("persist", &self.persist_progress)
             .field("safe_target", &self.safe_target_ts)
             .field("pending_targets", &self.pending_targets)
             .finish()
@@ -220,7 +222,7 @@ impl RegionProgress {
             last_index: 0,
             truncated_index: TruncatedIndex::default(),
             origin_commit_indexes: HashMap::default(),
-            persisted: RegionPersistedProgress::default(),
+            persist_progress: RegionPersistProgress::default(),
             safe_target_ts: TimeStamp::zero(),
             pending_targets: VecDeque::default(),
         }
@@ -342,7 +344,8 @@ impl RegionProgress {
     }
 
     pub fn data_persisted_log_index(&self) -> u64 {
-        self.persisted.data_persisted_log_index(self.synced_index)
+        self.persist_progress
+            .data_persisted_log_index(self.synced_index)
     }
 }
 
@@ -1032,9 +1035,11 @@ impl MergedEngine {
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
             region_progress.update_commit_index(raft_state.get_commit());
             region_progress.synced_index = raft_state.get_last_preprocessed_index();
-            region_progress.persisted.persisted_idx = merged_raft
-                .get_truncated_index(region_id)
-                .unwrap_or(RAFT_INIT_LOG_INDEX);
+            region_progress.persist_progress.reset(
+                merged_raft
+                    .get_truncated_index(region_id)
+                    .unwrap_or(RAFT_INIT_LOG_INDEX),
+            );
             region_progress.truncated_index = TruncatedIndex {
                 truncated_index: merged_raft
                     .get_truncated_index(region_id)
@@ -1613,13 +1618,7 @@ impl MergedEngine {
             progress.synced_index = log_index;
 
             let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
-            Self::update_persisted_progress(
-                tag,
-                progress,
-                cmd_req.as_ref(),
-                log_index,
-                base_version,
-            );
+            Self::update_persist_progress(tag, progress, cmd_req.as_ref(), log_index, base_version);
 
             if log_index + 1 < high
                 && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
@@ -1791,7 +1790,7 @@ impl MergedEngine {
         }
     }
 
-    fn update_persisted_progress(
+    fn update_persist_progress(
         tag: PeerTag,
         progress: &mut RegionProgress,
         cmd: Option<&RaftCmdRequest>,
@@ -1828,7 +1827,7 @@ impl MergedEngine {
             x => x,
         };
 
-        progress.persisted.update(log_idx, affect_memtable);
+        progress.persist_progress.update(log_idx, affect_memtable);
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
@@ -1927,7 +1926,7 @@ impl MergedEngine {
             self.preprocessors.remove(&region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
-            progress.persisted.truncate_all();
+            progress.persist_progress.truncate_all();
             progress.truncated_index = TruncatedIndex {
                 truncated_index: TRUNCATE_ALL_INDEX,
                 commit_index_for_truncate: 0,
@@ -2346,66 +2345,4 @@ fn cs_is_restored_from_snapshot(cs: &kvenginepb::ChangeSet, commit_index: u64) -
 
 fn shard_meta_is_restored_from_snapshot(shard_meta: &ShardMeta, commit_index: u64) -> bool {
     shard_meta.seq > commit_index
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RegionPersistedProgress {
-    /// Some(log_idx): There is no memtable writes since `log_idx`.
-    none_memtable_since_idx: Option<u64>,
-
-    /// The log index of latest memtable flush.
-    ///
-    /// u64:MAX (TRUNCATE_ALL_INDEX) means all logs are truncated.
-    persisted_idx: u64,
-}
-
-impl Default for RegionPersistedProgress {
-    fn default() -> Self {
-        Self {
-            none_memtable_since_idx: None,
-            persisted_idx: RAFT_INIT_LOG_INDEX,
-        }
-    }
-}
-
-impl RegionPersistedProgress {
-    fn update(&mut self, log_idx: u64, affect_memtable: AffectMemtable) {
-        match affect_memtable {
-            AffectMemtable::None => match self.none_memtable_since_idx {
-                Some(since_idx) if since_idx + 1 == log_idx => {}
-                Some(_) | None => self.none_memtable_since_idx = Some(log_idx),
-            },
-            AffectMemtable::Write => {
-                self.none_memtable_since_idx = None;
-            }
-            AffectMemtable::PersistForIndex(persisted_idx) => {
-                self.none_memtable_since_idx = None;
-                debug_assert!(self.persisted_idx <= persisted_idx);
-                self.persisted_idx = cmp::max(self.persisted_idx, persisted_idx);
-            }
-            AffectMemtable::PersistForVersion(_) => unreachable!(),
-        }
-    }
-
-    /// `synced_idx` must be the current `RegionProgress.synced_index`.
-    ///
-    /// Return TRUNCATE_ALL_INDEX if all logs are truncated.
-    fn data_persisted_log_index(&self, synced_idx: u64) -> u64 {
-        if self.persisted_idx == TRUNCATE_ALL_INDEX {
-            return TRUNCATE_ALL_INDEX;
-        }
-
-        if self
-            .none_memtable_since_idx
-            .is_some_and(|since_idx| since_idx <= self.persisted_idx + 1)
-        {
-            synced_idx
-        } else {
-            self.persisted_idx
-        }
-    }
-
-    fn truncate_all(&mut self) {
-        self.persisted_idx = TRUNCATE_ALL_INDEX;
-    }
 }
