@@ -2118,8 +2118,8 @@ fn update_peer_state_without_engine_meta(
     }
 }
 
-// update the entry if needed and return AdminRequest for further processing
-// if the entry is admin command.
+// Update the entry if needed and return RaftCmdRequest for further processing
+// if the entry is normal command.
 fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdRequest> {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal {
         // We don't need to handle conf change, set it to empty.
