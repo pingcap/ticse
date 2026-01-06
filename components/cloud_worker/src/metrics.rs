@@ -146,21 +146,6 @@ lazy_static! {
         &["type", "kind"]
     ).unwrap();
 
-    // Queue utilization metrics for global concurrency adjustment.
-    // Note: Dashboard panel is not enabled yet because coprocessor limiter
-    // max_queue_size is not supported (shows i64::MAX). Will be enabled in
-    // dashboard when max_queue_size support is added.
-    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_UTILIZATION: GaugeVec = register_gauge_vec!(
-        "tikv_worker_limiter_global_concurrency_queue_utilization",
-        "Queue utilization ratio (0.0-1.0) for global concurrency adjustment",
-        &["type"]
-    ).unwrap();
-
-    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_MAX_SIZE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_worker_limiter_global_concurrency_queue_max_size",
-        "Maximum queue size for global concurrency adjustment",
-        &["type"]
-    ).unwrap();
 
     pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_limiter_global_concurrency_adjustment_total",
@@ -207,5 +192,4 @@ lazy_static! {
         "The running tasks of v1x API",
         &["type"]
     ).unwrap();
-
 }

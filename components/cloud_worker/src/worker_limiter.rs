@@ -20,8 +20,6 @@ use tokio::{
 
 use crate::metrics::{
     WORKER_LIMITER_GLOBAL_CONCURRENCY, WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL,
-    WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_MAX_SIZE,
-    WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_UTILIZATION,
     WORKER_LIMITER_GLOBAL_CONCURRENCY_RESIZE_DURATION_SECONDS,
     WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM, WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
 };
@@ -666,11 +664,6 @@ impl WorkerLimiter {
             callback(cpu_util, queue_len as usize, current, new_concurrency);
         }
 
-        let max_queue_size = self.max_queue_size as f64;
-        WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_UTILIZATION
-            .with_label_values(&[self.worker_type.as_str()])
-            .set(queue_len as f64 / max_queue_size);
-
         if new_concurrency == current {
             return Ok(());
         }
@@ -742,9 +735,6 @@ impl WorkerLimiter {
         WORKER_LIMITER_GLOBAL_CONCURRENCY
             .with_label_values(&[self.worker_type.as_str(), "max"])
             .set(config.max_concurrency as i64);
-        WORKER_LIMITER_GLOBAL_CONCURRENCY_QUEUE_MAX_SIZE
-            .with_label_values(&[self.worker_type.as_str()])
-            .set(self.max_queue_size as i64);
 
         // Log configuration for debugging
         info!(
