@@ -145,9 +145,18 @@ export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/
 
 # Set TIKV_BUILD_GIT_TAG to git tag.
 HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
+# Get the current branch name.
+GIT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null)
 ifeq ($(HAS_GIT_TAG),0)
-# Remove the leading 'v' from the tag if it exists
-export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
+# When a git tag exists:
+# - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
+# - If the branch does NOT start with 'release', fall back to output the branch name.
+export TIKV_BUILD_GIT_TAG ?= $(shell \
+if echo $(GIT_BRANCH) | grep -q '^release'; then \
+	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
+else \
+	echo $(GIT_BRANCH); \
+fi)
 else
 # If not in a git repository, fall back to the version in Cargo.toml.
 export TIKV_BUILD_GIT_TAG ?= $(shell cargo pkgid | sed 's/.*@//')
@@ -302,6 +311,11 @@ dist_tarballs: docker
 	tar -czf dist/tikv.tar.gz bin/*
 	docker save pingcap/tikv | gzip > dist/tikv-docker.tar.gz
 	docker rm tikv-binary-extraction-dummy
+
+print-build-info:
+	@echo "TIKV_BUILD_GIT_HASH: ${TIKV_BUILD_GIT_HASH}"
+	@echo "TIKV_BUILD_GIT_BRANCH: ${TIKV_BUILD_GIT_BRANCH}"
+	@echo "TIKV_BUILD_GIT_TAG: ${TIKV_BUILD_GIT_TAG}"
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
