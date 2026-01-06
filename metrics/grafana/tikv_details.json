@@ -43111,7 +43111,7 @@
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_worker_limiter_global_concurrency\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",type=\"coprocessor\",kind=\"limit\"}\n    \n)) by ($additional_groupby) ",
+              "expr": "sum((\n    tikv_worker_limiter_global_concurrency\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",type=\"coprocessor\",kind=\"current\"}\n    \n)) by ($additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43119,7 +43119,7 @@
               "intervalFactor": 1,
               "legendFormat": "current {{$additional_groupby}}",
               "metric": "",
-              "query": "sum((\n    tikv_worker_limiter_global_concurrency\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",type=\"coprocessor\",kind=\"limit\"}\n    \n)) by ($additional_groupby) ",
+              "query": "sum((\n    tikv_worker_limiter_global_concurrency\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",type=\"coprocessor\",kind=\"current\"}\n    \n)) by ($additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -43174,7 +43174,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Total number of global concurrency adjustments (success and error)",
+          "description": "Total number of global concurrency adjustments (success and error) per minute. Using increase() instead of rate() for better visibility of low-frequency events (adjustments occur every 10s).",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -43244,7 +43244,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"increase\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"increase\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43252,14 +43252,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-increase {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"increase\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"increase\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"decrease\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"decrease\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43267,14 +43267,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-decrease {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"decrease\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"success\",detail=\"decrease\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"cpu_sample_error\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"cpu_sample_error\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43282,14 +43282,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-cpu_sample_error {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"cpu_sample_error\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"cpu_sample_error\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"timeout\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"timeout\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43297,14 +43297,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-timeout {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"timeout\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"timeout\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"resize_error\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "expr": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"resize_error\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -43312,7 +43312,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{type}}-resize_error {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"resize_error\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
+              "query": "sum(increase(\n    tikv_worker_limiter_global_concurrency_adjustment_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",instance=~\"$worker_instance\",result=\"error\",detail=\"resize_error\"}\n    [1m]\n)) by (type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -43340,7 +43340,7 @@
           "yaxes": [
             {
               "decimals": null,
-              "format": "ops",
+              "format": "short",
               "label": null,
               "logBase": 1,
               "max": null,

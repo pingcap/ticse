@@ -333,7 +333,7 @@ pub(crate) struct WorkerLimiter {
     cpu_sampler: CpuSampler,
 }
 
-const MIN_CONCURRENCY: usize = 2;
+const MIN_CONCURRENCY: usize = 1;
 // Default base concurrency factor
 const DEFAULT_GLOBAL_CONCURRENCY_FACTOR: f64 = 6.0;
 // Threshold for high concurrency factor warning (default
@@ -526,7 +526,7 @@ impl WorkerLimiter {
                     .observe(elapsed.as_secs_f64());
 
                 WORKER_LIMITER_GLOBAL_CONCURRENCY
-                    .with_label_values(&[self.worker_type.as_str(), "limit"])
+                    .with_label_values(&[self.worker_type.as_str(), "current"])
                     .set(new_concurrency as i64);
                 WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL
                     .with_label_values(&[self.worker_type.as_str(), "success", direction])
@@ -749,6 +749,10 @@ impl WorkerLimiter {
         WORKER_LIMITER_GLOBAL_CONCURRENCY
             .with_label_values(&[self.worker_type.as_str(), "max"])
             .set(config.max_concurrency as i64);
+        // Initialize current to base value since initial concurrency equals base
+        WORKER_LIMITER_GLOBAL_CONCURRENCY
+            .with_label_values(&[self.worker_type.as_str(), "current"])
+            .set(config.base_concurrency as i64);
 
         // Log configuration for debugging
         info!(
