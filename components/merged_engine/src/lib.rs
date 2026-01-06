@@ -35,7 +35,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
     metapb::Peer,
-    raft_cmdpb::AdminRequest,
+    raft_cmdpb::{AdminRequest, RaftCmdRequest},
     raft_serverpb::{MergeState, PeerState, RegionLocalState, StoreIdent},
 };
 use log_wrappers::Value as LogValue;
@@ -58,9 +58,9 @@ use rfstore::{
     store::{
         get_preprocess_cmd, is_region_initialized, load_last_raft_state_from_wb,
         state::{RaftApplyState, RaftState},
-        write_engine_meta, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, RecoverHandler, RegionIdVer, StoreMsg,
-        RAFT_INIT_LOG_INDEX,
+        write_engine_meta, AffectMemtable, Applier, ApplyContext, ApplyMsgs, CustomRaftLog,
+        MetaChangeListener, PdIdAllocator, PeerMsg, PeerTag, PreprocessContext, PreprocessRef,
+        RecoverHandler, RegionIdVer, StoreMsg, RAFT_INIT_LOG_INDEX,
     },
     RaftRouter,
 };
@@ -185,6 +185,7 @@ pub struct RegionProgress {
     // The original commit index sync from upstream TiKV to associate with the truncated index. As
     // these two may not be in the same write batch.
     pub origin_commit_indexes: HashMap<u64 /* store_id */, u64 /* commit_index */>,
+    persisted: RegionPersistedProgress,
 
     safe_target_ts: TimeStamp,
     pending_targets: VecDeque<PendingTargetItem>,
@@ -201,6 +202,7 @@ impl fmt::Debug for RegionProgress {
             .field("last", &self.last_index)
             .field("truncated", &self.truncated_index)
             .field("origin_commits", &self.origin_commit_indexes)
+            .field("persisted", &self.persisted)
             .field("safe_target", &self.safe_target_ts)
             .field("pending_targets", &self.pending_targets)
             .finish()
@@ -218,6 +220,7 @@ impl RegionProgress {
             last_index: 0,
             truncated_index: TruncatedIndex::default(),
             origin_commit_indexes: HashMap::default(),
+            persisted: RegionPersistedProgress::default(),
             safe_target_ts: TimeStamp::zero(),
             pending_targets: VecDeque::default(),
         }
@@ -330,12 +333,16 @@ impl RegionProgress {
     }
 
     #[inline]
-    pub fn truncated_index(&self) -> u64 {
+    pub fn truncated_index_old(&self) -> u64 {
         self.truncated_index.truncated_index
     }
 
     pub fn is_synced_for_truncate(&self) -> bool {
         self.synced_index >= self.truncated_index.commit_index_for_truncate
+    }
+
+    pub fn data_persisted_log_index(&self) -> u64 {
+        self.persisted.data_persisted_log_index(self.synced_index)
     }
 }
 
@@ -1025,6 +1032,9 @@ impl MergedEngine {
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
             region_progress.update_commit_index(raft_state.get_commit());
             region_progress.synced_index = raft_state.get_last_preprocessed_index();
+            region_progress.persisted.persisted_idx = merged_raft
+                .get_truncated_index(region_id)
+                .unwrap_or(RAFT_INIT_LOG_INDEX);
             region_progress.truncated_index = TruncatedIndex {
                 truncated_index: merged_raft
                     .get_truncated_index(region_id)
@@ -1291,7 +1301,7 @@ impl MergedEngine {
                         e.insert(RegionProgress::new(keyspace_id, region_id))
                     }
                 };
-                if progress.truncated_index() == TRUNCATE_ALL_INDEX {
+                if progress.data_persisted_log_index() == TRUNCATE_ALL_INDEX {
                     debug!("{} update_wal: truncate all", tag; "origin" => %origin_tag);
                     continue;
                 }
@@ -1318,7 +1328,7 @@ impl MergedEngine {
                     };
                 if !is_restored_snapshot {
                     if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
-                        if progress.truncated_index() < truncated_idx
+                        if progress.truncated_index_old() < truncated_idx
                             && truncated_idx != TRUNCATE_ALL_INDEX
                         {
                             if let Some(origin_commit) =
@@ -1540,7 +1550,10 @@ impl MergedEngine {
                 break;
             };
             let mut entry = raft_log.to_entry();
-            let mut admin_req = update_entry(&mut entry, merged_store_id);
+            let mut cmd_req = update_entry(&mut entry, merged_store_id);
+            let mut admin_req = cmd_req
+                .as_mut()
+                .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
             if let Some(admin) = admin_req.as_ref() {
                 match Self::sync_region_admin_req(
                     tag,
@@ -1598,6 +1611,15 @@ impl MergedEngine {
             entries.push(entry);
 
             progress.synced_index = log_index;
+
+            let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
+            Self::update_persisted_progress(
+                tag,
+                progress,
+                cmd_req.as_ref(),
+                log_index,
+                base_version,
+            );
 
             if log_index + 1 < high
                 && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
@@ -1769,6 +1791,46 @@ impl MergedEngine {
         }
     }
 
+    fn update_persisted_progress(
+        tag: PeerTag,
+        progress: &mut RegionProgress,
+        cmd: Option<&RaftCmdRequest>,
+        log_idx: u64,
+        base_version: Option<u64>,
+    ) {
+        debug_assert_eq!(progress.synced_index, log_idx);
+        let Some(cmd) = cmd else {
+            return;
+        };
+        if !cmd.has_custom_request() {
+            return;
+        }
+
+        let custom_req = cmd.get_custom_request();
+        let custom = CustomRaftLog::new_from_data(custom_req.get_data());
+        let affect_memtable = match custom.is_affect_memtable() {
+            AffectMemtable::PersistForVersion(snap_version) => {
+                // Convert snap_version to data_sequence.
+                let Some(base_version) = base_version else {
+                    warn!("{} update_persisted_progress: no base version", tag;
+                        "log_index" => log_idx);
+                    debug_assert!(false);
+                    return;
+                };
+                let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
+                    warn!("{} update_persisted_progress: invalid snap version", tag;
+                        "log_index" => log_idx, "snap_ver" => snap_version, "base_ver" => base_version);
+                    debug_assert!(false);
+                    return;
+                };
+                AffectMemtable::PersistForIndex(data_seq)
+            }
+            x => x,
+        };
+
+        progress.persisted.update(log_idx, affect_memtable);
+    }
+
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
@@ -1778,15 +1840,16 @@ impl MergedEngine {
             // We need to keep the not-synced logs for the next round.
             progress.entries.retain(|&index, _| index > synced_index);
 
-            let truncate_raft_log = if progress.is_synced_for_truncate() {
-                let truncated_index = cmp::min(progress.truncated_index(), synced_index);
-                self.truncate_region_raft_log(tag, region_id, truncated_index, raft_wb)
-            } else {
-                None
-            };
+            let truncate_index = progress.data_persisted_log_index();
+            let truncated_idx_old = progress
+                .is_synced_for_truncate()
+                .then(|| progress.truncated_index_old());
+            let truncate_raft_log =
+                self.truncate_region_raft_log(tag, region_id, truncate_index, raft_wb);
             debug!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
-                tag, synced_index, truncate_raft_log
+                tag, synced_index, truncate_raft_log;
+                "truncate_idx" => truncate_index, "truncated_idx_old" => ?truncated_idx_old,
             );
         }
     }
@@ -1795,7 +1858,7 @@ impl MergedEngine {
         &mut self,
         tag: ShardTag,
         region_id: u64,
-        mut truncated_index: u64,
+        mut truncate_index: u64,
         raft_wb: &mut WriteBatch,
     ) -> Option<u64> {
         // Skip truncate region with dependents. The parent region may need the old raft
@@ -1804,34 +1867,32 @@ impl MergedEngine {
             return None;
         }
         let rf_truncated_index = self.raft.get_truncated_index(region_id)?;
-        if truncated_index <= rf_truncated_index {
+        if truncate_index <= rf_truncated_index {
             return None;
         }
 
         let shard_meta = self.preprocessors.get_mut(&region_id)?.mut_shard_meta()?;
-        if shard_meta.data_sequence < truncated_index {
-            // Advance `data_sequence` only when region is synced for truncate.
-            // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3793
+        if shard_meta.data_sequence < truncate_index {
             debug!(
-                "{} truncate_region_raft_log: advance data_sequence: {}",
-                tag, shard_meta.data_sequence
+                "{} truncate_region_raft_log: advance data_sequence: {} -> {}",
+                tag, shard_meta.data_sequence, truncate_index
             );
-            shard_meta.data_sequence = truncated_index;
+            shard_meta.data_sequence = truncate_index;
             write_engine_meta(raft_wb, region_id, shard_meta);
         }
 
         let persisted_index = shard_meta.data_persisted_log_index();
-        truncated_index = cmp::min(truncated_index, persisted_index);
-        if truncated_index <= rf_truncated_index {
+        truncate_index = cmp::min(truncate_index, persisted_index);
+        if truncate_index <= rf_truncated_index {
             return None;
         }
         raft_wb.truncate_raft_log(
             region_id,
             region_id,
             shard_meta.range.keyspace_id,
-            truncated_index,
+            truncate_index,
         );
-        Some(truncated_index)
+        Some(truncate_index)
     }
 
     fn destroy_regions(&mut self, ctx: &mut SyncRegionsContext<'_>) {
@@ -1866,6 +1927,7 @@ impl MergedEngine {
             self.preprocessors.remove(&region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
+            progress.persisted.truncate_all();
             progress.truncated_index = TruncatedIndex {
                 truncated_index: TRUNCATE_ALL_INDEX,
                 commit_index_for_truncate: 0,
@@ -2035,7 +2097,7 @@ fn update_peer_state_without_engine_meta(
 
 // update the entry if needed and return AdminRequest for further processing
 // if the entry is admin command.
-fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<AdminRequest> {
+fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdRequest> {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal {
         // We don't need to handle conf change, set it to empty.
         entry.set_entry_type(raft_proto::eraftpb::EntryType::EntryNormal);
@@ -2047,7 +2109,7 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<AdminRequest>
     }
     let mut cmd = get_preprocess_cmd(entry)?;
     if !cmd.has_admin_request() {
-        return None;
+        return Some(cmd);
     }
     let header = cmd.mut_header();
     let region_id = header.get_region_id();
@@ -2073,7 +2135,7 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<AdminRequest>
     }
     let new_cmd = cmd.write_to_bytes().unwrap();
     entry.set_data(new_cmd.into());
-    Some(cmd.take_admin_request())
+    Some(cmd)
 }
 
 // merged region meta has a single peer with id same as region id.
@@ -2284,4 +2346,66 @@ fn cs_is_restored_from_snapshot(cs: &kvenginepb::ChangeSet, commit_index: u64) -
 
 fn shard_meta_is_restored_from_snapshot(shard_meta: &ShardMeta, commit_index: u64) -> bool {
     shard_meta.seq > commit_index
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RegionPersistedProgress {
+    /// Some(log_idx): There is no memtable writes since `log_idx`.
+    none_memtable_since_idx: Option<u64>,
+
+    /// The log index of latest memtable flush.
+    ///
+    /// u64:MAX (TRUNCATE_ALL_INDEX) means all logs are truncated.
+    persisted_idx: u64,
+}
+
+impl Default for RegionPersistedProgress {
+    fn default() -> Self {
+        Self {
+            none_memtable_since_idx: None,
+            persisted_idx: RAFT_INIT_LOG_INDEX,
+        }
+    }
+}
+
+impl RegionPersistedProgress {
+    fn update(&mut self, log_idx: u64, affect_memtable: AffectMemtable) {
+        match affect_memtable {
+            AffectMemtable::None => match self.none_memtable_since_idx {
+                Some(since_idx) if since_idx + 1 == log_idx => {}
+                Some(_) | None => self.none_memtable_since_idx = Some(log_idx),
+            },
+            AffectMemtable::Write => {
+                self.none_memtable_since_idx = None;
+            }
+            AffectMemtable::PersistForIndex(persisted_idx) => {
+                self.none_memtable_since_idx = None;
+                debug_assert!(self.persisted_idx <= persisted_idx);
+                self.persisted_idx = cmp::max(self.persisted_idx, persisted_idx);
+            }
+            AffectMemtable::PersistForVersion(_) => unreachable!(),
+        }
+    }
+
+    /// `synced_idx` must be the current `RegionProgress.synced_index`.
+    ///
+    /// Return TRUNCATE_ALL_INDEX if all logs are truncated.
+    fn data_persisted_log_index(&self, synced_idx: u64) -> u64 {
+        if self.persisted_idx == TRUNCATE_ALL_INDEX {
+            return TRUNCATE_ALL_INDEX;
+        }
+
+        if self
+            .none_memtable_since_idx
+            .is_some_and(|since_idx| since_idx <= self.persisted_idx + 1)
+        {
+            synced_idx
+        } else {
+            self.persisted_idx
+        }
+    }
+
+    fn truncate_all(&mut self) {
+        self.persisted_idx = TRUNCATE_ALL_INDEX;
+    }
 }
