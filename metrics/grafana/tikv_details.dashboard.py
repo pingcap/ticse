@@ -6644,7 +6644,7 @@ def CloudWorkerService() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_worker_global_concurrency",
+                            "tikv_worker_limiter_global_concurrency",
                             label_selectors=[
                                 'instance=~"$worker_instance"',
                                 'type="coprocessor"',
@@ -6657,7 +6657,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum(
-                            "tikv_worker_global_concurrency",
+                            "tikv_worker_limiter_global_concurrency",
                             label_selectors=[
                                 'instance=~"$worker_instance"',
                                 'type="coprocessor"',
@@ -6670,7 +6670,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum(
-                            "tikv_worker_global_concurrency",
+                            "tikv_worker_limiter_global_concurrency",
                             label_selectors=[
                                 'instance=~"$worker_instance"',
                                 'type="coprocessor"',

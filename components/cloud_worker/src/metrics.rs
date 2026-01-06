@@ -141,7 +141,7 @@ lazy_static! {
     .unwrap();
 
     pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_worker_global_concurrency",
+        "tikv_worker_limiter_global_concurrency",
         "Global concurrency limit (limit: dynamically adjusted, base/max: configured)",
         &["type", "kind"]
     ).unwrap();

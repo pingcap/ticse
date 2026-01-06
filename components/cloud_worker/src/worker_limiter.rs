@@ -691,8 +691,7 @@ impl WorkerLimiter {
 
     /// Background loop for dynamic concurrency adjustment.
     ///
-    /// Runs periodically (default 10s) and adjusts concurrency based on CPU and
-    /// queue.
+    /// Runs periodically and adjusts concurrency based on CPU and queue.
     async fn run_concurrency_adjustment_loop(mut self) {
         let Some(ref config) = self.dynamic_config else {
             return;
@@ -702,7 +701,7 @@ impl WorkerLimiter {
 
         // Use Delay mode to prevent rapid consecutive adjustments when
         // resize_global_semaphore() blocks for a long time (up to 3 minutes).
-        // Guarantees minimum 10s interval between adjustments.
+        // Guarantees minimum `adjust_interval` between adjustments.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // Shutdown behavior:
@@ -978,7 +977,7 @@ mod tests {
                     ks_counter.running += 1;
                     ks_counter.max_running = ks_counter.max_running.max(ks_counter.running);
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 {
                     let mut guard = keyspace_counters.lock().unwrap();
                     let ks_counter = guard.get_mut(&keyspace_id).unwrap();
