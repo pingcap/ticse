@@ -278,27 +278,51 @@ fn start_server(
         // max_queue_size is not supported for coprocessor limiter.
         i64::MAX as u64, // Use i64::MAX to avoid overflow.
         WorkerType::Coprocessor,
+        config.coprocessor_limiter.enable_dynamic_global_concurrency,
+        config.coprocessor_limiter.max_global_concurrency_factor,
+        config
+            .coprocessor_limiter
+            .global_concurrency_target_cpu_util,
+        config
+            .coprocessor_limiter
+            .global_concurrency_cpu_upper_guard,
+        config
+            .coprocessor_limiter
+            .global_concurrency_queue_threshold,
+        config
+            .coprocessor_limiter
+            .global_concurrency_adjust_interval
+            .into(),
     );
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
-        // keyspace_concurrency_factor is not supported for compaction limiter.
-        // Use a safe value that won't cause overflow when calculating the permit by multiplying
-        // number of cpu cores.
-        1_000_000.0,
-        config.compaction_limiter.wait_timeout.0,
+        0.0, // keyspace_concurrency_factor is not supported (0.0 means disabled).
+        config.compaction_limiter.wait_timeout.into(),
         config.compaction_limiter.max_queue_size as u64,
         WorkerType::Compaction,
+        false,                  // Dynamic adjustment is not supported for this worker type.
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0,                      // Dynamic adjustment parameter (not supported yet).
+        Duration::from_secs(0), // Dynamic adjustment parameter (not supported yet).
     );
     let write_sst_limiter = WorkerLimiter::new(
         config.write_sst_limiter.global_concurrency_factor,
-        // keyspace_concurrency_factor is not supported for write sst limiter.
-        // Use a safe value that won't cause overflow when calculating the permit by multiplying
-        // number of cpu cores.
-        1_000_000.0,
-        config.write_sst_limiter.wait_timeout.0,
+        0.0, // keyspace_concurrency_factor is not supported (0.0 means disabled).
+        config.write_sst_limiter.wait_timeout.into(),
         config.write_sst_limiter.max_queue_size as u64,
         WorkerType::WriteSst,
+        false,                  // Dynamic adjustment is not supported for this worker type.
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0.0,                    // Dynamic adjustment parameter (not supported yet).
+        0,                      // Dynamic adjustment parameter (not supported yet).
+        Duration::from_secs(0), // Dynamic adjustment parameter (not supported yet).
     );
+
+    // Start dynamic adjustment task for coprocessor limiter
+    coprocessor_limiter.start_dynamic_adjustment(thread_pool.handle());
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let memory_limiter = MemoryLimiter::new(
