@@ -250,13 +250,15 @@ impl EncryptionKeyCore {
                 data.extend_from_slice(&self.cipher_text);
                 data
             }
-            KEY_TYPE_UNENCRYPTED => {
-                let mut data = Vec::with_capacity(1);
-                data.push(KEY_TYPE_UNENCRYPTED);
-                data
-            }
+            KEY_TYPE_UNENCRYPTED => vec![KEY_TYPE_UNENCRYPTED],
             _ => unreachable!(),
         }
+    }
+
+    /// Returns true if this key performs no encryption and passes data
+    /// through unchanged.
+    pub fn is_noop(&self) -> bool {
+        self.key_type == KEY_TYPE_UNENCRYPTED
     }
 
     // Transforms a legacy 64-byte encryption key into a 32-byte data key using
