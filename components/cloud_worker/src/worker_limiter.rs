@@ -240,6 +240,7 @@ struct DynamicConfig {
     queue_threshold: usize,
     adjust_interval: Duration,
     #[cfg(test)]
+    // Test-only callback invoked after each concurrency adjustment.
     adjustment_callback: Option<Arc<dyn Fn(f64, usize, usize, usize) + Send + Sync>>,
 }
 
@@ -253,6 +254,9 @@ struct DynamicConfig {
 /// 2. CPU quota is configured with margin for sidecars
 #[derive(Clone)]
 struct CpuSampler {
+    // These fields are only used in production code (via sample() method),
+    // not in test code (which uses test_cpu_util instead). The allow(dead_code)
+    // is needed because in test builds, these fields appear unused.
     #[allow(dead_code)]
     process_stat: tikv_util::sys::cpu_time::ProcessStat,
     #[allow(dead_code)]
@@ -264,6 +268,9 @@ struct CpuSampler {
 impl CpuSampler {
     fn new() -> Self {
         Self {
+            // ProcessStat::cur_proc_stat() uses clock_gettime/getrusage which
+            // rarely fails in practice. Following TiKV convention (see
+            // read_pool.rs, server.rs), we use unwrap() here.
             process_stat: tikv_util::sys::cpu_time::ProcessStat::cur_proc_stat().unwrap(),
             cpu_cores: SysQuota::cpu_cores_quota(),
             #[cfg(test)]
@@ -282,6 +289,9 @@ impl CpuSampler {
             .process_stat
             .cpu_usage()
             .map_err(|e| format!("failed to get cpu usage: {}", e))?;
+        // cpu_usage() returns CPU time / real time, which can exceed 1.0 when using
+        // multiple cores. Dividing by cpu_cores normalizes it to per-core utilization
+        // (0.0-1.0).
         let cpu_util = (cpu_usage / self.cpu_cores).max(0.0).min(1.0);
         Ok(cpu_util)
     }
@@ -314,12 +324,11 @@ pub(crate) struct WorkerLimiter {
 
     // Dynamic adjustment fields.
     dynamic_config: Option<DynamicConfig>,
-    // Tracks the configured capacity of global_semaphore (total permits, not available).
-    // This is needed because tokio::sync::Semaphore doesn't provide an API to query
-    // its total capacity after initialization. available_permits() only returns the
-    // number of currently available permits, not the configured capacity.
-    // Wrapped in Arc to support Clone trait.
-    configured_capacity: Arc<AtomicUsize>,
+    // Maximum number of permits (concurrency limit) for global_semaphore. Tracks
+    // the total configured capacity, not available permits. Needed because
+    // tokio::Semaphore doesn't expose its total capacity after creation. Wrapped
+    // in Arc to support Clone.
+    max_permits: Arc<AtomicUsize>,
     // CPU sampler for dynamic adjustment.
     cpu_sampler: CpuSampler,
 }
@@ -368,7 +377,7 @@ impl WorkerLimiter {
         let global_semaphore = Arc::new(Semaphore::new(global_concurrency));
 
         // Initialize dynamic adjustment fields.
-        let (dynamic_config, configured_capacity, cpu_sampler) =
+        let (dynamic_config, max_permits, cpu_sampler) =
             if worker_type == WorkerType::Coprocessor && dynamic_enabled {
                 (
                     Some(DynamicConfig {
@@ -399,7 +408,7 @@ impl WorkerLimiter {
             worker_type,
             waiting_count: Arc::new(AtomicI64::new(0)),
             dynamic_config,
-            configured_capacity,
+            max_permits,
             cpu_sampler,
         }
     }
@@ -585,11 +594,11 @@ impl WorkerLimiter {
     /// thread not blocked) until enough permits are released, with a 3-minute
     /// safety timeout.
     ///
-    /// Note: The semaphore capacity update and configured_capacity.store() are
-    /// not atomic, but this is safe because only one
-    /// adjust_concurrency_once() runs at a time.
+    /// Note: The semaphore capacity update and max_permits.store() are not
+    /// atomic, but this is safe because only one adjust_concurrency_once()
+    /// runs at a time.
     async fn resize_global_semaphore(&self, target: usize) -> Result<(), Box<dyn Error>> {
-        let current = self.configured_capacity.load(Ordering::SeqCst);
+        let current = self.max_permits.load(Ordering::SeqCst);
 
         if target == current {
             return Ok(());
@@ -599,7 +608,7 @@ impl WorkerLimiter {
             // Increase: instant
             let delta = target - current;
             self.global_semaphore.add_permits(delta);
-            self.configured_capacity.store(target, Ordering::SeqCst);
+            self.max_permits.store(target, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -627,7 +636,7 @@ impl WorkerLimiter {
         {
             Ok(Ok(permit)) => {
                 permit.forget();
-                self.configured_capacity.store(target, Ordering::SeqCst);
+                self.max_permits.store(target, Ordering::SeqCst);
                 Ok(())
             }
             Ok(Err(e)) => Err(format!("semaphore acquire error: {}", e).into()),
@@ -653,7 +662,7 @@ impl WorkerLimiter {
     async fn adjust_concurrency_once(&mut self) -> Result<(), Box<dyn Error>> {
         let cpu_util = self.sample_cpu_with_metrics()?;
         let queue_len = self.waiting_count.load(Ordering::SeqCst);
-        let current = self.configured_capacity.load(Ordering::SeqCst);
+        let current = self.max_permits.load(Ordering::SeqCst);
         let config = self.dynamic_config.as_ref().unwrap();
 
         let new_concurrency =
@@ -1047,7 +1056,7 @@ mod tests {
                 adjust_interval: Duration::from_secs(10),
                 adjustment_callback: None,
             }),
-            configured_capacity: Arc::new(AtomicUsize::new(base_concurrency)),
+            max_permits: Arc::new(AtomicUsize::new(base_concurrency)),
             cpu_sampler,
         }
     }
@@ -1179,7 +1188,7 @@ mod tests {
 
         limiter.adjust_concurrency_once().await.unwrap();
 
-        let new_val = limiter.configured_capacity.load(Ordering::SeqCst);
+        let new_val = limiter.max_permits.load(Ordering::SeqCst);
         let base = limiter.dynamic_config.as_ref().unwrap().base_concurrency;
         let max = limiter.dynamic_config.as_ref().unwrap().max_concurrency;
         assert!(
@@ -1195,11 +1204,11 @@ mod tests {
     async fn test_adjust_once_decreases() {
         let mut limiter = create_test_limiter_with_dynamic(10.0, 20.0, 0.85);
         let max = limiter.dynamic_config.as_ref().unwrap().max_concurrency;
-        limiter.configured_capacity.store(max, Ordering::SeqCst);
+        limiter.max_permits.store(max, Ordering::SeqCst);
 
         limiter.adjust_concurrency_once().await.unwrap();
 
-        let new_val = limiter.configured_capacity.load(Ordering::SeqCst);
+        let new_val = limiter.max_permits.load(Ordering::SeqCst);
         let base = limiter.dynamic_config.as_ref().unwrap().base_concurrency;
         assert!(
             new_val < max,
@@ -1216,12 +1225,12 @@ mod tests {
         let mid = (limiter.dynamic_config.as_ref().unwrap().base_concurrency
             + limiter.dynamic_config.as_ref().unwrap().max_concurrency)
             / 2;
-        limiter.configured_capacity.store(mid, Ordering::SeqCst);
+        limiter.max_permits.store(mid, Ordering::SeqCst);
         limiter.waiting_count.store(5, Ordering::SeqCst);
 
         limiter.adjust_concurrency_once().await.unwrap();
 
-        assert_eq!(limiter.configured_capacity.load(Ordering::SeqCst), mid);
+        assert_eq!(limiter.max_permits.load(Ordering::SeqCst), mid);
     }
 
     #[test]
@@ -1457,7 +1466,7 @@ mod tests {
                     adjust_interval,
                     adjustment_callback: Some(Arc::new(callback)),
                 }),
-                configured_capacity: Arc::new(AtomicUsize::new(base_concurrency)),
+                max_permits: Arc::new(AtomicUsize::new(base_concurrency)),
                 cpu_sampler: (*cpu_sampler).clone(),
             });
 
@@ -1558,13 +1567,11 @@ mod tests {
             cpu_sampler.set_test_cpu_util(self.initial_cpu);
             if let Some(init_concurrency) = self.initial_concurrency {
                 limiter
-                    .configured_capacity
+                    .max_permits
                     .store(init_concurrency, Ordering::SeqCst);
             }
             if self.start_at_max {
-                limiter
-                    .configured_capacity
-                    .store(max_concurrency, Ordering::SeqCst);
+                limiter.max_permits.store(max_concurrency, Ordering::SeqCst);
             }
 
             // Start adjustment loop
