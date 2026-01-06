@@ -249,7 +249,9 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
 
         // First PK in the (possibly new) block, record it as start_key.
         if self.this_handle_block.pk_count == 0 {
-            self.this_handle_block.start_key.extend_from_slice(pk_encoded);
+            self.this_handle_block
+                .start_key
+                .extend_from_slice(pk_encoded);
         }
 
         let block = &mut self.this_handle_block;

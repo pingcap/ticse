@@ -303,12 +303,14 @@ async fn test_handle_block_flush_does_not_split_pk_versions() -> Result<()> {
     let dedicated_file = dedicated_file.as_int().unwrap();
     let iblock = dedicated_file.get_iblock()?;
 
-    // 4 triggers a new handle block flush, so the second block should start at pk=4.
+    // 4 triggers a new handle block flush, so the second block should start at
+    // pk=4.
     assert_eq!(iblock.hblock_start_key.len(), 2);
     assert_eq!(IntPk::decode(iblock.hblock_start_key[0].as_slice())?, 1);
     assert_eq!(IntPk::decode(iblock.hblock_start_key[1].as_slice())?, 4);
 
-    // doc_id=3 is (pk=3, version=99), which should be shadowed by doc_id=2 (pk=3, version=100).
+    // doc_id=3 is (pk=3, version=99), which should be shadowed by doc_id=2 (pk=3,
+    // version=100).
     assert!(dedicated_file.async_at(3, u64::MAX).await?.is_none());
     assert!(
         dedicated_file
