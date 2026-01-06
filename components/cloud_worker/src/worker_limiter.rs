@@ -977,7 +977,7 @@ mod tests {
                     ks_counter.running += 1;
                     ks_counter.max_running = ks_counter.max_running.max(ks_counter.running);
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 {
                     let mut guard = keyspace_counters.lock().unwrap();
                     let ks_counter = guard.get_mut(&keyspace_id).unwrap();
