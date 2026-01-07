@@ -7,6 +7,7 @@ mod iter;
 mod level;
 mod options;
 mod packed_file;
+mod util;
 
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]

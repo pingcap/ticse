@@ -127,6 +127,62 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_columnar_l0_to_fts_invalid_utf8_should_not_fail() -> Result<()> {
+    let table_id = 30;
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    // 0x80 is not a valid UTF-8 byte by itself.
+    let invalid_utf8: &[u8] = &[b'a', b'b', b'c', 0x80, b'd', b'e', b'f'];
+
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum(invalid_utf8);
+            });
+            row(1, 1000, false, |datum| {
+                datum("hello world");
+            });
+        })
+        .finish_as_file();
+
+    let opts = ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, 1)],
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    };
+
+    let outputs = columnar_to_fts_l0(opts).await?;
+    assert!(!outputs.is_empty(), "Should generate FTS data");
+
+    let packed_file = PackedFile::from_buffer(&outputs[0].data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, 1))
+        .await?
+        .expect("lp must exist");
+    let lp = lp.as_int_lp().unwrap();
+
+    let reader = lp.cached_read_index()?;
+    let mut results = Vec::new();
+    reader.search_no_score("hello", &BitmapFilter::all_match(), &mut results)?;
+    assert!(!results.is_empty(), "Should still index valid UTF-8 rows");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_columnar_l0_to_fts_not_null_text_column() -> Result<()> {
     let table_id = 31;
 

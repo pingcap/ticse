@@ -1348,3 +1348,19 @@ impl<'a> TestColumnarDatum for &'a str {
         Some(bytes)
     }
 }
+
+impl<'a> TestColumnarDatum for &'a [u8] {
+    fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
+        let bytes = match field_type {
+            FieldTypeTp::VarChar
+            | FieldTypeTp::VarString
+            | FieldTypeTp::String
+            | FieldTypeTp::TinyBlob
+            | FieldTypeTp::Blob
+            | FieldTypeTp::MediumBlob
+            | FieldTypeTp::LongBlob => (*self).to_vec(),
+            _ => panic!("unsupported field type {:?} for &[u8] datum", field_type),
+        };
+        Some(bytes)
+    }
+}
