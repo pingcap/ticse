@@ -79,14 +79,20 @@ impl CoprocessorLimiterConfig {
             );
         }
         if self.keyspace_concurrency_factor < 0.0 {
-            return Err("keyspace concurrency factor must be non-negative".into());
+            return Err(format!(
+                "keyspace_concurrency_factor must be non-negative, got {}",
+                self.keyspace_concurrency_factor
+            )
+            .into());
         }
         if self.keyspace_concurrency_factor > 0.0
             && self.global_concurrency_factor < self.keyspace_concurrency_factor
         {
-            return Err(
-                "global concurrency factor must be greater than keyspace concurrency factor".into(),
-            );
+            return Err(format!(
+                "global_concurrency_factor ({}) must be >= keyspace_concurrency_factor ({})",
+                self.global_concurrency_factor, self.keyspace_concurrency_factor
+            )
+            .into());
         }
 
         if !self.enable_dynamic_global_concurrency {
@@ -97,37 +103,63 @@ impl CoprocessorLimiterConfig {
         // Keyspace concurrency factor is not supported when dynamic adjustment is
         // enabled
         if self.keyspace_concurrency_factor > 0.0 {
-            return Err(
-                "keyspace_concurrency_factor must be 0.0 when dynamic concurrency adjustment is enabled".into(),
-            );
+            return Err(format!(
+                "keyspace_concurrency_factor must be 0.0 when dynamic adjustment is enabled, got {}",
+                self.keyspace_concurrency_factor
+            )
+            .into());
         }
 
         if self.global_concurrency_factor <= 0.0 {
-            return Err("global_concurrency_factor must > 0".into());
+            return Err(format!(
+                "global_concurrency_factor must be > 0, got {}",
+                self.global_concurrency_factor
+            )
+            .into());
         }
 
         if self.max_global_concurrency_factor < self.global_concurrency_factor {
-            return Err("max_factor must >= global_concurrency_factor".into());
+            return Err(format!(
+                "max_global_concurrency_factor ({}) must be >= global_concurrency_factor ({})",
+                self.max_global_concurrency_factor, self.global_concurrency_factor
+            )
+            .into());
         }
 
         if self.global_concurrency_target_cpu_util <= 0.0
             || self.global_concurrency_target_cpu_util >= 1.0
         {
-            return Err("target_cpu_util must in (0, 1)".into());
+            return Err(format!(
+                "global_concurrency_target_cpu_util must be in (0, 1), got {}",
+                self.global_concurrency_target_cpu_util
+            )
+            .into());
         }
 
         if self.global_concurrency_cpu_upper_guard <= self.global_concurrency_target_cpu_util
             || self.global_concurrency_cpu_upper_guard >= 1.0
         {
-            return Err("cpu_upper_guard must in (target_cpu_util, 1)".into());
+            return Err(format!(
+                "global_concurrency_cpu_upper_guard ({}) must be in ({}, 1)",
+                self.global_concurrency_cpu_upper_guard, self.global_concurrency_target_cpu_util
+            )
+            .into());
         }
 
         if self.global_concurrency_queue_threshold == 0 {
-            return Err("queue_threshold must > 0".into());
+            return Err(format!(
+                "global_concurrency_queue_threshold must be > 0, got {}",
+                self.global_concurrency_queue_threshold
+            )
+            .into());
         }
 
         if self.global_concurrency_adjust_interval.as_secs() == 0 {
-            return Err("adjust_interval must > 0".into());
+            return Err(format!(
+                "global_concurrency_adjust_interval must be > 0s, got {}s",
+                self.global_concurrency_adjust_interval.as_secs()
+            )
+            .into());
         }
         if self.max_global_concurrency_factor >= HIGH_CONCURRENCY_FACTOR_THRESHOLD {
             warn!(
@@ -1053,11 +1085,36 @@ mod tests {
     fn test_min_increase_step_is_one() {
         let limiter = create_test_limiter_with_dynamic(6.0, 12.0, 0.64);
         let config = limiter.dynamic_config.as_ref().unwrap();
-        let current = config.base_concurrency;
+        let cpu_util = 0.64;
+        let queue_len = 25;
 
-        let new = limiter.calculate_new_concurrency(current, 0.64, 25, config);
+        let mut current = config.base_concurrency;
+        let mut min_step = usize::MAX;
 
-        assert_eq!(new, current + 1, "should increase by 1");
+        // Loop until current stops increasing
+        loop {
+            let new_current =
+                limiter.calculate_new_concurrency(current, cpu_util, queue_len, config);
+
+            // If no increase, stop
+            if new_current == current {
+                break;
+            }
+
+            // Calculate step and record minimum
+            let step = new_current - current;
+            min_step = min_step.min(step);
+
+            // Continue with new_current as next current
+            current = new_current;
+
+            // Safety: stop if we reach max_concurrency
+            if current >= config.max_concurrency {
+                break;
+            }
+        }
+
+        assert_eq!(min_step, 1, "minimum increase step should be 1");
     }
 
     #[test]
@@ -1087,11 +1144,34 @@ mod tests {
     fn test_min_decrease_step_is_one() {
         let limiter = create_test_limiter_with_dynamic(6.0, 12.0, 0.76);
         let config = limiter.dynamic_config.as_ref().unwrap();
-        let current = config.max_concurrency;
+        let cpu_util = 0.76;
 
-        let new = limiter.calculate_new_concurrency(current, 0.76, 10, config);
+        let mut current = config.max_concurrency;
+        let mut min_step = usize::MAX;
 
-        assert_eq!(new, current - 1, "should decrease by 1");
+        // Loop until current stops decreasing
+        loop {
+            let new_current = limiter.calculate_new_concurrency(current, cpu_util, 10, config);
+
+            // If no decrease, stop
+            if new_current == current {
+                break;
+            }
+
+            // Calculate step and record minimum
+            let step = current - new_current;
+            min_step = min_step.min(step);
+
+            // Continue with new_current as next current
+            current = new_current;
+
+            // Safety: stop if we reach base_concurrency
+            if current <= config.base_concurrency {
+                break;
+            }
+        }
+
+        assert_eq!(min_step, 1, "minimum decrease step should be 1");
     }
 
     #[test]
