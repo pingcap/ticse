@@ -3686,9 +3686,11 @@ impl Peer {
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
-            RAFT_ENTRY_CRYPT_DURATION
-                .encrypt
-                .observe(timer.saturating_elapsed().as_secs_f64());
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .encrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             data
         } else {
             req.write_to_bytes()?
