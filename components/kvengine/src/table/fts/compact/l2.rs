@@ -4,7 +4,6 @@ use std::{convert::TryFrom, io::Cursor};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use futures::TryStreamExt;
 
 use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
 use crate::table::fts::{
@@ -139,14 +138,14 @@ pub async fn merge_fts_l2_files(
         lp_n_docs.push(docs);
     }
 
-    let tantivy_indexes = files
-        .iter()
-        .map(|file| async move {
-            Ok::<_, anyhow::Error>(file.cached_read_index().await?.tantivy_index().clone())
-        })
-        .collect::<futures::stream::FuturesUnordered<_>>()
-        .try_collect::<Vec<_>>()
-        .await?;
+    // Tantivy segments are addressed by `segment_ord` in `merge_mapping`, which
+    // is derived from `files` iterator order. Preserve this order when loading
+    // Tantivy indexes, even if individual `cached_read_index()` futures
+    // complete out-of-order.
+    let tantivy_indexes = futures::future::try_join_all(files.iter().map(|file| async move {
+        Ok::<_, anyhow::Error>(file.cached_read_index().await?.tantivy_index().clone())
+    }))
+    .await?;
 
     if props0.get_is_int_handle() {
         let files: Vec<&DedicatedFile<IntPk>> = files
