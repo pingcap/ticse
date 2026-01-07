@@ -2054,6 +2054,9 @@ impl ReplicationWorker {
             .map_err(Into::into)
     }
 
+    // Use force with caution: it should only be used after confirming TiCDC has
+    // no changefeeds for this keyspace. This is a workaround for states becoming
+    // inconsistent between replication worker and TiCDC.
     fn handle_remove_keyspace_service(
         &mut self,
         keyspace_id: u32,
