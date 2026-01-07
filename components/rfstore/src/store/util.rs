@@ -246,9 +246,11 @@ pub fn parse_raft_cmd(
             .unwrap();
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
-        RAFT_ENTRY_CRYPT_DURATION
-            .decrypt
-            .observe(timer.saturating_elapsed().as_secs_f64());
+        if !encryption_key.is_noop() {
+            RAFT_ENTRY_CRYPT_DURATION
+                .decrypt
+                .observe(timer.saturating_elapsed().as_secs_f64());
+        }
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)
