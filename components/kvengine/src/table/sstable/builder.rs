@@ -250,9 +250,11 @@ impl Builder {
             let data = &block_builder.buf[start..end];
             encryption_key.encrypt(data, addr.origin_fid, addr.curr_off + base_off, data_buf);
         }
-        crate::metrics::ENGINE_SST_CRYPT_DURATION_STATIC
-            .encrypt_data_blocks
-            .observe(timer.saturating_elapsed().as_secs_f64());
+        if !encryption_key.is_noop() {
+            crate::metrics::ENGINE_SST_CRYPT_DURATION_STATIC
+                .encrypt_data_blocks
+                .observe(timer.saturating_elapsed().as_secs_f64());
+        }
     }
 
     pub fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> BuildResult {
