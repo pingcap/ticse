@@ -155,7 +155,7 @@ export TIKV_BUILD_GIT_TAG ?= $(shell \
 if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
 else \
-	echo ${PKG_VERSION}\+${TIKV_BUILD_GIT_BRANCH}; \
+	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
 fi)
 else
 # If not in a git repository, fall back to the version in Cargo.toml.
@@ -184,7 +184,7 @@ endif
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
-.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test
+.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test print-build-info
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
