@@ -9,6 +9,7 @@ from common import (
     OPTIONAL_QUANTILE,
     OPTIONAL_QUANTILE_INPUT,
     Layout,
+    expr_aggr_func,
     expr_avg,
     expr_count_rate,
     expr_histogram_avg,
@@ -6679,83 +6680,6 @@ def CloudWorkerService() -> RowPanel:
                             by_labels=[],
                         ),
                         legend_format="current",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Global Concurrency Adjustment Activity",
-                description="Total number of global concurrency adjustments (success and error) per minute. Using increase() instead of rate() for better visibility of low-frequency events (adjustments occur every 10s).",
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=[
-                    target(
-                        expr=expr_sum_increase(
-                            "tikv_worker_limiter_global_concurrency_adjustment_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'result="success"',
-                                'detail="increase"',
-                            ],
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}-increase",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_increase(
-                            "tikv_worker_limiter_global_concurrency_adjustment_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'result="success"',
-                                'detail="decrease"',
-                            ],
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}-decrease",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_increase(
-                            "tikv_worker_limiter_global_concurrency_adjustment_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'result="error"',
-                                'detail="cpu_sample_error"',
-                            ],
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}-cpu_sample_error",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_increase(
-                            "tikv_worker_limiter_global_concurrency_adjustment_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'result="error"',
-                                'detail="timeout"',
-                            ],
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}-timeout",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_increase(
-                            "tikv_worker_limiter_global_concurrency_adjustment_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'result="error"',
-                                'detail="resize_error"',
-                            ],
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}-resize_error",
                         additional_groupby=True,
                     ),
                 ],
