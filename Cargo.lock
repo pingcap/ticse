@@ -6737,6 +6737,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv",
+ "tikv-client",
  "tikv_kv",
  "tikv_util",
  "tokio",
@@ -9388,7 +9389,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/tikv/client-rust.git?branch=cse#c7db27f8b4f7001e54d4d903bb102d4189b5ec82"
+source = "git+https://github.com/pingyu/client-rust.git?branch=txn-resolve-locks#2b9635ae59862652ae1c9f735327f56dd06f44ca"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",

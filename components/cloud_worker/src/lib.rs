@@ -311,6 +311,7 @@ fn start_server_impl(
     let (rep_scheduler, rep_handle) = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
+            config.pd.endpoints.clone(),
             s3fs.clone(),
             config.data_dir.clone(),
             config.security.clone(),

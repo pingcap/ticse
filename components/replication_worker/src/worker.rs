@@ -113,6 +113,7 @@ macro_rules! try_force_stop_err {
 
 pub struct ReplicationWorker {
     ctx: MergedEngineContext,
+    pd_endpoints: Vec<String>,
     http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
@@ -170,6 +171,7 @@ impl Drop for ReplicationWorker {
 impl ReplicationWorker {
     pub fn new(
         pd: Arc<dyn PdClient>,
+        pd_endpoints: Vec<String>,
         fs: Arc<S3Fs>,
         data_dir: String,
         security: SecurityConfig,
@@ -275,6 +277,7 @@ impl ReplicationWorker {
         let mut worker = Self {
             config,
             ctx,
+            pd_endpoints,
             http_client: Arc::new(http_client),
             merged_engine,
             runtime: runtime.clone(),
@@ -325,7 +328,9 @@ impl ReplicationWorker {
             worker.merged_engine.get_kv(),
             tx.clone(),
             runtime.handle().clone(),
-        );
+            worker.pd_endpoints.clone(),
+            worker.ctx.security_config.as_ref().clone(),
+        )?;
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)

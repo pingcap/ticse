@@ -1165,6 +1165,13 @@ impl ShardTag {
         self.id_ver.ver = region_ver;
         self
     }
+
+    pub fn from_pb_ctx(ctx: &kvproto::kvrpcpb::Context) -> Self {
+        Self::new(
+            ctx.get_peer().store_id,
+            IdVer::new(ctx.region_id, ctx.get_region_epoch().version),
+        )
+    }
 }
 
 impl Display for ShardTag {

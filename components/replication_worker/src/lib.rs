@@ -22,6 +22,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,7 +31,7 @@ pub use error::{Error, Result};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{table::SnapVersion, Shard, ShardMeta, SnapAccess, WRITE_CF};
+use kvengine::{table::SnapVersion, Shard, ShardMeta, ShardTag, SnapAccess, LOCK_CF, WRITE_CF};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -49,18 +50,38 @@ use pd_client::{PdClient, RpcClient};
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
+use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
+use tikv_client::{
+    backoff::OPTIMISTIC_BACKOFF, proto::kvrpcpb as client_kvrpcpb, TransactionClient,
+};
 use tikv_util::{
+    box_try,
     config::{AbsoluteOrPercentSize, ReadableDuration},
     error, info, warn,
 };
-use txn_types::TimeStamp;
+use txn_types::{Lock, LockType, TimeStamp};
 pub use worker::ReplicationWorker;
 
-use crate::delegate::{InitId, RequestId};
+use crate::{
+    delegate::{InitId, RequestId},
+    metrics::{REP_LIVE_LOCKS, REP_RESOLVED_LOCKS},
+};
 
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
+
+#[derive(Clone, Default)]
+struct ApiV2NoPrefixCodec {}
+
+impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
+    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
+        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
+    }
+}
+
+type ReplicationTxnClient = TransactionClient<ApiV2NoPrefixCodec>;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -321,6 +342,7 @@ struct ReplicationService {
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
+    txn_client: Arc<ReplicationTxnClient>,
 }
 
 impl ReplicationService {
@@ -328,13 +350,37 @@ impl ReplicationService {
         kv: kvengine::Engine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
+        pd_endpoints: Vec<String>,
+        security_config: SecurityConfig,
+    ) -> Result<Self> {
+        let mut client_config = tikv_client::Config::default()
+            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
+        if !security_config.ca_path.is_empty()
+            || !security_config.cert_path.is_empty()
+            || !security_config.key_path.is_empty()
+        {
+            let SecurityConfig {
+                ca_path,
+                cert_path,
+                key_path,
+                ..
+            } = security_config;
+            client_config = client_config.with_security(ca_path, cert_path, key_path);
+        }
+        let txn_client = box_try!(runtime.block_on(
+            tikv_client::TransactionClient::new_with_codec(
+                pd_endpoints.clone(),
+                client_config.clone(),
+                ApiV2NoPrefixCodec::default(),
+            )
+        ));
+        Ok(Self {
             kv,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
-        }
+            txn_client: Arc::new(txn_client),
+        })
     }
 
     fn prepend_keyspace_prefix(shard: &Shard, req_key: &[u8]) -> Option<Bytes> {
@@ -345,6 +391,109 @@ impl ReplicationService {
             outer_req_key.extend_from_slice(req_key);
             Some(outer_req_key.into())
         }
+    }
+
+    fn get_shard(
+        kv: &kvengine::Engine,
+        ctx: &kvproto::kvrpcpb::Context,
+    ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
+        let region_id = ctx.get_region_id();
+        let shard = match kv.get_shard(region_id) {
+            Some(shard) => shard,
+            None => {
+                let mut region_err = kvproto::errorpb::Error::default();
+                region_err.mut_region_not_found().set_region_id(region_id);
+                return Err(region_err);
+            }
+        };
+        if shard.ver != ctx.get_region_epoch().get_version() {
+            let mut region_err = kvproto::errorpb::Error::default();
+            let epoch_not_match = EpochNotMatch::default();
+            region_err.set_epoch_not_match(epoch_not_match);
+            return Err(region_err);
+        }
+        Ok(shard)
+    }
+
+    async fn kv_scan_lock_impl(
+        kv: kvengine::Engine,
+        txn_client: Arc<ReplicationTxnClient>,
+        req: ScanLockRequest,
+    ) -> Result<ScanLockResponse> {
+        let region_id = req.get_context().get_region_id();
+        tikv_util::set_current_region(region_id);
+
+        let mut resp = ScanLockResponse::default();
+        let shard = match Self::get_shard(&kv, req.get_context()) {
+            Ok(shard) => shard,
+            Err(region_err) => {
+                resp.set_region_error(region_err);
+                return Ok(resp);
+            }
+        };
+        let tag = shard.tag();
+        let keyspace_id = shard.keyspace_id;
+        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
+            .unwrap_or_else(|| shard.outer_start.clone());
+        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
+            .unwrap_or_else(|| shard.outer_end.clone());
+        let snap_access = shard.new_snap_access();
+        let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
+
+        let locks = Self::scan_locks(
+            snap_access,
+            keyspace_prefix_len,
+            outer_start_key,
+            outer_end_key,
+        );
+        if locks.is_empty() {
+            return Ok(ScanLockResponse::default());
+        }
+
+        let timestamp = box_try!(txn_client.current_timestamp().await);
+        let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
+        let total_locks = client_locks.len();
+        let live_locks = box_try!(
+            txn_client
+                .resolve_locks(client_locks, timestamp, OPTIMISTIC_BACKOFF)
+                .await
+        );
+        let resolved_locks = total_locks - live_locks.len();
+        if !live_locks.is_empty() {
+            warn!("{} kv_scan_lock: still has live locks", tag;
+                "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks);
+            REP_LIVE_LOCKS.inc_by(live_locks.len() as u64);
+            REP_RESOLVED_LOCKS.inc_by(resolved_locks as u64);
+        }
+        Ok(ScanLockResponse::default())
+    }
+
+    fn scan_locks(
+        snap_access: SnapAccess,
+        keyspace_prefix_len: usize,
+        outer_start_key: Bytes,
+        outer_end_key: Bytes,
+    ) -> Vec<kvproto::kvrpcpb::LockInfo> {
+        let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
+        lock_iter.set_range(outer_start_key, outer_end_key);
+        let mut locks = Vec::new();
+        while lock_iter.valid() {
+            let key = lock_iter.key().to_vec();
+            let inner_lock_key = &key[keyspace_prefix_len..];
+            if is_index_key(inner_lock_key) {
+                lock_iter.next();
+                continue;
+            }
+            let lock_val = lock_iter.val().to_vec();
+            let lock = Lock::parse(&lock_val).unwrap();
+            if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
+                lock_iter.next();
+                continue;
+            }
+            locks.push(lock.into_lock_info(key));
+            lock_iter.next();
+        }
+        locks
     }
 }
 
@@ -630,12 +779,36 @@ impl Tikv for ReplicationService {
         req: ScanLockRequest,
         sink: UnarySink<ScanLockResponse>,
     ) {
-        // TODO: forward resolve lock request to upstream.
-        warn!("received scan lock from CDC {:?}", req);
-        let resp = ScanLockResponse::new();
-        ctx.spawn(sink.success(resp).unwrap_or_else(|e| {
-            error!("kv_scan_lock failed"; "error" => ?e);
-        }));
+        let tag = ShardTag::from_pb_ctx(req.get_context());
+        let task = Self::kv_scan_lock_impl(self.kv.clone(), self.txn_client.clone(), req);
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    error!("{} kv_scan_lock failed", tag; "error" => ?err);
+                    let mut resp = ScanLockResponse::default();
+                    let mut region_err = kvproto::errorpb::Error::default();
+                    region_err.set_message(format!("{}", err));
+                    resp.set_region_error(region_err);
+                    sink.success(resp).await
+                }
+                Err(err) if err.is_panic() => {
+                    panic!("kv_scan_lock panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("{} kv_scan_lock failed", tag; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 }
 
@@ -660,4 +833,20 @@ async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: Str
         pd_client.bootstrap_cluster(store, initial_region)?;
     }
     Ok(())
+}
+
+fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> client_kvrpcpb::LockInfo {
+    client_kvrpcpb::LockInfo {
+        primary_lock: lock.take_primary_lock(),
+        lock_version: lock.get_lock_version(),
+        key: lock.take_key(),
+        lock_ttl: lock.get_lock_ttl(),
+        txn_size: lock.get_txn_size(),
+        lock_type: lock.get_lock_type() as i32,
+        lock_for_update_ts: lock.get_lock_for_update_ts(),
+        use_async_commit: lock.get_use_async_commit(),
+        min_commit_ts: lock.get_min_commit_ts(),
+        secondaries: lock.take_secondaries().into_iter().collect(),
+        is_txn_file: lock.get_is_txn_file(),
+    }
 }

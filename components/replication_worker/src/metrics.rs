@@ -74,4 +74,14 @@ lazy_static! {
         &["keyspace", "type"]
     )
     .unwrap();
+    pub static ref REP_LIVE_LOCKS: IntCounter = register_int_counter!(
+        "tikv_cdc_rep_live_locks_total",
+        "Total number of live locks after resolving scan locks"
+    )
+    .unwrap();
+    pub static ref REP_RESOLVED_LOCKS: IntCounter = register_int_counter!(
+        "tikv_cdc_rep_resolved_locks_total",
+        "Total number of resolved locks after resolving scan locks"
+    )
+    .unwrap();
 }
