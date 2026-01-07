@@ -190,6 +190,7 @@ impl RfEngineCache {
                 core.path.join(store_id.to_string()),
                 core.path.join(store_id.to_string()).join("raft"),
             );
+            let _ = fs::remove_dir_all(store_path.as_path());
             let mut config = TikvConfig::default();
             config.storage.data_dir = store_path.to_str().unwrap().to_string();
             config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();

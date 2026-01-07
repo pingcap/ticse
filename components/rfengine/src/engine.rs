@@ -550,6 +550,7 @@ impl RfEngineCore {
         target_dir: &Path,
         cfg: &Config,
     ) -> Result<RfEngine> {
+        let _ = fs::remove_dir_all(target_dir);
         let mut new_engine = Self::open(target_dir, cfg, None, None)?;
         new_engine.peers = self.peers.clone_keyspace(keyspace_id);
         Ok(RfEngine {
