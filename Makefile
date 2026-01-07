@@ -143,6 +143,7 @@ export TIKV_BUILD_RUSTC_TARGET := $(shell rustc -vV | awk '/host/ { print $$2 }'
 export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 
+# Get cargo package version.
 PKG_VERSION := $(shell cargo pkgid | sed 's/.*@//')
 # Set TIKV_BUILD_GIT_TAG to git tag.
 HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
@@ -151,14 +152,14 @@ ifeq ($(HAS_GIT_TAG),0)
 # - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
 # - If the branch does NOT start with 'release', fall back to output the branch name.
 export TIKV_BUILD_GIT_TAG ?= $(shell \
-if echo $(TIKV_BUILD_GIT_BRANCH) | grep -q '^release'; then \
+if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
 else \
-	echo ${PKG_VERSION}\+$(TIKV_BUILD_GIT_BRANCH); \
+	echo ${PKG_VERSION}\+${TIKV_BUILD_GIT_BRANCH}; \
 fi)
 else
 # If not in a git repository, fall back to the version in Cargo.toml.
-export TIKV_BUILD_GIT_TAG ?= $(shell cargo pkgid | sed 's/.*@//')
+export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
 endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
