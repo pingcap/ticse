@@ -6,7 +6,7 @@ use std::{
     process::{
         Child, Command, {self},
     },
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,10 +20,12 @@ use pd_client::{
     pd_control::{PdControl, PdScheduleConfig},
     PdClient,
 };
+use rand::prelude::SliceRandom;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     tiflash::{TiFlashRole, TiFlashServers},
@@ -510,7 +512,7 @@ impl TidbServers {
     }
 
     pub async fn must_all_healthy(&self, timeout: Duration) {
-        let all = self.get_all_indexes();
+        let all = self.all_indexes();
         for idx in all {
             self.must_healthy(idx, timeout).await;
         }
@@ -525,13 +527,13 @@ impl TidbServers {
     }
 
     pub fn stop_all(&self) {
-        let all = self.get_all_indexes();
+        let all = self.all_indexes();
         for idx in all {
             self.stop(idx);
         }
     }
 
-    fn get_all_indexes(&self) -> Vec<u16> {
+    pub fn all_indexes(&self) -> Vec<u16> {
         self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>()
     }
 }
@@ -598,6 +600,8 @@ impl TidbCluster {
             pd,
             tidb,
             tiflash,
+            tidb_start_state: Mutex::new(None),
+            tidb_chaos: Mutex::new(None),
         };
 
         Self {
@@ -612,6 +616,87 @@ impl TidbCluster {
     pub fn get_idx_by_keyspace_name(name: &str) -> u16 {
         get_idx_from_keyspace_name(name)
     }
+
+    pub fn start_tidb_chaos(
+        &self,
+        interval: Duration,
+        stop_duration: Duration,
+        healthy_timeout: Duration,
+    ) {
+        let start_state = self
+            .inner
+            .tidb_start_state
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("start_tidb_chaos requires start_tidb() first");
+        let mut chaos_guard = self.inner.tidb_chaos.lock().unwrap();
+        assert!(chaos_guard.is_none(), "tidb chaos already started");
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let cluster = self.inner.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                let indexes = cluster.tidb.all_indexes();
+                if indexes.is_empty() {
+                    warn!("tidb chaos: no running tidb instances");
+                    continue;
+                }
+                let idx = {
+                    let mut rng = rand::thread_rng();
+                    *indexes
+                        .choose(&mut rng)
+                        .expect("indexes should not be empty")
+                };
+                info!("tidb chaos: stopping tidb"; "idx" => idx);
+                cluster.tidb.stop(idx);
+                let mut should_stop = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(stop_duration) => {}
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            should_stop = true;
+                        }
+                    }
+                }
+                let pd_endpoints = cluster.pd.endpoints();
+                info!("tidb chaos: starting tidb"; "idx" => idx);
+                cluster.tidb.start(
+                    idx,
+                    &pd_endpoints,
+                    &start_state.log_level,
+                    start_state.options.clone(),
+                );
+                cluster.tidb.must_healthy(idx, healthy_timeout).await;
+                info!("tidb chaos: tidb healthy"; "idx" => idx);
+                if should_stop {
+                    break;
+                }
+            }
+        });
+
+        *chaos_guard = Some(TidbChaosState { stop_tx, handle });
+    }
+
+    pub async fn stop_tidb_chaos(&self) {
+        let chaos = self.inner.tidb_chaos.lock().unwrap().take();
+        let Some(chaos) = chaos else {
+            return;
+        };
+        let _ = chaos.stop_tx.send(true);
+        chaos.handle.await.expect("stop tidb chaos task failed");
+    }
 }
 
 #[derive(Default, Clone)]
@@ -625,12 +710,25 @@ pub struct StartTidbOptions {
     pub enable_tiflash_write_node: bool,
 }
 
+#[derive(Clone)]
+struct TidbStartState {
+    log_level: String,
+    options: StartTidbOptions,
+}
+
+struct TidbChaosState {
+    stop_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
 pub struct TidbClusterCore {
     data_path: TempDir,
 
     pub pd: PdServers,
     pub tidb: TidbServers,
     pub tiflash: Option<TiFlashServers>,
+    tidb_start_state: Mutex<Option<TidbStartState>>,
+    tidb_chaos: Mutex<Option<TidbChaosState>>,
 }
 
 impl TidbClusterCore {
@@ -649,6 +747,13 @@ impl TidbClusterCore {
     ) {
         let start_time = Instant::now_coarse();
         let pd_endpoints = self.pd.endpoints();
+        {
+            let mut state = self.tidb_start_state.lock().unwrap();
+            *state = Some(TidbStartState {
+                log_level: log_level.to_string(),
+                options: options.clone(),
+            });
+        }
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
             self.tidb
@@ -720,6 +825,15 @@ impl TidbClusterCore {
 
     pub fn data_path(&self) -> &Path {
         self.data_path.path()
+    }
+}
+
+impl Drop for TidbClusterCore {
+    fn drop(&mut self) {
+        if let Some(chaos) = self.tidb_chaos.lock().unwrap().take() {
+            let _ = chaos.stop_tx.send(true);
+            chaos.handle.abort();
+        }
     }
 }
 

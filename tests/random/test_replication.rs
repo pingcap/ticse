@@ -317,6 +317,13 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
+    if switches.enable_tidb_chaos {
+        tc.start_tidb_chaos(
+            Duration::from_secs(10),
+            Duration::from_secs(0),
+            VERIFY_HEALTHY_TIMEOUT,
+        );
+    }
 
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
@@ -485,6 +492,9 @@ fn test_random_replication() {
 
         // Finish workloads.
         info!("test finished, stop workloads");
+        if switches.enable_tidb_chaos {
+            runtime.block_on(tc.stop_tidb_chaos());
+        }
         running.stop();
         runtime.block_on(async {
             for handle in async_handles {
