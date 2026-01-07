@@ -1,12 +1,14 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::convert::TryInto;
+
 use super::{
     bit_vec::BitVec, ChunkRef, ChunkedVec, UnsafeRefInto, VectorFloat32, VectorFloat32Ref,
 };
-use std::convert::TryInto;
-
-use crate::codec::{datum, Error, Result};
-use crate::impl_chunked_vec_common;
+use crate::{
+    codec::{datum, Error, Result},
+    impl_chunked_vec_common,
+};
 
 const LEN_PREFIX_SIZE: usize = std::mem::size_of::<u32>();
 const ELEMENT_SIZE: usize = std::mem::size_of::<f32>();
@@ -81,13 +83,11 @@ impl ChunkedVecVectorFloat32 {
 
                 let n =
                     u32::from_le_bytes(payload[0..LEN_PREFIX_SIZE].try_into().unwrap()) as usize;
-                let data_bytes_len = n
-                    .checked_mul(ELEMENT_SIZE)
-                    .ok_or_else(|| {
-                        Error::InvalidDataType(
-                            "Failed to decode datum payload as vectorFloat32".to_owned(),
-                        )
-                    })?;
+                let data_bytes_len = n.checked_mul(ELEMENT_SIZE).ok_or_else(|| {
+                    Error::InvalidDataType(
+                        "Failed to decode datum payload as vectorFloat32".to_owned(),
+                    )
+                })?;
                 if payload.len() < LEN_PREFIX_SIZE + data_bytes_len {
                     return Err(Error::InvalidDataType(
                         "Failed to decode datum payload as vectorFloat32".to_owned(),

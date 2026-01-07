@@ -431,7 +431,9 @@ mod tests {
         datum_raw
             .write_datum(
                 &mut ctx,
-                &[Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0]))],
+                &[Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[
+                    1.0, 2.0, 3.0,
+                ]))],
                 false,
             )
             .unwrap();
@@ -439,7 +441,9 @@ mod tests {
 
         // Row 1: null
         let mut datum_raw = Vec::new();
-        datum_raw.write_datum(&mut ctx, &[Datum::Null], false).unwrap();
+        datum_raw
+            .write_datum(&mut ctx, &[Datum::Null], false)
+            .unwrap();
         col.mut_raw().push(&datum_raw);
 
         // Row 2: empty vector
@@ -496,7 +500,9 @@ mod tests {
         datum_raw
             .write_datum(
                 &mut ctx,
-                &[Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0]))],
+                &[Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[
+                    1.0, 2.0, 3.0,
+                ]))],
                 false,
             )
             .unwrap();
@@ -504,7 +510,9 @@ mod tests {
 
         // Row 1: null
         let mut datum_raw = Vec::new();
-        datum_raw.write_datum(&mut ctx, &[Datum::Null], false).unwrap();
+        datum_raw
+            .write_datum(&mut ctx, &[Datum::Null], false)
+            .unwrap();
         col.mut_raw().push(&datum_raw);
 
         // Row 2: empty vector (will be skipped by logical rows)
