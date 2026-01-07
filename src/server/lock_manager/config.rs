@@ -31,7 +31,6 @@ pub struct Config {
     /// It will take effect only if the `pipelined` config is true because we
     /// assume that the success rate of pessimistic transactions is important
     /// to people who disable the pipelined pessimistic lock feature.
-    #[online_config(skip)]
     pub in_memory: bool,
     /// Max in-memory pessimistic lock size per region.
     pub in_memory_peer_size_limit: ReadableSize,
