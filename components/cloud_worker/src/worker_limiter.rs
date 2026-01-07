@@ -12,7 +12,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use tikv_util::{config::ReadableDuration, debug, defer, info, sys::SysQuota, time::Instant, warn};
+use tikv_util::{config::ReadableDuration, defer, info, sys::SysQuota, time::Instant, warn};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
@@ -308,6 +308,11 @@ impl CpuSampler {
 /// threshold` to drain queue. Scales down when `cpu_util >= cpu_upper_guard`
 /// to prevent CPU overload. No adjustment when CPU is low and queue is empty.
 ///
+/// Workload memory: Once concurrency scales up, it stays elevated unless CPU
+/// exceeds cpu_upper_guard. This "memory" prevents premature scale-down when
+/// workload temporarily decreases but may resume, avoiding thrashing and
+/// maintaining responsiveness for recurring load spikes.
+///
 /// Low load behavior: Unlike thread pools, semaphore permits consume no
 /// resources. High permit limits with low usage cause no harm and provide quick
 /// response to load spikes.
@@ -549,6 +554,10 @@ impl WorkerLimiter {
     }
 
     /// Calculate new concurrency based on current state and config.
+    ///
+    /// Implements workload memory: once scaled up, concurrency stays elevated
+    /// until CPU exceeds cpu_upper_guard. Middle zone (target_cpu_util ≤ CPU <
+    /// cpu_upper_guard) maintains current concurrency, preventing thrashing.
     ///
     /// Returns the target concurrency after applying adjustment logic.
     fn calculate_new_concurrency(
