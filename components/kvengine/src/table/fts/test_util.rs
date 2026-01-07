@@ -80,6 +80,15 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
         self
     }
 
+    pub fn column_not_null(mut self, column_id: i64, tp: FieldTypeTp) -> Self {
+        let mut col = ColumnInfo::new();
+        col.set_column_id(column_id);
+        col.set_tp(tp as i32);
+        col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        self.columns.push(col);
+        self
+    }
+
     pub fn pk_column(mut self, column_id: i64, tp: FieldTypeTp) -> Self {
         let mut col = ColumnInfo::new();
         col.set_column_id(column_id);

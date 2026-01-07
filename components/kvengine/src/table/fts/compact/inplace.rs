@@ -157,7 +157,7 @@ async fn rewrite_packed_lp<W: Write>(
         while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
-                    builder.start_lp(table_id, index_id, true, lp_key)?;
+                    builder.start_lp(table_id, index_id, Pk::IS_INT, lp_key)?;
                     started = true;
                 }
                 let pk = Pk::decode(pk_encoded.as_ref())?;

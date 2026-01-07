@@ -364,13 +364,12 @@ async fn build_delta_index(
         for row in 0..rows {
             // Tantivy docs align with doc_id in the packed LP.
             let text_col = &block.columns[0];
-            if text_col.is_null(row) {
+            let Some(raw) = text_col.get_value(row) else {
                 index_writer.add_null()?;
-            } else {
-                let raw = text_col.get_not_null_value(row);
-                let text = stringify(raw)?;
-                index_writer.add_document(text.as_ref())?;
-            }
+                continue;
+            };
+            let text = stringify(raw)?;
+            index_writer.add_document(text.as_ref())?;
         }
 
         if is_int_handle {
