@@ -3,7 +3,6 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
 
 use super::merge_fts_l2_files;
 use crate::table::{
@@ -115,12 +114,9 @@ impl File for DelayFile {
 }
 
 fn search_doc_ids(reader: &clara_fts::IndexReader, term: &str) -> Result<Vec<u32>> {
-    let mut info = PlainFtsQueryInfo::default();
-    info.query = term.to_owned();
-    let query = make_unscored_query(&info);
     let mut results = Vec::new();
-    reader.search(&query, &mut results)?;
-    Ok(results.into_iter().map(|r| r.doc_id).collect())
+    reader.search_no_score(term, &clara_fts::BitmapFilter::all_match(), &mut results)?;
+    Ok(results)
 }
 
 #[tokio::test]
@@ -164,7 +160,7 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     // Term from the "fast" file should map to doc_id=2 -> pk=3.
     let doc_ids = search_doc_ids(&reader, "fast3")?;
     assert_eq!(doc_ids, vec![2]);
-    let (pk_bytes, _, _) = merged_int
+    let (pk_bytes, ..) = merged_int
         .async_at(doc_ids[0] as usize, u64::MAX)
         .await?
         .expect("doc should be visible");
@@ -173,7 +169,7 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     // Term from the "slow" file should map to doc_id=0 -> pk=1.
     let doc_ids = search_doc_ids(&reader, "slow1")?;
     assert_eq!(doc_ids, vec![0]);
-    let (pk_bytes, _, _) = merged_int
+    let (pk_bytes, ..) = merged_int
         .async_at(doc_ids[0] as usize, u64::MAX)
         .await?
         .expect("doc should be visible");

@@ -88,24 +88,6 @@ impl IndexReader {
         Self::new(directory)
     }
 
-    /// Returns the stored content for a doc id.
-    pub fn get(&self, doc_id: u32, result: &mut String) -> Result<()> {
-        // TODO: Performance is not measured, possibly need to improve.
-        result.clear();
-        let searcher = self.index_reader.searcher();
-        let doc = searcher.doc::<tantivy::TantivyDocument>(tantivy::DocAddress::new(0, doc_id))?;
-        let value = doc
-            .get_first(self.field_body)
-            .ok_or_else(|| anyhow::anyhow!("No value for doc_id={}", doc_id))?;
-        match value {
-            tantivy::schema::OwnedValue::Str(s) => {
-                result.push_str(s);
-                Ok(())
-            }
-            _ => bail!("Unexpected field type for doc_id={}", doc_id),
-        }
-    }
-
     /// Build a "Should" boolean query for the given query string.
     /// Unlike query parser, for texts like "我失败了" (after segmentation
     /// 我/失败/了), it's semantic is "我" OR "失败" OR "了", while in the
