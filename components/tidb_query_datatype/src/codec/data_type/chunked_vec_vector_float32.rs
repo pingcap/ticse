@@ -3,7 +3,13 @@
 use super::{
     bit_vec::BitVec, ChunkRef, ChunkedVec, UnsafeRefInto, VectorFloat32, VectorFloat32Ref,
 };
+use std::convert::TryInto;
+
+use crate::codec::{datum, Error, Result};
 use crate::impl_chunked_vec_common;
+
+const LEN_PREFIX_SIZE: usize = std::mem::size_of::<u32>();
+const ELEMENT_SIZE: usize = std::mem::size_of::<f32>();
 
 /// A vector storing `Option<VectorFloat32>` with a compact layout.
 ///
@@ -30,6 +36,87 @@ impl ChunkedVecVectorFloat32 {
             Some(VectorFloat32Ref::from_f32(sliced_data))
         } else {
             None
+        }
+    }
+
+    /// Pushes a VectorFloat32 datum in TiDB datum format (flag + payload).
+    ///
+    /// Compared with decoding into `VectorFloat32` first, this avoids per-row
+    /// allocations and an extra copy.
+    #[inline]
+    pub fn push_vector_float32_datum(&mut self, raw_datum: &[u8]) -> Result<()> {
+        if raw_datum.is_empty() {
+            return Err(Error::InvalidDataType(
+                "Failed to decode datum flag".to_owned(),
+            ));
+        }
+        match raw_datum[0] {
+            datum::NIL_FLAG => {
+                self.push_null();
+                Ok(())
+            }
+            datum::VECTOR_FLOAT32_FLAG => {
+                // Keep aligned with `VectorFloat32Decoder`: VectorFloat32 only
+                // supports little endian encoding.
+                if !cfg!(target_endian = "little") {
+                    return Err(Error::InvalidDataType(
+                        "Failed to decode datum payload as vectorFloat32".to_owned(),
+                    ));
+                }
+
+                let payload = &raw_datum[1..];
+                if payload.is_empty() {
+                    // Compatibility with `read_vector_float32_ref`: treat empty
+                    // payload as an empty vector.
+                    self.bitmap.push(true);
+                    self.var_offset.push(self.data.len());
+                    self.length += 1;
+                    return Ok(());
+                }
+                if payload.len() < LEN_PREFIX_SIZE {
+                    return Err(Error::InvalidDataType(
+                        "Failed to decode datum payload as vectorFloat32".to_owned(),
+                    ));
+                }
+
+                let n =
+                    u32::from_le_bytes(payload[0..LEN_PREFIX_SIZE].try_into().unwrap()) as usize;
+                let data_bytes_len = n
+                    .checked_mul(ELEMENT_SIZE)
+                    .ok_or_else(|| {
+                        Error::InvalidDataType(
+                            "Failed to decode datum payload as vectorFloat32".to_owned(),
+                        )
+                    })?;
+                if payload.len() < LEN_PREFIX_SIZE + data_bytes_len {
+                    return Err(Error::InvalidDataType(
+                        "Failed to decode datum payload as vectorFloat32".to_owned(),
+                    ));
+                }
+                let data_bytes = &payload[LEN_PREFIX_SIZE..LEN_PREFIX_SIZE + data_bytes_len];
+
+                self.bitmap.push(true);
+                let old_len = self.data.len();
+                self.data.reserve(n);
+                // SAFETY: We reserve `n` extra `f32`s. Copying from a `u8` slice
+                // into `f32` storage is safe because `Vec<f32>` is properly
+                // aligned and we only copy initialized bytes.
+                unsafe {
+                    self.data.set_len(old_len + n);
+                    std::ptr::copy_nonoverlapping(
+                        data_bytes.as_ptr(),
+                        self.data.as_mut_ptr().add(old_len).cast::<u8>(),
+                        data_bytes_len,
+                    );
+                }
+                self.var_offset.push(self.data.len());
+                self.length += 1;
+                Ok(())
+            }
+            flag => Err(Error::InvalidDataType(format!(
+                "Unsupported datum flag {} for VectorFloat32 vector",
+                flag
+            ))),
         }
     }
 }
