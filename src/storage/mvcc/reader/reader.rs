@@ -18,7 +18,10 @@ use crate::storage::{
     },
     mvcc::{
         default_not_found_error,
-        reader::{cloud_reader::CloudReader, OverlappedWrite, TxnCommitRecord},
+        reader::{
+            cloud_reader::{CloudReader, InMemoryLockContext},
+            OverlappedWrite, TxnCommitRecord,
+        },
         Result,
     },
 };
@@ -132,43 +135,6 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
                 })
             })
             .transpose()
-    }
-
-    /// Loads in-memory pessimistic locks in the given key range.
-    ///
-    /// Returns `None` if no in-memory lock table is available, or returns an
-    /// error if the term has changed (indicating the lock table may have been
-    /// cleared due to leadership change).
-    ///
-    /// The returned value is `(locks, has_remain)` where `has_remain` indicates
-    /// whether there MAY be remaining locks that can be scanned.
-    pub fn load_in_memory_pessimistic_lock_range<F>(
-        &self,
-        start: Option<&Key>,
-        end: Option<&Key>,
-        filter: F,
-        limit: usize,
-    ) -> Result<Option<(Vec<(Key, Lock)>, bool)>>
-    where
-        F: Fn(&Lock) -> bool,
-    {
-        match self.txn_ext.as_ref() {
-            None => Ok(None),
-            Some(txn_ext) => {
-                let locks = txn_ext.pessimistic_locks.read();
-                self.check_term_version_status(&locks)?;
-
-                let (result, has_remain) = locks.scan_locks(start, end, |_key, _lock| true, limit);
-
-                // Apply the filter
-                let filtered: Vec<_> = result
-                    .into_iter()
-                    .filter(|(_, lock)| filter(lock))
-                    .collect();
-
-                Ok(Some((filtered, has_remain)))
-            }
-        }
     }
 
     fn check_term_version_status(
@@ -290,65 +256,13 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     where
         F: Fn(&Lock) -> bool,
     {
-        // Scan in-memory pessimistic locks first
-        let (mem_locks, mem_has_remain) =
-            match self.load_in_memory_pessimistic_lock_range(start, end, &filter, limit) {
-                Ok(Some((locks, has_remain))) => (locks, has_remain),
-                Ok(None) => (Vec::new(), false),
-                Err(e) => return Err(e),
-            };
-
-        // If no in-memory locks, just scan storage directly
-        if mem_locks.is_empty() {
-            return self
-                .cloud_reader
-                .scan_locks_from_storage(start, end, &filter, limit);
-        }
-
-        // Scan storage locks
-        let (storage_locks, _storage_has_remain) = self
-            .cloud_reader
-            .scan_locks_from_storage(start, end, &filter, limit)?;
-
-        // Merge the two sorted lists, with in-memory locks taking precedence
-        let effective_limit = if limit > 0 { limit } else { usize::MAX };
-        let mut result =
-            Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
-
-        let mut storage_iter = storage_locks.into_iter().peekable();
-        let mut mem_iter = mem_locks.into_iter().peekable();
-
-        while result.len() < effective_limit {
-            match (storage_iter.peek(), mem_iter.peek()) {
-                (Some((sk, _)), Some((mk, _))) => {
-                    use std::cmp::Ordering;
-                    match sk.cmp(mk) {
-                        Ordering::Less => {
-                            result.push(storage_iter.next().unwrap());
-                        }
-                        Ordering::Greater => {
-                            result.push(mem_iter.next().unwrap());
-                        }
-                        Ordering::Equal => {
-                            // In-memory lock takes precedence
-                            result.push(mem_iter.next().unwrap());
-                            storage_iter.next(); // Skip the storage lock
-                        }
-                    }
-                }
-                (Some(_), None) => {
-                    result.push(storage_iter.next().unwrap());
-                }
-                (None, Some(_)) => {
-                    result.push(mem_iter.next().unwrap());
-                }
-                (None, None) => break,
-            }
-        }
-
-        let has_remain =
-            storage_iter.peek().is_some() || mem_iter.peek().is_some() || mem_has_remain;
-        Ok((result, has_remain))
+        let in_memory_ctx = self.txn_ext.as_ref().map(|txn_ext| InMemoryLockContext {
+            txn_ext: txn_ext.clone(),
+            term: self.term,
+            version: self.version,
+        });
+        self.cloud_reader
+            .scan_locks(in_memory_ctx, start, end, filter, limit)
     }
 }
 

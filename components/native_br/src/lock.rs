@@ -202,6 +202,8 @@ impl LockResolver {
         loop {
             // Resolve all locks, because LOCK_CF can't be truncated during truncate_ts. And
             // the lock value in LOCK_CF is invalid for the new keyspace.
+            // Pessimistic locks are not necessary here, so we only need to scan from
+            // storage.
             let (kv_pairs, is_remain) = reader.scan_locks_from_storage(
                 Some(&start),
                 Some(&end),

@@ -9,7 +9,7 @@ use rfstore::{
     router::CdcHandle,
     store::{Callback, RegionSnapshot},
 };
-use tikv::storage::mvcc::CloudReader;
+use tikv::storage::mvcc::{CloudReader, InMemoryLockContext};
 use tikv_util::{
     sys::thread::ThreadBuildWrapper, time::Instant, timer::GLOBAL_TIMER_HANDLE, worker::Scheduler,
 };
@@ -136,19 +136,36 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
             fail::fail_point!("resolved_ts_after_scanner_get_snapshot");
             let start = Instant::now();
             let apply_index = snap.get_applied_index();
+            let in_memory_ctx = snap.txn_ext.as_ref().map(|txn_ext| {
+                let term = snap.term.map(|t| t.get()).unwrap_or(0);
+                let version = snap
+                    .region
+                    .as_ref()
+                    .map(|r| r.get_region_epoch().get_version())
+                    .unwrap_or(0);
+                InMemoryLockContext {
+                    txn_ext: txn_ext.clone(),
+                    term,
+                    version,
+                }
+            });
             let mut reader = CloudReader::new(snap.snap, false);
             let mut done = false;
             let mut start_key = None;
             while !done && !task.is_cancelled() {
-                let (locks, has_remaining) =
-                    match Self::scan_locks(&mut reader, start_key.as_ref(), task.checkpoint_ts) {
-                        Ok(rs) => rs,
-                        Err(e) => {
-                            warn!("resolved_ts scan lock failed"; "err" => ?e);
-                            task.on_error(e);
-                            return;
-                        }
-                    };
+                let (locks, has_remaining) = match Self::scan_locks(
+                    &mut reader,
+                    in_memory_ctx.clone(),
+                    start_key.as_ref(),
+                    task.checkpoint_ts,
+                ) {
+                    Ok(rs) => rs,
+                    Err(e) => {
+                        warn!("resolved_ts scan lock failed"; "err" => ?e);
+                        task.on_error(e);
+                        return;
+                    }
+                };
                 done = !has_remaining;
                 if has_remaining {
                     start_key = Some(locks.last().unwrap().0.clone())
@@ -215,11 +232,13 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
 
     fn scan_locks(
         reader: &mut CloudReader,
+        in_memory_ctx: Option<InMemoryLockContext>,
         start: Option<&Key>,
         _checkpoint_ts: TimeStamp,
     ) -> Result<(Vec<(Key, Lock)>, bool)> {
         let (locks, has_remaining) = reader
-            .scan_locks_from_storage(
+            .scan_locks(
+                in_memory_ctx,
                 start,
                 None,
                 |lock| matches!(lock.lock_type, LockType::Put | LockType::Delete),

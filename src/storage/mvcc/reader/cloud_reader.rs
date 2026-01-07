@@ -1,10 +1,44 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use kvengine::{UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
+use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
+use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord};
+use crate::storage::{
+    kv::Error as KvError,
+    mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord},
+};
+
+// context for scanning in-memory pessimistic locks.
+#[derive(Clone)]
+pub struct InMemoryLockContext {
+    pub txn_ext: Arc<TxnExt>,
+    pub term: u64,
+    pub version: u64,
+}
+
+impl InMemoryLockContext {
+    fn check_term_version_status(
+        &self,
+        locks: &raftstore::store::PeerPessimisticLocks,
+    ) -> Result<()> {
+        if self.term != 0 && locks.term != self.term {
+            let mut err = errorpb::Error::default();
+            err.set_stale_command(StaleCommand::default());
+            return Err(KvError::from(err).into());
+        }
+        if self.version != 0 && locks.version != self.version {
+            let mut err = errorpb::Error::default();
+            err.set_epoch_not_match(EpochNotMatch::default());
+            return Err(KvError::from(err).into());
+        }
+        Ok(())
+    }
+}
 
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
@@ -416,6 +450,83 @@ impl CloudReader {
             lock_iter.next();
         }
         Ok((locks, false))
+    }
+
+    // scans locks from both storage and optionally in-memory pessimistic locks
+    pub fn scan_locks<F>(
+        &mut self,
+        in_memory_ctx: Option<InMemoryLockContext>,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, Lock)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (mem_locks, mem_has_remain) = match in_memory_ctx {
+            Some(ctx) => {
+                let locks = ctx.txn_ext.pessimistic_locks.read();
+                ctx.check_term_version_status(&locks)?;
+
+                let (result, has_remain) = locks.scan_locks(start, end, |_key, _lock| true, limit);
+
+                let filtered: Vec<_> = result
+                    .into_iter()
+                    .filter(|(_, lock)| filter(lock))
+                    .collect();
+
+                (filtered, has_remain)
+            }
+            None => (Vec::new(), false),
+        };
+
+        let (storage_locks, storage_has_remain) =
+            self.scan_locks_from_storage(start, end, &filter, limit)?;
+        if mem_locks.is_empty() {
+            return Ok((storage_locks, storage_has_remain));
+        }
+        // Merge the two sorted lists, with in-memory locks taking precedence
+        let effective_limit = if limit > 0 { limit } else { usize::MAX };
+        let mut result =
+            Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
+
+        let mut storage_iter = storage_locks.into_iter().peekable();
+        let mut mem_iter = mem_locks.into_iter().peekable();
+
+        while result.len() < effective_limit {
+            match (storage_iter.peek(), mem_iter.peek()) {
+                (Some((sk, _)), Some((mk, _))) => {
+                    use std::cmp::Ordering;
+                    match sk.cmp(mk) {
+                        Ordering::Less => {
+                            result.push(storage_iter.next().unwrap());
+                        }
+                        Ordering::Greater => {
+                            result.push(mem_iter.next().unwrap());
+                        }
+                        Ordering::Equal => {
+                            // In-memory lock takes precedence
+                            result.push(mem_iter.next().unwrap());
+                            storage_iter.next(); // Skip the storage lock
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    result.push(storage_iter.next().unwrap());
+                }
+                (None, Some(_)) => {
+                    result.push(mem_iter.next().unwrap());
+                }
+                (None, None) => break,
+            }
+        }
+
+        let has_remain = storage_iter.peek().is_some()
+            || mem_iter.peek().is_some()
+            || mem_has_remain
+            || storage_has_remain;
+        Ok((result, has_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
