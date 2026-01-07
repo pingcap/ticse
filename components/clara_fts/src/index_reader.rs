@@ -18,6 +18,7 @@ use anyhow::{anyhow, bail, Result};
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {
+    index: tantivy::Index,
     index_reader: tantivy::IndexReader,
     query_tokenizer: tantivy::tokenizer::TextAnalyzer,
 
@@ -54,10 +55,23 @@ impl IndexReader {
         };
 
         Ok(Self {
+            index,
             index_reader,
             query_tokenizer: tokenizer,
             field_body,
         })
+    }
+
+    /// Returns the underlying Tantivy index object.
+    #[inline]
+    pub fn tantivy_index(&self) -> &tantivy::Index {
+        &self.index
+    }
+
+    /// Returns the number of documents in the index.
+    #[inline]
+    pub fn n_docs(&self) -> usize {
+        self.index_reader.searcher().num_docs() as usize
     }
 
     /// Creates a new `IndexReader` from index file.
