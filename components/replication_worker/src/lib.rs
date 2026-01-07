@@ -69,7 +69,9 @@ use crate::{
     metrics::{REP_LIVE_LOCKS, REP_RESOLVED_LOCKS},
 };
 
-pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+const CDC_CHANNEL_CAPACITY: usize = 128;
+const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+const SCAN_LOCK_MAX_BATCH_SIZE: usize = 64;
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
 
 #[derive(Clone, Default)]
@@ -77,11 +79,11 @@ struct ApiV2NoPrefixCodec {}
 
 impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
     fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
-        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
+        req.set_api_version(client_kvrpcpb::ApiVersion::V2);
     }
 }
 
-type ReplicationTxnClient = TransactionClient<ApiV2NoPrefixCodec>;
+type TxnClient = TransactionClient<ApiV2NoPrefixCodec>;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -343,7 +345,7 @@ struct ReplicationService {
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
-    txn_client: Arc<ReplicationTxnClient>,
+    txn_client: Arc<TxnClient>,
 }
 
 impl ReplicationService {
@@ -418,7 +420,7 @@ impl ReplicationService {
 
     async fn kv_scan_lock_impl(
         kv: kvengine::Engine,
-        txn_client: Arc<ReplicationTxnClient>,
+        txn_client: Arc<TxnClient>,
         req: ScanLockRequest,
     ) -> Result<ScanLockResponse> {
         let region_id = req.get_context().get_region_id();
@@ -478,7 +480,7 @@ impl ReplicationService {
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);
         let mut locks = Vec::new();
-        while lock_iter.valid() {
+        while lock_iter.valid() && locks.len() < SCAN_LOCK_MAX_BATCH_SIZE {
             let key = lock_iter.key().to_vec();
             let inner_lock_key = &key[keyspace_prefix_len..];
             if is_index_key(inner_lock_key) {
@@ -497,8 +499,6 @@ impl ReplicationService {
         locks
     }
 }
-
-static CDC_CHANNEL_CAPACITY: usize = 128;
 
 impl ReplicationService {
     fn handle_event_feed(
