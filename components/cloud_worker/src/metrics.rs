@@ -146,19 +146,6 @@ lazy_static! {
         &["type", "kind"]
     ).unwrap();
 
-    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "tikv_worker_limiter_global_concurrency_adjustment_total",
-        "Total number of global concurrency adjustments (success and error)",
-        &["type", "result", "detail"]
-    ).unwrap();
-
-    pub static ref WORKER_LIMITER_GLOBAL_CONCURRENCY_RESIZE_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
-        "tikv_worker_limiter_global_concurrency_resize_duration_seconds",
-        "Duration of semaphore resize operations for global concurrency",
-        &["type", "direction"],
-        exponential_buckets(0.01, 2.0, 10).unwrap()
-    ).unwrap();
-
     pub static ref REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC: RemoteCompactFailedRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCompactFailedRequestsCounterVec,
         "tikv_worker_remote_compact_failed_requests_counter",

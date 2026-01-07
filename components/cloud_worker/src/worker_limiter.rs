@@ -19,9 +19,8 @@ use tokio::{
 };
 
 use crate::metrics::{
-    WORKER_LIMITER_GLOBAL_CONCURRENCY, WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL,
-    WORKER_LIMITER_GLOBAL_CONCURRENCY_RESIZE_DURATION_SECONDS,
-    WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM, WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
+    WORKER_LIMITER_GLOBAL_CONCURRENCY, WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM,
+    WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
 };
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -497,59 +496,19 @@ impl WorkerLimiter {
         Ok(self.cpu_sampler.test_cpu_util.lock().unwrap().unwrap())
     }
 
-    /// Sample CPU utilization with error metrics tracking.
-    fn sample_cpu_with_metrics(&mut self) -> Result<f64, Box<dyn Error>> {
-        match self.sample_cpu_util() {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL
-                    .with_label_values(&[self.worker_type.as_str(), "error", "cpu_sample_error"])
-                    .inc();
-                Err(e)
-            }
-        }
-    }
-
     /// Execute semaphore resize with metrics tracking.
     async fn execute_resize_with_metrics(
         &self,
         new_concurrency: usize,
-        current: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let direction = if new_concurrency > current {
-            "increase"
-        } else {
-            "decrease"
-        };
-
-        let start = Instant::now_coarse();
         match self.resize_global_semaphore(new_concurrency).await {
             Ok(_) => {
-                let elapsed = start.saturating_elapsed();
-                WORKER_LIMITER_GLOBAL_CONCURRENCY_RESIZE_DURATION_SECONDS
-                    .with_label_values(&[self.worker_type.as_str(), direction])
-                    .observe(elapsed.as_secs_f64());
-
                 WORKER_LIMITER_GLOBAL_CONCURRENCY
                     .with_label_values(&[self.worker_type.as_str(), "current"])
                     .set(new_concurrency as i64);
-                WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL
-                    .with_label_values(&[self.worker_type.as_str(), "success", direction])
-                    .inc();
-
                 Ok(())
             }
-            Err(e) => {
-                let error_type = if e.to_string().contains("timeout") {
-                    "timeout"
-                } else {
-                    "resize_error"
-                };
-                WORKER_LIMITER_GLOBAL_CONCURRENCY_ADJUSTMENT_TOTAL
-                    .with_label_values(&[self.worker_type.as_str(), "error", error_type])
-                    .inc();
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -669,7 +628,7 @@ impl WorkerLimiter {
     /// Samples CPU and queue, calculates new concurrency, and resizes if
     /// needed.
     async fn adjust_concurrency_once(&mut self) -> Result<(), Box<dyn Error>> {
-        let cpu_util = self.sample_cpu_with_metrics()?;
+        let cpu_util = self.sample_cpu_util()?;
         let queue_len = self.waiting_count.load(Ordering::SeqCst);
         let current = self.max_permits.load(Ordering::SeqCst);
         let config = self.dynamic_config.as_ref().unwrap();
@@ -688,8 +647,7 @@ impl WorkerLimiter {
             return Ok(());
         }
 
-        self.execute_resize_with_metrics(new_concurrency, current)
-            .await?;
+        self.execute_resize_with_metrics(new_concurrency).await?;
 
         // Use info! level for visibility: concurrency adjustment is an important
         // configuration change. Only logs when adjustment actually occurs (conditions
