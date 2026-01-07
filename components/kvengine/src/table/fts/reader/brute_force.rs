@@ -8,7 +8,7 @@ use clara_fts::BruteScoredSearcher;
 use super::VIRTUAL_SCORE_COLUMN_ID;
 use crate::table::{
     columnar::{Block, ColumnBuffer, ColumnarFilterReader},
-    fts::util::{build_stringify_fn, StringifyFn},
+    fts::util::{build_stringify_fn, empty_stringify_fn, StringifyFn},
     schema_file::{Schema, SchemaBuf},
     Error, Result,
 };
@@ -104,7 +104,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
             col_info
         };
 
-        let string_fn = build_stringify_fn(fts_col_info)?;
+        let string_fn = build_stringify_fn(fts_col_info).unwrap_or_else(|_| empty_stringify_fn());
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
         Ok(Self {
@@ -149,8 +149,12 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         self.brute_searcher.clear();
         for row in 0..rows {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = (self.string_fn)(fts_data)?;
-                self.brute_searcher.add_document(&fts_text);
+                match (self.string_fn)(fts_data) {
+                    Ok(fts_text) if !fts_text.is_empty() => {
+                        self.brute_searcher.add_document(fts_text.as_ref())
+                    }
+                    _ => self.brute_searcher.add_null(),
+                }
             } else {
                 self.brute_searcher.add_null();
             }
@@ -210,8 +214,12 @@ impl<R: ColumnarFilterReader> FtsBruteForceReader<R> {
         self.brute_searcher.clear();
         for row in 0..rows {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = (self.string_fn)(fts_data)?;
-                self.brute_searcher.add_document(&fts_text);
+                match (self.string_fn)(fts_data) {
+                    Ok(fts_text) if !fts_text.is_empty() => {
+                        self.brute_searcher.add_document(fts_text.as_ref())
+                    }
+                    _ => self.brute_searcher.add_null(),
+                }
             } else {
                 self.brute_searcher.add_null();
             }
