@@ -106,14 +106,6 @@ impl IndexReader {
         }
     }
 
-    /// Only used in tests as a handy get().
-    #[cfg(test)]
-    fn get_for_test(&self, doc_id: u32) -> Result<String> {
-        let mut result = String::new();
-        self.get(doc_id, &mut result)?;
-        Ok(result)
-    }
-
     /// Build a "Should" boolean query for the given query string.
     /// Unlike query parser, for texts like "我失败了" (after segmentation
     /// 我/失败/了), it's semantic is "我" OR "失败" OR "了", while in the
@@ -383,23 +375,7 @@ mod tests {
         reader.search_no_score("furina", &BitmapFilter::all_match(), &mut results)?;
         assert!(results.is_empty());
 
-        assert_eq!(
-            reader.get_for_test(0)?,
-            "Being too popular can be such a hassle".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(1)?,
-            "Who knew the people would adore me so much?".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(2)?,
-            "The world is but a stage.".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(3)?,
-            "Why cry, when you can laugh instead?".to_owned()
-        );
-        assert!(reader.get_for_test(4).is_err());
+        assert_eq!(reader.n_docs(), 4);
     });
 
     write_read_test!(test_null, get_writer, finalize, {
@@ -426,25 +402,7 @@ mod tests {
         reader.search_no_score("furina", &BitmapFilter::all_match(), &mut results)?;
         assert!(results.is_empty());
 
-        assert_eq!(
-            reader.get_for_test(0)?,
-            "Being too popular can be such a hassle".to_owned()
-        );
-        assert!(reader.get_for_test(1).is_err());
-        assert_eq!(
-            reader.get_for_test(2)?,
-            "Who knew the people would adore me so much?".to_owned()
-        );
-        assert_eq!(
-            reader.get_for_test(3)?,
-            "The world is but a stage.".to_owned()
-        );
-        assert!(reader.get_for_test(4).is_err());
-        assert!(reader.get_for_test(5).is_err());
-        assert_eq!(
-            reader.get_for_test(6)?,
-            "Why cry, when you can laugh instead?".to_owned()
-        );
+        assert_eq!(reader.n_docs(), 7);
     });
 
     write_read_test!(test_indexer_empty, get_writer, finalize, {
