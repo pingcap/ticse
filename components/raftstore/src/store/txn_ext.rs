@@ -254,23 +254,20 @@ impl PeerPessimisticLocks {
     where
         F: Fn(&Key, &PessimisticLock) -> bool,
     {
-        let start_bound = start.map_or(Bound::Unbounded, Bound::Included);
-        let end_bound = end.map_or(Bound::Unbounded, Bound::Excluded);
-
         let mut locks = Vec::new();
-        let mut has_remain = false;
-
-        for (key, (lock, _deleted)) in self.map.range((start_bound, end_bound)) {
+        let mut iter = self.map.range((
+            start.map_or(Bound::Unbounded, Bound::Included),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        ));
+        while let Some((key, (lock, _))) = iter.next() {
             if filter(key, lock) {
                 locks.push((key.clone(), lock.to_lock()));
-                if limit > 0 && locks.len() >= limit {
-                    has_remain = true;
-                    break;
-                }
+            }
+            if limit > 0 && locks.len() >= limit {
+                return (locks, iter.next().is_some());
             }
         }
-
-        (locks, has_remain)
+        (locks, false)
     }
 
     /// Group pessimistic locks in the original region to the split regions.
