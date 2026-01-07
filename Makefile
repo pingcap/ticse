@@ -144,7 +144,7 @@ export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${
 export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
 
 # Get cargo package version.
-PKG_VERSION := $(shell cargo pkgid | sed 's/.*@//')
+PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
 # Set TIKV_BUILD_GIT_TAG to git tag.
 HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
 ifeq ($(HAS_GIT_TAG),0)
