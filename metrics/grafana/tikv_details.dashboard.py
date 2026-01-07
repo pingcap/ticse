@@ -9,7 +9,6 @@ from common import (
     OPTIONAL_QUANTILE,
     OPTIONAL_QUANTILE_INPUT,
     Layout,
-    expr_aggr_func,
     expr_avg,
     expr_count_rate,
     expr_histogram_avg,
