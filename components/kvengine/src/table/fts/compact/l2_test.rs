@@ -164,7 +164,7 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     // Term from the "fast" file should map to doc_id=2 -> pk=3.
     let doc_ids = search_doc_ids(&reader, "fast3")?;
     assert_eq!(doc_ids, vec![2]);
-    let (pk_bytes, _, _) = merged_int
+    let (pk_bytes, ..) = merged_int
         .async_at(doc_ids[0] as usize, u64::MAX)
         .await?
         .expect("doc should be visible");
@@ -173,7 +173,7 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     // Term from the "slow" file should map to doc_id=0 -> pk=1.
     let doc_ids = search_doc_ids(&reader, "slow1")?;
     assert_eq!(doc_ids, vec![0]);
-    let (pk_bytes, _, _) = merged_int
+    let (pk_bytes, ..) = merged_int
         .async_at(doc_ids[0] as usize, u64::MAX)
         .await?
         .expect("doc should be visible");
