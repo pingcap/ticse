@@ -331,13 +331,12 @@ async fn build_fts_dirs_for_table(
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
                 let col_pos = index.resolved_col_pos;
-                if block.columns[col_pos].is_null(row_idx) {
+                let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                     indexers[index_i].add_null()?;
-                } else {
-                    let value_ref = block.columns[col_pos].get_not_null_value(row_idx);
-                    // TODO: Handle different encodings, for now assume UTF-8 text
-                    indexers[index_i].add_document(std::str::from_utf8(value_ref)?)?;
-                }
+                    continue;
+                };
+                // TODO: Handle different encodings, for now assume UTF-8 text
+                indexers[index_i].add_document(std::str::from_utf8(value_ref)?)?;
             }
         }
     }

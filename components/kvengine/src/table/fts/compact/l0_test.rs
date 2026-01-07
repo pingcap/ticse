@@ -127,6 +127,46 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_columnar_l0_to_fts_not_null_text_column() -> Result<()> {
+    let table_id = 31;
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column_not_null(7, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: 1,
+            col_id: 7,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    let columnar_file = new_columnar(2, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("abc not null");
+            });
+            row(1, 950, false, |datum| {
+                datum("plain content");
+            });
+        })
+        .finish_as_file();
+
+    let opts = ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, 1)],
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    };
+    let file_data = columnar_to_fts_l0(opts).await?;
+    assert!(!file_data.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_edge_cases() -> Result<()> {
     let table_id = 100;
 
