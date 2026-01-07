@@ -153,7 +153,13 @@ impl ReplicationScheduler {
                 let body_bytes = hyper::body::to_bytes(body).await?;
                 self.handle_add_keyspace(keyspace_id, &body_bytes).await
             }
-            (&Method::DELETE, "/cdc/keyspace") => self.handle_remove_keyspace(keyspace_id).await,
+            (&Method::DELETE, "/cdc/keyspace") => {
+                let force = match extract_bool_param(uri, "force") {
+                    Ok(force) => force,
+                    Err(err) => return Ok(err),
+                };
+                self.handle_remove_keyspace(keyspace_id, force).await
+            }
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
                 self.handle_delete_changefeed(keyspace_id, path).await?
             }
@@ -347,10 +353,14 @@ impl ReplicationScheduler {
             .unwrap()
     }
 
-    async fn handle_remove_keyspace(&self, keyspace_id: u32) -> Response<Body> {
-        info!("handle remove keyspace");
+    async fn handle_remove_keyspace(&self, keyspace_id: u32, force: bool) -> Response<Body> {
+        info!("handle remove keyspace"; "keyspace" => keyspace_id, "force" => force);
         let (cb, fut) = paired_future_callback();
-        self.schedule(CdcMsg::RemoveKeyspace { keyspace_id, cb });
+        self.schedule(CdcMsg::RemoveKeyspace {
+            keyspace_id,
+            force,
+            cb,
+        });
         let res = fut.await.unwrap();
         if let Err(err) = res {
             return Self::error_response(
@@ -393,11 +403,25 @@ pub struct KeyspacesResp {
 }
 
 fn extract_param<'a>(uri: &'a hyper::Uri, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
     uri.query().and_then(|q| {
         q.split('&')
-            .find(|p| p.starts_with(key))
+            .find(|p| p.starts_with(&prefix))
             .map(|p| p.split('=').nth(1).unwrap_or(""))
     })
+}
+
+fn extract_bool_param(uri: &hyper::Uri, key: &str) -> std::result::Result<bool, Response<Body>> {
+    match extract_param(uri, key) {
+        None => Ok(false),
+        Some("") | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => Err(ReplicationScheduler::error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid boolean param \"{key}\""),
+            "CDC:ErrInvalidParam",
+        )),
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -437,15 +461,83 @@ pub(crate) async fn get_cdc_status(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use hyper::http::request;
 
     use super::*;
 
+    const VALID_CHANGEFEED_STATES: [&str; 6] =
+        ["all", "normal", "stopped", "error", "failed", "finished"];
+
+    fn test_cdc_addr() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let make_svc = hyper::service::make_service_fn(|_| async {
+            Ok::<_, hyper::Error>(hyper::service::service_fn(|req| async move {
+                let path = req.uri().path();
+                let query = req.uri().query().unwrap_or("");
+                let query_pairs: HashMap<_, _> =
+                    url::form_urlencoded::parse(query.as_bytes()).collect();
+                let status = if let Some(suffix) = path.strip_prefix("/api/v2/changefeeds/") {
+                    if suffix.is_empty() {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    }
+                } else if path == "/api/v2/changefeeds" {
+                    if let Some(state) = query_pairs.get("state")
+                        && !VALID_CHANGEFEED_STATES.contains(&state.as_ref())
+                    {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    }
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                Ok::<_, hyper::Error>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            }))
+        });
+        let server = hyper::Server::from_tcp(listener).unwrap().serve(make_svc);
+        tokio::spawn(async move {
+            let _ = server.await;
+        });
+        addr.to_string()
+    }
+
     impl ReplicationScheduler {
         fn new_test() -> Self {
-            // TODO: Add proper initialization when needed
-            let (sender, _) = tikv_util::mpsc::unbounded();
+            let (sender, receiver) = tikv_util::mpsc::unbounded();
+            std::thread::spawn(move || {
+                while let Ok(msg) = receiver.recv() {
+                    match msg {
+                        CdcMsg::NewTask { cb, .. } => {
+                            cb(Ok((StatusCode::OK, Bytes::from_static(b"{}"))));
+                        }
+                        CdcMsg::RemoveTask { cb, .. }
+                        | CdcMsg::RemoveKeyspace { cb, .. }
+                        | CdcMsg::AddKeyspace { cb, .. }
+                        | CdcMsg::LoadKeyspaceShards { cb, .. } => {
+                            cb(Ok(()));
+                        }
+                        CdcMsg::GetKeyspaces { cb } => {
+                            cb(Vec::new());
+                        }
+                        CdcMsg::LoadKeyspaceShardMetas { cb, .. } => {
+                            cb(Ok(std::collections::HashMap::new()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
             let cdc_addrs = Arc::new(dashmap::DashMap::new());
+            cdc_addrs.insert(1, test_cdc_addr());
             ReplicationScheduler::new(
                 sender,
                 cdc_addrs,
@@ -581,5 +673,42 @@ mod tests {
             .unwrap();
         let resp = worker.handle_http_request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_extract_param() {
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id2=1&keyspace_id=2");
+        assert_eq!(extract_param(&uri, "keyspace_id"), Some("2"));
+        assert_eq!(extract_param(&uri, "keyspace_id2"), Some("1"));
+        assert_eq!(extract_param(&uri, "keyspace_id3"), None);
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=123");
+        assert_eq!(extract_param(&uri, "keyspace_id"), Some("123"));
+
+        let uri = Uri::from_static("/cdc/keyspace?force=1&keyspace=");
+        assert_eq!(extract_param(&uri, "keyspace_id"), None);
+        assert_eq!(extract_param(&uri, "keyspace"), Some(""));
+    }
+
+    #[test]
+    fn test_extract_bool_param() {
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1");
+        assert!(!extract_bool_param(&uri, "force").unwrap());
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1&force=1");
+        assert!(extract_bool_param(&uri, "force").unwrap());
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1&force=true");
+        assert!(extract_bool_param(&uri, "force").unwrap());
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1&force=0");
+        assert!(!extract_bool_param(&uri, "force").unwrap());
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1&force=false");
+        assert!(!extract_bool_param(&uri, "force").unwrap());
+
+        let uri = Uri::from_static("/cdc/keyspace?keyspace_id=1&force=maybe");
+        let err_resp = extract_bool_param(&uri, "force").unwrap_err();
+        assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
