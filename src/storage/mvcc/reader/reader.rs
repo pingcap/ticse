@@ -61,14 +61,13 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         let cloud_reader = CloudReader::new(snap.clone(), fill_cache);
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
-        let version = snapshot.ext().get_data_version().unwrap_or(0);
         SnapshotReader {
             start_ts,
             cloud_reader,
             _phantom: std::marker::PhantomData,
             txn_ext,
             term,
-            version,
+            version: 0,
         }
     }
 
@@ -77,14 +76,13 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         let cloud_reader = CloudReader::new(snap.clone(), !ctx.get_not_fill_cache());
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
-        let version = snapshot.ext().get_data_version().unwrap_or(0);
         SnapshotReader {
             start_ts,
             cloud_reader,
             _phantom: std::marker::PhantomData,
             txn_ext,
             term,
-            version,
+            version: ctx.get_region_epoch().get_version(),
         }
     }
 
