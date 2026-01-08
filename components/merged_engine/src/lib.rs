@@ -153,8 +153,15 @@ impl Default for MergedEngineConfig {
 
 const MAX_PENDING_TARGETS: usize = 8;
 
+/// Target of region progress.
+///
+/// `ts`: The target timestamp of the corresponding WAL.
+/// `log_idx`: The last log index of the region in the corresponding WAL.
+///
+/// When `commit_index` reaches `log_idx`, the region can safely advance
+/// `safe_target_ts` (resolved_ts) to `ts`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-struct PendingTargetItem {
+struct RegionProgressTarget {
     ts: TimeStamp,
     log_idx: u64,
 }
@@ -173,7 +180,7 @@ pub struct RegionProgress {
     persist_progress: RegionPersistProgress,
 
     safe_target_ts: TimeStamp,
-    pending_targets: VecDeque<PendingTargetItem>,
+    pending_targets: VecDeque<RegionProgressTarget>,
 }
 
 impl fmt::Debug for RegionProgress {
@@ -264,6 +271,7 @@ impl RegionProgress {
             return self.safe_target_ts;
         }
 
+        // All logs are committed.
         if self.commit_index >= self.last_index {
             self.safe_target_ts = target_ts;
             debug!("{} update_safe_target_ts: {:?}", tag, self.safe_target_ts);
@@ -274,6 +282,7 @@ impl RegionProgress {
             return self.safe_target_ts;
         }
 
+        // Find the latest committed log and associated target ts.
         while let Some(pending) = self.pending_targets.front() {
             if self.commit_index >= pending.log_idx {
                 self.safe_target_ts = pending.ts;
@@ -284,7 +293,8 @@ impl RegionProgress {
             }
         }
 
-        let new_pending = PendingTargetItem {
+        // Append the new target.
+        let new_pending = RegionProgressTarget {
             ts: target_ts,
             log_idx: self.last_index,
         };

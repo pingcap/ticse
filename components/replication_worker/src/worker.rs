@@ -1351,6 +1351,10 @@ impl ReplicationWorker {
             {
                 for err in errors {
                     if let Some(target) = err.target {
+                        let store_id_str = target.store_id.to_string();
+                        REP_UPDATE_STORE_COUNTER
+                            .with_label_values(&[&store_id_str, "on_error_advance_target"])
+                            .inc();
                         warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
                                 "err" => ?err.err, "store" => self.merged_store_id());
                         self.merged_engine.update_store_progress(
@@ -2145,6 +2149,7 @@ impl ReplicationWorker {
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
+            self.merged_engine.remove_shard(region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
         self.runtime.spawn(async move {
