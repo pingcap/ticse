@@ -52,7 +52,7 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfengine::{
     iterator::WalIterator, raft_state_key, region_state_key, RaftLogOp, RfEngine, WriteBatch,
-    KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX,
+    TRUNCATE_ALL_INDEX,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
@@ -73,7 +73,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     debug, error, info, mpsc,
     time::Instant,
-    trace, warn, Either,
+    trace, warn,
 };
 use txn_types::TimeStamp;
 
@@ -151,18 +151,6 @@ impl Default for MergedEngineConfig {
     }
 }
 
-// When region has synced to `commit_index_for_truncated`, Raft logs can be
-// truncated to `truncated_index`.
-// Merged engine can not determine the truncated index when shard is not loaded
-// (see `Shard::data_all_persisted`). So we record the truncated index along
-// with the relevant commit index from upstream TiKV to know when the
-// `truncated_index` can be used.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TruncatedIndex {
-    pub truncated_index: u64,
-    pub commit_index_for_truncate: u64,
-}
-
 const MAX_PENDING_TARGETS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -182,11 +170,6 @@ pub struct RegionProgress {
     // Last index of uncommitted raft logs (in `entries`).
     // Note that it's not necessary to be `commit_index <= last_index`.
     last_index: u64,
-
-    pub truncated_index: TruncatedIndex,
-    // The original commit index sync from upstream TiKV to associate with the truncated index. As
-    // these two may not be in the same write batch.
-    pub origin_commit_indexes: HashMap<u64 /* store_id */, u64 /* commit_index */>,
     persist_progress: RegionPersistProgress,
 
     safe_target_ts: TimeStamp,
@@ -202,8 +185,6 @@ impl fmt::Debug for RegionProgress {
             .field("synced", &self.synced_index)
             .field("commit", &self.commit_index)
             .field("last", &self.last_index)
-            .field("truncated", &self.truncated_index)
-            .field("origin_commits", &self.origin_commit_indexes)
             .field("persist", &self.persist_progress)
             .field("safe_target", &self.safe_target_ts)
             .field("pending_targets", &self.pending_targets)
@@ -220,8 +201,6 @@ impl RegionProgress {
             synced_index: 0,
             commit_index: 0,
             last_index: 0,
-            truncated_index: TruncatedIndex::default(),
-            origin_commit_indexes: HashMap::default(),
             persist_progress: RegionPersistProgress::default(),
             safe_target_ts: TimeStamp::zero(),
             pending_targets: VecDeque::default(),
@@ -332,15 +311,6 @@ impl RegionProgress {
             self
         );
         self.synced_index >= self.commit_index
-    }
-
-    #[inline]
-    pub fn truncated_index_old(&self) -> u64 {
-        self.truncated_index.truncated_index
-    }
-
-    pub fn is_synced_for_truncate(&self) -> bool {
-        self.synced_index >= self.truncated_index.commit_index_for_truncate
     }
 
     pub fn data_persisted_log_index(&self) -> u64 {
@@ -897,17 +867,6 @@ impl MergedEngine {
 
                     region_progress.update_commit_index(origin_commit);
                     region_progress.synced_index = preprocess_index;
-                    if !shard_meta_is_restored_from_snapshot(&shard_meta, origin_commit) {
-                        region_progress.truncated_index = TruncatedIndex {
-                            truncated_index: origin_truncated_index,
-                            commit_index_for_truncate: origin_commit,
-                        };
-                    } else {
-                        debug!(
-                            "{} recover_from_backup: ignore truncated index {}",
-                            tag, origin_truncated_index
-                        );
-                    }
                 }
 
                 if raft_wb.estimated_size() >= ctx.config.raft_write_batch_size.0 as usize {
@@ -1040,12 +999,6 @@ impl MergedEngine {
                     .get_truncated_index(region_id)
                     .unwrap_or(RAFT_INIT_LOG_INDEX),
             );
-            region_progress.truncated_index = TruncatedIndex {
-                truncated_index: merged_raft
-                    .get_truncated_index(region_id)
-                    .unwrap_or(RAFT_INIT_LOG_INDEX),
-                commit_index_for_truncate: raft_state.get_commit(),
-            };
             if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
                 region_progress.entries = entries.clone();
             }
@@ -1310,45 +1263,12 @@ impl MergedEngine {
                     debug!("{} update_wal: truncate all", tag; "origin" => %origin_tag);
                     continue;
                 }
-                let is_restored_snapshot =
-                    if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
-                        let origin_commit = raft_state.get_commit();
-                        progress
-                            .origin_commit_indexes
-                            .insert(store_id, origin_commit);
-                        if progress.update_commit_index(origin_commit) {
-                            debug!(
-                                "{} update_wal: advance commit index {}",
-                                tag, progress.commit_index; "origin" => %origin_tag);
-                        }
-                        peer_is_restored_from_snapshot(
-                            tag,
-                            "update_wal",
-                            Either::Left(&origin_wb),
-                            peer_id,
-                            origin_commit,
-                        )
-                    } else {
-                        false
-                    };
-                if !is_restored_snapshot {
-                    if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
-                        if progress.truncated_index_old() < truncated_idx
-                            && truncated_idx != TRUNCATE_ALL_INDEX
-                        {
-                            if let Some(origin_commit) =
-                                progress.origin_commit_indexes.get(&store_id).cloned()
-                            {
-                                progress.truncated_index = TruncatedIndex {
-                                    truncated_index: truncated_idx,
-                                    commit_index_for_truncate: origin_commit,
-                                };
-                                debug!("{} update_wal: set truncated index {:?}", tag, progress.truncated_index; "origin" => %origin_tag);
-                            } else {
-                                debug!("{} update_wal: ignore truncated index {}, no origin commit index", tag, truncated_idx;
-                                    "origin" => %origin_tag, "origin_commits" => ?progress.origin_commit_indexes);
-                            }
-                        }
+                if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
+                    let origin_commit = raft_state.get_commit();
+                    if progress.update_commit_index(origin_commit) {
+                        debug!(
+                            "{} update_wal: advance commit index {}",
+                            tag, progress.commit_index; "origin" => %origin_tag);
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
@@ -1864,15 +1784,12 @@ impl MergedEngine {
             progress.entries.retain(|&index, _| index > synced_index);
 
             let truncate_index = progress.data_persisted_log_index();
-            let truncated_idx_old = progress
-                .is_synced_for_truncate()
-                .then(|| progress.truncated_index_old());
             let truncate_raft_log =
                 self.truncate_region_raft_log(tag, region_id, truncate_index, raft_wb);
             debug!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
                 tag, synced_index, truncate_raft_log;
-                "truncate_idx" => truncate_index, "truncated_idx_old" => ?truncated_idx_old,
+                "truncate_idx" => truncate_index,
             );
         }
     }
@@ -1951,10 +1868,6 @@ impl MergedEngine {
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();
-            progress.truncated_index = TruncatedIndex {
-                truncated_index: TRUNCATE_ALL_INDEX,
-                commit_index_for_truncate: 0,
-            };
         }
     }
 
@@ -2326,47 +2239,4 @@ pub fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
     // keyspace.
     region_local_state.state == PeerState::Tombstone
         || !is_region_initialized(region_local_state.get_region())
-}
-
-// Used to ignore the truncated index of peers just restored from snapshot.
-// As we don't handle restore snapshot, the logs before this truncated index may
-// not be persisted.
-// Ref: `PeerStorage::restore_snapshot`.
-fn peer_is_restored_from_snapshot(
-    tag: ShardTag,
-    ctx: &str,
-    wb_or_rf: Either<&rfengine::WriteBatch, &rfengine::RfEngine>,
-    peer_id: u64,
-    commit_index: u64,
-) -> bool {
-    let shard_meta_bin_opt = match wb_or_rf {
-        Either::Left(wb) => wb.get_state_bytes(peer_id, KV_ENGINE_META_KEY),
-        Either::Right(rf) => rf.get_state(peer_id, KV_ENGINE_META_KEY),
-    };
-    if let Some(shard_meta_bin) = shard_meta_bin_opt {
-        // `KV_ENGINE_META_DIFF_KEY` & `KV_ENGINE_META_SNAP_DIFF_KEY` are not checked as
-        // there would be other writes in the batch.
-        let mut cs = kvenginepb::ChangeSet::default();
-        if let Err(err) = cs.merge_from_bytes(&shard_meta_bin) {
-            warn!("unmarshal shard meta failed: {:?}", err);
-            debug_assert!(false);
-            return false;
-        }
-        let origin_tag = ShardTag::new(tag.engine_id, IdVer::new(cs.shard_id, cs.shard_ver));
-        let ok = cs_is_restored_from_snapshot(&cs, commit_index);
-        if ok {
-            debug!("{} {}: restored from snapshot", tag, ctx;
-                "origin" => %origin_tag, "seq" => cs.sequence, "commit" => commit_index);
-        }
-        return ok;
-    }
-    false
-}
-
-fn cs_is_restored_from_snapshot(cs: &kvenginepb::ChangeSet, commit_index: u64) -> bool {
-    cs.sequence > commit_index
-}
-
-fn shard_meta_is_restored_from_snapshot(shard_meta: &ShardMeta, commit_index: u64) -> bool {
-    shard_meta.seq > commit_index
 }
