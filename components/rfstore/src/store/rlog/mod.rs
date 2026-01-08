@@ -4,10 +4,13 @@ use std::mem;
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
-use kvengine::IdVer;
+use kvengine::{table::SnapVersion, IdVer};
+use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
 use tikv_util::codec::number::U64_SIZE;
+
+use crate::store::is_change_set_affect_mem_table;
 
 pub fn get_custom_log(req: &RaftCmdRequest) -> Option<CustomRaftLog<'_>> {
     if !req.has_custom_request() {
@@ -225,6 +228,24 @@ impl<'a> CustomRaftLog<'a> {
         txn_file_ref.merge_from_bytes(&self.data[HEADER_SIZE..])?;
         Ok(txn_file_ref)
     }
+
+    pub fn is_affect_memtable(&self) -> AffectMemtable {
+        match self.get_type() {
+            CustomRaftLogType::EngineMeta => {
+                let cs = self.get_change_set().unwrap();
+                if let Some(snap) = get_any_snap_from_changeset(&cs) {
+                    AffectMemtable::PersistForIndex(snap.data_sequence)
+                } else if cs.has_flush() {
+                    AffectMemtable::PersistForVersion(cs.get_flush().version.into())
+                } else if is_change_set_affect_mem_table(&cs) {
+                    AffectMemtable::Write
+                } else {
+                    AffectMemtable::None
+                }
+            }
+            _ => AffectMemtable::Write,
+        }
+    }
 }
 
 pub struct CustomBuilder {
@@ -428,6 +449,13 @@ impl TrimOverBoundParameter {
     pub fn is_for_shard(&self, shard_id: u64) -> bool {
         Some(shard_id) == self.source_shard_id() || Some(shard_id) == self.target_shard_id()
     }
+}
+
+pub enum AffectMemtable {
+    None,
+    Write,
+    PersistForIndex(u64),
+    PersistForVersion(SnapVersion),
 }
 
 #[cfg(test)]
