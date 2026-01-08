@@ -1721,9 +1721,9 @@ impl StatusServer {
             (true, None)
         };
 
-        let s3fs = kvengine::dfs::S3Fs::new_with_runtime_from_config(s3fs_pool, dfs_conf);
+        let dfs = kvengine::dfs::CloudFs::from_config_with_runtime(dfs_conf, s3fs_pool);
         let (callback, future) = paired_future_callback();
-        let task = rfengine::BackupTask::new(Box::new(s3fs), callback, backup_config);
+        let task = rfengine::BackupTask::new(Box::new(dfs), callback, backup_config);
         engine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {

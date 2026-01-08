@@ -24,7 +24,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, CloudFs, Dfs};
+use kvengine::dfs::{self, CloudFs};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;

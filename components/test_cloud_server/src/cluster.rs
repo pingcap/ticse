@@ -183,7 +183,9 @@ impl ServerCluster {
 
     fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
-        if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+        if (dfs_conf.s3_bucket.is_empty()
+            && dfs_conf.s3_endpoint.is_empty()
+            && dfs_conf.az_account_name.is_empty())
             || dfs_conf.s3_endpoint == "local"
         {
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
@@ -191,14 +193,7 @@ impl ServerCluster {
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
-                dfs_conf.prefix.clone(),
-                dfs_conf.s3_endpoint.clone(),
-                dfs_conf.s3_key_id.clone(),
-                dfs_conf.s3_secret_key.clone(),
-                dfs_conf.s3_region.clone(),
-                dfs_conf.s3_bucket.clone(),
-            ))
+            Arc::new(kvengine::dfs::CloudFs::from_config(dfs_conf.clone()))
         }
     }
 

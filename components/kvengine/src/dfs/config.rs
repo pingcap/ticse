@@ -9,27 +9,20 @@ pub struct Config {
     pub prefix: String,
 
     pub s3_endpoint: String,
-
     pub s3_key_id: String,
-
     pub s3_secret_key: String,
-
     pub s3_bucket: String,
-
     pub s3_region: String,
 
     pub az_endpoint: String,
-
     pub az_account_name: String,
-
     pub az_shared_key: String,
-
     pub az_container: String,
+    pub az_use_managed_identity: bool,
+    pub az_managed_identity_client_id: String,
 
     pub remote_compactor_addr: String,
-
     pub zstd_compression_level: String,
-
     pub allow_fallback_local: bool,
 }
 
@@ -46,6 +39,8 @@ impl Default for Config {
             az_account_name: "".to_string(),
             az_shared_key: "".to_string(),
             az_container: "".to_string(),
+            az_use_managed_identity: false,
+            az_managed_identity_client_id: "".to_string(),
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
@@ -83,6 +78,8 @@ impl Config {
         Self::env_or_default("DFS_AZ_ACCOUNT_NAME", &mut self.az_account_name);
         Self::env_or_default("DFS_AZ_SHARED_KEY", &mut self.az_shared_key);
         Self::env_or_default("DFS_AZ_CONTAINER", &mut self.az_container);
+        Self::env_or_default_bool("DFS_AZ_USE_MANAGED_IDENTITY", &mut self.az_use_managed_identity);
+        Self::env_or_default("DFS_AZ_MANAGED_IDENTITY_CLIENT_ID", &mut self.az_managed_identity_client_id);
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default(
             "DFS_ZSTD_COMPRESSION_LEVEL",

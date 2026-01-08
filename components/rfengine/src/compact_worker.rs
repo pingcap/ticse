@@ -23,7 +23,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use file_system::IoRateLimiter;
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::CloudFs;
 use protobuf::Message;
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
@@ -75,7 +75,7 @@ pub(crate) struct CompactWorker {
     >,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
-    s3fs: Option<Arc<S3Fs>>,
+    dfs: Option<Arc<CloudFs>>,
     last_snap_epoch_id: u32,
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
@@ -105,7 +105,7 @@ impl CompactWorker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
-        s3fs: Option<Arc<S3Fs>>,
+        dfs: Option<Arc<CloudFs>>,
         healthy: Healthy,
         rate_limiter: Arc<IoRateLimiter>,
         sync_concurrency: usize,
@@ -131,7 +131,7 @@ impl CompactWorker {
             snap_task_handle: None,
             buf: vec![],
             compacted_epoch,
-            s3fs,
+            dfs,
             last_snap_epoch_id: 0,
             rlog_cache,
             rlog_compression_type: compress_type,
@@ -147,7 +147,7 @@ impl CompactWorker {
     }
 
     pub(crate) fn is_lightweight_enabled(&self) -> bool {
-        self.s3fs.is_some()
+        self.dfs.is_some()
     }
 
     pub(crate) fn run(&mut self) {
@@ -504,7 +504,7 @@ impl CompactWorker {
         // `rlog_obj` should be written to DFS at the end, as we scan for latest
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
-        let s3fs = self.s3fs.as_ref().unwrap().clone();
+        let dfs = self.dfs.as_ref().unwrap().clone();
         // We use the same DFS_WORKER_THREAD_NAME thread name to make panic mark file
         // work.
         let stat = self.statistic.clone();
@@ -513,7 +513,7 @@ impl CompactWorker {
             .spawn_wrapper(move || {
                 for obj in [meta_obj, rlog_obj] {
                     let length = obj.1.len();
-                    if let Err(err) = s3fs.put_objects(vec![obj]) {
+                    if let Err(err) = dfs.put_objects(vec![obj]) {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
                         return Err((epoch_id, err));
                     }

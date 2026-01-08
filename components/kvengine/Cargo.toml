@@ -24,9 +24,11 @@ api_version = { path = "../api_version" }
 arrow-buffer = "53.1.0"
 async-recursion = "1.1"
 async-trait = "0.1"
-azure_core = { version = "0.1.0", git = "https://github.com/Azure/azure-sdk-for-rust" }
-azure_identity = { version = "0.1.0", git = "https://github.com/Azure/azure-sdk-for-rust" }
-azure_storage = { version = "0.1.0", git = "https://github.com/Azure/azure-sdk-for-rust", default-features = false, features = ["account", "blob"] }
+azure_core = { version = "0.18", default-features = false, features = ["hmac_openssl", "enable_reqwest"] }
+azure_identity = { version = "0.18", default-features = false, features = ["enable_reqwest"] }
+azure_storage = { version = "0.18", default-features = false, features = ["enable_reqwest"] }
+azure_storage_blobs = { version = "0.18", default-features = false, features = ["enable_reqwest"] }
+chrono = "0.4"
 aws = { path = "../cloud/aws" }
 backtrace = "0.3"
 base64 = "0.13"

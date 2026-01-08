@@ -1,25 +1,24 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::{Debug, Formatter},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
+use futures::StreamExt;
+use url::Url;
 
-use tikv_util::sys::thread::ThreadBuildWrapper;
 
 use async_trait::async_trait;
-use azure_core::prelude::*;
-use azure_storage::{
-    blob::prelude::*,
-    core::{prelude::*, ConnectionStringBuilder},
-};
+use azure_identity::DefaultAzureCredential;
+use azure_storage::StorageCredentials;
+use azure_storage_blobs::prelude::*;
 use bytes::Bytes;
+use chrono::{DateTime, Utc, TimeZone};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, config::Config, Dfs, Error, FileType, Options, Result, MetricsFileType,
+use crate::dfs::{config::Config, Dfs, Error, FileType, Options, Result, MetricsFileType,
     KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY, KVENGINE_DFS_REQUEST_COUNTER,
     KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT, s3::Tagging,
 };
@@ -33,10 +32,12 @@ pub struct AzureFs {
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
 
-fn map_azure_error<E: std::fmt::Display>(e: E) -> Error {
+fn map_azure_error(e: azure_core::Error) -> Error {
     let s = e.to_string();
     if s.contains("404") || s.contains("NotFound") {
         Error::NoSuchKey(s)
+    } else if s.contains("403") || s.contains("AuthorizationPermissionMismatch") {
+        Error::Other(format!("Azure 403 Authorization Error (check RBAC permissions/Audience): {}", s))
     } else {
         Error::Other(format!("Azure error: {}", s))
     }
@@ -60,7 +61,6 @@ impl AzureFs {
             .worker_threads(2)
             .enable_all()
             .thread_name("azure-client")
-            .with_sys_hooks()
             .build()
             .unwrap();
         Self::new_with_runtime(Arc::new(runtime), config)
@@ -73,14 +73,14 @@ impl AzureFs {
 
     pub fn new_for_test(
         runtime: Arc<Runtime>,
-        container_client: Arc<ContainerClient>,
+        container_client: ContainerClient,
         prefix: String,
         container: String,
         blob_storage_url: String,
     ) -> Self {
         let core = Arc::new(AzureFsCore::new_for_test(
             runtime,
-            container_client,
+            Arc::new(container_client),
             prefix,
             container,
             blob_storage_url,
@@ -98,51 +98,71 @@ impl std::ops::Deref for AzureFs {
 }
 
 pub struct AzureFsCore {
-    container_client: Arc<ContainerClient>,
+    container_client: Arc<RwLock<Arc<ContainerClient>>>,
     prefix: String,
     runtime: Arc<Runtime>,
     container: String,
     blob_storage_url: String,
+    
+    // For Managed Identity refresh
+    managed_identity_info: Option<ManagedIdentityInfo>,
+}
+
+struct ManagedIdentityInfo {
+    credential: Arc<DefaultAzureCredential>,
+    account_name: String,
+    container_name: String,
+    token_expires_on: Arc<RwLock<DateTime<Utc>>>,
+    http_client: Arc<dyn azure_core::HttpClient>,
 }
 
 impl AzureFsCore {
     pub fn new(runtime: Arc<Runtime>, config: Config) -> Self {
         // Create HTTP client
-        // Use reqwest which implements azure_core::HttpClient
         let http_client: Arc<dyn azure_core::HttpClient> = Arc::new(reqwest::Client::new());
 
-        let container_client = if !config.az_endpoint.is_empty() {
-            // Use specific endpoint if provided (e.g. for Azurite or custom endpoints)
-            // Use connection string construction similar to azblob.rs logic could be used here,
-            // but we'll try to use explicit client construction.
-            
-            // If explicit endpoint + shared key
-            if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
-                 let connection_string = ConnectionStringBuilder::new()
-                    .account_name(&config.az_account_name)
-                    .account_key(&config.az_shared_key)
-                    .blob_endpoint(&config.az_endpoint)
-                    .build();
-                
-                 StorageAccountClient::new_connection_string(
-                    http_client.clone(),
-                    &connection_string,
-                 )
-                 .expect("failed to create storage client from connection string")
-                 .as_storage_client()
-                 .as_container_client(&config.az_container)
+        let mut managed_identity_info = None;
+        let container_client = if config.az_use_managed_identity {
+             if !config.az_managed_identity_client_id.is_empty() {
+                 std::env::set_var("AZURE_CLIENT_ID", &config.az_managed_identity_client_id);
+             }
+             let credential = Arc::new(DefaultAzureCredential::default());
+              let resource = format!("https://{}.blob.core.windows.net", config.az_account_name);
+             
+             let token_response = runtime.block_on(async {
+                 use azure_core::auth::TokenCredential;
+                  credential.get_token(&[&resource.as_str()]).await
+             }).expect("failed to get azure token");
+
+             let storage_credentials = StorageCredentials::bearer_token(token_response.token.secret().to_string());
+             let storage_client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
+                 .container_client(&config.az_container);
+             
+             managed_identity_info = Some(ManagedIdentityInfo {
+                 credential,
+                 account_name: config.az_account_name.clone(),
+                 container_name: config.az_container.clone(),
+                 token_expires_on: Arc::new(RwLock::new(Utc.timestamp_opt(token_response.expires_on.unix_timestamp(), 0).single().unwrap_or(Utc::now()))),
+                 http_client: http_client.clone(),
+             });
+
+             Arc::new(RwLock::new(Arc::new(storage_client)))
+        } else if !config.az_endpoint.is_empty() {
+            let client = if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
+                 let connection_string = azure_storage::ConnectionString::new(&config.az_endpoint)
+                     .expect("failed to parse azure connection string");
+                 let account = connection_string.account_name.expect("account name missing in connection string");
+                 let creds = connection_string.storage_credentials().expect("failed to get credentials from connection string");
+                 BlobServiceClient::new(account, creds).container_client(&config.az_container)
             } else {
                  panic!("Azure endpoint provided without account name/key");
-            }
+            };
+            Arc::new(RwLock::new(Arc::new(client)))
         } else if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
-            // Standard Azure public cloud
-            StorageAccountClient::new_access_key(
-                http_client.clone(),
-                &config.az_account_name,
-                &config.az_shared_key,
-            )
-            .as_storage_client()
-            .as_container_client(&config.az_container)
+            let storage_credentials = StorageCredentials::access_key(config.az_account_name.clone(), config.az_shared_key.clone());
+            let client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
+                .container_client(&config.az_container);
+            Arc::new(RwLock::new(Arc::new(client)))
         } else {
              panic!("Azure credentials missing");
         };
@@ -155,10 +175,11 @@ impl AzureFsCore {
 
         Self {
             container_client,
-            prefix: config.prefix,
+            prefix: config.prefix.trim_start_matches('/').trim_end_matches('/').to_string(),
             runtime,
             container: config.az_container,
             blob_storage_url,
+            managed_identity_info,
         }
     }
 
@@ -170,14 +191,45 @@ impl AzureFsCore {
         blob_storage_url: String,
     ) -> Self {
         Self {
-            container_client,
+            container_client: Arc::new(RwLock::new(container_client)),
             prefix,
             runtime,
             container,
             blob_storage_url,
+            managed_identity_info: None,
         }
     }
 
+    async fn get_client(&self) -> Arc<ContainerClient> {
+        if let Some(info) = &self.managed_identity_info {
+            let expires_on = *info.token_expires_on.read().unwrap();
+            let now = Utc::now();
+            
+            if expires_on - now < chrono::Duration::minutes(5) {
+                let resource = format!("https://{}.blob.core.windows.net", info.account_name);
+                
+                let credential = info.credential.clone();
+                let res = async move {
+                    use azure_core::auth::TokenCredential;
+                    credential.get_token(&[&resource]).await
+                }.await;
+                
+                if let Ok(token_response) = res {
+                    let mut expires_on_write = info.token_expires_on.write().unwrap();
+                    *expires_on_write = Utc.timestamp_opt(token_response.expires_on.unix_timestamp(), 0).single().unwrap_or(Utc::now());
+                    
+                    let storage_credentials = StorageCredentials::bearer_token(token_response.token.secret().to_string());
+                    let new_storage_client = BlobServiceClient::new(info.account_name.clone(), storage_credentials)
+                        .container_client(&info.container_name);
+                    
+                    let mut client_write = self.container_client.write().unwrap();
+                    *client_write = Arc::new(new_storage_client);
+                }
+            }
+        }
+        
+        self.container_client.read().unwrap().clone()
+    }
 
 
     pub fn get_prefix(&self) -> String {
@@ -201,6 +253,50 @@ impl AzureFsCore {
         self.container.clone()
     }
 
+    pub async fn exist(&self, key: String, _version_id: String) -> Result<bool> {
+        let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
+        let file_type = self.get_file_type_from_key(&key);
+
+        loop {
+            let start_time = Instant::now_coarse();
+            KVENGINE_DFS_REQUEST_COUNTER.get.get(file_type).inc();
+
+            let client = self.get_client().await;
+            let builder = client.blob_client(&key).get_properties();
+            let result = builder.await;
+
+            match result {
+                Ok(_) => {
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY.get.get(file_type).observe(duration.as_secs_f64());
+                    
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY.get.get(file_type).observe(duration_with_retry.as_secs_f64());
+                    
+                    return Ok(true);
+                }
+                Err(e) => {
+                    let err = map_azure_error(e);
+                    if let Error::NoSuchKey(_) = err {
+                        return Ok(false);
+                    }
+
+                    if is_azure_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                        KVENGINE_DFS_RETRY_COUNTER.get.get(file_type).inc();
+                        retry_cnt += 1;
+                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                        continue;
+                    }
+                    
+                    error!("failed to check azure blob {} existence, reach max retry count {}, err {:?}", key, MAX_RETRY_COUNT, err);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     pub async fn retain_file(&self, _file_key: &str) -> Result<()> {
         // Azure retention not implemented yet / handled by policy
         Ok(())
@@ -212,10 +308,11 @@ impl AzureFsCore {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> Result<(Vec<ListObjectContent>, bool, Option<String>)> {
-        let effective_prefix = if let Some(p) = prefix {
-            format!("{}/{}", self.prefix, p)
-        } else {
-            self.prefix.clone()
+        let effective_prefix = match (self.prefix.is_empty(), prefix) {
+            (true, Some(p)) => p.trim_start_matches('/').to_string(),
+            (false, Some(p)) => format!("{}/{}", self.prefix, p.trim_start_matches('/')),
+            (true, None) => "".to_string(),
+            (false, None) => self.prefix.clone(),
         };
 
         let mut retry_cnt = 0;
@@ -225,23 +322,28 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
 
-            let builder = self.container_client.list_blobs()
-                .prefix(&*effective_prefix);
+            let client = self.get_client().await;
+            let mut builder = client.list_blobs();
+            builder = builder.prefix(effective_prefix.clone());
 
-            let result = builder.execute().await
-                .map_err(|e| Error::Other(format!("Azure list failed: {}", e)));
+            let mut stream = builder.into_stream();
+            let result = match stream.next().await {
+                Some(res) => res.map_err(map_azure_error),
+                None => Err(Error::Other("empty list response".to_string())),
+            };
 
-            if result.is_ok() {
-                let response = result.unwrap();
+            if let Ok(response) = result {
                 let mut contents = Vec::new();
-                let prefix_slash = format!("{}/", self.prefix);
+                let prefix_slash = if self.prefix.is_empty() { "".to_string() } else { format!("{}/", self.prefix) };
 
-                for blob in response.blobs.blobs {
-                    let blob_name = blob.name;
-                    let key = if blob_name.starts_with(&prefix_slash) {
+                for blob in response.blobs.blobs() {
+                    let blob_name = &blob.name;
+                    let key = if !prefix_slash.is_empty() && blob_name.starts_with(&prefix_slash) {
                         blob_name[prefix_slash.len()..].to_string()
-                    } else if blob_name.starts_with(&self.prefix) && self.prefix.ends_with('/') {
+                    } else if !self.prefix.is_empty() && blob_name.starts_with(&self.prefix) && self.prefix.ends_with('/') {
                         blob_name[self.prefix.len()..].to_string()
+                    } else if self.prefix.is_empty() {
+                        blob_name.clone()
                     } else {
                         blob_name.clone()
                     };
@@ -250,8 +352,8 @@ impl AzureFsCore {
                         contents.push(ListObjectContent {
                             key,
                             size: blob.properties.content_length,
-                            last_modified: blob.properties.last_modified.to_rfc3339(),
-                            storage_class: blob.properties.access_tier.map(|t| t.to_string()).unwrap_or_else(|| "STANDARD".to_string()),
+                            last_modified: Utc.timestamp_opt(blob.properties.last_modified.unix_timestamp(), 0).single().unwrap_or(Utc::now()).to_rfc3339(),
+                            storage_class: blob.properties.access_tier.as_ref().map(|t| t.to_string()).unwrap_or_else(|| "STANDARD".to_string()),
                         });
                     }
 
@@ -299,7 +401,11 @@ impl AzureFsCore {
         delimiter: Option<&str>,
     ) -> Result<Vec<String>> {
         let delimiter = delimiter.unwrap_or("/");
-        let effective_prefix = format!("{}/{}", self.prefix, prefix);
+        let effective_prefix = if self.prefix.is_empty() {
+            prefix.trim_start_matches('/').to_string()
+        } else {
+            format!("{}/{}", self.prefix, prefix.trim_start_matches('/'))
+        };
         
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now_coarse();
@@ -308,21 +414,20 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
 
-            let builder = self.container_client.list_blobs()
-                .prefix(&*effective_prefix)
-                .delimiter(delimiter);
+            let client = self.get_client().await;
+            let mut builder = client.list_blobs();
+            builder = builder.prefix(effective_prefix.clone());
+            builder = builder.delimiter(delimiter.to_string());
 
-            let result = builder.execute().await
-                .map_err(|e| Error::Other(format!("Azure list_folders failed: {}", e)));
+            let mut stream = builder.into_stream();
+            let result = match stream.next().await {
+                Some(res) => res.map_err(map_azure_error),
+                None => Err(Error::Other("empty list response".to_string())),
+            };
 
-            if result.is_ok() {
-                let response = result.unwrap();
-                let prefixes = response.blobs.blob_prefix.unwrap_or_default()
-                    .into_iter()
-                    .map(|p| {
-                        let name = p.name;
-                        name
-                    })
+            if let Ok(response) = result {
+                let prefixes = response.blobs.prefixes()
+                    .map(|p| p.name.clone())
                     .collect();
 
                 let duration = start_time.saturating_elapsed();
@@ -386,10 +491,12 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.copy.get(file_type).inc();
 
-            let target_blob_client = self.container_client.as_blob_client(target_key);
-            let source_url = format!("{}/{}/{}", self.blob_storage_url, self.container, source_key);
+            let client = self.get_client().await;
+            let target_blob_client = client.blob_client(target_key);
+            let source_url = Url::parse(&format!("{}/{}/{}", self.blob_storage_url, self.container, source_key.trim_start_matches('/')))
+                .map_err(|e| Error::Other(format!("invalid source url: {}", e)))?;
             
-            let result = target_blob_client.copy_from_url(&source_url).execute().await
+            let result = target_blob_client.copy_from_url(source_url).into_future().await
                 .map_err(|e| map_azure_error(e));
 
             if result.is_ok() {
@@ -433,49 +540,6 @@ impl AzureFsCore {
         }
     }
 
-    pub async fn exist(&self, key: String, _file_name: String) -> Result<bool> {
-        let file_type = self.get_file_type_from_key(&key);
-        let mut retry_cnt = 0;
-        let start_time_with_retry = Instant::now_coarse();
-
-        loop {
-            let start_time = Instant::now_coarse();
-            KVENGINE_DFS_REQUEST_COUNTER.get.get(file_type).inc();
-
-            let blob_client = self.container_client.as_blob_client(&key);
-            let result = blob_client.get_properties().execute().await;
-
-            match result {
-                Ok(_) => {
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY.get.get(file_type).observe(duration.as_secs_f64());
-                    
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY.get.get(file_type).observe(duration_with_retry.as_secs_f64());
-                    
-                    return Ok(true);
-                }
-                Err(e) => {
-                    let err = map_azure_error(e);
-                    if let Error::NoSuchKey(_) = err {
-                        return Ok(false);
-                    }
-                    
-                    if is_azure_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
-                        KVENGINE_DFS_RETRY_COUNTER.get.get(file_type).inc();
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    }
-                    
-                    error!("failed to check azure blob {} existence, reach max retry count {}, err {:?}", key, MAX_RETRY_COUNT, err);
-                    return Err(err);
-                }
-            }
-        }
-    }
-
     pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
@@ -496,17 +560,11 @@ impl AzureFsCore {
     }
 
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id),
-            FileType::Blob => format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id),
-            FileType::TxnChunk => format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id),
-            FileType::Schema => format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id),
-            FileType::Columnar => format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id),
-            FileType::VectorIndex => format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id),
-            FileType::EncryptionDict => {
-                format!("{}/encryption/{:02x}/{:016x}.dict", self.prefix, idx, file_id)
-            }
+        let rel_key = self.rel_file_key(file_id, file_type);
+        if self.prefix.is_empty() {
+            rel_key
+        } else {
+            format!("{}/{}", self.prefix, rel_key)
         }
     }
 
@@ -519,31 +577,42 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.get.get(file_type).inc();
 
-            let blob_client = self.container_client.as_blob_client(key);
-            let builder = blob_client.get();
+            let client = self.get_client().await;
+            let mut builder = client.blob_client(key).get();
             
-            // Note: Range logic is still full read for now as per previous implementation
-            if let Some(_start) = opts.start_off {
-                 let _end = opts.end_off.unwrap_or(u64::MAX); 
+            if let Some(start) = opts.start_off {
+                let end = opts.end_off.unwrap_or(u64::MAX);
+                builder = builder.range(azure_core::prelude::Range::new(start, end));
             }
 
-            let result = builder.execute().await.map_err(map_azure_error);
+            let mut stream = builder.into_stream();
+            let mut data = Vec::new();
+            let mut inner_result = Ok(());
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(c) => {
+                        let bytes = c.data.collect().await.map_err(map_azure_error)?;
+                        data.extend_from_slice(&bytes);
+                    }
+                    Err(e) => {
+                        inner_result = Err(map_azure_error(e));
+                        break;
+                    }
+                }
+            }
             
-            if result.is_ok() {
-                let response = result.unwrap();
-                let len = response.data.len();
-                
+            if inner_result.is_ok() {
                 let duration = start_time.saturating_elapsed();
                 KVENGINE_DFS_LATENCY.get.get(file_type).observe(duration.as_secs_f64());
                 
                 let duration_with_retry = start_time_with_retry.saturating_elapsed();
                 KVENGINE_DFS_LATENCY_WITH_RETRY.get.get(file_type).observe(duration_with_retry.as_secs_f64());
                 
-                KVENGINE_DFS_THROUGHPUT.azure.get.get(file_type).inc_by(len as u64);
-                return Ok(Bytes::from(response.data));
+                KVENGINE_DFS_THROUGHPUT.azure.get.get(file_type).inc_by(data.len() as u64);
+                return Ok(Bytes::from(data));
             }
 
-            let err = result.unwrap_err();
+            let err = inner_result.unwrap_err();
             if is_azure_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                 KVENGINE_DFS_RETRY_COUNTER.get.get(file_type).inc();
                 retry_cnt += 1;
@@ -567,10 +636,11 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.put.get(file_type).inc();
 
-            let blob_client = self.container_client.as_blob_client(key);
+            let client = self.get_client().await;
+            let blob_client = client.blob_client(key);
             let result = blob_client
                 .put_block_blob(data.clone())
-                .execute()
+                .into_future()
                 .await
                 .map_err(map_azure_error);
 
@@ -608,8 +678,9 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.get.get(file_type).inc();
 
-            let blob_client = self.container_client.as_blob_client(key);
-            let result = blob_client.get_properties().execute().await;
+            let client = self.get_client().await;
+            let builder = client.blob_client(key).get_properties();
+            let result = builder.into_future().await;
 
             match result {
                 Ok(props) => {
@@ -649,10 +720,10 @@ impl AzureFsCore {
             let start_time = Instant::now_coarse();
             KVENGINE_DFS_REQUEST_COUNTER.delete.get(file_type).inc();
 
-            let blob_client = self.container_client.as_blob_client(key);
-            let result = blob_client
-                .delete()
-                .execute()
+            let client = self.get_client().await;
+            let builder = client.blob_client(key).delete();
+            let result = builder
+                .into_future()
                 .await
                 .map_err(map_azure_error);
 
@@ -798,18 +869,13 @@ mod tests {
     #[test]
     fn test_azure_paths() {
         let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
-        let http_client: Arc<dyn HttpClient> = Arc::new(reqwest::Client::new());
-        let container_client = azure_storage::core::prelude::StorageAccountClient::new_access_key(
-                 http_client,
-                 "account",
-                 "key",
-             )
-             .as_storage_client()
-             .as_container_client("container");
+        let storage_credentials = StorageCredentials::access_key("account".to_string(), "key".to_string());
+        let container_client = BlobServiceClient::new("account".to_string(), storage_credentials)
+                 .container_client("container");
         
         let fs = AzureFs::new_for_test(
             runtime,
-            container_client,
+            Arc::new(container_client),
             "test-prefix".to_string(),
             "container".to_string(),
             "https://account.blob.core.windows.net".to_string()

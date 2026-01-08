@@ -9,7 +9,7 @@ use std::{
 
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-use kvengine::dfs::{CloudFs, DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{CloudFs, DFSConfig};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -68,14 +68,7 @@ pub fn restore_tikv(
 ) {
     let tag = format!("restore_tikv:{store_id}");
     let dfs_conf = config.dfs.clone();
-    let s3fs = CloudFs::S3(S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    ));
+    let s3fs = CloudFs::from_config(dfs_conf);
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     let s3fs_clone = s3fs.clone();
     // Get the alloc_id in the cluster latest backup meta.

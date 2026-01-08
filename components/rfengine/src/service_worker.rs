@@ -121,9 +121,9 @@ impl ServiceWorker {
     ) -> Self {
         // Create a shared statistic object for both compact worker and dfs worker.
         let statistic = Arc::new(DfsMeter::default());
-        let s3fs = lightweight_backup_config.as_ref().map(|cfg| {
-            let s3fs = kvengine::dfs::S3Fs::new_from_config(cfg.dfs_config.clone());
-            Arc::new(s3fs)
+        let dfs = lightweight_backup_config.as_ref().map(|cfg| {
+            let dfs = kvengine::dfs::CloudFs::from_config(cfg.dfs_config.clone());
+            Arc::new(dfs)
         });
         let engine_id = manifest.engine_id.clone();
         let pending_compact_wb_count = Arc::new(AtomicUsize::default());
@@ -134,7 +134,7 @@ impl ServiceWorker {
             manifest,
             compacted_epoch.clone(),
             lightweight_backup_config.as_ref(),
-            s3fs.clone(),
+            dfs.clone(),
             healthy.clone(),
             compact_rate_limiter,
             compact_wal_sync_concurrency,

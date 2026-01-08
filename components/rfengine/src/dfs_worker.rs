@@ -15,7 +15,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{CloudFs, DFSConfig};
 use slog_global::*;
 use tikv_util::{
     config::ReadableDuration,
@@ -173,7 +173,7 @@ pub(crate) struct ObjectStorageWorker {
     epoch_id: u32,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
-    s3fs: Arc<S3Fs>,
+    dfs: Arc<CloudFs>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
     last_chunk_upload_time: Instant,
@@ -204,7 +204,7 @@ impl ObjectStorageWorker {
         info!("dfs worker config: {:?}", config);
         let dfs_config = config.dfs_config.clone();
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
-        let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
+        let dfs = Arc::new(CloudFs::from_config(dfs_config.clone()));
         let memory_limiter = MemoryLimiter::new(config.memory_limit);
         Self {
             config,
@@ -217,7 +217,7 @@ impl ObjectStorageWorker {
             async_wal_file: None,
             start_off: 0,
             sync_off: 0,
-            s3fs,
+            dfs,
             healthy: dfs_worker_healthy,
             memory_limiter,
             statistic,
@@ -248,7 +248,7 @@ impl ObjectStorageWorker {
             );
 
             // Chunks in an epoch should be listed in one iterate.
-            let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
+            let (chunks, has_more) = self.dfs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
                 let chunk_metas: Vec<WalChunkMeta> = chunks
@@ -401,12 +401,12 @@ impl ObjectStorageWorker {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
         let chunk = self.take_chunk_data()?;
 
-        let fs = self.s3fs.clone();
+        let fs = self.dfs.clone();
         let healthy = self.healthy.clone();
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
         let stat = Arc::clone(&self.statistic);
-        self.s3fs.get_runtime().spawn_blocking(move || {
+        self.dfs.get_runtime().spawn_blocking(move || {
             let length = chunk.len();
             if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
                 error!("{} put wal chunk failed", store_id; "err" => ?err);
@@ -589,7 +589,7 @@ impl ObjectStorageWorker {
     }
 
     fn wait_an_upload(&self, upload: BackgroundUpload) {
-        match self.s3fs.get_runtime().block_on(upload.join_handle) {
+        match self.dfs.get_runtime().block_on(upload.join_handle) {
             Ok(()) => info!("noticed an upload has finished."; "tag" => upload.file_key),
             Err(err) => {
                 let msg = format!(
@@ -638,7 +638,7 @@ impl ObjectStorageWorker {
             ChunkHeader::len() + buf_len,
             chunk.len()
         );
-        let fs = self.s3fs.clone();
+        let fs = self.dfs.clone();
         let healthy = self.healthy.clone();
         let acquired = self.memory_limiter.acquire(chunk.len())?;
         let epoch_id = self.epoch_id;
@@ -646,7 +646,7 @@ impl ObjectStorageWorker {
         metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
         let handle = {
             let file_key = file_key.clone();
-            self.s3fs.get_runtime().spawn_blocking(move || {
+            self.dfs.get_runtime().spawn_blocking(move || {
                 let length = chunk.len();
                 if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
                     error!("{} put wal chunk failed", store_id, ; "err" => ?err);

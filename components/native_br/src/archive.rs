@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
 use engine_traits::GetObjectOptions;
-use kvengine::dfs::{self, CloudFs, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
+use kvengine::dfs::{self, CloudFs, DFSConfig, Dfs, FileType, Options, STORAGE_CLASS_GLACIER_IR};
 use kvenginepb::PackedBackup;
 use pd_client::PdClient;
 use protobuf::Message;
