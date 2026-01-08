@@ -38,8 +38,8 @@ impl CloudFs {
     pub fn from_config(config: Config) -> Self {
         // Simple heuristic: if Azure details are present, use Azure.
         // Otherwise default to S3 (current behavior).
-        if !config.az_account_name.is_empty() && (config.az_use_managed_identity || !config.az_shared_key.is_empty() || !config.az_endpoint.is_empty()) {
-             info!("Using Azure Blob Storage with account: {} (managed identity: {})", config.az_account_name, config.az_use_managed_identity);
+        if !config.az_account_name.is_empty() {
+             info!("Using Azure Blob Storage with account: {}", config.az_account_name);
              CloudFs::Azure(AzureFs::new(config))
         } else {
              info!("Using S3 Storage with bucket: {}", config.s3_bucket);
@@ -55,8 +55,8 @@ impl CloudFs {
     }
 
     pub fn from_config_with_runtime(config: Config, runtime: Arc<tokio::runtime::Runtime>) -> Self {
-        if !config.az_account_name.is_empty() && (config.az_use_managed_identity || !config.az_shared_key.is_empty() || !config.az_endpoint.is_empty()) {
-            info!("Using Azure Blob Storage with account: {} and shared runtime (managed identity: {})", config.az_account_name, config.az_use_managed_identity);
+        if !config.az_account_name.is_empty() {
+            info!("Using Azure Blob Storage with account: {} and shared runtime", config.az_account_name);
             CloudFs::Azure(AzureFs::new_with_runtime(runtime, config))
         } else {
             info!("Using S3 Storage with bucket: {} and shared runtime", config.s3_bucket);

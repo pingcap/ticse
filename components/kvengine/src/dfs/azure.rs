@@ -113,64 +113,67 @@ struct ManagedIdentityInfo {
     account_name: String,
     container_name: String,
     token_expires_on: Arc<RwLock<DateTime<Utc>>>,
-    http_client: Arc<dyn azure_core::HttpClient>,
 }
 
 impl AzureFsCore {
     pub fn new(runtime: Arc<Runtime>, config: Config) -> Self {
-        // Create HTTP client
-        let http_client: Arc<dyn azure_core::HttpClient> = Arc::new(reqwest::Client::new());
 
         let mut managed_identity_info = None;
-        let container_client = if config.az_use_managed_identity {
-             if !config.az_managed_identity_client_id.is_empty() {
-                 std::env::set_var("AZURE_CLIENT_ID", &config.az_managed_identity_client_id);
-             }
-             let credential = Arc::new(DefaultAzureCredential::default());
-              let resource = format!("https://{}.blob.core.windows.net", config.az_account_name);
-             
-             let token_response = runtime.block_on(async {
-                 use azure_core::auth::TokenCredential;
-                  credential.get_token(&[&resource.as_str()]).await
-             }).expect("failed to get azure token");
+        let mut account_name = config.az_account_name.clone();
 
-             let storage_credentials = StorageCredentials::bearer_token(token_response.token.secret().to_string());
-             let storage_client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
-                 .container_client(&config.az_container);
-             
-             managed_identity_info = Some(ManagedIdentityInfo {
-                 credential,
-                 account_name: config.az_account_name.clone(),
-                 container_name: config.az_container.clone(),
-                 token_expires_on: Arc::new(RwLock::new(Utc.timestamp_opt(token_response.expires_on.unix_timestamp(), 0).single().unwrap_or(Utc::now()))),
-                 http_client: http_client.clone(),
-             });
-
-             Arc::new(RwLock::new(Arc::new(storage_client)))
-        } else if !config.az_endpoint.is_empty() {
-            let client = if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
-                 let connection_string = azure_storage::ConnectionString::new(&config.az_endpoint)
-                     .expect("failed to parse azure connection string");
-                 let account = connection_string.account_name.expect("account name missing in connection string");
-                 let creds = connection_string.storage_credentials().expect("failed to get credentials from connection string");
-                 BlobServiceClient::new(account, creds).container_client(&config.az_container)
-            } else {
-                 panic!("Azure endpoint provided without account name/key");
-            };
-            Arc::new(RwLock::new(Arc::new(client)))
-        } else if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
-            let storage_credentials = StorageCredentials::access_key(config.az_account_name.clone(), config.az_shared_key.clone());
-            let client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
+        let container_client = if !config.az_endpoint.is_empty() && config.az_endpoint.contains('=') {
+            // Priority 1: Connection String
+            let connection_string = azure_storage::ConnectionString::new(&config.az_endpoint)
+                .expect("failed to parse azure connection string");
+            let account = connection_string.account_name.expect("account name missing in connection string");
+            account_name = account.to_string();
+            let creds = connection_string.storage_credentials().expect("failed to get credentials from connection string");
+            let storage_client = BlobServiceClient::new(account_name.clone(), creds)
                 .container_client(&config.az_container);
-            Arc::new(RwLock::new(Arc::new(client)))
+            Arc::new(RwLock::new(Arc::new(storage_client)))
+        } else if !config.az_account_name.is_empty() && !config.az_shared_key.is_empty() {
+            // Priority 2: Shared Key
+            let storage_credentials = StorageCredentials::access_key(config.az_account_name.clone(), config.az_shared_key.clone());
+            let storage_client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
+                .container_client(&config.az_container);
+            Arc::new(RwLock::new(Arc::new(storage_client)))
+        } else if !config.az_account_name.is_empty() {
+            // Priority 3: Managed Identity / DefaultAzureCredential
+            if !config.az_managed_identity_client_id.is_empty() {
+                std::env::set_var("AZURE_CLIENT_ID", &config.az_managed_identity_client_id);
+            }
+            let credential = Arc::new(DefaultAzureCredential::default());
+            let resource = if !config.az_endpoint.is_empty() {
+                 config.az_endpoint.clone()
+            } else {
+                 format!("https://{}.blob.core.windows.net", config.az_account_name)
+            };
+            
+            let token_response = runtime.block_on(async {
+                use azure_core::auth::TokenCredential;
+                credential.get_token(&[&resource.as_str()]).await
+            }).expect("failed to get azure token");
+
+            let storage_credentials = StorageCredentials::bearer_token(token_response.token.secret().to_string());
+            let storage_client = BlobServiceClient::new(config.az_account_name.clone(), storage_credentials)
+                .container_client(&config.az_container);
+            
+            managed_identity_info = Some(ManagedIdentityInfo {
+                credential,
+                account_name: config.az_account_name.clone(),
+                container_name: config.az_container.clone(),
+                token_expires_on: Arc::new(RwLock::new(Utc.timestamp_opt(token_response.expires_on.unix_timestamp(), 0).single().unwrap_or(Utc::now()))),
+            });
+
+            Arc::new(RwLock::new(Arc::new(storage_client)))
         } else {
-             panic!("Azure credentials missing");
+             panic!("Azure credentials missing (provide shared key or account name for managed identity fallback)");
         };
 
-        let blob_storage_url = if !config.az_endpoint.is_empty() {
+        let blob_storage_url = if !config.az_endpoint.is_empty() && !config.az_endpoint.contains('=') {
              config.az_endpoint.clone()
         } else {
-             format!("https://{}.blob.core.windows.net", config.az_account_name)
+             format!("https://{}.blob.core.windows.net", account_name)
         };
 
         Self {
