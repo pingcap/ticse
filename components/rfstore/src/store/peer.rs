@@ -873,6 +873,11 @@ impl Peer {
             self.mut_store().preprocessed_region = None;
         }
         self.mut_store().set_region(region.clone());
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.term = self.term();
+            pessimistic_locks.version = self.region().get_region_epoch().get_version();
+        }
         let progress = ReadProgress::region(region);
         // Always update read delegate's region to avoid stale region info after a
         // follower becoming a leader.
