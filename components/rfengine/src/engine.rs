@@ -14,14 +14,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use api_version::ApiV2;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
+use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
@@ -152,6 +154,10 @@ pub struct RfEngineCore {
     /// DFS statistics collected by DFS worker.
     pub(crate) dfs_statistics: Arc<DfsStatistic>,
 
+    /// Unix timestamp milliseconds of last rotation.
+    pub(crate) last_rotate_time: Arc<AtomicI64>,
+    pub(crate) force_rotation_interval: Option<Duration>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 
     #[cfg(any(test, feature = "testexport"))]
@@ -257,6 +263,8 @@ impl RfEngineCore {
             compacted_epoch: compacted_epoch.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
+            last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
+            force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
             _lock: lock,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
@@ -369,20 +377,31 @@ impl RfEngineCore {
         let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
-        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
+        let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
+        let last_rotation_gap =
+            Duration::from_millis(now_unix_millis().saturating_sub(last_rotation) as u64);
+        let need_rotate = self
+            .force_rotation_interval
+            .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
+        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
+            self.last_rotate_time
+                .store(now_unix_millis(), Ordering::SeqCst);
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1,
                 cache_wb_for_compact: true,
+                require_snapshot: need_rotate,
             });
         }
         self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        if rotated {
-            return Ok(4096);
-        }
-        Ok(file_off.saturating_sub(old_file_off) as usize)
+        let write_size = if rotated {
+            file_off
+        } else {
+            file_off.saturating_sub(old_file_off)
+        } as usize;
+        Ok(write_size)
     }
 
     pub fn stop_worker(&self, force: bool) {
@@ -1212,6 +1231,15 @@ impl Display for PeerTag {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.engine_id, self.region_id)
     }
+}
+
+fn now_unix_millis() -> i64 {
+    fail::fail_point!("rfengine::now_unix_millis", |v| {
+        v.expect("rfengine::now_unix_millis requires a return value")
+            .parse::<i64>()
+            .expect("rfengine::now_unix_millis return value must be an integer")
+    });
+    Utc::now().naive_utc().timestamp_millis()
 }
 
 #[cfg(test)]

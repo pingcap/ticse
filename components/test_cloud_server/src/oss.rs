@@ -21,6 +21,7 @@ use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use engine_traits::ListObjectContent;
+use filetime::FileTime;
 use file_system::{IoOp, IoRateLimitMode, IoRateLimiter, IoType};
 use futures::{StreamExt, TryStreamExt, future::ok};
 use glob::glob;
@@ -50,6 +51,7 @@ struct ServiceContext {
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
@@ -104,6 +106,14 @@ impl ServiceContext {
         }
     }
 
+    fn maybe_override_mtime(&self, file_path: &Path) -> Result<()> {
+        if let Some(as_if_date) = *self.as_if_date.lock().unwrap() {
+            let file_time = FileTime::from_system_time(as_if_date.into());
+            filetime::set_file_mtime(file_path, file_time)?;
+        }
+        Ok(())
+    }
+
     fn should_fail(&self) -> bool {
         self.fail_all.load(Ordering::Relaxed)
     }
@@ -138,6 +148,7 @@ pub struct ObjectStorageService {
     runtime: Runtime,
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
@@ -162,6 +173,7 @@ impl ObjectStorageService {
             runtime,
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
+            as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
@@ -181,6 +193,70 @@ impl ObjectStorageService {
     pub fn set_put_delay(&self, keyword: &str, delay: Duration) {
         self.put_delay_rules
             .insert(keyword.to_string(), delay.as_millis() as u64);
+    }
+
+    pub fn set_as_if_date(&self, as_if_date: Option<DateTime<Utc>>) {
+        let mut guard = self.as_if_date.lock().unwrap();
+        *guard = as_if_date;
+    }
+
+    /// Remove objects under `prefix` whose modified time is older than
+    /// `expire_dur`.
+    pub fn expire_path(&self, prefix: &str, expire_dur: Duration) -> Result<usize> {
+        let root = self
+            .store_path
+            .join(prefix.trim_start_matches('/'))
+            .to_path_buf();
+
+        if !root.exists() {
+            return Ok(0);
+        }
+
+        let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
+        let expire = chrono::Duration::from_std(expire_dur)
+            .unwrap_or_else(|_| chrono::Duration::max_value());
+
+        let mut removed = 0usize;
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path)? {
+                    stack.push(entry?.path());
+                }
+                continue;
+            }
+
+            let metadata = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    debug!("skip path metadata error"; "path" => %path.display(), "error" => %e);
+                    continue;
+                }
+            };
+
+            let modified = match metadata.modified() {
+                Ok(m) => m,
+                Err(e) => {
+                    debug!("skip path get mtime error"; "path" => %path.display(), "error" => %e);
+                    continue;
+                }
+            };
+
+            let modified: DateTime<Utc> = modified.into();
+            let age = now.signed_duration_since(modified);
+            if age >= expire {
+                match std::fs::remove_file(&path) {
+                    Ok(_) => {
+                        removed += 1;
+                        debug!("expired object removed"; "path" => %path.display());
+                    }
+                    Err(e) => {
+                        error!("failed to remove expired object"; "path" => %path.display(), "error" => %e);
+                    }
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Force all OSS operations to fail fast with 500. Useful for tests.
@@ -287,6 +363,7 @@ impl ObjectStorageService {
         }
         drop(file);
         fs::rename(&tmp_file_path, &file_path).context("rename")?;
+        ctx.maybe_override_mtime(&file_path)?;
 
         info!(
             "handle_put_object: object save succeed, local file: {}, len: {}, takes: {:?}",
@@ -512,6 +589,7 @@ impl ObjectStorageService {
                 )
             })?;
         }
+        ctx.maybe_override_mtime(&file_path)?;
 
         let tagging_directive = parts
             .headers
@@ -755,6 +833,7 @@ impl ObjectStorageService {
             tagging: Default::default(),
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
+            as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
@@ -874,6 +953,7 @@ mod tests {
     use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
 
     use bytes::Bytes;
+    use chrono::TimeZone;
     use futures::future::join_all;
     use kvengine::{
         dfs,
@@ -992,6 +1072,80 @@ mod tests {
         }
 
         runtime.block_on(futures::future::join_all(handles));
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    #[test]
+    fn test_oss_as_if_date_and_expire() {
+        test_util::init_log_for_test();
+
+        let base_dir = tempfile::Builder::new()
+            .prefix("test_oss_as_if_date_")
+            .tempdir()
+            .unwrap();
+
+        let mut oss = ObjectStorageService::new(base_dir.path());
+        let create_date = Utc.with_ymd_and_hms(2020, 1, 2, 3, 4, 5).single().unwrap();
+        oss.set_as_if_date(Some(create_date));
+        oss.start_server();
+
+        let bucket = "bkt";
+        let prefix = "pfx";
+        let s3fs = S3Fs::new(
+            prefix.to_string(),
+            format!("http://127.0.0.1:{}", oss.port()),
+            "admin".to_string(),
+            "admin".to_string(),
+            "local".to_string(),
+            bucket.to_string(),
+            DFSConnOptions::default(),
+            false,
+        );
+        let runtime = s3fs.get_runtime();
+
+        let old_key = format!("{}/old.obj", prefix);
+        runtime
+            .block_on(s3fs.put_object(
+                old_key.clone(),
+                Bytes::from("hello".as_bytes().to_vec()),
+                old_key.clone(),
+            ))
+            .unwrap();
+
+        let old_path = oss.store_path.join(format!("{}/{}", bucket, old_key));
+        let old_mtime: DateTime<Utc> = std::fs::metadata(&old_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        assert_eq!(old_mtime, create_date);
+
+        let ref_date = create_date + chrono::Duration::days(10);
+        oss.set_as_if_date(Some(ref_date));
+        let new_key = format!("{}/new.obj", prefix);
+        runtime
+            .block_on(s3fs.put_object(
+                new_key.clone(),
+                Bytes::from("world".as_bytes().to_vec()),
+                new_key.clone(),
+            ))
+            .unwrap();
+        let new_path = oss.store_path.join(format!("{}/{}", bucket, new_key));
+        let new_mtime: DateTime<Utc> = std::fs::metadata(&new_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        assert_eq!(new_mtime, ref_date);
+
+        let removed = oss
+            .expire_path(bucket, Duration::from_secs(5 * 24 * 3600))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+
         drop(s3fs);
         oss.graceful_shutdown();
     }

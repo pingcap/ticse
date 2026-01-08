@@ -181,7 +181,8 @@ impl CompactWorker {
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
-                } => self.handle_rotate(epoch_id, cache_wb_for_compact),
+                    require_snapshot,
+                } => self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot),
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
@@ -249,7 +250,12 @@ impl CompactWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
+    fn handle_rotate(
+        &mut self,
+        epoch_id: u32,
+        cache_wb_for_compact: bool,
+        require_snapshot: bool,
+    ) {
         try_force_stop!(self);
         if self.current_batch.epoch_id != 0 {
             assert_eq!(self.current_batch.epoch_id, epoch_id);
@@ -285,6 +291,9 @@ impl CompactWorker {
             );
             self.handle_compact_with_backoff(compact_epoch, delay_epoches);
             info!("handle compact {} success after retry", compact_epoch);
+        }
+        if self.manifest.should_snapshot() || require_snapshot {
+            self.handle_prepare_snapshot_backup();
         }
     }
 
@@ -918,6 +927,8 @@ pub(crate) enum CompactTask {
     Rotate {
         epoch_id: u32,
         cache_wb_for_compact: bool,
+        // Force taking and uploading a snapshot immediately.
+        require_snapshot: bool,
     },
     // async write batch used for compaction.
     Write {

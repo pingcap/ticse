@@ -72,6 +72,8 @@ pub(crate) enum ServiceTask {
         epoch_id: u32,
         // Whether to cache new WriteBatch in memory for compaction.
         cache_wb_for_compact: bool,
+        // Whether forcing compact worker to take and upload snapshot.
+        require_snapshot: bool,
     },
     Write {
         wb: Arc<Vec<PeerBatch>>,
@@ -228,8 +230,9 @@ impl ServiceWorker {
                 ServiceTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
+                    require_snapshot,
                 } => {
-                    self.handle_rotate(epoch_id, cache_wb_for_compact);
+                    self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot);
                 }
                 ServiceTask::Truncates(truncates) => drop(truncates),
                 ServiceTask::Upload => {
@@ -254,7 +257,7 @@ impl ServiceWorker {
     fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -391,7 +394,12 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
+    fn handle_rotate(
+        &mut self,
+        epoch_id: u32,
+        cache_wb_for_compact: bool,
+        require_snapshot: bool,
+    ) {
         let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
         assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
         if let Some(writer) = self.async_wal_writer.as_mut() {
@@ -413,6 +421,7 @@ impl ServiceWorker {
         self.compact_worker_handle.try_send(CompactTask::Rotate {
             epoch_id,
             cache_wb_for_compact,
+            require_snapshot,
         });
     }
 
