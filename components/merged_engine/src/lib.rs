@@ -240,8 +240,7 @@ impl RegionProgress {
     }
 
     pub fn data_persisted_log_index(&self) -> u64 {
-        self.persist_progress
-            .data_persisted_log_index(self.synced_index)
+        self.persist_progress.persisted_idx()
     }
 }
 
@@ -1643,10 +1642,8 @@ impl MergedEngine {
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable = get_affect_memtable(entry_is_empty, cmd);
-        progress
-            .persist_progress
-            .update(tag, log_idx, affect_memtable, base_version);
+        let affect_memtable = get_affect_memtable(tag, entry_is_empty, cmd, base_version);
+        progress.persist_progress.update(log_idx, affect_memtable);
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
@@ -1952,7 +1949,12 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
 
 // Get affect memtable type of the raft command.
 // Depends on the logic of `update_entry`.
-fn get_affect_memtable(entry_is_empty: bool, cmd: Option<&RaftCmdRequest>) -> AffectMemtable {
+fn get_affect_memtable(
+    tag: PeerTag,
+    entry_is_empty: bool,
+    cmd: Option<&RaftCmdRequest>,
+    base_version: Option<u64>,
+) -> AffectMemtable {
     if entry_is_empty {
         // Conf changes or failed commands.
         return AffectMemtable::None;
@@ -1965,7 +1967,7 @@ fn get_affect_memtable(entry_is_empty: bool, cmd: Option<&RaftCmdRequest>) -> Af
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable()
+    custom.is_affect_memtable(tag, base_version)
 }
 
 // merged region meta has a single peer with id same as region id.

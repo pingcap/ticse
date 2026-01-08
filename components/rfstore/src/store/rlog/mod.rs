@@ -229,21 +229,24 @@ impl<'a> CustomRaftLog<'a> {
         Ok(txn_file_ref)
     }
 
-    pub fn is_affect_memtable(&self) -> AffectMemtable {
+    pub fn is_affect_memtable(&self, tag: PeerTag, base_version: Option<u64>) -> AffectMemtable {
         match self.get_type() {
             CustomRaftLogType::EngineMeta => {
                 let cs = self.get_change_set().unwrap();
                 if let Some(snap) = get_any_snap_from_changeset(&cs) {
-                    AffectMemtable::PersistForIndex {
+                    AffectMemtable::Persist {
                         data_seq: snap.data_sequence,
                     }
                 } else if cs.has_flush() {
-                    AffectMemtable::PersistForVersion(cs.get_flush().version.into())
+                    AffectMemtable::from_flush(tag, cs.get_flush().version.into(), base_version)
                 } else if is_change_set_affect_mem_table(&cs) {
                     AffectMemtable::Write
                 } else {
                     AffectMemtable::None
                 }
+            }
+            CustomRaftLogType::SwitchMemTable | CustomRaftLogType::TriggerTrimOverBound => {
+                AffectMemtable::None
             }
             _ => AffectMemtable::Write,
         }
@@ -456,34 +459,24 @@ impl TrimOverBoundParameter {
 pub enum AffectMemtable {
     None,
     Write,
-    PersistForIndex { data_seq: u64 },
-    PersistForVersion(SnapVersion),
+    Persist { data_seq: u64 },
 }
 
 impl AffectMemtable {
-    pub fn try_convert_to_persist_for_index(
-        self,
-        tag: PeerTag,
-        base_version: Option<u64>,
-    ) -> AffectMemtable {
-        match self {
-            AffectMemtable::PersistForVersion(snap_version) => {
-                // Convert snap_version to data_sequence.
-                let Some(base_version) = base_version else {
-                    warn!("{} AffectMemtable: no base version", tag);
-                    debug_assert!(false);
-                    return AffectMemtable::None;
-                };
-                let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
-                    warn!("{} AffectMemtable: invalid snap version", tag;
-                        "snap_ver" => snap_version, "base_ver" => base_version);
-                    debug_assert!(false);
-                    return AffectMemtable::None;
-                };
-                AffectMemtable::PersistForIndex { data_seq }
-            }
-            x => x,
-        }
+    fn from_flush(tag: PeerTag, snap_version: SnapVersion, base_version: Option<u64>) -> Self {
+        let Some(base_version) = base_version else {
+            // Shard is not initialized yet. Should not happen.
+            warn!("{} AffectMemtable: no base version", tag);
+            debug_assert!(false);
+            return Self::None;
+        };
+        let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
+            warn!("{} AffectMemtable: invalid snap version", tag;
+                "snap_ver" => snap_version, "base_ver" => base_version);
+            debug_assert!(false);
+            return Self::None;
+        };
+        Self::Persist { data_seq }
     }
 }
 
