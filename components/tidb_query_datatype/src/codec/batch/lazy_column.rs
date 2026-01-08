@@ -180,58 +180,30 @@ impl LazyBatchColumn {
 
         if eval_type == EvalType::VectorFloat32 {
             match &mut decoded_column {
-                VectorValue::VectorFloat32(vec) => match logical_rows {
-                    LogicalRows::Identical { size } => {
-                        for i in 0..size {
+                VectorValue::VectorFloat32(vec) => {
+                    for_each_row_by_logical_rows(raw_vec_len, logical_rows, |i, should_decode| {
+                        if should_decode {
                             vec.push_vector_float32_datum(&raw_vec[i])?;
-                        }
-                        for _ in size..raw_vec_len {
+                        } else {
                             vec.push_null();
                         }
-                    }
-                    LogicalRows::Ref { logical_rows } => {
-                        let mut decode_bitmap = vec![false; raw_vec_len];
-                        for row_index in logical_rows {
-                            decode_bitmap[*row_index] = true;
-                        }
-                        for i in 0..raw_vec_len {
-                            if decode_bitmap[i] {
-                                vec.push_vector_float32_datum(&raw_vec[i])?;
-                            } else {
-                                vec.push_null();
-                            }
-                        }
-                    }
-                },
+                        Ok(())
+                    })?;
+                }
                 _ => unreachable!(),
             }
         } else {
             match_template_evaltype! {
                 TT, match &mut decoded_column {
                     VectorValue::TT(vec) => {
-                        match logical_rows {
-                            LogicalRows::Identical { size } => {
-                                for i in 0..size {
-                                    vec.push(raw_vec[i].decode(field_type, ctx)?);
-                                }
-                                for _ in size..raw_vec_len {
-                                    vec.push(None);
-                                }
+                        for_each_row_by_logical_rows(raw_vec_len, logical_rows, |i, should_decode| {
+                            if should_decode {
+                                vec.push(raw_vec[i].decode(field_type, ctx)?);
+                            } else {
+                                vec.push(None);
                             }
-                            LogicalRows::Ref { logical_rows } => {
-                                let mut decode_bitmap = vec![false; raw_vec_len];
-                                for row_index in logical_rows {
-                                    decode_bitmap[*row_index] = true;
-                                }
-                                for i in 0..raw_vec_len {
-                                    if decode_bitmap[i] {
-                                        vec.push(raw_vec[i].decode(field_type, ctx)?);
-                                    } else {
-                                        vec.push(None);
-                                    }
-                                }
-                            }
-                        }
+                            Ok(())
+                        })?;
                     }
                 }
             }
@@ -302,6 +274,34 @@ impl LazyBatchColumn {
         };
         output.write_chunk_column(&column)
     }
+}
+
+#[inline]
+fn for_each_row_by_logical_rows(
+    raw_vec_len: usize,
+    logical_rows: LogicalRows<'_>,
+    mut f: impl FnMut(usize, bool) -> Result<()>,
+) -> Result<()> {
+    match logical_rows {
+        LogicalRows::Identical { size } => {
+            for i in 0..size {
+                f(i, true)?;
+            }
+            for i in size..raw_vec_len {
+                f(i, false)?;
+            }
+        }
+        LogicalRows::Ref { logical_rows } => {
+            let mut decode_bitmap = vec![false; raw_vec_len];
+            for row_index in logical_rows {
+                decode_bitmap[*row_index] = true;
+            }
+            for i in 0..raw_vec_len {
+                f(i, decode_bitmap[i])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
