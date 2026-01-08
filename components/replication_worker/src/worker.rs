@@ -1599,6 +1599,12 @@ impl ReplicationWorker {
                 errors,
             }
         } else {
+            // The `errors` are dropped.
+            // As the progress of stores with errors are not advanced,
+            // they will be retried in next round.
+            if !errors.is_empty() {
+                info!("update_stores: not finished with errors"; "errors" => ?errors);
+            }
             UpdateWalResult::NotFinished {
                 wal_size: total_wal_size,
             }
