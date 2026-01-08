@@ -8,9 +8,9 @@ use kvengine::{table::SnapVersion, IdVer};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
-use tikv_util::codec::number::U64_SIZE;
+use tikv_util::{codec::number::U64_SIZE, warn};
 
-use crate::store::is_change_set_affect_mem_table;
+use crate::store::{is_change_set_affect_mem_table, PeerTag};
 
 pub fn get_custom_log(req: &RaftCmdRequest) -> Option<CustomRaftLog<'_>> {
     if !req.has_custom_request() {
@@ -234,7 +234,9 @@ impl<'a> CustomRaftLog<'a> {
             CustomRaftLogType::EngineMeta => {
                 let cs = self.get_change_set().unwrap();
                 if let Some(snap) = get_any_snap_from_changeset(&cs) {
-                    AffectMemtable::PersistForIndex(snap.data_sequence)
+                    AffectMemtable::PersistForIndex {
+                        data_seq: snap.data_sequence,
+                    }
                 } else if cs.has_flush() {
                     AffectMemtable::PersistForVersion(cs.get_flush().version.into())
                 } else if is_change_set_affect_mem_table(&cs) {
@@ -454,8 +456,35 @@ impl TrimOverBoundParameter {
 pub enum AffectMemtable {
     None,
     Write,
-    PersistForIndex(u64),
+    PersistForIndex { data_seq: u64 },
     PersistForVersion(SnapVersion),
+}
+
+impl AffectMemtable {
+    pub fn try_convert_to_persist_for_index(
+        self,
+        tag: PeerTag,
+        base_version: Option<u64>,
+    ) -> AffectMemtable {
+        match self {
+            AffectMemtable::PersistForVersion(snap_version) => {
+                // Convert snap_version to data_sequence.
+                let Some(base_version) = base_version else {
+                    warn!("{} AffectMemtable: no base version", tag);
+                    debug_assert!(false);
+                    return AffectMemtable::None;
+                };
+                let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
+                    warn!("{} AffectMemtable: invalid snap version", tag;
+                        "snap_ver" => snap_version, "base_ver" => base_version);
+                    debug_assert!(false);
+                    return AffectMemtable::None;
+                };
+                AffectMemtable::PersistForIndex { data_seq }
+            }
+            x => x,
+        }
+    }
 }
 
 #[cfg(test)]
