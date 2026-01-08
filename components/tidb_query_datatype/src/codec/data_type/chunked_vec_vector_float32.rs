@@ -98,16 +98,16 @@ impl ChunkedVecVectorFloat32 {
                 self.bitmap.push(true);
                 let old_len = self.data.len();
                 self.data.reserve(n);
-                // SAFETY: We reserve `n` extra `f32`s. Copying from a `u8` slice
-                // into `f32` storage is safe because `Vec<f32>` is properly
-                // aligned and we only copy initialized bytes.
+                // SAFETY: We reserve `n` extra `f32`s and copy bytes into the
+                // spare capacity, then update the length. The newly added
+                // elements are fully initialized by the copy.
                 unsafe {
-                    self.data.set_len(old_len + n);
                     std::ptr::copy_nonoverlapping(
                         data_bytes.as_ptr(),
-                        self.data.as_mut_ptr().add(old_len).cast::<u8>(),
+                        self.data.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
                         data_bytes_len,
                     );
+                    self.data.set_len(old_len + n);
                 }
                 self.var_offset.push(self.data.len());
                 self.length += 1;
