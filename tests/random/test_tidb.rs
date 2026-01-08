@@ -703,6 +703,7 @@ pub(crate) fn start_workloads(
                 &tpc_bin,
                 tpc_idx,
                 TPCC_RUN_DURATION,
+                switches.enable_tidb_chaos,
                 running.clone(),
             ));
         }

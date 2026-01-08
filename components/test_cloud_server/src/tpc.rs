@@ -9,12 +9,15 @@ use tokio::process::Command;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const CONNECTIOIN_ERRORS: &[&str] = &["invalid connection", "unexpected EOF"];
+
 /// Wrapper of go-tpc https://github.com/pingcap/go-tpc
 pub struct Tpc {
     tag: String,
     path: PathBuf,
     arguments: HashMap<String, String>,
     workload: String,
+    ignore_conn_err: bool,
 }
 
 impl Tpc {
@@ -24,6 +27,7 @@ impl Tpc {
             path,
             arguments: HashMap::new(),
             workload: "tpcc".to_owned(),
+            ignore_conn_err: false,
         }
     }
 
@@ -58,6 +62,11 @@ impl Tpc {
 
     pub fn max_procs(&mut self, max_procs: usize) -> &mut Self {
         self.set_arg("max-procs", max_procs.to_string())
+    }
+
+    pub fn ignore_conn_err(&mut self, ignore: bool) -> &mut Self {
+        self.ignore_conn_err = ignore;
+        self
     }
 
     pub fn tpcc(&mut self) -> &mut Self {
@@ -178,12 +187,31 @@ impl Tpc {
             }
             panic!("{} tpc {} data_errs: {:?}", self.tag, cmd_name, data_errs);
         } else {
-            Err(box_err!(
-                "{} tpc {} stderr: {:?}",
-                self.tag,
-                cmd_name,
-                stderr
-            ))
+            warn!("{} tpc {} stderr: {:?}", self.tag, cmd_name, stderr);
+            if self.ignore_conn_err {
+                let filtered_errs = stderr
+                    .iter()
+                    .filter(|line| !CONNECTIOIN_ERRORS.iter().any(|err| line.contains(err)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if filtered_errs.is_empty() {
+                    Ok(output)
+                } else {
+                    Err(box_err!(
+                        "{} tpc {} stderr: {:?}",
+                        self.tag,
+                        cmd_name,
+                        filtered_errs
+                    ))
+                }
+            } else {
+                Err(box_err!(
+                    "{} tpc {} stderr: {:?}",
+                    self.tag,
+                    cmd_name,
+                    stderr
+                ))
+            }
         }
     }
 }

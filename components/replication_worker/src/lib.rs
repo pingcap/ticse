@@ -461,12 +461,16 @@ impl ReplicationService {
                 .resolve_locks(client_locks, timestamp, OPTIMISTIC_BACKOFF)
                 .await
         );
+
         let resolved_locks = total_locks - live_locks.len();
+        REP_RESOLVED_LOCKS.inc_by(resolved_locks as u64);
+
         if !live_locks.is_empty() {
             warn!("{} kv_scan_lock: still has live locks", tag;
                 "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks);
             REP_LIVE_LOCKS.inc_by(live_locks.len() as u64);
-            REP_RESOLVED_LOCKS.inc_by(resolved_locks as u64);
+        } else {
+            info!("{} kv_scan_lock: locks resolved", tag; "resolved_locks" => resolved_locks);
         }
         Ok(ScanLockResponse::default())
     }
@@ -781,6 +785,7 @@ impl Tikv for ReplicationService {
         sink: UnarySink<ScanLockResponse>,
     ) {
         let tag = ShardTag::from_pb_ctx(req.get_context());
+        info!("{} kv_scan_lock", tag; "req" => ?req);
         let task = Self::kv_scan_lock_impl(self.kv.clone(), self.txn_client.clone(), req);
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {

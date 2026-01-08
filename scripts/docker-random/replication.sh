@@ -106,7 +106,6 @@ RUN_ARGS=(
     "--tmp-path" "$WORKDIR/rep-tmp"
     "--no-tiflash"
     "--no-txn-file"
-    "--no-jepsen"
     "--async-commit-ratio" "0.0"
     "--ia-table-ratio" "0.0"
 )
