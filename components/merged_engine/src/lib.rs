@@ -314,8 +314,7 @@ impl RegionProgress {
     }
 
     pub fn data_persisted_log_index(&self) -> u64 {
-        self.persist_progress
-            .data_persisted_log_index(self.synced_index)
+        self.persist_progress.persisted_idx()
     }
 }
 
@@ -1727,51 +1726,8 @@ impl MergedEngine {
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable =
-            Self::get_affect_memtable(tag, entry_is_empty, cmd, log_idx, base_version);
+        let affect_memtable = get_affect_memtable(tag, entry_is_empty, cmd, base_version);
         progress.persist_progress.update(log_idx, affect_memtable);
-    }
-
-    fn get_affect_memtable(
-        tag: PeerTag,
-        entry_is_empty: bool,
-        cmd: Option<&RaftCmdRequest>,
-        log_idx: u64,
-        base_version: Option<u64>,
-    ) -> AffectMemtable {
-        if entry_is_empty {
-            // Conf changes or failed commands.
-            return AffectMemtable::None;
-        }
-        let Some(cmd) = cmd else {
-            // Normal writes (no preprocess).
-            return AffectMemtable::Write;
-        };
-        let Some(custom) = rlog::get_custom_log(cmd) else {
-            // Admin requests.
-            return AffectMemtable::None;
-        };
-        match custom.is_affect_memtable() {
-            AffectMemtable::PersistForVersion(snap_version) => {
-                // Convert snap_version to data_sequence.
-                let Some(base_version) = base_version else {
-                    warn!("{} update_persist_progress: no base version", tag;
-                        "log_idx" => log_idx);
-                    debug_assert!(false);
-                    // Return Write for safety.
-                    return AffectMemtable::Write;
-                };
-                let Some(data_seq) = snap_version.into_inner().checked_sub(base_version) else {
-                    warn!("{} update_persist_progress: invalid snap version", tag;
-                        "log_idx" => log_idx, "snap_ver" => snap_version, "base_ver" => base_version);
-                    debug_assert!(false);
-                    // Return Write for safety.
-                    return AffectMemtable::Write;
-                };
-                AffectMemtable::PersistForIndex(data_seq)
-            }
-            x => x,
-        }
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
@@ -2033,6 +1989,7 @@ fn update_peer_state_without_engine_meta(
 
 // Update the entry if needed and return RaftCmdRequest for further processing
 // if the entry is normal command.
+// Note: Change `get_affect_memtable` if the logic here is changed.
 fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdRequest> {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal {
         // We don't need to handle conf change, set it to empty.
@@ -2072,6 +2029,29 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
     let new_cmd = cmd.write_to_bytes().unwrap();
     entry.set_data(new_cmd.into());
     Some(cmd)
+}
+
+// Get affect memtable type of the raft command.
+// Depends on the logic of `update_entry`.
+fn get_affect_memtable(
+    tag: PeerTag,
+    entry_is_empty: bool,
+    cmd: Option<&RaftCmdRequest>,
+    base_version: Option<u64>,
+) -> AffectMemtable {
+    if entry_is_empty {
+        // Conf changes or failed commands.
+        return AffectMemtable::None;
+    }
+    let Some(cmd) = cmd else {
+        // Normal writes (no preprocess).
+        return AffectMemtable::Write;
+    };
+    let Some(custom) = rlog::get_custom_log(cmd) else {
+        // Admin requests.
+        return AffectMemtable::None;
+    };
+    custom.is_affect_memtable(tag, base_version)
 }
 
 // merged region meta has a single peer with id same as region id.
