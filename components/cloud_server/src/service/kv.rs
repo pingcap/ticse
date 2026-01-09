@@ -59,8 +59,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    set_tls_trace_ctx, set_tls_tracker_token, RequestInfo, RequestType, TrackedFuture, Tracker,
-    GLOBAL_TRACKERS,
+    set_tls_trace_ctx, set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -1922,7 +1921,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         cb,
     );
 
-    TrackedFuture::new(async move {
+    Box::pin(async move {
         let v = match res {
             Err(e) => Err(e),
             Ok(_) => f.await?,
@@ -1997,7 +1996,7 @@ macro_rules! txn_command_future {
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
-            TrackedFuture::new(async move {
+            Box::pin(async move {
                 defer!{{
                     GLOBAL_TRACKERS.remove($tracker);
                 }};
