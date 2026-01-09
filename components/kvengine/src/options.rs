@@ -103,6 +103,8 @@ pub struct Options {
     build_columnar: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
+    /// Enable columnar late materialization (two-phase read).
+    pub enable_columnar_late_materialize: bool,
     /// Enable gc lock & extra cf.
     pub gc_lock_extra_cf: bool,
 
@@ -143,6 +145,7 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
+            enable_columnar_late_materialize: false,
             gc_lock_extra_cf: true,
             low_space_threshold: 0,
         }

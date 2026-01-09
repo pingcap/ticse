@@ -48,9 +48,10 @@ use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            filter::TableScanCtx, Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader,
-            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, new_late_materialize_mvcc_reader, Block, ColumnarConcatReader,
+            ColumnarFile, ColumnarFilterReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END,
+            HANDLE_COL_ID,
         },
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
@@ -363,6 +364,7 @@ pub struct SnapAccessCore {
     encryption_key: Option<EncryptionKey>,
     is_sync: bool,
     read_columnar: bool,
+    enable_columnar_late_materialize: bool,
 }
 
 impl SnapAccessCore {
@@ -385,6 +387,7 @@ impl SnapAccessCore {
             encryption_key: shard.encryption_key.clone(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
+            enable_columnar_late_materialize: shard.opt.enable_columnar_late_materialize,
         }
     }
 
@@ -1570,7 +1573,42 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
+
+        // Late materialization (Phase A: MVCC-only) is only enabled for pure columnar
+        // sources.
+        let row_readers = self.collect_column_row_readers(&schema_to_read);
+        let enable_late_materialize = self.enable_columnar_late_materialize
+            && !has_vector_distance_proj
+            && row_readers.is_empty()
+            && schema_to_read.columns.len() >= 32;
+        if enable_late_materialize {
+            let mut table_readers = vec![];
+            for columnar_level in &self.data.col_levels.levels {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_to_read.table_id) {
+                        continue;
+                    }
+                    // Keep late-materialize path simple/safe: disable pack skipping.
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_to_read.clone(),
+                        None,
+                        self.encryption_key.clone(),
+                    );
+                    table_readers.push(col_reader);
+                }
+            }
+            if !table_readers.is_empty() {
+                let mvcc_reader = new_late_materialize_mvcc_reader(
+                    schema_to_read.clone(),
+                    read_ts,
+                    table_readers,
+                )?;
+                return Ok(Some(mvcc_reader));
+            }
+        }
+
+        let mut readers = row_readers;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -2865,7 +2903,7 @@ impl CloudColumnarReader {
             }
             // Data may be read out and filtered out in previous range, we need to reset the
             // reader here to continue reading.
-            self.reader.reset();
+            let _ = self.reader.reset();
             if !self.update_range_handle().await {
                 return Ok(0);
             }

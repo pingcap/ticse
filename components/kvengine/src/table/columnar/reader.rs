@@ -67,6 +67,7 @@ use crate::{
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
+type LateSourceId = u16;
 
 #[async_trait]
 pub trait ColumnarReader: Send {
@@ -79,6 +80,55 @@ pub trait ColumnarReader: Send {
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         Ok((vec![], 0))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MergeRowRef {
+    source_id: LateSourceId,
+    row_idx: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowRange {
+    start: u32,
+    end: u32, // half-open [start, end)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourceRanges {
+    source_id: LateSourceId,
+    ranges: Vec<RowRange>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RowSelection {
+    // Kept rows in output order.
+    row_refs: Vec<MergeRowRef>,
+    // Kept rows grouped by source (coalesced ranges, increasing row_idx).
+    by_source: Vec<SourceRanges>,
+}
+
+#[async_trait]
+trait ColumnarLateMaterializeLeaf: ColumnarReader {
+    /// Reads only early columns for MVCC (Phase A: handle + version).
+    ///
+    /// Returns `(read_rows, base_row_idx)` where `base_row_idx` is the absolute
+    /// row index in this leaf reader for the first row appended into `block`.
+    async fn read_early(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, u32)>;
+
+    /// Reads the given column in `[start_row_idx, end_row_idx)` and appends it
+    /// to `out`.
+    async fn read_column_range(
+        &mut self,
+        col_idx: usize,
+        start_row_idx: u32,
+        end_row_idx: u32,
+        out: &mut ColumnBuffer,
+    ) -> crate::table::Result<()>;
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -310,6 +360,124 @@ impl ColumnarReader for ColumnarTableReader {
             ranges.push((start_off as u64, start_off as u64 + 1));
         }
         file.get_remote_segments(&ranges)
+    }
+}
+
+#[async_trait]
+impl ColumnarLateMaterializeLeaf for ColumnarTableReader {
+    async fn read_early(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, u32)> {
+        let mut total_read_row = 0;
+        let mut base_row_idx: Option<u32> = None;
+
+        // Phase A: only handle + version.
+        while total_read_row < limit {
+            if !self.version_reader.valid() {
+                break;
+            }
+
+            let maybe_base =
+                (self.version_reader.pack_row_start + self.version_reader.row_idx_in_pack) as u32;
+            let (read_row, is_skipped, row_idx) = self
+                .version_reader
+                .read(&mut block.versions, limit - total_read_row)
+                .await?;
+            if read_row > 0 && base_row_idx.is_none() {
+                base_row_idx = Some(maybe_base);
+            }
+
+            if is_skipped {
+                let (handle_read_row, handle_is_skipped, ..) = self
+                    .handle_reader
+                    .read(&mut block.handles, read_row)
+                    .await?;
+                assert_eq!(
+                    read_row,
+                    handle_read_row,
+                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
+                    read_row,
+                    handle_read_row,
+                    self.version_reader.pack_idx(),
+                    self.handle_reader.pack_idx(),
+                    self.version_reader.num_packs(),
+                    self.handle_reader.num_packs(),
+                    handle_is_skipped
+                );
+
+                self.handle_reader.set_row_idx(row_idx).await?;
+
+                total_read_row += read_row;
+                if read_row > 0 {
+                    // Keep the output block contiguous in row_idx for late materialization.
+                    return Ok((total_read_row, base_row_idx.unwrap()));
+                }
+                continue;
+            }
+
+            if read_row == 0 {
+                break;
+            }
+
+            let (handle_read_row, handle_is_skipped, _) = self
+                .handle_reader
+                .read(&mut block.handles, read_row)
+                .await?;
+            assert_eq!(
+                read_row,
+                handle_read_row,
+                "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
+                read_row,
+                handle_read_row,
+                self.version_reader.pack_idx(),
+                self.handle_reader.pack_idx(),
+                self.version_reader.num_packs(),
+                self.handle_reader.num_packs(),
+                handle_is_skipped
+            );
+            assert!(!handle_is_skipped);
+            total_read_row += read_row;
+            return Ok((total_read_row, base_row_idx.unwrap()));
+        }
+
+        Ok((total_read_row, base_row_idx.unwrap_or(0)))
+    }
+
+    async fn read_column_range(
+        &mut self,
+        col_idx: usize,
+        start_row_idx: u32,
+        end_row_idx: u32,
+        out: &mut ColumnBuffer,
+    ) -> crate::table::Result<()> {
+        if start_row_idx >= end_row_idx {
+            return Ok(());
+        }
+        let reader = self
+            .columns_readers
+            .get_mut(col_idx)
+            .ok_or_else(|| crate::table::Error::Other(format!("invalid col_idx {}", col_idx)))?;
+        reader.set_row_idx(start_row_idx as usize).await?;
+        let mut remaining = (end_row_idx - start_row_idx) as usize;
+        while remaining > 0 {
+            let (read_row, is_skipped, _) = reader.read(out, remaining).await?;
+            if is_skipped {
+                return Err(crate::table::Error::Other(format!(
+                    "unexpected skipped pack during late materialize, col_id {}",
+                    reader.col_meta.col_info.get_column_id()
+                )));
+            }
+            if read_row == 0 {
+                return Err(crate::table::Error::Other(format!(
+                    "late materialize drained unexpectedly, col_id {}",
+                    reader.col_meta.col_info.get_column_id()
+                )));
+            }
+            remaining -= read_row;
+        }
+        Ok(())
     }
 }
 
@@ -686,6 +854,10 @@ pub trait ColumnarFilterReader: Send {
         }
         Ok(())
     }
+
+    fn reset(&mut self) -> crate::table::Result<()> {
+        Ok(())
+    }
 }
 
 struct ColumnarFilter {
@@ -755,6 +927,15 @@ impl ColumnarFilter {
 }
 
 pub struct ColumnarMvccReader {
+    inner: ColumnarMvccReaderInner,
+}
+
+enum ColumnarMvccReaderInner {
+    Normal(ColumnarMvccReaderNormal),
+    Late(ColumnarMvccReaderLate),
+}
+
+struct ColumnarMvccReaderNormal {
     src: Box<dyn ColumnarReader>,
     read_ts: u64,
     filter: ColumnarFilter,
@@ -764,21 +945,52 @@ pub struct ColumnarMvccReader {
     prev_common_handle: Vec<u8>,
 }
 
+struct ColumnarMvccReaderLate {
+    src: Box<dyn ColumnarLateMaterializeSource>,
+    schema: Schema,
+    read_ts: u64,
+    end_handle: Vec<u8>,
+    end_int_handle: Option<i64>,
+    prev_int_handle: Option<i64>,
+    prev_common_handle: Vec<u8>,
+    row_refs: Vec<MergeRowRef>,
+    early_block: Block,
+}
+
 impl ColumnarMvccReader {
     pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
         ColumnarMvccReader {
-            src,
-            filter: ColumnarFilter::new(schema),
-            read_ts,
-            end_handle: vec![],
-            end_int_handle: None,
-            prev_int_handle: None,
-            prev_common_handle: vec![],
+            inner: ColumnarMvccReaderInner::Normal(ColumnarMvccReaderNormal {
+                src,
+                filter: ColumnarFilter::new(schema),
+                read_ts,
+                end_handle: vec![],
+                end_int_handle: None,
+                prev_int_handle: None,
+                prev_common_handle: vec![],
+            }),
         }
     }
 
-    pub fn reset(&mut self) {
-        self.src.reset().unwrap();
+    fn new_late_materialize(
+        src: Box<dyn ColumnarLateMaterializeSource>,
+        schema: Schema,
+        read_ts: u64,
+    ) -> ColumnarMvccReader {
+        let early_schema: Schema = schema.to_schema_buf().retain_columns(|_| false).into();
+        ColumnarMvccReader {
+            inner: ColumnarMvccReaderInner::Late(ColumnarMvccReaderLate {
+                src,
+                early_block: Block::new(&early_schema),
+                row_refs: vec![],
+                schema,
+                read_ts,
+                end_handle: vec![],
+                end_int_handle: None,
+                prev_int_handle: None,
+                prev_common_handle: vec![],
+            }),
+        }
     }
 
     pub async fn prefetch_ia_remote_segments(
@@ -788,9 +1000,11 @@ impl ColumnarMvccReader {
         keyspace_id: u32,
         timeout: Duration,
     ) -> crate::table::Result<Option<f64>> {
-        let (idents, total_segments) = self.src.get_remote_segments()?;
+        let (idents, total_segments) = match &self.inner {
+            ColumnarMvccReaderInner::Normal(s) => s.src.get_remote_segments()?,
+            ColumnarMvccReaderInner::Late(s) => s.src.get_remote_segments()?,
+        };
         if idents.is_empty() {
-            // No need to prefetch, return 1.0 cache hit.
             return Ok(Some(1.0));
         }
 
@@ -829,6 +1043,37 @@ impl ColumnarMvccReader {
     }
 }
 
+#[derive(Default)]
+struct KeptRanges {
+    ranges: Vec<(usize, usize)>,
+    in_range: bool,
+    range_start: usize,
+}
+
+impl KeptRanges {
+    fn start_range(&mut self, i: usize) {
+        if !self.in_range {
+            self.range_start = i;
+            self.in_range = true;
+        }
+    }
+
+    fn finish_range(&mut self, i: usize) {
+        if self.in_range {
+            self.ranges.push((self.range_start, i));
+            self.in_range = false;
+        }
+    }
+
+    fn finish_end(&mut self, i: usize) {
+        self.finish_range(i);
+    }
+
+    fn kept_count(&self) -> usize {
+        self.ranges.iter().map(|(s, e)| e - s).sum()
+    }
+}
+
 #[async_trait]
 impl ColumnarFilterReader for ColumnarMvccReader {
     async fn set_handle_range(
@@ -836,9 +1081,19 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         start_handle: &[u8],
         end_handle: &[u8],
     ) -> crate::table::Result<()> {
-        self.end_handle = end_handle.to_vec();
-        self.src.seek(start_handle).await?;
-        self.filter.clear();
+        match &mut self.inner {
+            ColumnarMvccReaderInner::Normal(s) => {
+                s.end_handle = end_handle.to_vec();
+                s.src.seek(start_handle).await?;
+                s.filter.clear();
+            }
+            ColumnarMvccReaderInner::Late(s) => {
+                s.end_handle = end_handle.to_vec();
+                s.src.seek(start_handle).await?;
+                s.prev_int_handle = None;
+                s.prev_common_handle.clear();
+            }
+        }
         Ok(())
     }
 
@@ -847,14 +1102,34 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         start_handle: i64,
         end_handle: Option<i64>,
     ) -> crate::table::Result<()> {
-        self.end_int_handle = end_handle;
-        self.src.seek(&start_handle.to_le_bytes()).await?;
-        self.filter.clear();
+        match &mut self.inner {
+            ColumnarMvccReaderInner::Normal(s) => {
+                s.end_int_handle = end_handle;
+                s.src.seek(&start_handle.to_le_bytes()).await?;
+                s.filter.clear();
+            }
+            ColumnarMvccReaderInner::Late(s) => {
+                s.end_int_handle = end_handle;
+                s.src.seek(&start_handle.to_le_bytes()).await?;
+                s.prev_int_handle = None;
+                s.prev_common_handle.clear();
+            }
+        }
         Ok(())
     }
 
     fn get_schema(&self) -> &Schema {
-        self.src.schema()
+        match &self.inner {
+            ColumnarMvccReaderInner::Normal(s) => s.src.schema(),
+            ColumnarMvccReaderInner::Late(s) => &s.schema,
+        }
+    }
+
+    fn reset(&mut self) -> crate::table::Result<()> {
+        match &mut self.inner {
+            ColumnarMvccReaderInner::Normal(s) => s.src.reset(),
+            ColumnarMvccReaderInner::Late(s) => s.src.reset(),
+        }
     }
 
     async fn try_read_block(
@@ -862,62 +1137,187 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
-        self.filter.clear();
-        block.reset();
-        let read_row = self.src.read(block, limit).await?;
-        if read_row == 0 {
-            // Return 0 rows means the reader is drained.
-            return Ok((0, true));
-        }
-        if block.handles.fixed_size > 0 {
-            for i in 0..block.handles.length() {
-                let handle = block.handles.get_int_handle_value(i);
-                let version = block.versions.get_version(i);
-                if version > self.read_ts
-                    || (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
-                {
-                    self.filter.finish_range(i);
-                    continue;
+        match &mut self.inner {
+            ColumnarMvccReaderInner::Normal(s) => {
+                s.filter.clear();
+                block.reset();
+                let read_row = s.src.read(block, limit).await?;
+                if read_row == 0 {
+                    return Ok((0, true));
                 }
-                if block.versions.is_null(i) {
-                    self.prev_int_handle = Some(handle);
-                    self.filter.finish_range(i);
-                    continue;
+                if block.handles.fixed_size > 0 {
+                    for i in 0..block.handles.length() {
+                        let handle = block.handles.get_int_handle_value(i);
+                        let version = block.versions.get_version(i);
+                        if version > s.read_ts
+                            || (s.prev_int_handle.is_some() && handle == s.prev_int_handle.unwrap())
+                        {
+                            s.filter.finish_range(i);
+                            continue;
+                        }
+                        if block.versions.is_null(i) {
+                            s.prev_int_handle = Some(handle);
+                            s.filter.finish_range(i);
+                            continue;
+                        }
+                        if s.end_int_handle.is_some() && handle >= s.end_int_handle.unwrap() {
+                            s.filter.finish_range(i);
+                            break;
+                        }
+                        s.filter.start_range(i);
+                        s.prev_int_handle = Some(handle);
+                    }
+                } else {
+                    let length = block.handles.length();
+                    let last_handle = block.handles.get_not_null_value(length - 1);
+                    let check_handle = last_handle >= s.end_handle.as_slice();
+                    for i in 0..block.handles.length() {
+                        let handle = block.handles.get_not_null_value(i);
+                        let version = block.versions.get_version(i);
+                        if version > s.read_ts || handle == s.prev_common_handle {
+                            s.filter.finish_range(i);
+                            continue;
+                        }
+                        if block.versions.is_null(i) {
+                            s.prev_common_handle = handle.to_vec();
+                            s.filter.finish_range(i);
+                            continue;
+                        }
+                        if check_handle && handle >= s.end_handle.as_slice() {
+                            s.filter.finish_range(i);
+                            break;
+                        }
+                        s.filter.start_range(i);
+                        s.prev_common_handle = handle.to_vec();
+                    }
                 }
-                if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
-                    self.filter.finish_range(i);
-                    break;
-                }
-                self.filter.start_range(i);
-                self.prev_int_handle = Some(handle);
+                s.filter.finish_range(read_row);
+                let filtered_rows = s.filter.do_filter(read_row, block);
+                Ok((filtered_rows, false))
             }
-        } else {
-            let length = block.handles.length();
-            let last_handle = block.handles.get_not_null_value(length - 1);
-            let check_handle = last_handle >= self.end_handle.as_slice();
-            for i in 0..block.handles.length() {
-                let handle = block.handles.get_not_null_value(i);
-                let version = block.versions.get_version(i);
-                if version > self.read_ts || handle == self.prev_common_handle {
-                    self.filter.finish_range(i);
-                    continue;
+            ColumnarMvccReaderInner::Late(s) => {
+                block.reset();
+                s.early_block.reset();
+                let read_row = s
+                    .src
+                    .read_early(&mut s.early_block, &mut s.row_refs, limit)
+                    .await?;
+                if read_row == 0 {
+                    return Ok((0, true));
                 }
-                if block.versions.is_null(i) {
-                    self.prev_common_handle = handle.to_vec();
-                    self.filter.finish_range(i);
-                    continue;
+                debug_assert_eq!(s.early_block.length(), read_row);
+                debug_assert_eq!(s.row_refs.len(), read_row);
+
+                let mut kept = KeptRanges::default();
+                if s.early_block.handles.fixed_size > 0 {
+                    for i in 0..s.early_block.handles.length() {
+                        let handle = s.early_block.handles.get_int_handle_value(i);
+                        let version = s.early_block.versions.get_version(i);
+                        if version > s.read_ts
+                            || (s.prev_int_handle.is_some() && handle == s.prev_int_handle.unwrap())
+                        {
+                            kept.finish_range(i);
+                            continue;
+                        }
+                        if s.early_block.versions.is_null(i) {
+                            s.prev_int_handle = Some(handle);
+                            kept.finish_range(i);
+                            continue;
+                        }
+                        if s.end_int_handle.is_some() && handle >= s.end_int_handle.unwrap() {
+                            kept.finish_range(i);
+                            break;
+                        }
+                        kept.start_range(i);
+                        s.prev_int_handle = Some(handle);
+                    }
+                } else {
+                    let length = s.early_block.handles.length();
+                    let last_handle = s.early_block.handles.get_not_null_value(length - 1);
+                    let check_handle = last_handle >= s.end_handle.as_slice();
+                    for i in 0..s.early_block.handles.length() {
+                        let handle = s.early_block.handles.get_not_null_value(i);
+                        let version = s.early_block.versions.get_version(i);
+                        if version > s.read_ts || handle == s.prev_common_handle {
+                            kept.finish_range(i);
+                            continue;
+                        }
+                        if s.early_block.versions.is_null(i) {
+                            s.prev_common_handle = handle.to_vec();
+                            kept.finish_range(i);
+                            continue;
+                        }
+                        if check_handle && handle >= s.end_handle.as_slice() {
+                            kept.finish_range(i);
+                            break;
+                        }
+                        kept.start_range(i);
+                        s.prev_common_handle = handle.to_vec();
+                    }
                 }
-                if check_handle && handle >= self.end_handle.as_slice() {
-                    self.filter.finish_range(i);
-                    break;
+                kept.finish_end(read_row);
+
+                let kept_rows = kept.kept_count();
+                if kept_rows == 0 {
+                    return Ok((0, false));
                 }
-                self.filter.start_range(i);
-                self.prev_common_handle = handle.to_vec();
+
+                // Copy handles/versions for kept rows.
+                for &(start, end) in &kept.ranges {
+                    block.handles.append(&s.early_block.handles, start, end);
+                    block.versions.append(&s.early_block.versions, start, end);
+                }
+
+                // Build selection for late materialization.
+                let mut selection = RowSelection {
+                    row_refs: Vec::with_capacity(kept_rows),
+                    by_source: vec![],
+                };
+                let mut by_source_rows: HashMap<LateSourceId, Vec<u32>> = HashMap::default();
+                for &(start, end) in &kept.ranges {
+                    for i in start..end {
+                        let r = s.row_refs[i];
+                        selection.row_refs.push(r);
+                        by_source_rows
+                            .entry(r.source_id)
+                            .or_default()
+                            .push(r.row_idx);
+                    }
+                }
+
+                let mut source_ids = by_source_rows.keys().cloned().collect::<Vec<_>>();
+                source_ids.sort_unstable();
+                for source_id in source_ids {
+                    let row_idxs = &by_source_rows[&source_id];
+                    if row_idxs.is_empty() {
+                        continue;
+                    }
+                    let mut ranges = vec![];
+                    let mut cur_start = row_idxs[0];
+                    let mut cur_end = row_idxs[0] + 1;
+                    for &row_idx in &row_idxs[1..] {
+                        if row_idx == cur_end {
+                            cur_end += 1;
+                        } else {
+                            ranges.push(RowRange {
+                                start: cur_start,
+                                end: cur_end,
+                            });
+                            cur_start = row_idx;
+                            cur_end = row_idx + 1;
+                        }
+                    }
+                    ranges.push(RowRange {
+                        start: cur_start,
+                        end: cur_end,
+                    });
+                    selection.by_source.push(SourceRanges { source_id, ranges });
+                }
+
+                s.src.materialize_late(block, &selection).await?;
+                Ok((kept_rows, false))
             }
         }
-        self.filter.finish_range(read_row);
-        let filtered_rows = self.filter.do_filter(read_row, block);
-        Ok((filtered_rows, false))
     }
 }
 
@@ -1393,7 +1793,417 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 }
 
-fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
+#[async_trait]
+trait ColumnarLateMaterializeSource: Send {
+    fn schema(&self) -> &Schema;
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()>;
+    fn reset(&mut self) -> crate::table::Result<()> {
+        Ok(())
+    }
+    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        Ok((vec![], 0))
+    }
+
+    async fn read_early(
+        &mut self,
+        block: &mut Block,
+        out_row_refs: &mut Vec<MergeRowRef>,
+        limit: usize,
+    ) -> crate::table::Result<usize>;
+
+    async fn materialize_late(
+        &mut self,
+        out: &mut Block,
+        selection: &RowSelection,
+    ) -> crate::table::Result<()>;
+}
+
+struct LateLeafState {
+    reader: Box<dyn ColumnarLateMaterializeLeaf>,
+    block: Block,
+    row_idx: usize,
+    base_row_idx: u32,
+}
+
+struct ColumnarLateMaterializeMergeReader {
+    schema: Schema,
+    early_schema: Schema,
+    sources: Vec<LateLeafState>,
+    heap: Vec<usize>, // indices into sources
+    origin_heap: Vec<usize>,
+    is_int_handle: bool,
+    first_batch_end_row_idx: usize,
+}
+
+impl ColumnarLateMaterializeMergeReader {
+    fn new(
+        schema: Schema,
+        readers: Vec<Box<dyn ColumnarLateMaterializeLeaf>>,
+    ) -> crate::table::Result<Self> {
+        if readers.len() > LateSourceId::MAX as usize {
+            return Err(crate::table::Error::Other(format!(
+                "too many columnar readers for late materialize: {}",
+                readers.len()
+            )));
+        }
+        let early_schema: Schema = schema.to_schema_buf().retain_columns(|_| false).into();
+        let sources = readers
+            .into_iter()
+            .map(|reader| LateLeafState {
+                reader,
+                block: Block::new(&early_schema),
+                row_idx: 0,
+                base_row_idx: 0,
+            })
+            .collect::<Vec<_>>();
+        let heap = (0..sources.len()).collect::<Vec<_>>();
+        let is_int_handle = !schema.is_common_handle();
+        Ok(Self {
+            schema,
+            early_schema,
+            sources,
+            heap,
+            origin_heap: vec![],
+            is_int_handle,
+            first_batch_end_row_idx: 0,
+        })
+    }
+
+    fn init_heap(&mut self) {
+        for i in (0..self.heap.len() / 2).rev() {
+            self.down(i);
+        }
+        if !self.heap.is_empty() {
+            self.update_first_block_end_row_idx();
+        }
+    }
+
+    fn down(&mut self, i0: usize) -> bool {
+        let n = self.heap.len();
+        let mut i = i0;
+        loop {
+            let left = 2 * i + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let j = if right < n && self.less(right, left) {
+                right
+            } else {
+                left
+            };
+            if !self.less(j, i) {
+                break;
+            }
+            self.heap.swap(i, j);
+            i = j;
+        }
+        i > i0
+    }
+
+    fn less(&mut self, a: usize, b: usize) -> bool {
+        let a_idx = self.heap[a];
+        let b_idx = self.heap[b];
+        let a_src = &self.sources[a_idx];
+        let b_src = &self.sources[b_idx];
+        if self.is_int_handle {
+            let a_handle = a_src.block.handles.get_int_handle_value(a_src.row_idx);
+            let b_handle = b_src.block.handles.get_int_handle_value(b_src.row_idx);
+            if a_handle != b_handle {
+                a_handle < b_handle
+            } else {
+                a_src.block.versions.get_version(a_src.row_idx)
+                    > b_src.block.versions.get_version(b_src.row_idx)
+            }
+        } else {
+            let a_handle = a_src.block.handles.get_not_null_value(a_src.row_idx);
+            let b_handle = b_src.block.handles.get_not_null_value(b_src.row_idx);
+            match a_handle.cmp(b_handle) {
+                Ordering::Less => true,
+                Ordering::Equal => {
+                    a_src.block.versions.get_version(a_src.row_idx)
+                        > b_src.block.versions.get_version(b_src.row_idx)
+                }
+                Ordering::Greater => false,
+            }
+        }
+    }
+
+    fn update_first_block_end_row_idx(&mut self) {
+        let first_idx = self.heap[0];
+        let first = &self.sources[first_idx];
+        if self.heap.len() == 1 {
+            self.first_batch_end_row_idx = first.block.handles.length();
+            return;
+        }
+
+        let pick_second_handle = |i1: usize, i2: usize| -> &[u8] {
+            let s1 = &self.sources[self.heap[i1]];
+            let s2 = &self.sources[self.heap[i2]];
+            if first.block.handles.fixed_size > 0 {
+                if s1.block.handles.get_int_handle_value(s1.row_idx)
+                    < s2.block.handles.get_int_handle_value(s2.row_idx)
+                {
+                    s1.block.handles.get_not_null_value(s1.row_idx)
+                } else {
+                    s2.block.handles.get_not_null_value(s2.row_idx)
+                }
+            } else if s1.block.handles.get_not_null_value(s1.row_idx)
+                < s2.block.handles.get_not_null_value(s2.row_idx)
+            {
+                s1.block.handles.get_not_null_value(s1.row_idx)
+            } else {
+                s2.block.handles.get_not_null_value(s2.row_idx)
+            }
+        };
+
+        let mut second_handle = if self.heap.len() >= 3 {
+            pick_second_handle(1, 2)
+        } else {
+            let s = &self.sources[self.heap[1]];
+            s.block.handles.get_not_null_value(s.row_idx)
+        };
+
+        if first.block.handles.fixed_size > 0 {
+            let int_second_handle = second_handle.get_i64_le();
+            for i in first.row_idx + 1..first.block.handles.length() {
+                let handle = first.block.handles.get_int_handle_value(i);
+                if handle >= int_second_handle {
+                    self.first_batch_end_row_idx = i;
+                    return;
+                }
+            }
+        } else {
+            for i in first.row_idx + 1..first.block.handles.length() {
+                if first.block.handles.get_not_null_value(i) >= second_handle {
+                    self.first_batch_end_row_idx = i;
+                    return;
+                }
+            }
+        }
+        self.first_batch_end_row_idx = first.block.handles.length();
+    }
+
+    async fn read_block_for_source(&mut self, source_idx: usize) -> crate::table::Result<()> {
+        let src = &mut self.sources[source_idx];
+        src.block.reset();
+        let (read_rows, base) = src.reader.read_early(&mut src.block, 1024).await?;
+        src.row_idx = 0;
+        src.base_row_idx = base;
+        if read_rows == 0 {
+            // Mark invalid by setting row_idx == len.
+            src.row_idx = src.block.handles.length();
+        }
+        Ok(())
+    }
+
+    fn source_valid(&self, source_idx: usize) -> bool {
+        let src = &self.sources[source_idx];
+        src.row_idx < src.block.handles.length()
+    }
+}
+
+pub(crate) fn new_late_materialize_mvcc_reader(
+    schema: Schema,
+    read_ts: u64,
+    readers: Vec<ColumnarTableReader>,
+) -> crate::table::Result<ColumnarMvccReader> {
+    let leaf_readers = readers
+        .into_iter()
+        .map(|r| Box::new(r) as Box<dyn ColumnarLateMaterializeLeaf>)
+        .collect::<Vec<_>>();
+    let merge = ColumnarLateMaterializeMergeReader::new(schema.clone(), leaf_readers)?;
+    Ok(ColumnarMvccReader::new_late_materialize(
+        Box::new(merge),
+        schema,
+        read_ts,
+    ))
+}
+
+#[async_trait]
+impl ColumnarLateMaterializeSource for ColumnarLateMaterializeMergeReader {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        for src in &mut self.sources {
+            src.reader.seek(handle).await?;
+            src.block.reset();
+            let (read_rows, base) = src.reader.read_early(&mut src.block, 1).await?;
+            src.row_idx = 0;
+            src.base_row_idx = base;
+            if read_rows == 0 {
+                src.row_idx = src.block.handles.length();
+            }
+        }
+
+        let mut valid = vec![];
+        let mut invalid = vec![];
+        for &idx in &self.heap {
+            if self.source_valid(idx) {
+                valid.push(idx);
+            } else {
+                invalid.push(idx);
+            }
+        }
+        self.origin_heap = invalid;
+        self.heap = valid;
+        if !self.heap.is_empty() {
+            self.init_heap();
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> crate::table::Result<()> {
+        self.heap.append(self.origin_heap.drain(..));
+        for src in &mut self.sources {
+            src.row_idx = 0;
+            src.block.reset();
+            src.reader.reset()?;
+        }
+        Ok(())
+    }
+
+    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        let mut col_idents = vec![];
+        let mut seg_count = 0;
+        for src in &self.sources {
+            let (idents, count) = src.reader.get_remote_segments()?;
+            col_idents.extend(idents);
+            seg_count += count;
+        }
+        Ok((col_idents, seg_count))
+    }
+
+    async fn read_early(
+        &mut self,
+        block: &mut Block,
+        out_row_refs: &mut Vec<MergeRowRef>,
+        limit: usize,
+    ) -> crate::table::Result<usize> {
+        debug_assert_eq!(block.columns.len(), self.early_schema.columns.len());
+        let mut read_row = 0;
+        out_row_refs.clear();
+        while read_row < limit {
+            if self.heap.is_empty() {
+                return Ok(read_row);
+            }
+            let first_heap_pos = 0;
+            let first_idx = self.heap[first_heap_pos];
+            let first = &mut self.sources[first_idx];
+            let remain = min(
+                limit - read_row,
+                self.first_batch_end_row_idx - first.row_idx,
+            );
+
+            block.append(&first.block, first.row_idx, first.row_idx + remain);
+            for offset in 0..remain {
+                out_row_refs.push(MergeRowRef {
+                    source_id: first_idx as LateSourceId,
+                    row_idx: first.base_row_idx + (first.row_idx + offset) as u32,
+                });
+            }
+            first.row_idx += remain;
+            read_row += remain;
+
+            if first.row_idx == first.block.handles.length() {
+                self.read_block_for_source(first_idx).await?;
+                if !self.source_valid(first_idx) {
+                    let removed = self.heap.swap_remove(first_heap_pos);
+                    self.origin_heap.push(removed);
+                    if self.heap.is_empty() {
+                        return Ok(read_row);
+                    }
+                }
+                self.down(first_heap_pos);
+                self.update_first_block_end_row_idx();
+            } else if first.row_idx == self.first_batch_end_row_idx {
+                self.down(first_heap_pos);
+                self.update_first_block_end_row_idx();
+            }
+        }
+        Ok(read_row)
+    }
+
+    async fn materialize_late(
+        &mut self,
+        out: &mut Block,
+        selection: &RowSelection,
+    ) -> crate::table::Result<()> {
+        let total_rows = selection.row_refs.len();
+        if total_rows == 0 {
+            return Ok(());
+        }
+
+        for (col_idx, out_col) in out.columns.iter_mut().enumerate() {
+            struct Cursor {
+                ranges: Vec<RowRange>,
+                range_idx: usize,
+                buf: ColumnBuffer,
+                buf_row_idx: usize,
+            }
+
+            impl Cursor {
+                fn new(col_info: &ColumnInfo, ranges: Vec<RowRange>) -> Self {
+                    Self {
+                        ranges,
+                        range_idx: 0,
+                        buf: ColumnBuffer::new_from_col_info(col_info),
+                        buf_row_idx: 0,
+                    }
+                }
+
+                fn has_buffered(&self) -> bool {
+                    self.buf_row_idx < self.buf.length()
+                }
+
+                fn pop_into(&mut self, out: &mut ColumnBuffer) {
+                    if self.buf.is_nullable() && self.buf.is_null(self.buf_row_idx) {
+                        out.push_null();
+                    } else {
+                        out.push_value(self.buf.get_not_null_value(self.buf_row_idx));
+                    }
+                    self.buf_row_idx += 1;
+                }
+            }
+
+            let col_info = &self.schema.columns[col_idx];
+            let mut cursors: HashMap<LateSourceId, Cursor> = HashMap::default();
+            for src in &selection.by_source {
+                cursors.insert(src.source_id, Cursor::new(col_info, src.ranges.clone()));
+            }
+
+            for row_ref in &selection.row_refs {
+                let cursor = cursors
+                    .get_mut(&row_ref.source_id)
+                    .ok_or_else(|| crate::table::Error::Other("missing source cursor".into()))?;
+                if !cursor.has_buffered() {
+                    cursor.buf.reset();
+                    cursor.buf_row_idx = 0;
+                    let range = cursor.ranges.get(cursor.range_idx).ok_or_else(|| {
+                        crate::table::Error::Other("cursor range exhausted".into())
+                    })?;
+                    cursor.range_idx += 1;
+                    let src_idx = row_ref.source_id as usize;
+                    let src = self
+                        .sources
+                        .get_mut(src_idx)
+                        .ok_or_else(|| crate::table::Error::Other("invalid source_id".into()))?;
+                    src.reader
+                        .read_column_range(col_idx, range.start, range.end, &mut cursor.buf)
+                        .await?;
+                }
+                cursor.pop_into(out_col);
+            }
+
+            debug_assert_eq!(out_col.length(), total_rows);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
     let mut default_val = col_info.get_default_val();
     if default_val.is_empty() {
         return None;
@@ -2346,6 +3156,28 @@ pub mod tests {
         ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
     }
 
+    fn new_mvcc_reader_late_materialize(
+        schema: &Schema,
+        files: &[Arc<dyn File>],
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> ColumnarMvccReader {
+        let columnar_meta_cache = ColumnarMetaCache::default();
+        let mut readers: Vec<ColumnarTableReader> = vec![];
+        for file in files {
+            let columnar_file =
+                ColumnarFile::open(file.clone(), None, columnar_meta_cache.clone()).unwrap();
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                schema.clone(),
+                None,
+                encryption_key.clone(),
+            );
+            readers.push(reader);
+        }
+        super::new_late_materialize_mvcc_reader(schema.clone(), read_ts, readers).unwrap()
+    }
+
     fn new_compact_reader(
         schema: &Schema,
         level: u32,
@@ -2509,6 +3341,28 @@ pub mod tests {
                 };
                 let merged_refs =
                     merge_refs(ref_rows.clone(), 0, Some(read_ts), None, Some(range_bound));
+                verify_with_ref_rows(&block, &merged_refs);
+
+                // Late materialization (Phase A: MVCC-only) should be identical.
+                let mut late_reader = new_mvcc_reader_late_materialize(
+                    &schema,
+                    &files,
+                    read_ts,
+                    encryption_key.clone(),
+                );
+                if common_handle {
+                    let common_start_handle = i_to_common_handle(start_handle as i32);
+                    let common_end_handle = i_to_common_handle(end_handle as i32);
+                    block_on(
+                        late_reader.set_handle_range(&common_start_handle, &common_end_handle),
+                    )
+                    .unwrap();
+                } else {
+                    block_on(late_reader.set_int_handle_range(start_handle, Some(end_handle)))
+                        .unwrap();
+                }
+                block.reset();
+                block_on(late_reader.read_block(&mut block, 500)).unwrap();
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
