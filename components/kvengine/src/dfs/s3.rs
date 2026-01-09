@@ -1589,11 +1589,11 @@ struct TagSet {
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-struct Tag {
+pub struct Tag {
     #[serde(rename = "$unflatten=Key")]
-    key: String,
+    pub key: String,
     #[serde(rename = "$unflatten=Value")]
-    value: String,
+    pub value: String,
 }
 
 impl Tag {

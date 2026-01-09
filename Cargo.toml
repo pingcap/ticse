@@ -378,6 +378,8 @@ memory_trace_macros = { path = "components/memory_trace_macros" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
+openssl = "0.10"
+openssl-sys = "0.9"
 overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client" }

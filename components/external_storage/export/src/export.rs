@@ -29,7 +29,7 @@ pub use gcp::{Config as GcsConfig, GcsStorage};
 pub use kvproto::brpb::StorageBackend_oneof_backend as Backend;
 #[cfg(any(feature = "cloud-gcp", feature = "cloud-aws", feature = "cloud-azure"))]
 use kvproto::brpb::{AzureBlobStorage, Gcs, S3};
-use kvproto::brpb::{CloudDynamic, Noop, StorageBackend};
+use kvproto::brpb::{Noop, StorageBackend};
 use tikv_util::time::{Instant, Limiter};
 #[cfg(feature = "cloud-storage-dylib")]
 use tikv_util::warn;
@@ -140,24 +140,6 @@ fn create_config(backend: &Backend) -> Option<io::Result<Box<dyn BlobConfig>>> {
             let conf = AzureConfig::from_input(config.clone());
             Some(conf.map(|c| Box::new(c) as Box<dyn BlobConfig>))
         }
-        Backend::CloudDynamic(dyn_backend) => match dyn_backend.provider_name.as_str() {
-            #[cfg(feature = "cloud-aws")]
-            "aws" | "s3" => {
-                let conf = S3Config::from_cloud_dynamic(&dyn_backend);
-                Some(conf.map(|c| Box::new(c) as Box<dyn BlobConfig>))
-            }
-            #[cfg(feature = "cloud-gcp")]
-            "gcp" | "gcs" => {
-                let conf = GcsConfig::from_cloud_dynamic(&dyn_backend);
-                Some(conf.map(|c| Box::new(c) as Box<dyn BlobConfig>))
-            }
-            #[cfg(feature = "cloud-azure")]
-            "azure" | "azblob" => {
-                let conf = AzureConfig::from_cloud_dynamic(&dyn_backend);
-                Some(conf.map(|c| Box::new(c) as Box<dyn BlobConfig>))
-            }
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -189,15 +171,6 @@ fn create_backend_inner(
         Backend::Gcs(config) => blob_store(GcsStorage::from_input(config.clone())?),
         #[cfg(feature = "cloud-azure")]
         Backend::AzureBlobStorage(config) => blob_store(AzureStorage::from_input(config.clone())?),
-        Backend::CloudDynamic(dyn_backend) => match dyn_backend.provider_name.as_str() {
-            #[cfg(feature = "cloud-gcp")]
-            "gcp" | "gcs" => blob_store(GcsStorage::from_cloud_dynamic(dyn_backend)?),
-            #[cfg(feature = "cloud-azure")]
-            "azure" | "azblob" => blob_store(AzureStorage::from_cloud_dynamic(dyn_backend)?),
-            _ => {
-                return Err(bad_backend(Backend::CloudDynamic(dyn_backend.clone())));
-            }
-        },
         #[allow(unreachable_patterns)]
         _ => return Err(bad_backend(backend.clone())),
     };
@@ -245,12 +218,6 @@ pub fn make_gcs_backend(config: Gcs) -> StorageBackend {
 pub fn make_azblob_backend(config: AzureBlobStorage) -> StorageBackend {
     let mut backend = StorageBackend::default();
     backend.set_azure_blob_storage(config);
-    backend
-}
-
-pub fn make_cloud_backend(config: CloudDynamic) -> StorageBackend {
-    let mut backend = StorageBackend::default();
-    backend.set_cloud_dynamic(config);
     backend
 }
 

@@ -37,7 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    dfs::Dfs,
+    dfs::{self, Dfs, cloud_client::CloudClient},
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
@@ -283,16 +283,27 @@ impl TikvServer {
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
             Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFs::new())
+            Arc::new(dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
-                dfs_conf.prefix.clone(),
-                dfs_conf.s3_endpoint.clone(),
-                dfs_conf.s3_key_id.clone(),
-                dfs_conf.s3_secret_key.clone(),
-                dfs_conf.s3_region.clone(),
-                dfs_conf.s3_bucket.clone(),
-            ))
+            let cloud_client: Arc<dyn CloudClient> = if dfs_conf.vendor == "aws" {
+                let s3_client = dfs::s3_client::S3Client::new(
+                    dfs_conf.s3_endpoint.clone(), 
+                    dfs_conf.s3_key_id.clone(), 
+                    dfs_conf.s3_secret_key.clone(), 
+                    dfs_conf.s3_region.clone(), 
+                    dfs_conf.s3_bucket.clone(),
+                    dfs_conf.prefix.clone(),
+                );
+                Arc::new(s3_client)
+            } else if dfs_conf.vendor == "azure" {
+                let az_client = dfs::azure::AzBlobClient::new(&dfs_conf)
+                    .unwrap_or_else(|e| fatal!("failed to build azure clinet {:?}", e));
+                Arc::new(az_client)
+            } else {
+                unreachable!()
+            };
+
+            Arc::new(dfs::cloud_fs::CloudFs::new(dfs_conf.prefix.clone(), cloud_client))
         };
 
         (security_mgr, env, pd_client, dfs)

@@ -14,6 +14,7 @@ pub struct Config {
 
     pub s3_secret_key: String,
 
+    // if vendor is azure, it's the container name.
     pub s3_bucket: String,
 
     pub s3_region: String,
@@ -23,6 +24,12 @@ pub struct Config {
     pub zstd_compression_level: String,
 
     pub allow_fallback_local: bool,
+
+    pub azure_account_name: String,
+    pub azure_shared_key: String,
+    pub azure_sig_token: String,
+
+    pub vendor: String,
 }
 
 impl Default for Config {
@@ -37,6 +44,10 @@ impl Default for Config {
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
+            azure_account_name: "".to_string(),
+            azure_shared_key: "".to_string(),
+            azure_sig_token: "".to_string(),
+            vendor: "".to_string(),
         }
     }
 }

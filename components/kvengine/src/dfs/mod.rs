@@ -1,9 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+pub mod azure;
+pub mod cloud_client;
+pub mod cloud_fs;
 mod config;
 mod metrics;
 mod remote_cached;
 mod s3;
+pub mod s3_client;
 mod s3_overlay;
 
 use std::{
@@ -37,6 +41,7 @@ use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::{
+    dfs::cloud_client::Error as CloudError,
     table::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFileFooter, SchemaFileFooter},
@@ -270,7 +275,7 @@ impl CacheFs {
                 s3_fs.read_file(file_id, full_range_opts).await
             })
             .await
-            .map_err(|e| e.as_ref().clone())?;
+            .map_err(|e: Arc<Error>| e.as_ref().clone())?;
         if cache_miss.load(atomic::Ordering::Acquire) {
             // In case the CacheFS exceeds its capacity, we explicitly sync it when new
             // entry is added.
@@ -579,6 +584,8 @@ pub enum Error {
     NoSuchKey(String),
     #[error("hyper error {0}")]
     Hyper(String),
+    #[error("Cloud error {0}")]
+    Cloud(String),
 }
 
 impl From<io::Error> for Error {
@@ -592,6 +599,13 @@ impl From<hyper::Error> for Error {
     #[inline]
     fn from(e: hyper::Error) -> Error {
         Error::Hyper(e.to_string())
+    }
+}
+
+impl From<CloudError> for Error {
+    #[inline]
+    fn from(e: CloudError) -> Self {
+        Self::Cloud(format!("{}", e))
     }
 }
 

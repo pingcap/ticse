@@ -13,8 +13,8 @@ use aws_sdk_kms::{
 };
 use aws_sdk_s3::config::HttpClient;
 use cloud::{
-    error::{Error, KmsError, Result},
-    kms::{Config, DataKeyPair, EncryptedKey, KeyId, KmsProvider, PlainKey},
+    error::{Error, KmsError, OtherError, Result},
+    kms::{Config, CryptographyType, DataKeyPair, EncryptedKey, KeyId, KmsProvider, PlainKey},
 };
 use futures::executor::block_on;
 
@@ -112,7 +112,7 @@ impl KmsProvider for AwsKms {
                 let plaintext_key = response.plaintext().unwrap().as_ref().to_vec();
                 Ok(DataKeyPair {
                     encrypted: EncryptedKey::new(ciphertext_key)?,
-                    plaintext: PlainKey::new(plaintext_key)?,
+                    plaintext: PlainKey::new(plaintext_key, CryptographyType::AesGcm256)?,
                 })
             })
     }
@@ -123,11 +123,11 @@ fn classify_generate_data_key_error(err: SdkError<GenerateDataKeyError>) -> Erro
         match &service_err.err() {
             GenerateDataKeyError::NotFoundException(_) => Error::ApiNotFound(err.into()),
             GenerateDataKeyError::InvalidKeyUsageException(_) => {
-                Error::KmsError(KmsError::Other(err.into()))
+                Error::KmsError(KmsError::Other(OtherError::from_box(err.into())))
             }
             GenerateDataKeyError::DependencyTimeoutException(_) => Error::ApiTimeout(err.into()),
             GenerateDataKeyError::KmsInternalException(_) => Error::ApiInternal(err.into()),
-            _ => Error::KmsError(KmsError::Other(err.into())),
+            _ => Error::KmsError(KmsError::Other(OtherError::from_box(err.into()))),
         }
     } else {
         classify_error(err)
@@ -142,7 +142,7 @@ fn classify_decrypt_error(err: SdkError<DecryptError>) -> Error {
             }
             DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(err.into()),
             DecryptError::KmsInternalException(_) => Error::ApiInternal(err.into()),
-            _ => Error::KmsError(KmsError::Other(err.into())),
+            _ => Error::KmsError(KmsError::Other(OtherError::from_box(err.into()))),
         }
     } else {
         classify_error(err)
@@ -163,7 +163,7 @@ fn classify_error<E: std::error::Error + Send + Sync + 'static>(err: SdkError<E>
             }
         }
         e if is_retryable(e) => Error::ApiInternal(err.into()),
-        _ => Error::KmsError(KmsError::Other(err.into())),
+        _ => Error::KmsError(KmsError::Other(OtherError::from_box(err.into()))),
     }
 }
 
@@ -202,6 +202,9 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            azure: None,
+            gcp: None,
+            aws: None,
         };
 
         let resp = format!(
@@ -277,6 +280,9 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            azure: None,
+            gcp: None,
+            aws: None,
         };
 
         let enc_key = EncryptedKey::new(b"invalid".to_vec()).unwrap();

@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud::{error::KmsError, KmsProvider};
+use cloud::{error::{KmsError, OtherError}, KmsProvider};
 use dashmap::DashMap;
 use derive_more::Deref;
 use fxhash::FxHasher;
@@ -382,7 +382,7 @@ impl MasterKeyConfig {
                 let master_key_plain_text =
                     aliyun::decrypt_master_key(&self.cipher_text, &self.region)
                         .await
-                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(OtherError::from_box(Box::new(e)))))?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {

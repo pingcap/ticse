@@ -15,6 +15,10 @@ testexport = []
 ahash = "0.8.11"
 api_version = { workspace = true }
 async-trait = "0.1"
+azure_core = { version = "0.18", default-features = false, features = ["hmac_openssl"] }
+azure_identity = "0.18"
+azure_storage = { version = "0.18", default-features = false }
+azure_storage_blobs = { version = "0.18", default-features = false }
 bstr = "0.2"
 byteorder = "1.2"
 bytes = "1.0"

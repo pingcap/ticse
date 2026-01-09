@@ -14,7 +14,7 @@ use futures_util::{
 use http::HeaderValue;
 use hyper::{client::HttpConnector, Body, Client, Request, Response, StatusCode};
 use hyper_tls::HttpsConnector;
-pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
+pub use kvproto::brpb::{Gcs as InputConfig};
 use tame_gcs::{
     common::{PredefinedAcl, StorageClass},
     objects::{InsertObjectOptional, Metadata, Object},
@@ -52,35 +52,6 @@ impl Config {
 
     pub fn missing_credentials() -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, "missing credentials")
-    }
-
-    pub fn from_cloud_dynamic(cloud_dynamic: &CloudDynamic) -> io::Result<Config> {
-        let bucket = BucketConf::from_cloud_dynamic(cloud_dynamic)?;
-        let attrs = &cloud_dynamic.attrs;
-        let def = &String::new();
-        let predefined_acl = parse_predefined_acl(attrs.get("predefined_acl").unwrap_or(def))
-            .or_invalid_input("invalid predefined_acl")?;
-        let storage_class = parse_storage_class(&none_to_empty(bucket.storage_class.clone()))
-            .or_invalid_input("invalid storage_class")?;
-
-        let credentials_blob_opt = StringNonEmpty::opt(
-            attrs
-                .get("credentials_blob")
-                .unwrap_or(&"".to_string())
-                .to_string(),
-        );
-        let svc_info = if let Some(cred) = credentials_blob_opt {
-            Some(deserialize_service_account_info(cred)?)
-        } else {
-            None
-        };
-
-        Ok(Config {
-            bucket,
-            predefined_acl,
-            svc_info,
-            storage_class,
-        })
     }
 
     pub fn from_input(input: InputConfig) -> io::Result<Config> {
@@ -239,10 +210,6 @@ impl RetryError for RequestError {
 impl GcsStorage {
     pub fn from_input(input: InputConfig) -> io::Result<Self> {
         Self::new(Config::from_input(input)?)
-    }
-
-    pub fn from_cloud_dynamic(cloud_dynamic: &CloudDynamic) -> io::Result<Self> {
-        Self::new(Config::from_cloud_dynamic(cloud_dynamic)?)
     }
 
     /// Create a new GCS storage for the given config.
@@ -456,7 +423,7 @@ impl BlobStorage for GcsStorage {
         Box::new(self.config.clone()) as Box<dyn BlobConfig>
     }
 
-    async fn put(&self, name: &str, reader: PutResource, content_length: u64) -> io::Result<()> {
+    async fn put(&self, name: &str, reader: PutResource<'_>, content_length: u64) -> io::Result<()> {
         if content_length == 0 {
             // It is probably better to just write the empty file
             // However, currently going forward results in a body write aborted error
