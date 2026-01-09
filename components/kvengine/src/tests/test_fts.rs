@@ -2693,7 +2693,7 @@ fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
             }
             let lp_int = lp.as_int_lp().unwrap();
             let mut pk_iter = lp_int.pk_iter().unwrap();
-            while let Some((pk, ..)) = pk_iter.next().await.unwrap() {
+            while let Some((_doc_id, pk, ..)) = pk_iter.next().await.unwrap() {
                 handles.push(IntPk::decode(pk.as_ref()).unwrap());
             }
         }
@@ -2707,7 +2707,7 @@ fn collect_dedicated_handles(file: &EDedicatedFile) -> Vec<i64> {
         let file = file.as_int().unwrap();
         let mut iter = file.pk_iter().unwrap();
         let mut handles = Vec::new();
-        while let Some((pk, ..)) = iter.next().await.unwrap() {
+        while let Some((_doc_id, pk, ..)) = iter.next().await.unwrap() {
             handles.push(IntPk::decode(pk.as_ref()).unwrap());
         }
         handles.sort_unstable();
@@ -2720,7 +2720,7 @@ fn collect_dedicated_rows(file: &EDedicatedFile) -> Vec<(i64, u64, bool)> {
         let file = file.as_int().unwrap();
         let mut iter = file.pk_iter().unwrap();
         let mut rows = Vec::new();
-        while let Some((pk, version, deleted)) = iter.next().await.unwrap() {
+        while let Some((_doc_id, pk, version, deleted)) = iter.next().await.unwrap() {
             rows.push((IntPk::decode(pk.as_ref()).unwrap(), version, deleted != 0));
         }
         rows
