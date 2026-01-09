@@ -1834,7 +1834,10 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "openssl",
+ "prometheus",
+ "prometheus-static-metric",
  "protobuf",
  "rand 0.8.5",
  "serde",
@@ -1845,6 +1848,7 @@ dependencies = [
  "slog-global",
  "strum 0.25.0",
  "thiserror",
+ "tikv_util",
  "tokio",
  "zeroize",
 ]
@@ -7333,6 +7337,7 @@ dependencies = [
  "dashmap 4.0.2",
  "engine_traits",
  "error_code",
+ "fail 0.5.0",
  "file_system",
  "fslock",
  "futures 0.3.28",
@@ -7379,6 +7384,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "batch-system",
@@ -9220,6 +9226,7 @@ dependencies = [
  "engine_traits",
  "fail 0.5.0",
  "file_system",
+ "filetime",
  "futures 0.3.28",
  "glob",
  "grpcio",
