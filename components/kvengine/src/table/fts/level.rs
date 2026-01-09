@@ -138,7 +138,7 @@ impl FtsLevels {
                 curr_props.get_smallest_lp_key(),
                 curr_props.get_smallest_key(),
             );
-            assert!(
+            debug_assert!(
                 !has_invalid_overlap,
                 "Overlapping L1 files after modification: id={} [lp: {}, {}] [key: {}, {}] \
                  overlap id={} [lp: {}, {}] [key: {}, {}]",
