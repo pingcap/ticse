@@ -243,7 +243,7 @@ fn setup_raft_engine(
     alloc_id: u64,
     cluster_backup: &ClusterBackupMeta,
     conf: &TikvConfig,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     lower_memory: bool,
 ) -> Result<()> {
     let rlog_files = collect_snapshot_meta_rlog_files(
@@ -322,12 +322,12 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
     ));
 }
 
-pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
+pub fn get_cluster_backup_meta(s3fs: &dyn Dfs, name: String) -> ClusterBackupMeta {
     let runtime = s3fs.get_runtime();
     runtime.block_on(get_cluster_backup_meta_async(s3fs, name))
 }
 
-pub async fn get_cluster_backup_meta_async(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
+pub async fn get_cluster_backup_meta_async(s3fs: &dyn Dfs, name: String) -> ClusterBackupMeta {
     let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
     let data = s3fs
         .get_object(backup_key, name, engine_traits::GetObjectOptions::default())

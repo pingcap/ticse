@@ -32,7 +32,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx},
-    dfs::{DFSConfig, Dfs, S3Fs},
+    dfs::{DFSConfig, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::ColumnarMetaCache,
@@ -291,8 +291,8 @@ fn start_server_impl(
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
-    let ia_ctx =
-        create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");
+    let ia_ctx = create_ia_ctx(&config, s3fs.clone(), thread_pool.handle())
+        .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -470,7 +470,7 @@ fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duratio
 
 fn create_ia_ctx(
     config: &Config,
-    s3fs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<IaCtx, String> {
     if config.is_ia_enabled() {
@@ -485,7 +485,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
-        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), None, runtime.clone().into())
+        let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
@@ -714,7 +714,7 @@ pub(crate) fn get_all_stores_except_tiflash(
 
 fn register_compactor_to_all_stores(
     pd: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     remote_url: String,
     security_mgr: Arc<SecurityManager>,
 ) {

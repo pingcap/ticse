@@ -17,8 +17,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use engine_traits::ObjectStorage;
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::dfs::Dfs;
 use protobuf::Message;
 use rfenginepb::StoreBackupMeta;
 use slog_global::*;
@@ -142,7 +141,7 @@ pub(crate) struct ObjectStorageWorker {
     epoch_rotate_len: usize,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
-    s3fs: Arc<S3Fs>,
+    s3fs: Arc<dyn Dfs>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
     background_uploads: VecDeque<BackgroundWal>,
@@ -167,7 +166,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn new(
         config: LightweightBackupConfig,
-        s3fs: Arc<S3Fs>,
+        s3fs: Arc<dyn Dfs>,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -1108,7 +1107,7 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use kvengine::dfs::DFSConfig;
+    use kvengine::dfs::{DFSConfig, S3Fs};
     use rand::prelude::*;
 
     use super::*;

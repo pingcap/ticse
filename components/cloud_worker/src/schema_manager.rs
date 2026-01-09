@@ -20,7 +20,7 @@ use futures::future::join_all;
 use http::Request;
 use hyper::Body;
 use kvengine::{
-    dfs::{self, Dfs, S3Fs},
+    dfs::{self, Dfs},
     table::{
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
@@ -403,7 +403,7 @@ impl Default for SchemaManagerConfig {
 }
 
 pub struct SchemaMgrContext {
-    pub s3fs: Arc<S3Fs>,
+    pub s3fs: Arc<dyn Dfs>,
     pub pd: Arc<dyn PdClient>,
     pub columnar_meta_cache: ColumnarMetaCache,
 }

@@ -20,7 +20,7 @@ use hyper::{
 use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
-    dfs::{S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
+    dfs::{Dfs, DFS_REMOTE_CACHE_ADDR_HEADER},
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
@@ -72,7 +72,7 @@ pub(crate) struct Context {
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
-    pub s3fs: Arc<S3Fs>,
+    pub s3fs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
     pub rep_scheduler: Option<ReplicationScheduler>,

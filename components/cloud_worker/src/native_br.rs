@@ -19,7 +19,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{request::Parts, Method, StatusCode};
 use hyper::{Body, Response};
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::Dfs;
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -746,7 +746,7 @@ type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
-    pub s3fs: Arc<S3Fs>,
+    pub s3fs: Arc<dyn Dfs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -1228,7 +1228,7 @@ impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         pd_client: Arc<dyn PdClient>,
-        s3fs: Arc<S3Fs>,
+        s3fs: Arc<dyn Dfs>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -1320,7 +1320,7 @@ impl NativeBrManager {
         max_count: usize,
     ) -> Result<(Vec<IncrementalBackupFile>, bool)> {
         let (backups, has_more) = get_all_incremental_backups(
-            &self.context.s3fs,
+            self.context.s3fs.as_ref(),
             &start_backup_time.date_naive(),
             Some(&start_backup_time.time()),
             max_count,

@@ -21,8 +21,11 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::{Config as DFSConfig, ConnOptions as DFSConnOptions};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook};
+use farmhash::fingerprint64;
 use file_system;
 use metrics::*;
+use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
 use thiserror::Error;
@@ -67,6 +70,111 @@ pub trait Dfs: Any + Sync + Send {
     /// get_s3fs returns the S3Fs if the DFS is backed by S3.
     fn get_s3fs(self: Arc<Self>) -> Option<Arc<S3Fs>> {
         None
+    }
+
+    /// prefix returns the prefix used by the DFS.
+    /// For S3Fs, this returns the configured prefix.
+    /// For other implementations, this returns an empty string.
+    fn get_prefix(&self) -> String;
+
+    async fn list(
+        &self,
+        _start_after: &str,
+        _prefix: Option<&str>,
+        _max_keys: Option<u32>,
+    ) -> Result<(Vec<ListObjectContent>, bool, Option<String>)> {
+        Err(Error::Other("list is unsupported".to_string()))
+    }
+
+    async fn get_object(
+        &self,
+        _key: String,
+        _file_name: String,
+        _opts: GetObjectOptions,
+    ) -> Result<Bytes> {
+        Err(Error::Other("get_object is unsupported".to_string()))
+    }
+
+    async fn get_object_with_cache(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        _cache: Option<&ObjectCacheWithHook>,
+    ) -> Result<Bytes> {
+        self.get_object(key, file_name, opts).await
+    }
+
+    async fn get_object_to_path(
+        &self,
+        _key: String,
+        _file_name: String,
+        _opts: GetObjectOptions,
+        _path: &Path,
+    ) -> Result<u64> {
+        Err(Error::Other(
+            "get_object_to_path is unsupported".to_string(),
+        ))
+    }
+
+    async fn put_object(&self, _key: String, _data: Bytes, _file_name: String) -> Result<()> {
+        Err(Error::Other("put_object is unsupported".to_string()))
+    }
+
+    async fn put_object_with_storage_class(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        _storage_class: Option<StorageClass>,
+    ) -> Result<()> {
+        self.put_object(key, data, file_name).await
+    }
+
+    async fn exist(&self, _key: String, _file_name: String) -> Result<bool> {
+        Err(Error::Other("exist is unsupported".to_string()))
+    }
+
+    async fn retain_file(&self, _file_key: &str) -> Result<()> {
+        Err(Error::Other("retain_file is unsupported".to_string()))
+    }
+
+    fn list_objects(
+        &self,
+        _start_after: &str,
+        _prefix: Option<&str>,
+        _max_keys: Option<u32>,
+    ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+        Err("list_objects is unsupported".to_string())
+    }
+
+    fn put_objects(&self, _objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+        Err("put_objects is unsupported".to_string())
+    }
+
+    fn file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        let prefix = self.get_prefix();
+        match file_type {
+            FileType::Sst => {
+                format!("{}/{:02x}/{:016x}.sst", prefix, idx, file_id)
+            }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", prefix, idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("{}/txn/{:02x}/{:016x}.txn", prefix, idx, file_id)
+            }
+            FileType::Schema => {
+                format!("{}/schema/{:02x}/{:016x}.schema", prefix, idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("{}/col/{:02x}/{:016x}.col", prefix, idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
+            }
+        }
     }
 }
 
@@ -139,6 +247,10 @@ impl Dfs for InMemFs {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    fn get_prefix(&self) -> String {
+        "in_mem_fs".to_string()
     }
 }
 
@@ -369,6 +481,10 @@ impl Dfs for LocalFs {
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
     }
+
+    fn get_prefix(&self) -> String {
+        "local".to_string()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -485,6 +601,49 @@ impl ReservableWriter for std::fs::File {
 
 impl<W: std::io::Write> ReservableWriter for std::io::BufWriter<W> {
     fn reserve_capacity(&mut self, _additional: u64) {}
+}
+
+// parse the sst file's suffix with format {idx}/{file_id}.sst
+pub fn parse_sst_file_suffix(key: &str) -> String {
+    let end_idx = key.len();
+    let start_idx = end_idx - 4 - 16 - 1 - 2;
+    let suffix = &key[start_idx..end_idx];
+    suffix.to_string()
+}
+
+// Try to parse the sst file id from file key.
+// Note: do NOT use in performance critical path as regex is used.
+pub fn try_parse_all_file_id(key: &str) -> Option<(u64, FileType)> {
+    try_parse_sst_file_id(key).or_else(|| try_parse_other_file_id(key))
+}
+
+// Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
+pub fn try_parse_sst_file_id(key: &str) -> Option<(u64, FileType)> {
+    if !key.ends_with(".sst") {
+        return None;
+    }
+
+    lazy_static::lazy_static! {
+        static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
+    }
+    let caps = RE.captures(key)?;
+    Some((u64::from_str_radix(&caps[1], 16).unwrap(), FileType::Sst))
+}
+
+// Expected file key format:
+// "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
+    lazy_static::lazy_static! {
+        static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
+    }
+    let caps = RE.captures(key)?;
+
+    if caps["filetype"] != caps["subdir"] {
+        return None;
+    }
+    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+    let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
+    Some((file_id, file_type))
 }
 
 #[cfg(test)]
