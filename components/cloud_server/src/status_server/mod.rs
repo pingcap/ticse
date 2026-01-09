@@ -2273,8 +2273,10 @@ impl StatusServer {
                         let method = req.method().to_owned();
 
                         info!("received http request"; "path" => %path, "method" => %method);
+                        let path1 = path.clone();
+                        let method1 = method.clone();
                         defer!{
-                            info!("finished http request"; "path" => %path, "method" => %method)
+                            info!("finished http request"; "path" => %path1, "method" => %method1)
                         }
 
                         #[cfg(feature = "failpoints")]
