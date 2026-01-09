@@ -191,6 +191,24 @@ pub(crate) fn elapsed_secs(t: Instant) -> f64 {
 }
 
 make_static_metric! {
+    pub label_enum PrepareMetric {
+        total_files,
+        local_files,
+        local_ia_files,
+        local_auto_ia_files,
+        remote_files,
+        remote_ia_files,
+        remote_auto_ia_files,
+        tiny_meta_hit,
+        tiny_meta_segment_offsets_hit,
+        load_parent_shards,
+        load_shards,
+    }
+
+    pub struct PrepareCounterVec: IntCounter {
+        "metric" => PrepareMetric,
+    }
+
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
@@ -202,6 +220,13 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref PREPARE_COUNTER_VEC: PrepareCounterVec = register_static_int_counter_vec!(
+        PrepareCounterVec,
+        "kv_engine_prepare_counter",
+        "Total number of prepare table file operations",
+        &["metric"]
+    )
+    .unwrap();
     pub static ref META_PACK_ACTION_COUNTER_VEC: MetaPackActionCounterVec =
         register_static_int_counter_vec!(
             MetaPackActionCounterVec,
