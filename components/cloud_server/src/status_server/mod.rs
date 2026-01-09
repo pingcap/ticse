@@ -1656,6 +1656,7 @@ impl StatusServer {
         dfs_conf: DFSConfig,
         s3fs_pool: Arc<Runtime>,
     ) -> hyper::Result<Response<Body>> {
+        info!("backup_rfengine: started");
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let backup_config: serde_json::Result<rfengine::BackupConfig> =
             serde_json::from_slice(&body);
@@ -1689,6 +1690,8 @@ impl StatusServer {
             ));
         }
 
+        info!("backup_rfengine: prechecks done");
+
         let (wait_backup_ts_ok, wait_backup_ts_dur) = if let Some(backup_ts) =
             backup_config.backup_ts
         {
@@ -1721,11 +1724,19 @@ impl StatusServer {
             (true, None)
         };
 
+        info!("backup_rfengine: update_max_ts done");
+
         let s3fs = kvengine::dfs::S3Fs::new_with_runtime_from_config(s3fs_pool, dfs_conf);
         let (callback, future) = paired_future_callback();
         let task = rfengine::BackupTask::new(Box::new(s3fs), callback, backup_config);
+
+        info!("backup_rfengine: created clients");
+
         engine.backup(task);
-        Ok(match future.await {
+
+        info!("backup_rfengine: engine.backup called");
+
+        let res = match future.await {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
@@ -1747,7 +1758,11 @@ impl StatusServer {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Internal Server Error {}", e),
             ),
-        })
+        };
+
+        info!("backup_rfengine: received result of engine.backup");
+
+        Ok(res)
     }
 
     async fn flush_rfengine_wal(engine: &rfengine::RfEngine) -> hyper::Result<Response<Body>> {
@@ -2256,6 +2271,11 @@ impl StatusServer {
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
+
+                        info!("received http request"; "path" => %path, "method" => %method);
+                        defer!{
+                            info!("finished http request"; "path" => %path, "method" => %method)
+                        }
 
                         #[cfg(feature = "failpoints")]
                         {
