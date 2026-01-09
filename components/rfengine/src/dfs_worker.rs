@@ -132,10 +132,10 @@ impl SnapshotState {
 }
 
 #[cfg(feature = "failpoints")]
-lazy_static::lazy_static! {
-    static ref DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
-}
+static DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
 
+// To ensure that no more than one store becomes unhealthy in tests.
+// Currently we can only tolerate one unhealthy store.
 #[cfg(feature = "failpoints")]
 pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
     DFS_WORKER_FAILPOINT_TARGET_STORE_ID.store(store_id, Ordering::Release);
@@ -145,6 +145,13 @@ pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
 fn failpoint_target_matches_store(store_id: u64) -> bool {
     let target = DFS_WORKER_FAILPOINT_TARGET_STORE_ID.load(Ordering::Acquire);
     target == 0 || target == store_id
+}
+
+#[cfg(not(feature = "failpoints"))]
+#[allow(dead_code)]
+#[inline]
+fn failpoint_target_matches_store(_: u64) -> bool {
+    false
 }
 
 pub(crate) struct ObjectStorageWorker {
