@@ -18,7 +18,6 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-#[cfg(feature = "failpoints")]
 use fail::fail_point;
 use kvengine::dfs::{Dfs, S3Fs};
 use protobuf::Message;
@@ -142,20 +141,10 @@ pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
     DFS_WORKER_FAILPOINT_TARGET_STORE_ID.store(store_id, Ordering::Release);
 }
 
-#[cfg(not(feature = "failpoints"))]
-pub fn set_dfs_worker_failpoint_target_store_id(_store_id: u64) {}
-
+#[cfg(feature = "failpoints")]
 fn failpoint_target_matches_store(store_id: u64) -> bool {
-    #[cfg(feature = "failpoints")]
-    {
-        let target = DFS_WORKER_FAILPOINT_TARGET_STORE_ID.load(Ordering::Acquire);
-        target == 0 || target == store_id
-    }
-    #[cfg(not(feature = "failpoints"))]
-    {
-        let _ = store_id;
-        false
-    }
+    let target = DFS_WORKER_FAILPOINT_TARGET_STORE_ID.load(Ordering::Acquire);
+    target == 0 || target == store_id
 }
 
 pub(crate) struct ObjectStorageWorker {

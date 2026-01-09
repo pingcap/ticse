@@ -525,6 +525,8 @@ pub(crate) fn spawn_dfs_unhealthy_chaos(
         fail::remove(unhealthy_fp);
         fail::remove(healthy_fp);
         set_dfs_worker_failpoint_target_store_id(0);
+
+        info!("spawn_dfs_unhealthy_chaos thread exit");
     })
 }
 
