@@ -32,7 +32,6 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use codec::number::NumberEncoder;
-use fail;
 use futures::executor::block_on;
 use http::{Request, StatusCode};
 use hyper::Body;
