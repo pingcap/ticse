@@ -2,7 +2,6 @@
 
 use std::{
     collections::{hash_map::Entry, HashMap, VecDeque},
-    fmt,
     ops::{Deref, DerefMut},
 };
 
@@ -13,7 +12,7 @@ use raft_proto::eraftpb;
 use crate::{log_batch::RaftLogOp, PeerMeta};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct WriteBatch {
     pub(crate) peers: HashMap<u64, PeerBatch>,
 }
@@ -184,20 +183,6 @@ pub(crate) struct PeerBatch {
     pub(crate) meta: PeerMeta,
     pub(crate) raft_logs: VecDeque<RaftLogOp>,
     pub(crate) raft_logs_encoded_len: usize,
-}
-
-impl fmt::Debug for PeerBatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PeerBatch")
-            .field("peer_id", &self.peer_id)
-            .field("region_id", &self.region_id)
-            .field("truncated_idx", &self.truncated_idx)
-            .field("states", &self.states.len())
-            .field("states_encoded_len", &self.states_encoded_len)
-            .field("raft_logs_len", &self.raft_logs.len())
-            .field("raft_logs_encoded_len", &self.raft_logs_encoded_len)
-            .finish()
-    }
 }
 
 impl Deref for PeerBatch {

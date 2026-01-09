@@ -19,7 +19,6 @@ use kvengine::dfs::S3Fs;
 use rfenginepb::StoreBackupMeta;
 use slog_global::{error, info};
 use tikv_util::{
-    debug,
     mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -242,7 +241,7 @@ impl ServiceWorker {
                 wal_writer.file().sync_data().unwrap();
                 self.bytes_since_last_sync = 0;
             }
-            debug!("{} handle_write", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => file_off);
+            tikv_util::debug!("{} handle_write", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => file_off);
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
                 let task = crate::dfs_worker::ObjectStorageTask::Sync { epoch_id, file_off };
