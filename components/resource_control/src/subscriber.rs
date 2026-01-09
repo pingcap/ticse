@@ -1,10 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
+// use futures::{compat::Compat01As03, future::ok, prelude::*};
 use tikv_util::{info, sys::SysQuota};
 
 use crate::{
@@ -12,6 +16,8 @@ use crate::{
     Config, ReadLimiter, ResourceEvent, Severity, SeverityThreshold, TransferLeaderLimiter,
     ACTIVE_KEYSPACE_READ_BYTES,
 };
+
+// pub static TIMER_CANCELED: &str = "tokio timer canceled";
 
 #[async_trait::async_trait]
 pub trait ResourceSubscriber: Send + Sync {
@@ -332,6 +338,120 @@ impl TransferLeaderSubscriber {
 
 #[async_trait::async_trait]
 impl ResourceSubscriber for TransferLeaderSubscriber {
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::DispatchUsages(usages) => {
+                self.on_usages(usages);
+            }
+            ResourceEvent::UpdateConfig(config) => self.update_config(config),
+            _ => {}
+        }
+    }
+}
+
+pub struct CpuSubscriberData {
+    pub(crate) config: Config,
+    pub(crate) max_cpu_time: f64,
+    pub(crate) severity_threshold: SeverityThreshold,
+    pub(crate) cpu_severity: Severity,
+    pub(crate) profiling: Arc<AtomicBool>,
+}
+
+impl CpuSubscriberData {
+    pub fn new(config: Config) -> Self {
+        let mut subscriber = CpuSubscriberData {
+            config: config.clone(),
+            max_cpu_time: Default::default(),
+            severity_threshold: Default::default(),
+            cpu_severity: Default::default(),
+            profiling: Arc::new(AtomicBool::new(false)),
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    pub fn update_config(&mut self, new_config: &Config) {
+        let window_secs = new_config.window_size.as_secs_f64();
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        self.max_cpu_time = cpu_cores * window_secs;
+        self.severity_threshold = SeverityThreshold::from_config(new_config);
+        self.config = new_config.clone()
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        match usages {
+            Usages::Global { usages } => {
+                let cpu_time = usages.cpu_time();
+                let cpu_ratio = cpu_time / self.max_cpu_time;
+                self.cpu_severity = Severity::get_severity(cpu_ratio, self.severity_threshold);
+                info!(
+                    "cpu subscriber on_usages Global {:?} {:?} cpu_time {} max_cpu_time {} cpu_ratio {} cpu_severity {:?}",
+                    usages.resource_type,
+                    usages.total(),
+                    cpu_time,
+                    self.max_cpu_time,
+                    cpu_ratio,
+                    self.cpu_severity,
+                );
+                let profiling = self.profiling.clone();
+                if cpu_ratio > self.config.cpu_profile_threshold && !profiling.load(Relaxed) {
+                    // todo: asunc profiling
+                    // profiling.store(true, Relaxed);
+                    // std::thread::spawn(async move || {
+                    //
+                    //     let timer = GLOBAL_TIMER_HANDLE
+                    //         .delay(std::time::Instant::now() +
+                    // Duration::from_secs(60));     let end
+                    // = async move {
+                    //         Compat01As03::new(timer)
+                    //             .await
+                    //             .map_err(|_| TIMER_CANCELED.to_owned())
+                    //     };
+                    //     match start_one_cpu_profile(end, 99, false).await {
+                    //         Ok(body) => {
+                    //             info!("dump cpu profile successfully");
+                    //         }
+                    //         Err(e) => {
+                    //             info!("dump cpu profile fail: {}", e);
+                    //         }
+                    //     }
+                    //
+                    //     profiling.store(false, Relaxed);
+                    // });
+                }
+            }
+            Usages::Keyspace { .. } => {}
+        };
+    }
+}
+
+#[derive(Clone)]
+pub struct CpuSubscriber {
+    pub(crate) data: Arc<Mutex<CpuSubscriberData>>,
+}
+
+impl CpuSubscriber {
+    pub fn new(config: Config) -> Self {
+        let mut subscriber = CpuSubscriber {
+            data: Arc::new(Mutex::new(CpuSubscriberData::new(config.clone()))),
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    pub fn update_config(&mut self, config: &Config) {
+        let mut data = self.data.lock().unwrap();
+        data.update_config(config);
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        let mut data = self.data.lock().unwrap();
+        data.on_usages(usages);
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceSubscriber for CpuSubscriber {
     fn on_event(&mut self, event: &ResourceEvent) {
         match event {
             ResourceEvent::DispatchUsages(usages) => {

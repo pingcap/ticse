@@ -23,7 +23,7 @@ pub use metrics::{ACTIVE_KEYSPACE_READ_BYTES, REQUEST_WAIT_HISTOGRAM_VEC};
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};
-pub use subscriber::{ReadSubscriber, ResourceSubscriber, TransferLeaderSubscriber};
+pub use subscriber::{CpuSubscriber, ReadSubscriber, ResourceSubscriber, TransferLeaderSubscriber};
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 

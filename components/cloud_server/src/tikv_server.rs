@@ -53,8 +53,8 @@ use prometheus::labels;
 use protobuf::Message;
 use raftstore::{coprocessor::CoprocessorHost, RegionInfoAccessor};
 use resource_control::{
-    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
-    TransferLeaderSubscriber,
+    CpuSubscriber, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
+    TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
@@ -1396,6 +1396,15 @@ impl TikvServer {
         resource_controller.register_subscriber(
             ResourceType::TransferLeader,
             Box::new(transfer_leader_subscriber.clone()),
+        );
+
+        // Cpu
+        let cpu_subscriber = CpuSubscriber::new(config.resource_control.clone());
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::ToTal,
+            },
+            Box::new(cpu_subscriber.clone()),
         );
 
         resource_controller

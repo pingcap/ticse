@@ -103,14 +103,24 @@ impl ResourceCollector {
             return None;
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len());
+        let mut cpu_time_total = 0.0;
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();
+            cpu_time_total += cpu_time;
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,
                 severity: Severity::Normal,
-            }))
+            }));
         }
+        cpu_events.push(ResourceEvent::CollectMetric(Metric {
+            resource: Resource::Cpu {
+                cpu_type: CpuType::ToTal,
+                cpu_time: cpu_time_total,
+            },
+            scope: Scope::Global,
+            severity: Severity::Normal,
+        }));
         Some(cpu_events)
     }
 

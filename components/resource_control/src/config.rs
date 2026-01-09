@@ -42,6 +42,10 @@ pub struct Config {
     // transfer leader
     pub transfer_leader_enabled: bool,
     pub max_transfer_leader_per_second: u64,
+    // cpu
+    pub cpu_enabled: bool,
+    pub cpu_profile_threshold: f64,
+    pub max_cpu_profile_count: u64,
 }
 
 impl Default for Config {
@@ -73,6 +77,9 @@ impl Default for Config {
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
+            cpu_enabled: false,
+            cpu_profile_threshold: 0.8,
+            max_cpu_profile_count: 8,
         }
     }
 }
@@ -128,6 +135,12 @@ impl Config {
         if self.max_transfer_leader_per_second == 0 {
             return Err("max-transfer-leader-per-second cannot be 0".into());
         }
+        if self.cpu_profile_threshold <= 0.0 || self.cpu_profile_threshold >= 1.0 {
+            return Err("cpu-profile-threshold must be a float in the range (0.0, 1.0).".into());
+        }
+        if self.max_cpu_profile_count == 0 {
+            return Err("max-cpu-profile-count cannot be 0".into());
+        }
         Ok(())
     }
 
@@ -137,6 +150,10 @@ impl Config {
 
     pub fn get_transfer_leader_enabled(&self) -> bool {
         self.enabled && self.transfer_leader_enabled
+    }
+
+    pub fn get_cpu_enabled(&self) -> bool {
+        self.enabled && self.cpu_enabled
     }
 }
 
