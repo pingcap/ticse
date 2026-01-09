@@ -1694,6 +1694,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
     .boxed()
@@ -1754,7 +1755,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_reverse(),
     );
 
-    TrackedFuture::new(async move {
+    Box::pin(async move {
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1788,9 +1789,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
-    .boxed()
 }
 
 fn future_batch_get<L: LockManager, F: KvFormat>(
@@ -1815,7 +1816,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    TrackedFuture::new(async move {
+    Box::pin(async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1844,9 +1845,9 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
-    .boxed()
 }
 
 fn future_scan_lock<L: LockManager, F: KvFormat>(
@@ -1878,7 +1879,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_limit() as usize,
     );
 
-    TrackedFuture::new(async move {
+    Box::pin(async move {
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1889,9 +1890,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
-    .boxed()
 }
 
 async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {

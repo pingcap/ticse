@@ -2077,57 +2077,6 @@ def RaftIO() -> RowPanel:
             metric="tikv_raftstore_apply_log_duration_seconds",
         )
     )
-    # Not supported in rfstore.
-    #
-    # layout.row(
-    #     heatmap_panel_graph_panel_histogram_quantile_pairs(
-    #         heatmap_title="Raft Client Wait Connection Ready Duration",
-    #         heatmap_description="The time consumed for Raft Client wait connection ready",
-    #         graph_title="99% Raft Client Wait Connection Ready Duration",
-    #         graph_description="The time consumed for Raft Client wait connection ready per TiKV instance",
-    #         yaxis_format=UNITS.SECONDS,
-    #         metric="tikv_server_raft_client_wait_ready_duration",
-    #         graph_by_labels=["to"],
-    #     )
-    # )
-    # layout.row(
-    #     [
-    #         graph_panel(
-    #             title="Store io task reschedule",
-    #             description="The throughput of disk write per IO type",
-    #             targets=[
-    #                 target(
-    #                     expr=expr_sum(
-    #                         "tikv_raftstore_io_reschedule_region_total",
-    #                     ),
-    #                     legend_format="rechedule-{{instance}}",
-    #                 ),
-    #                 target(
-    #                     expr=expr_sum(
-    #                         "tikv_raftstore_io_reschedule_pending_tasks_total",
-    #                     ),
-    #                     legend_format="pending-task-{{instance}}",
-    #                 ),
-    #             ],
-    #         ),
-    #         graph_panel(
-    #             title="Write task block duration per server " + OPTIONAL_QUANTILE_INPUT,
-    #             description="The time consumed when store write task block on each TiKV instance",
-    #             yaxes=yaxes(left_format=UNITS.SECONDS),
-    #             targets=[
-    #                 target(
-    #                     expr=expr_histogram_quantile(
-    #                         0.99,
-    #                         "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
-    #                         by_labels=["instance"],
-    #                         is_optional_quantile=True,
-    #                     ),
-    #                     legend_format="{{instance}}-" + OPTIONAL_QUANTILE_INPUT,
-    #                 ),
-    #             ],
-    #         ),
-    #     ]
-    # )
     return layout.row_panel
 
 
