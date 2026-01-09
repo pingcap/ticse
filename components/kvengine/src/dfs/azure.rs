@@ -109,7 +109,7 @@ pub struct AzureFsCore {
 }
 
 struct ManagedIdentityInfo {
-    credential: Arc<DefaultAzureCredential>,
+    credential: Arc<dyn azure_core::auth::TokenCredential>,
     account_name: String,
     container_name: String,
     token_expires_on: Arc<RwLock<DateTime<Utc>>>,
@@ -139,19 +139,23 @@ impl AzureFsCore {
             Arc::new(RwLock::new(Arc::new(storage_client)))
         } else if !config.az_account_name.is_empty() {
             // Priority 3: Managed Identity / DefaultAzureCredential
-            if !config.az_managed_identity_client_id.is_empty() {
-                std::env::set_var("AZURE_CLIENT_ID", &config.az_managed_identity_client_id);
-            }
-            let credential = Arc::new(DefaultAzureCredential::default());
-            let resource = if !config.az_endpoint.is_empty() {
-                 config.az_endpoint.clone()
+            let credential: Arc<dyn azure_core::auth::TokenCredential> = if !config.az_managed_identity_client_id.is_empty() {
+                info!("using ImdsManagedIdentityCredential with client_id: {}", config.az_managed_identity_client_id);
+                Arc::new(azure_identity::ImdsManagedIdentityCredential::default().with_client_id(config.az_managed_identity_client_id.clone()))
             } else {
-                 format!("https://{}.blob.core.windows.net", config.az_account_name)
+                info!("using DefaultAzureCredential");
+                Arc::new(DefaultAzureCredential::default())
             };
+
+            let resource = "https://storage.azure.com/";
             
+            info!("attempting to get azure token for resource: {}", resource);
+
             let token_response = runtime.block_on(async {
-                use azure_core::auth::TokenCredential;
-                credential.get_token(&[&resource.as_str()]).await
+                credential.get_token(&[resource]).await
+            }).map_err(|e| {
+                error!("failed to get azure token for resource {}: {:?}", resource, e);
+                e
             }).expect("failed to get azure token");
 
             let storage_credentials = StorageCredentials::bearer_token(token_response.token.secret().to_string());
@@ -209,12 +213,11 @@ impl AzureFsCore {
             let now = Utc::now();
             
             if expires_on - now < chrono::Duration::minutes(5) {
-                let resource = format!("https://{}.blob.core.windows.net", info.account_name);
+                let resource = "https://storage.azure.com/";
                 
                 let credential = info.credential.clone();
                 let res = async move {
-                    use azure_core::auth::TokenCredential;
-                    credential.get_token(&[&resource]).await
+                    credential.get_token(&[resource]).await
                 }.await;
                 
                 if let Ok(token_response) = res {
