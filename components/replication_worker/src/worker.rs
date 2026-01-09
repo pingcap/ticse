@@ -1242,13 +1242,11 @@ impl ReplicationWorker {
                 continue;
             }
 
-            let mut last_update_ts = self.last_update_ts;
-            let safe_target_ts = region_progress.update_safe_target_ts(tag, last_update_ts);
-            last_update_ts = last_update_ts.min(safe_target_ts);
+            let safe_target_ts = region_progress.update_safe_target_ts(tag, self.last_update_ts);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(last_update_ts))
+                .and_then(|r| r.resolve(self.last_update_ts.min(safe_target_ts)))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
@@ -1351,6 +1349,10 @@ impl ReplicationWorker {
             {
                 for err in errors {
                     if let Some(target) = err.target {
+                        let store_id_str = target.store_id.to_string();
+                        REP_UPDATE_STORE_COUNTER
+                            .with_label_values(&[&store_id_str, "on_error_advance_target"])
+                            .inc();
                         warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
                                 "err" => ?err.err, "store" => self.merged_store_id());
                         self.merged_engine.update_store_progress(
@@ -1595,6 +1597,12 @@ impl ReplicationWorker {
                 errors,
             }
         } else {
+            // The `errors` are dropped.
+            // As the progress of stores with errors are not advanced,
+            // they will be retried in next round.
+            if !errors.is_empty() {
+                info!("update_stores: not finished with errors"; "errors" => ?errors);
+            }
             UpdateWalResult::NotFinished {
                 wal_size: total_wal_size,
             }
