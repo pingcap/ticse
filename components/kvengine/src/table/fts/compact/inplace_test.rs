@@ -110,7 +110,7 @@ async fn test_fts_truncate_ts_common_handle_packed() -> Result<()> {
             assert_eq!(lp.cached_read_index()?.n_docs(), 2);
             let mut iter = lp.pk_iter()?;
             let mut pks = Vec::new();
-            while let Some((pk, ..)) = iter.next().await? {
+            while let Some((_doc_id, pk, ..)) = iter.next().await? {
                 pks.push(std::str::from_utf8(pk.as_ref()).unwrap().to_string());
             }
             assert_eq!(pks, vec!["b", "c"]);
@@ -216,7 +216,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     assert_eq!(lp.cached_read_index()?.n_docs(), expected.len());
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
-    while let Some((pk, ..)) = iter.next().await? {
+    while let Some((_doc_id, pk, ..)) = iter.next().await? {
         handles.push(IntPk::decode(pk.as_ref())?);
     }
     assert_eq!(handles, expected);
@@ -229,7 +229,7 @@ async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> 
     assert_eq!(file.cached_read_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
-    while let Some((pk, ..)) = iter.next().await? {
+    while let Some((_doc_id, pk, ..)) = iter.next().await? {
         handles.push(IntPk::decode(pk.as_ref())?);
     }
     assert_eq!(handles, expected);

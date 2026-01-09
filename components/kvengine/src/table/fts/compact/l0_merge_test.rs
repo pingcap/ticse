@@ -247,7 +247,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
     }
     assert_eq!(
@@ -302,7 +302,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
     }
     assert_eq!(entries, vec![(10, 300, false), (20, 220, false)]);
@@ -346,7 +346,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
     }
     assert_eq!(
@@ -404,7 +404,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
     }
     assert_eq!(
@@ -456,7 +456,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
     }
     assert_eq!(entries, vec![(100, 500, false)]);
@@ -575,7 +575,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
 
     let mut iter = lp.pk_iter()?;
     let mut entries = Vec::new();
-    while let Some((pk, version, delete_mark)) = iter.next().await? {
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
         entries.push((pk.to_vec(), version, delete_mark != 0));
     }
     assert_eq!(

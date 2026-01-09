@@ -94,14 +94,14 @@ where
 
     // Initialize heap with first item from each iterator
     for (ord, iter) in lp_iters.iter_mut().enumerate() {
-        if let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        if let Some((doc_id, pk_encoded, version, is_deleted)) = iter.next().await? {
             heap.push(Reverse(PkHeapItem {
                 pk_encoded,
                 version,
                 is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: ord as u32,
-                    doc_id: 0,
+                    doc_id,
                 },
             }));
         }
@@ -156,7 +156,7 @@ where
             bitset.remove(addr.doc_id);
         }
 
-        if let Some((next_pk_encoded, next_version, is_deleted)) =
+        if let Some((next_doc_id, next_pk_encoded, next_version, is_deleted)) =
             lp_iters[addr.segment_ord as usize].next().await?
         {
             let next_item = PkHeapItem {
@@ -165,7 +165,7 @@ where
                 is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: addr.segment_ord,
-                    doc_id: addr.doc_id + 1,
+                    doc_id: next_doc_id,
                 },
             };
             heap.push(Reverse(next_item));

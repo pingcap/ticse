@@ -16,16 +16,11 @@ use crate::table::fts::{
 
 async fn advance_iter_to_doc<I: OrderedPkIterator>(
     iter: &mut I,
-    current_doc: &mut u32,
     target_doc: u32,
 ) -> Result<(Bytes, u64, u8)> {
-    while let Some(item) = iter.next().await? {
-        let doc_id = *current_doc;
-        *current_doc = current_doc
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("doc id overflow"))?;
+    while let Some((doc_id, pk_bytes, version, is_deleted)) = iter.next().await? {
         if doc_id == target_doc {
-            return Ok(item);
+            return Ok((pk_bytes, version, is_deleted));
         }
         if doc_id > target_doc {
             break;
@@ -60,7 +55,6 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     for file in files {
         data_iters.push(file.pk_iter()?);
     }
-    let mut iter_positions = vec![0u32; files.len()];
 
     let mut buffer = Vec::new();
     let summary = {
@@ -76,7 +70,6 @@ async fn merge_fts_l2_files_<Pk: PkType>(
             let seg_idx = mapping.segment_ord as usize;
             let (pk_bytes, version, is_deleted) = advance_iter_to_doc(
                 &mut data_iters[seg_idx],
-                &mut iter_positions[seg_idx],
                 mapping.doc_id,
             )
             .await?;
