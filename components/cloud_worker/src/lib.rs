@@ -192,7 +192,7 @@ fn start_server_impl(
     running_ctl: &RunningController,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
+    let dfs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
     let block_cache = BlockCache::new(
         BlockCacheType::Quick,
@@ -220,9 +220,7 @@ fn start_server_impl(
     incoming.set_nodelay(true);
 
     let security_mgr = pd.get_security_mgr();
-    let master_key = s3fs
-        .get_runtime()
-        .block_on(config.security.new_master_key());
+    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     if !is_load_data_worker && config.worker_scaler.run {
@@ -259,7 +257,7 @@ fn start_server_impl(
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        s3fs.clone(),
+        dfs.clone(),
         thread_pool.clone(),
         master_key.clone(),
         worker_scaler_opt,
@@ -275,7 +273,7 @@ fn start_server_impl(
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
-        s3fs.clone(),
+        dfs.clone(),
         native_br_data_dir,
         config.clone(),
     ));
@@ -291,7 +289,7 @@ fn start_server_impl(
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
-    let ia_ctx = create_ia_ctx(&config, s3fs.clone(), thread_pool.handle())
+    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
@@ -301,7 +299,7 @@ fn start_server_impl(
     // runtime in async context.
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
-        s3fs.clone(),
+        dfs.clone(),
         block_cache.clone(),
         None,
         thread_pool.handle().clone().into(),
@@ -311,7 +309,7 @@ fn start_server_impl(
     let (rep_scheduler, rep_handle) = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
-            s3fs.clone(),
+            dfs.clone(),
             config.data_dir.clone(),
             config.security.clone(),
             config.replication_worker.clone(),
@@ -344,7 +342,7 @@ fn start_server_impl(
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
-        s3fs: s3fs.clone(),
+        dfs: dfs.clone(),
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
@@ -391,7 +389,7 @@ fn start_server_impl(
             loop {
                 register_compactor_to_all_stores(
                     pd.clone(),
-                    s3fs.clone(),
+                    dfs.clone(),
                     remote_compact_url.clone(),
                     security_mgr.clone(),
                 );

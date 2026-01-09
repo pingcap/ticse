@@ -152,7 +152,7 @@ pub fn restore_keyspace_with_cfg(
     target_keyspace_name: &str,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<dyn Dfs>,
+    dfs: Arc<dyn Dfs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
@@ -198,7 +198,7 @@ pub fn restore_keyspace_with_cfg(
         target_keyspace_id,
         backup_name,
         working_path,
-        s3fs,
+        dfs,
         config,
         pd_client,
         runtime,
@@ -215,7 +215,7 @@ pub fn restore_keyspace(
     target_keyspace_id: u32,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    s3fs: Arc<dyn Dfs>,
+    dfs: Arc<dyn Dfs>,
     config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
@@ -254,7 +254,7 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let (cluster_backup, archive_reader) =
-        match get_cluster_backup_file_and_meta(s3fs.as_ref(), backup_name.to_owned()) {
+        match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
             Ok((_, backup_meta)) => (backup_meta, None),
             Err(dfs::Error::NoSuchKey(err)) => {
                 warn!(
@@ -263,9 +263,9 @@ pub fn restore_keyspace(
                     err
                 );
                 let backup_file =
-                    get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+                    get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
                 let backup_date = backup_file.created_at().date_naive();
-                let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date)?;
+                let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
                 let backup_meta = archive_reader
                     .read_meta_file()
                     .map_err(|_| MetaNotFound(backup_file.id()))?;
@@ -309,7 +309,7 @@ pub fn restore_keyspace(
         &cluster_backup,
         working_path,
         pd_client.clone(),
-        s3fs.clone(),
+        dfs.clone(),
         config.clone(),
         keyspace_id,
         target_keyspace_id,
@@ -458,7 +458,7 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::RetainSstFiles);
     let files = cluster.get_all_shard_files(None, None);
-    match retain_sst_files(files, s3fs.clone()) {
+    match retain_sst_files(files, dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
                 "Keyspace {} fail to retain restored sst files in s3, {:?}",
@@ -804,7 +804,7 @@ impl BackupCluster {
             let tx = result_tx.clone();
             let cluster_backup_meta = cluster_meta.clone();
             let pd_client = cluster.pd_client.clone();
-            let s3fs = cluster.dfs.clone();
+            let dfs = cluster.dfs.clone();
             let keyspace_tag = cluster.tag().to_string();
             let archive_store_meta = if let Some(archive_reader) = &cluster.archive_reader {
                 let store_meta = archive_reader.get_store_wal_rlog_meta(store_id)?;
@@ -823,7 +823,7 @@ impl BackupCluster {
                     &cluster_backup_meta,
                     &store_config,
                     pd_client,
-                    s3fs,
+                    dfs,
                     archiving,
                     archive_store_meta,
                     &restore_conf_cp,

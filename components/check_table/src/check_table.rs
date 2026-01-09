@@ -514,12 +514,12 @@ impl BackupReader {
         ts: u64,
         kv: Engine,
         metas: Vec<ShardMeta>,
-        s3fs: Arc<dyn Dfs>,
+        dfs: Arc<dyn Dfs>,
         master_key: MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let snap_ctx = SnapCtx {
-            dfs: s3fs as _,
+            dfs,
             master_key,
             block_cache: BlockCache::None,
             vector_index_cache: None,
