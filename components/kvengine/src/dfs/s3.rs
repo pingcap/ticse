@@ -821,7 +821,7 @@ impl S3FsCore {
             .await
     }
 
-    pub async fn put_object_with_options(
+    async fn put_object_with_options(
         &self,
         key: String,
         data: Bytes,
@@ -985,7 +985,7 @@ impl S3FsCore {
     ///
     /// `target_storage_class`: copy to another storage class if some. Note than
     /// only AWS S3 support storage class.
-    pub async fn copy_object(
+    async fn copy_object(
         &self,
         source_key: &str,
         target_key: &str,
@@ -1079,7 +1079,7 @@ impl S3FsCore {
     }
 
     /// Choose proper storage class for removed files.
-    pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
+    fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
@@ -1288,7 +1288,7 @@ impl Dfs for S3Fs {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
-        S3Fs::list(self, start_after, prefix, max_keys).await
+        self.core.list(start_after, prefix, max_keys).await
     }
 
     async fn get_object(
@@ -1297,7 +1297,7 @@ impl Dfs for S3Fs {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
-        S3Fs::get_object(self, key, file_name, opts).await
+        self.core.get_object(key, file_name, opts).await
     }
 
     async fn get_object_with_cache(
@@ -1307,7 +1307,9 @@ impl Dfs for S3Fs {
         opts: GetObjectOptions,
         cache: Option<&ObjectCacheWithHook>,
     ) -> crate::dfs::Result<Bytes> {
-        S3Fs::get_object_with_cache(self, key, file_name, opts, cache).await
+        self.core
+            .get_object_with_cache(key, file_name, opts, cache)
+            .await
     }
 
     async fn get_object_to_path(
@@ -1340,7 +1342,7 @@ impl Dfs for S3Fs {
         data: Bytes,
         file_name: String,
     ) -> crate::dfs::Result<()> {
-        S3Fs::put_object(self, key, data, file_name).await
+        self.core.put_object(key, data, file_name).await
     }
 
     async fn put_object_with_storage_class(
@@ -1356,11 +1358,11 @@ impl Dfs for S3Fs {
     }
 
     async fn exist(&self, key: String, file_name: String) -> crate::dfs::Result<bool> {
-        S3Fs::exist(self, key, file_name).await
+        self.core.exist(key, file_name).await
     }
 
     async fn retain_file(&self, file_key: &str) -> crate::dfs::Result<()> {
-        S3Fs::retain_file(self, file_key).await
+        self.core.retain_file(file_key).await
     }
 
     fn list_objects(
