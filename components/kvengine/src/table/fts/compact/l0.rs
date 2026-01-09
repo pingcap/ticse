@@ -11,6 +11,7 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
+use super::super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     columnar::{
         Block, ColumnBuffer, ColumnarFile, ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
@@ -296,6 +297,16 @@ async fn build_fts_dirs_for_table(
         .map(|index_def| TantivyIndexWriter::new_in_memory(&index_def.inner.parser_type))
         .collect::<Result<Vec<_>>>()?;
 
+    // Build stringify functions once per indexed column.
+    // Callers may choose to treat unsupported collations as non-searchable.
+    let stringifiers = ordered_indexes
+        .iter()
+        .map(|index| {
+            let col_info = &schema.columns[index.resolved_col_pos];
+            build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+        })
+        .collect::<Vec<_>>();
+
     let mut is_data_indexed = false;
 
     // We buffer all handles and versions, because we can only write target
@@ -331,13 +342,19 @@ async fn build_fts_dirs_for_table(
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
                 let col_pos = index.resolved_col_pos;
-                if block.columns[col_pos].is_null(row_idx) {
+                let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                     indexers[index_i].add_null()?;
-                } else {
-                    let value_ref = block.columns[col_pos].get_not_null_value(row_idx);
-                    // TODO: Handle different encodings, for now assume UTF-8 text
-                    indexers[index_i].add_document(std::str::from_utf8(value_ref)?)?;
-                }
+                    continue;
+                };
+                let text = match (stringifiers[index_i])(value_ref) {
+                    Ok(text) if !text.is_empty() => text,
+                    _ => {
+                        // Keep doc_id aligned with row index.
+                        indexers[index_i].add_null()?;
+                        continue;
+                    }
+                };
+                indexers[index_i].add_document(text.as_ref())?;
             }
         }
     }

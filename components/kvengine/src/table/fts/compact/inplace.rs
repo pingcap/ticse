@@ -144,33 +144,32 @@ async fn rewrite_packed_lp<W: Write>(
         lp: &PackedFileLp<Pk>,
         spec: &InplaceSpec,
     ) -> Result<PackedLpRewrite> {
+        let total_docs = lp.props().get_n_pk();
         let mut iter = lp.pk_iter()?;
         let mut started = false;
-        let mut idx = 0u32;
-        let mut alive = BitSet::with_max_value_and_full(lp.props().get_n_pk());
+        let mut alive = BitSet::with_max_value_and_full(total_docs);
         let mut removed_any = false;
 
         let table_id = lp.props().get_table_id();
         let index_id = lp.props().get_index_id();
         let lp_key = lp.lp_key().as_ref();
 
-        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        while let Some((doc_id, pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if !started {
-                    builder.start_lp(table_id, index_id, true, lp_key)?;
+                    builder.start_lp(table_id, index_id, Pk::IS_INT, lp_key)?;
                     started = true;
                 }
                 let pk = Pk::decode(pk_encoded.as_ref())?;
                 builder.add_pk::<Pk>(pk, version, is_deleted != 0)?;
             } else {
-                alive.remove(idx);
+                alive.remove(doc_id);
                 removed_any = true;
             }
-            idx += 1;
         }
 
-        if idx == 0 || alive.len() == 0 {
-            return Ok(PackedLpRewrite::Removed { total_docs: idx });
+        if total_docs == 0 || alive.len() == 0 {
+            return Ok(PackedLpRewrite::Removed { total_docs });
         }
 
         let index = lp.cached_read_index()?.tantivy_index().clone();
@@ -216,11 +215,10 @@ pub async fn rewrite_dedicated_file(
                 .map_err(|_| anyhow!("pk_total too large: {}", total_docs_u64))?,
         );
         let mut removed_any = false;
-        let mut idx = 0u32;
         let mut buffer = Vec::new();
         let mut builder: Option<DedicatedFileBuilder<Cursor<&mut Vec<u8>>, Pk>> = None;
 
-        while let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        while let Some((doc_id, pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if builder.is_none() {
                     builder = Some(DedicatedFileBuilder::new(
@@ -237,13 +235,12 @@ pub async fn rewrite_dedicated_file(
                     .unwrap()
                     .add_pk(pk, version, is_deleted != 0)?;
             } else {
-                alive.remove(idx);
+                alive.remove(doc_id);
                 removed_any = true;
             }
-            idx += 1;
         }
 
-        if idx == 0 || alive.len() == 0 {
+        if alive.max_value() == 0 || alive.len() == 0 {
             return Ok(InplaceResult::Removed);
         }
 

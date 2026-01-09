@@ -8,7 +8,7 @@ use clara_fts::{IndexReader as ClaraIndexReader, TantivyIndexWriter};
 use quick_cache::{sync::Cache, Weighter};
 use tikv_util::sys::SysQuota;
 
-use super::util::build_stringify_fn;
+use super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
     blobtable::blobtable::BlobTable,
     columnar::{Block, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader},
@@ -310,7 +310,7 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    let stringify = build_stringify_fn(&schema.columns[0])?;
+    let stringify = build_stringify_fn(&schema.columns[0]).unwrap_or_else(|_| empty_stringify_fn());
     let mut index_writer = TantivyIndexWriter::new_in_memory(parser_type)?;
 
     let mut reader: Box<dyn ColumnarReader> = match input {
@@ -364,13 +364,18 @@ async fn build_delta_index(
         for row in 0..rows {
             // Tantivy docs align with doc_id in the packed LP.
             let text_col = &block.columns[0];
-            if text_col.is_null(row) {
+            let Some(raw) = text_col.get_value(row) else {
                 index_writer.add_null()?;
-            } else {
-                let raw = text_col.get_not_null_value(row);
-                let text = stringify(raw)?;
-                index_writer.add_document(text.as_ref())?;
-            }
+                continue;
+            };
+            let text = match stringify(raw) {
+                Ok(text) if !text.is_empty() => text,
+                _ => {
+                    index_writer.add_null()?;
+                    continue;
+                }
+            };
+            index_writer.add_document(text.as_ref())?;
         }
 
         if is_int_handle {

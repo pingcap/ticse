@@ -91,6 +91,37 @@ async fn test_fts_truncate_ts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_fts_truncate_ts_common_handle_packed() -> Result<()> {
+    let packed = new_packed(41, 0)
+        .lp_common(41, PACKED_INDEX_ID, |d| {
+            d("a", 300, false, "doc_a");
+            d("b", 200, false, "doc_b");
+            d("c", 100, false, "doc_c");
+        })
+        .finish_as_file();
+
+    let partial = InplaceSpec::TruncateTs { truncate_ts: 250 };
+    match rewrite_packed_file(&packed, &partial, &PackedFileBuilderOptions::default()).await? {
+        InplaceResult::Rewritten { data, .. } => {
+            let file = PackedFile::from_buffer(data.as_ref())?;
+            let mut lp_iter = file.lp_iter()?;
+            let lp = lp_iter.next_lp().await?.expect("lp expected");
+            let lp = lp.as_common_lp()?;
+            assert_eq!(lp.cached_read_index()?.n_docs(), 2);
+            let mut iter = lp.pk_iter()?;
+            let mut pks = Vec::new();
+            while let Some((_doc_id, pk, ..)) = iter.next().await? {
+                pks.push(std::str::from_utf8(pk.as_ref()).unwrap().to_string());
+            }
+            assert_eq!(pks, vec!["b", "c"]);
+            Ok(())
+        }
+        InplaceResult::NoChange => bail!("expected Rewritten, got NoChange"),
+        InplaceResult::Removed => bail!("expected Rewritten, got Removed"),
+    }
+}
+
+#[tokio::test]
 async fn test_fts_destroy_range() -> Result<()> {
     let packed = new_packed(50, 0)
         .lp_with_docs(50, PACKED_INDEX_ID, destroy_docs())
@@ -185,7 +216,7 @@ async fn assert_packed_handles(data: &Bytes, expected: &[i64]) -> Result<()> {
     assert_eq!(lp.cached_read_index()?.n_docs(), expected.len());
     let mut iter = lp.pk_iter()?;
     let mut handles = Vec::new();
-    while let Some((pk, ..)) = iter.next().await? {
+    while let Some((_doc_id, pk, ..)) = iter.next().await? {
         handles.push(IntPk::decode(pk.as_ref())?);
     }
     assert_eq!(handles, expected);
@@ -198,7 +229,7 @@ async fn assert_dedicated_handles(data: &Bytes, expected: &[i64]) -> Result<()> 
     assert_eq!(file.cached_read_index().await?.n_docs(), expected.len());
     let mut iter = file.pk_iter()?;
     let mut handles = Vec::new();
-    while let Some((pk, ..)) = iter.next().await? {
+    while let Some((_doc_id, pk, ..)) = iter.next().await? {
         handles.push(IntPk::decode(pk.as_ref())?);
     }
     assert_eq!(handles, expected);

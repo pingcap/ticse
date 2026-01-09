@@ -94,14 +94,14 @@ where
 
     // Initialize heap with first item from each iterator
     for (ord, iter) in lp_iters.iter_mut().enumerate() {
-        if let Some((pk_encoded, version, is_deleted)) = iter.next().await? {
+        if let Some((doc_id, pk_encoded, version, is_deleted)) = iter.next().await? {
             heap.push(Reverse(PkHeapItem {
                 pk_encoded,
                 version,
                 is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: ord as u32,
-                    doc_id: 0,
+                    doc_id,
                 },
             }));
         }
@@ -156,7 +156,7 @@ where
             bitset.remove(addr.doc_id);
         }
 
-        if let Some((next_pk_encoded, next_version, is_deleted)) =
+        if let Some((next_doc_id, next_pk_encoded, next_version, is_deleted)) =
             lp_iters[addr.segment_ord as usize].next().await?
         {
             let next_item = PkHeapItem {
@@ -165,7 +165,7 @@ where
                 is_deleted: is_deleted != 0,
                 addr: tantivy::DocAddress {
                     segment_ord: addr.segment_ord,
-                    doc_id: addr.doc_id + 1,
+                    doc_id: next_doc_id,
                 },
             };
             heap.push(Reverse(next_item));
@@ -216,8 +216,16 @@ pub fn merge_tantivy_indexes(
 
     let all_segments = indexes
         .iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(ord, index)| {
             let segments = index.searchable_segments()?;
+            if segments.len() != 1 {
+                bail!(
+                    "Expected exactly one segment for index #{}, got {}",
+                    ord,
+                    segments.len()
+                );
+            }
             Ok(segments.into_iter().next().unwrap())
         })
         .collect::<Result<Vec<_>>>()?;
@@ -582,6 +590,30 @@ mod tests {
         let dir = merge_tantivy_indexes(&[index1, index2], &mapping)?;
         let merged_index = tantivy::Index::open(dir)?;
         assert_eq!(doc_texts(&merged_index)?, vec!["a", "c", "b", "d"]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_multi_segment_index_rejected() -> Result<()> {
+        let mut schema_builder = tantivy::schema::Schema::builder();
+        let field_body = schema_builder.add_text_field("body", tantivy::schema::TEXT);
+        let schema = schema_builder.build();
+        let index = tantivy::Index::create_in_ram(schema);
+        let mut writer = index.writer(50_000_000)?;
+        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        writer.add_document(tantivy::doc!(field_body => "a"))?;
+        writer.commit()?;
+        writer.add_document(tantivy::doc!(field_body => "b"))?;
+        writer.commit()?;
+
+        // merge_tantivy_indexes currently assumes each Tantivy index contains exactly
+        // one segment. A multi-segment index must be rejected to avoid silently
+        // dropping data.
+        let mapping = MergeMapping {
+            doc_mapping: Vec::new(),
+            src_alive_bitsets: vec![None],
+        };
+        merge_tantivy_indexes(&[index], &mapping).unwrap_err();
         Ok(())
     }
 

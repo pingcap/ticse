@@ -229,18 +229,18 @@ where
 {
     let mut iter = reader.pk_iter().expect("failed to create pk iterator");
     let indent = " ".repeat(indent);
-    let mut idx = 0;
-    while let Some((pk, version, is_deleted)) = iter.next().await.expect("failed to read pk") {
+    while let Some((doc_id, pk, version, is_deleted)) =
+        iter.next().await.expect("failed to read pk")
+    {
         let handle = format_handle::<Pk>(pk);
         println!(
             "{}{}: handle={}, version={}, deleted={}",
             indent,
-            idx,
+            doc_id,
             handle,
             version,
             is_deleted != 0
         );
-        idx += 1;
     }
 }
 

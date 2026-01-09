@@ -80,6 +80,15 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
         self
     }
 
+    pub fn column_not_null(mut self, column_id: i64, tp: FieldTypeTp) -> Self {
+        let mut col = ColumnInfo::new();
+        col.set_column_id(column_id);
+        col.set_tp(tp as i32);
+        col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        self.columns.push(col);
+        self
+    }
+
     pub fn pk_column(mut self, column_id: i64, tp: FieldTypeTp) -> Self {
         let mut col = ColumnInfo::new();
         col.set_column_id(column_id);
@@ -1348,6 +1357,22 @@ impl<'a> TestColumnarDatum for &'a str {
             | FieldTypeTp::MediumBlob
             | FieldTypeTp::LongBlob => self.as_bytes().to_vec(),
             _ => panic!("unsupported field type {:?} for &str datum", field_type),
+        };
+        Some(bytes)
+    }
+}
+
+impl<'a> TestColumnarDatum for &'a [u8] {
+    fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
+        let bytes = match field_type {
+            FieldTypeTp::VarChar
+            | FieldTypeTp::VarString
+            | FieldTypeTp::String
+            | FieldTypeTp::TinyBlob
+            | FieldTypeTp::Blob
+            | FieldTypeTp::MediumBlob
+            | FieldTypeTp::LongBlob => (*self).to_vec(),
+            _ => panic!("unsupported field type {:?} for &[u8] datum", field_type),
         };
         Some(bytes)
     }

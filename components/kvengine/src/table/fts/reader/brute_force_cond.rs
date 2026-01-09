@@ -10,7 +10,7 @@ use tipb::ColumnInfo;
 
 use crate::table::{
     columnar::{Block, ColumnarFilterReader},
-    fts::util::{build_stringify_fn, StringifyFn},
+    fts::util::{build_stringify_fn, empty_stringify_fn, StringifyFn},
     schema_file::{Schema, SchemaBuf},
     Error, Result,
 };
@@ -116,7 +116,8 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             super::check_score_col(&schema.columns[SCORE_COLUMN_IDX], true)
                 .map_err(|e| Error::Other(e.to_string()))?;
         }
-        let string_fn = build_stringify_fn(&inner.get_schema().columns[TEXT_COLUMN_IDX])?;
+        let string_fn = build_stringify_fn(&inner.get_schema().columns[TEXT_COLUMN_IDX])
+            .unwrap_or_else(|_| empty_stringify_fn());
         let brute_searcher =
             BruteScoredSearcher::new(query).map_err(|e| Error::Other(e.to_string()))?;
         let top_k = super::effective_top_k(query).map(|k| k as u32);
@@ -175,8 +176,13 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 let Some(fts_data) = text_col.get_value(row) else {
                     continue;
                 };
-                let fts_text = (self.string_fn)(fts_data)?;
-                let score = self.brute_searcher.score_document(&fts_text);
+                let Ok(fts_text) = (self.string_fn)(fts_data) else {
+                    continue;
+                };
+                if fts_text.is_empty() {
+                    continue;
+                }
+                let score = self.brute_searcher.score_document(fts_text.as_ref());
                 if score > 0.0 {
                     self.score_results.push(clara_fts::ScoredResult {
                         doc_id: row as u32,
@@ -246,8 +252,12 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 }
                 has_unindexed = true;
                 if let Some(fts_data) = text_col.get_value(row) {
-                    let fts_text = (self.string_fn)(fts_data)?;
-                    self.brute_searcher.add_document(&fts_text);
+                    match (self.string_fn)(fts_data) {
+                        Ok(fts_text) if !fts_text.is_empty() => {
+                            self.brute_searcher.add_document(fts_text.as_ref())
+                        }
+                        _ => self.brute_searcher.add_null(),
+                    }
                 } else {
                     self.brute_searcher.add_null();
                 }
