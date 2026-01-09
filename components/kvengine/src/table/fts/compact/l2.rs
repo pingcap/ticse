@@ -68,11 +68,8 @@ async fn merge_fts_l2_files_<Pk: PkType>(
 
         for mapping in &merge_mapping.doc_mapping {
             let seg_idx = mapping.segment_ord as usize;
-            let (pk_bytes, version, is_deleted) = advance_iter_to_doc(
-                &mut data_iters[seg_idx],
-                mapping.doc_id,
-            )
-            .await?;
+            let (pk_bytes, version, is_deleted) =
+                advance_iter_to_doc(&mut data_iters[seg_idx], mapping.doc_id).await?;
             let pk = Pk::decode(pk_bytes.as_ref())?;
             builder.add_pk(pk, version, is_deleted != 0)?;
         }
