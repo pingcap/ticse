@@ -1242,13 +1242,11 @@ impl ReplicationWorker {
                 continue;
             }
 
-            let mut last_update_ts = self.last_update_ts;
-            let safe_target_ts = region_progress.update_safe_target_ts(tag, last_update_ts);
-            last_update_ts = last_update_ts.min(safe_target_ts);
+            let safe_target_ts = region_progress.update_safe_target_ts(tag, self.last_update_ts);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(last_update_ts))
+                .and_then(|r| r.resolve(self.last_update_ts.min(safe_target_ts)))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
