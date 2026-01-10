@@ -187,6 +187,15 @@ impl EngineCore {
                 );
             }
         }
+        for file in cs.get_fts_update().get_l0_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l0_file(file));
+        }
+        for file in cs.get_fts_update().get_l1_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l1_file(file));
+        }
+        for file in cs.get_fts_update().get_l2_add_files() {
+            ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
+        }
         let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
@@ -228,7 +237,10 @@ impl EngineCore {
 
         if self.opts.ignore_columnar_table_load {
             ids.retain(|_, meta| {
-                meta.file_type != FileType::Columnar && meta.file_type != FileType::VectorIndex
+                meta.file_type != FileType::Columnar
+                    && meta.file_type != FileType::VectorIndex
+                    && meta.file_type != FileType::FtsPackedFile
+                    && meta.file_type != FileType::FtsDedicatedFile
             });
         }
 
@@ -287,6 +299,15 @@ impl EngineCore {
                     FileMeta::from_vector_index_file(vec_idx_file),
                 );
             }
+        }
+        for file in snap.get_fts_l0_files() {
+            ids.insert(file.id, FileMeta::from_fts_l0_file(file));
+        }
+        for file in snap.get_fts_l1_files() {
+            ids.insert(file.id, FileMeta::from_fts_l1_file(file));
+        }
+        for file in snap.get_fts_l2_files() {
+            ids.insert(file.id, FileMeta::from_fts_l2_file(file));
         }
     }
 

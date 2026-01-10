@@ -2205,11 +2205,23 @@ mod tests {
             // L0:
             (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0, 0, None)),
             // L1:
-            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None)),
-            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None)),
+            (
+                101,
+                FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None),
+            ),
+            (
+                102,
+                FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0, None),
+            ),
             // L2:
-            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None)),
-            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None)),
+            (
+                201,
+                FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None),
+            ),
+            (
+                202,
+                FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0, None),
+            ),
         ];
 
         // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files

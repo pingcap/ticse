@@ -24,8 +24,8 @@ use kvengine::{
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
-        columnar::ColumnarMetaCache, file::File, schema_file::SchemaFile, sstable::BlockCache,
-        fts::FtsCache, ChecksumType,
+        columnar::ColumnarMetaCache, file::File, fts::FtsCache, schema_file::SchemaFile,
+        sstable::BlockCache, ChecksumType,
     },
     txn_chunk_manager::TxnChunkManager,
     CompactionCtx, CompactionRequest, CompactionType, IdAllocator, SnapAccess,
