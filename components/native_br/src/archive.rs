@@ -1464,7 +1464,7 @@ impl ArchiveWriter {
                 key.clone(),
                 data,
                 key.clone(),
-                Some(StorageClass::GlacierInstantRetrieval),
+                StorageClass::GlacierInstantRetrieval,
             ))
             .unwrap();
         info!("cluster archive package {} on {}", key, self.date.clone());

@@ -73,10 +73,14 @@ pub trait Dfs: Any + Sync + Send {
     }
 
     /// prefix returns the prefix used by the DFS.
-    /// For S3Fs, this returns the configured prefix.
-    /// For other implementations, this returns an empty string.
     fn get_prefix(&self) -> String;
 
+    /// Lists objects in the DFS.
+    ///
+    /// Returns a tuple containing:
+    /// - Vec<ListObjectContent>: List of objects
+    /// - bool: has_more (deprecated, use next_start_after)
+    /// - Option<String>: next_start_after for pagination
     async fn list(
         &self,
         _start_after: &str,
@@ -126,7 +130,7 @@ pub trait Dfs: Any + Sync + Send {
         key: String,
         data: Bytes,
         file_name: String,
-        _storage_class: Option<StorageClass>,
+        _storage_class: StorageClass,
     ) -> Result<()> {
         self.put_object(key, data, file_name).await
     }
@@ -139,6 +143,11 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("retain_file is unsupported".to_string()))
     }
 
+    /// Synchronously lists objects in the DFS.
+    ///
+    /// Returns a tuple containing:
+    /// - Vec<ListObjectContent>: List of objects
+    /// - Option<String>: next_start_after for pagination
     fn list_objects(
         &self,
         _start_after: &str,
@@ -716,5 +725,65 @@ mod tests {
         localfs.runtime.spawn(f);
         assert!(rx.recv().unwrap());
         std::fs::File::open(&local_file).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_file_id() {
+        use rand::random;
+
+        use crate::dfs::test_util::new_test_s3fs;
+
+        let s3fs = new_test_s3fs(b"abcdefgh");
+
+        let file_key = s3fs.file_key(random(), FileType::Sst);
+        assert_eq!(
+            format!("{}/{}", "prefix", parse_sst_file_suffix(&file_key)),
+            file_key
+        );
+
+        for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+            let file_key = s3fs.file_key(file_id, FileType::Sst);
+            assert_eq!(
+                try_parse_sst_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+            assert_eq!(
+                try_parse_all_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+        }
+
+        for file_type in [
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+        ] {
+            for file_key in [
+                "".to_string(),
+                "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+                s3fs.file_key(42, file_type),
+            ] {
+                assert_eq!(try_parse_sst_file_id(&file_key), None);
+            }
+
+            for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+                let file_key = s3fs.file_key(file_id, file_type);
+                assert_eq!(
+                    try_parse_other_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+                assert_eq!(try_parse_all_file_id(&file_key), Some((file_id, file_type)));
+            }
+        }
+
+        for file_key in [
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::Sst),
+        ] {
+            assert_eq!(try_parse_other_file_id(&file_key), None);
+        }
     }
 }

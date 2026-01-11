@@ -738,10 +738,10 @@ impl ObjectStorageWorker {
         // `rlog_obj` should be written to DFS at the end, as we scan for latest
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
-        let s3fs = self.dfs.clone();
+        let dfs = self.dfs.clone();
         let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn_blocking(move || {
                 for obj in [meta_obj, prepared_snap.rlog_obj] {
-                    if let Err(err) = s3fs.put_objects(vec![obj]) {
+                    if let Err(err) = dfs.put_objects(vec![obj]) {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
                         return Err(Error::Dfs(err));
                     }

@@ -274,12 +274,7 @@ impl RfEngineCore {
                 .lightweight_backup
                 && dfs.is_some()
             {
-                let s3fs = dfs.unwrap().get_s3fs();
-                if s3fs.is_none() {
-                    warn!("lightweight backup is enabled, but dfs is not configured for S3");
-                    None
-                } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
-                {
+                if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
                     en.dfs_worker_healthy.set_unhealthy();
                     error!(
@@ -296,7 +291,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                     );
-                    Some((cfg, s3fs.unwrap()))
+                    Some((cfg, dfs.unwrap()))
                 }
             } else {
                 None
