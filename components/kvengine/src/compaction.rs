@@ -607,7 +607,7 @@ fn collect_fts_trim_overbound_tasks(
                 InnerKey::from_inner_buf(props.get_biggest_key()),
             );
             let file_bound = DataBound::new(lower, upper, true);
-            info!(
+            debug!(
                 "id: {}, collect_fts_trim_overbound_tasks, file_bound: {:?}, shard_bound: {:?}, overlap: {:?}",
                 file.id(),
                 file_bound,
@@ -2393,7 +2393,7 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        let Some(schema_file) = data.schema_file.as_ref() else {
+        if data.schema_file.is_none() {
             info!("{} no schema file for FtsDropIndex", tag);
             return None;
         };
@@ -2404,33 +2404,12 @@ impl Engine {
             return None;
         }
 
-        let active: HashSet<(i64, i64)> = schema_file
-            .iter_tables()
-            .flat_map(|(&table_id, schema)| {
-                schema
-                    .fulltext_indexes
-                    .iter()
-                    .map(move |idx| (table_id, idx.index_id))
-            })
-            .collect();
-
-        let mut indexes_to_drop: Vec<(i64, i64)> = data
-            .fts_levels
-            .iter_tracked_indexes()
-            .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
-            })
-            .filter(|pair| !active.contains(pair))
-            .collect();
-        indexes_to_drop.sort_unstable();
-        indexes_to_drop.dedup();
-
-        if indexes_to_drop.is_empty() {
+        if dropped_indexes.is_empty() {
             return None;
         }
 
         let mut update = pb::FtsUpdate::new();
-        for (table_id, index_id) in indexes_to_drop.iter().copied() {
+        for (table_id, index_id) in dropped_indexes.iter().copied() {
             let mut tbl_idx_id = TableIndexId::new();
             tbl_idx_id.set_table_id(table_id);
             tbl_idx_id.set_index_id(index_id);
@@ -2445,8 +2424,8 @@ impl Engine {
         info!(
             "{} drop {} tracked FTS indexes due to schema change",
             tag,
-            indexes_to_drop.len();
-            "dropped_indexes" => ?indexes_to_drop,
+            dropped_indexes.len();
+            "dropped_indexes" => ?dropped_indexes,
         );
 
         Some(Ok(cs))
