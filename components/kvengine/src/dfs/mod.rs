@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod azure;
 mod config;
 mod metrics;
 mod remote_cached;
@@ -19,9 +20,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+pub use azure::*;
 use bytes::Bytes;
-pub use config::{Config as DFSConfig, ConnOptions as DFSConnOptions};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook};
+pub use config::{
+    AzureConfig as DFSAzureConfig, Config as DFSConfig, ConnOptions as DFSConnOptions,
+    DfsBackend as DFSBackend,
+};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
 use metrics::*;
@@ -138,6 +143,22 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("retain_file is unsupported".to_string()))
     }
 
+    async fn delete_object(&self, _key: String, _file_name: String) -> Result<()> {
+        Err(Error::Other("delete_object is unsupported".to_string()))
+    }
+
+    async fn object_size(&self, _key: String, _file_name: String) -> Result<u64> {
+        Err(Error::Other("object_size is unsupported".to_string()))
+    }
+
+    async fn list_folders(&self, _prefix: &str, _delimiter: Option<&str>) -> Result<Vec<String>> {
+        Err(Error::Other("list_folders is unsupported".to_string()))
+    }
+
+    async fn is_removed(&self, _file_key: &str) -> Result<bool> {
+        Err(Error::Other("is_removed is unsupported".to_string()))
+    }
+
     /// Synchronously lists objects in the DFS.
     ///
     /// Returns a tuple containing:
@@ -179,6 +200,20 @@ pub trait Dfs: Any + Sync + Send {
                 format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
             }
         }
+    }
+}
+
+pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
+    match conf.backend {
+        DFSBackend::S3 => Arc::new(S3Fs::new_from_config(conf)),
+        DFSBackend::Azure => Arc::new(AzureFs::new_from_config(conf)),
+    }
+}
+
+pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {
+    match conf.backend {
+        DFSBackend::S3 => Box::new(S3Fs::new_from_config(conf)),
+        DFSBackend::Azure => Box::new(AzureFs::new_from_config(conf)),
     }
 }
 

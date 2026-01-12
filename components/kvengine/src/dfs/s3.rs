@@ -1364,6 +1364,26 @@ impl Dfs for S3Fs {
         self.core.retain_file(file_key).await
     }
 
+    async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
+        self.core.delete_object(key, file_name).await
+    }
+
+    async fn object_size(&self, key: String, file_name: String) -> crate::dfs::Result<u64> {
+        self.core.object_size(key, file_name).await
+    }
+
+    async fn list_folders(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> crate::dfs::Result<Vec<String>> {
+        self.core.list_folders(prefix, delimiter).await
+    }
+
+    async fn is_removed(&self, file_key: &str) -> crate::dfs::Result<bool> {
+        self.core.is_removed(file_key).await
+    }
+
     fn list_objects(
         &self,
         start_after: &str,
