@@ -14,6 +14,9 @@ const DIFF_CONFIG_FILE: &str = "diff_config.toml";
 const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
 
 const SUMMARY_FILE_NOT_EXISTS_MSG: &str = "summary file not exists";
+const CONNECTION_REFUSED_MSG: &str = "connect: connection refused";
+
+const RETRYABLE_ERROR_MSGS: &[&str] = &[SUMMARY_FILE_NOT_EXISTS_MSG, CONNECTION_REFUSED_MSG];
 
 pub struct SyncDiffInspectorOptions {
     pub use_snapshot: bool,
@@ -87,11 +90,16 @@ impl SyncDiffInspector {
             info!("sync_diff_inspector success"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
         } else {
             error!("sync_diff_inspector failed"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
+            if stdout.as_ref().contains(CONNECTION_REFUSED_MSG) {
+                bail!(CONNECTION_REFUSED_MSG);
+            }
         }
 
         let summary_file = self.work_dir.join(OUTPUT_DIR).join("summary.txt");
         if !summary_file.try_exists().unwrap() {
             warn!("summary file not exists"; "path" => %summary_file.display());
+            // Happens when table 'tidb_cdc.syncpoint_v1' is not created yet.
+            // The first sync point is later than first resolved ts (in v8.5).
             bail!(SUMMARY_FILE_NOT_EXISTS_MSG);
         }
         let mut summary = CompareSummary {
@@ -423,9 +431,9 @@ impl SyncDiffRunner {
     }
 
     fn is_err_retryable(&self, err: &Error) -> bool {
-        // Happens when table 'tidb_cdc.syncpoint_v1' is not created yet.
-        // The first sync point is later than first resolved ts (in v8.5).
-        err.to_string().contains(SUMMARY_FILE_NOT_EXISTS_MSG)
+        RETRYABLE_ERROR_MSGS
+            .iter()
+            .any(|msg| err.to_string().contains(msg))
     }
 }
 

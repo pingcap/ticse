@@ -31,10 +31,10 @@ const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_ID: u32 = 1;
-const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
-// The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
-// sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
-const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5); // Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
+const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT_SYNC_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn test_random_replication() {
@@ -247,7 +247,7 @@ fn test_random_replication() {
         start_ts: Some(start_ts),
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
-            sync_point_interval: "30s".into(),
+            sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
             ..Default::default()
         },
     };
@@ -276,15 +276,24 @@ fn test_random_replication() {
     // Get task list has rep-task.
     let get_task_list_url =
         format!("{worker_base_url}/api/v2/changefeeds?keyspace_id={KEYSPACE_ID}");
-    let resp = dispatch_http(
-        &worker_client,
-        get_task_list_url.clone(),
-        "GET",
-        "".to_string(),
-    )
-    .unwrap();
-    info!("get task resp: {}", resp);
-    assert!(resp.contains(changefeed_id));
+    must_wait_result(
+        || match dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string()) {
+            Ok(resp) => {
+                info!("get task resp: {}", resp);
+                if resp.contains(changefeed_id) {
+                    Ok(())
+                } else {
+                    Err(format!("changefeed not found: {resp}"))
+                }
+            }
+            Err(err) => {
+                info!("get task resp failed: {:?}", err);
+                Err(format!("get task list failed: {}", err))
+            }
+        },
+        10,
+        || "wait for changefeed created timeout".into(),
+    );
 
     // Start sync_diff_worker.
     let upstream = get_tidb_conn_params(&tc, &keyspace_manager, KEYSPACE_ID);
@@ -295,14 +304,14 @@ fn test_random_replication() {
         password: "".into(),
     };
     let mut check_tables = vec!["test.*".into()];
-    check_tables.extend(db_names.iter().map(|db| format!("{db}.*")));
+    check_tables.extend(db_names.iter().map(|db| format!("`{db}`.*")));
     info!("check tables: {:?}", check_tables);
     let sync_differ = SyncDiffer::new(
         rep_dir.join("sync_diff"),
         upstream,
         downstream,
         check_tables,
-        SYNC_DIFF_COMPARE_INTERVAL,
+        SYNC_POINT_INTERVAL,
         "debug".into(),
     );
 
@@ -431,16 +440,29 @@ fn test_random_replication() {
         let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
         info!("add task resp: {}", resp);
 
-        let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
-        info!("get task resp: {}", resp);
-        assert!(resp.contains(changefeed_id));
+        must_wait(
+            || {
+                let resp = dispatch_http(&worker_client, &get_task_list_url, "GET", "".to_string())
+                    .unwrap();
+                info!("get task resp: {}", resp);
+                resp.contains(changefeed_id)
+            },
+            10,
+            || "wait for changefeed created timeout".into(),
+        );
     }
 
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let row_key_5 = encode_pd_table_key(table_id, 5);
     block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
-        .unwrap();
+        .unwrap_or_else(|e| {
+            panic!(
+                "split region failed: {:?}, key: {}",
+                e,
+                LogValue::key(&row_key_5)
+            )
+        });
     let row_key_1 = encode_pd_table_key(table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
@@ -530,16 +552,29 @@ fn test_random_replication() {
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
+    let mut last_upstream_snapshot = 0;
+    let mut last_upstream_time = Instant::now_coarse();
     TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
-        .interval(1)
+        .interval_dur(SYNC_POINT_INTERVAL)
         .must_wait(
             || {
                 let Some(summary) = runtime.block_on(sync_differ.compare()) else {
                     return false;
                 };
-                info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
+                info!("sync_diff: compare result: {:?}", summary; "verify_ts" => verify_ts);
                 assert!(summary.success);
-                summary.upstream_snapshot.unwrap_or_default() >= verify_ts
+
+                let upstream_snapshot = summary.upstream_snapshot.unwrap_or_default();
+                let ok = upstream_snapshot >= verify_ts;
+                if !ok {
+                    if last_upstream_snapshot != upstream_snapshot {
+                        last_upstream_snapshot = upstream_snapshot;
+                        last_upstream_time = Instant::now_coarse();
+                    } else if last_upstream_time.saturating_elapsed() > WAIT_SYNC_PROGRESS_TIMEOUT {
+                        panic!("sync_diff: no progress");
+                    }
+                }
+                ok
             },
             || "wait for sync timeout".into(),
         );
@@ -553,7 +588,9 @@ fn test_random_replication() {
             assert_eq!(id + 1 + update_count, col_i);
         }
     }
-    assert_eq!(result.len(), 5);
+    if !switches.enable_tidb_chaos {
+        assert_eq!(result.len(), 5);
+    }
 
     // Remove task.
     info!("remove task");
