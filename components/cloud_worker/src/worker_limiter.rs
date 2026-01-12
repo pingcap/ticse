@@ -23,6 +23,31 @@ use crate::metrics::{
     WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
 };
 
+// Constants for concurrency limits
+const MIN_CONCURRENCY: usize = 2;
+// Default base concurrency factor
+const DEFAULT_GLOBAL_CONCURRENCY_FACTOR: f64 = 6.0;
+// Threshold for high concurrency factor warning (default
+// max_global_concurrency_factor)
+const HIGH_CONCURRENCY_FACTOR_THRESHOLD: f64 = 12.0;
+// Default target CPU utilization for increasing concurrency
+const DEFAULT_TARGET_CPU_UTIL: f64 = 0.65;
+// Default CPU upper guard for decreasing concurrency
+const DEFAULT_CPU_UPPER_GUARD: f64 = 0.75;
+// Default queue threshold to trigger concurrency increase
+const DEFAULT_QUEUE_THRESHOLD: usize = 20;
+// Default adjustment interval in seconds
+const DEFAULT_ADJUST_INTERVAL_SECS: u64 = 10;
+
+// Minimum CPU utilization threshold to prevent division by zero
+const MIN_CPU_UTIL_THRESHOLD: f64 = 0.001;
+// Step divisor for increasing concurrency (use 1/5 of the gap to target)
+const SCALE_UP_STEP_DIVISOR: usize = 5;
+// Step divisor for decreasing concurrency (use 1/2 of the gap to target)
+const SCALE_DOWN_STEP_DIVISOR: usize = 2;
+// Timeout for semaphore resize operation in seconds (3 minutes)
+const RESIZE_TIMEOUT_SECS: u64 = 180;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -335,12 +360,13 @@ impl CpuSampler {
 /// concurrency via `run_concurrency_adjustment_loop()`.
 ///
 /// Dynamic adjustment: Adjusts concurrency based on CPU utilization and queue
-/// pressure. Scales up when `cpu_util < target_cpu_util AND queue_len >=
-/// threshold` to drain queue. Scales down when `cpu_util >= cpu_upper_guard`
-/// to prevent CPU overload. No adjustment when CPU is low and queue is empty.
+/// pressure. Increases concurrency when `cpu_util < target_cpu_util AND
+/// queue_len >= threshold` to drain queue. Decreases concurrency when `cpu_util
+/// >= cpu_upper_guard` to prevent CPU overload. No adjustment when CPU is low
+/// and queue is empty.
 ///
-/// Workload memory: Once concurrency scales up, it stays elevated unless CPU
-/// exceeds cpu_upper_guard. This "memory" prevents premature scale-down when
+/// Workload memory: Once concurrency increases, it stays elevated unless CPU
+/// exceeds cpu_upper_guard. This "memory" prevents premature decrease when
 /// workload temporarily decreases but may resume, avoiding thrashing and
 /// maintaining responsiveness for recurring load spikes.
 ///
@@ -368,30 +394,6 @@ pub(crate) struct WorkerLimiter {
     // CPU sampler for dynamic adjustment.
     cpu_sampler: CpuSampler,
 }
-
-const MIN_CONCURRENCY: usize = 2;
-// Default base concurrency factor
-const DEFAULT_GLOBAL_CONCURRENCY_FACTOR: f64 = 6.0;
-// Threshold for high concurrency factor warning (default
-// max_global_concurrency_factor)
-const HIGH_CONCURRENCY_FACTOR_THRESHOLD: f64 = 12.0;
-// Default target CPU utilization for increasing concurrency
-const DEFAULT_TARGET_CPU_UTIL: f64 = 0.65;
-// Default CPU upper guard for decreasing concurrency
-const DEFAULT_CPU_UPPER_GUARD: f64 = 0.75;
-// Default queue threshold to trigger concurrency increase
-const DEFAULT_QUEUE_THRESHOLD: usize = 20;
-// Default adjustment interval in seconds
-const DEFAULT_ADJUST_INTERVAL_SECS: u64 = 10;
-
-// Minimum CPU utilization threshold to prevent division by zero
-const MIN_CPU_UTIL_THRESHOLD: f64 = 0.001;
-// Step divisor for scaling up concurrency (use 1/5 of the gap to target)
-const SCALE_UP_STEP_DIVISOR: usize = 5;
-// Step divisor for scaling down concurrency (use 1/2 of the gap to target)
-const SCALE_DOWN_STEP_DIVISOR: usize = 2;
-// Timeout for semaphore resize operation in seconds (3 minutes)
-const RESIZE_TIMEOUT_SECS: u64 = 180;
 
 impl WorkerLimiter {
     pub fn new(
@@ -1755,7 +1757,7 @@ mod tests {
             // Expect at least 2 increases to demonstrate scaling behavior
             assert!(
                 increases >= 2,
-                "Expected at least 2 increases to demonstrate scale-up behavior, got {}",
+                "Expected at least 2 increases to demonstrate increase behavior, got {}",
                 increases
             );
 
@@ -1764,7 +1766,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.direction == Direction::Decrease)
                 .count();
-            assert_eq!(decreases, 0, "Should have no decreases during scale-up");
+            assert_eq!(decreases, 0, "Should have no decreases during increase");
             self
         }
 
@@ -1779,7 +1781,7 @@ mod tests {
             // Expect at least 2 decreases to demonstrate scaling behavior
             assert!(
                 decreases >= 2,
-                "Expected at least 2 decreases to demonstrate scale-down behavior, got {}",
+                "Expected at least 2 decreases to demonstrate decrease behavior, got {}",
                 decreases
             );
 
@@ -1788,7 +1790,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.direction == Direction::Increase)
                 .count();
-            assert_eq!(increases, 0, "Should have no increases during scale-down");
+            assert_eq!(increases, 0, "Should have no increases during decrease");
             self
         }
 
@@ -1978,7 +1980,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_no_scale_up_without_queue_pressure() {
+    async fn test_no_increase_without_queue_pressure() {
         let results = StressTestHarness::new()
             .with_cpu_range((0.3, 0.4)) // Low CPU usage range
             .with_cpu_pattern(CpuPattern::Random)
@@ -1996,7 +1998,7 @@ mod tests {
 
         results.assert_min_records().assert_bounds();
 
-        // Verify no scale-up occurred despite low CPU
+        // Verify no increase occurred despite low CPU
         let increases = results
             .records
             .iter()
@@ -2038,7 +2040,7 @@ mod tests {
 
         results.assert_min_records().assert_bounds();
 
-        // Verify stability: No scale-up or scale-down despite CPU oscillations
+        // Verify stability: No increase or decrease despite CPU oscillations
         let increases = results
             .records
             .iter()
