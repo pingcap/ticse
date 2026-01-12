@@ -17,7 +17,7 @@ use std::{
 use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey};
 use engine_traits::{
     Engines, Iterable, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT, CF_WRITE,
 };
@@ -30,7 +30,7 @@ use kvengine::{
     get_shard_property,
     table::{InnerKey, Value},
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
-    UserMeta, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, TXN_FILE_REF,
+    UserMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, TXN_FILE_REF,
 };
 use kvproto::{
     metapb::{self, Region},
@@ -694,6 +694,8 @@ where
         let shard_ver = change_set.get_shard_ver();
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, change_set.get_snapshot().get_properties());
+        let encryption_meta_property =
+            get_shard_property(ENCRYPTION_META_KEY, change_set.get_snapshot().get_properties());
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties());
         self.txn_file_locks =
@@ -759,7 +761,15 @@ where
                 )?;
             }
         }
-
+        if let Some(encryption_meta_property) = encryption_meta_property {
+            if !encryption_meta_property.is_empty() {
+                kv_wb.put_cf(
+                    CF_RAFT,
+                    &keys::keyspace_encryption_meta_key(keyspace_id),
+                    &encryption_meta_property,
+                )?;
+            }
+        }
         let snap_index = snap.get_metadata().get_index();
         let snap_term = snap.get_metadata().get_term();
 
@@ -1419,8 +1429,22 @@ pub fn get_region_encryption_key<EK: KvEngine>(
     engine: &EK,
     region_id: u64,
 ) -> Option<EncryptionKey> {
-    let master_key = engine.get_master_key().unwrap();
+    let encryption_key_manager = engine.get_nextgen_encryption_key_manager().unwrap();
+    if let Ok(k) = encryption_key_manager.current_key_by_shard(region_id) {
+        return Some(k);
+    }
+
     let keyspace_id = get_keyspace_id(engine, region_id);
+    if let Some(meta) = engine
+        .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
+        .unwrap()
+    {
+        return Some(
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &meta).unwrap(),
+        );
+    }
+
+    let master_key = engine.get_master_key()?;
     let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
     engine
         .get_value_cf(CF_RAFT, &keyspace_encryption_key)

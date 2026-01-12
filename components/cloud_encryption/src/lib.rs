@@ -323,6 +323,11 @@ impl EncryptionKeyCore {
     pub fn encryption_block_size(&self) -> usize {
         Cipher::aes_256_ctr().block_size()
     }
+
+    pub fn get_encryption_meta(&self) -> Vec<u8> {
+        let mgr = self.key_manager.as_ref().unwrap();
+        mgr.get_encryption_meta_bytes(self.keyspace_id.unwrap()).unwrap()
+    }
 }
 
 impl Drop for EncryptionKeyCore {
@@ -603,6 +608,15 @@ impl Default for EncryptionKeyManager {
     }
 }
 
+impl std::fmt::Debug for EncryptionKeyManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionKeyManager")
+            .field("shard_count", &self.shard_to_current_key.len())
+            .field("keyspace_count", &self.keyspace_to_encryption_entry.len())
+            .finish()
+    }
+}
+
 impl EncryptionKeyManager {
     pub fn new() -> Self {
         let runtime = Arc::new(
@@ -699,6 +713,12 @@ impl EncryptionKeyManager {
         ENCRYPTION_KEYSPACE_ACTIVE_COUNT_GAUGE.set(keyspace_count as i64);
         ENCRYPTION_KEYSPACE_REGISTERED_COUNT_GAUGE
             .set(self.keyspace_to_encryption_entry.len() as i64);
+    }
+
+    pub fn get_encryption_meta_bytes(&self, keyspace_id: u32) -> Option<Vec<u8>> {
+        let entry = self.keyspace_to_encryption_entry.get(&keyspace_id)?;
+        let meta = entry.meta.read().unwrap();
+        Some(meta.deref().write_to_bytes().unwrap())
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
