@@ -86,8 +86,8 @@ lazy_static! {
     )
     .unwrap();
     pub static ref STORE_ENGINE_MEM_QUOTA_GAUGE: Gauge = register_gauge!(
-        "kv_engine_mem_quota_bytes",
-        "Memory quota of memtables in KvEngine",
+        "kv_engine_mem_size_quota_bytes",
+        "Quota of memory usage of memtables in KvEngine"
     )
     .unwrap();
     pub static ref STORE_ENGINE_FLOW_VEC: IntCounterVec = register_int_counter_vec!(

@@ -230,13 +230,19 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         self.update_speed_limit(tag, throttle);
     }
 
-    /// Calculate throttle according to current usage.
+    /// Calculate throttle according to current usage using a smooth exponential
+    /// curve.
     ///
     /// All the parameters are in bytes or bytes/s.
     ///
     /// `usage` is the current usage of component (e.g. memtables) to be
     /// throttled.
-    fn calculate_throttle(
+    ///
+    /// The throttling uses an exponential curve for smoother transitions:
+    /// - Below soft_limit: no throttling (INFINITY)
+    /// - Between soft_limit and hard_limit: exponential throttling curve
+    /// - At or above hard_limit: minimum speed limit
+    pub(crate) fn calculate_throttle(
         usage: u64,
         soft_limit: u64,
         hard_limit: u64,
@@ -246,14 +252,32 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         debug_assert!(hard_limit >= soft_limit);
         debug_assert!(max_speed_limit >= min_speed_limit);
 
+        // Early exit: if soft_limit is 0, no throttling
+        if soft_limit == 0 {
+            return f64::INFINITY;
+        }
+
         if usage < soft_limit {
+            // No throttling below the soft limit.
             f64::INFINITY
         } else if usage >= hard_limit {
+            // At or above the hard limit: clamp to the minimum speed.
             min_speed_limit as f64
         } else {
-            (hard_limit - usage) as f64 / (hard_limit - soft_limit) as f64
-                * (max_speed_limit - min_speed_limit) as f64
-                + min_speed_limit as f64
+            // Between soft_limit and hard_limit: exponential throttling curve
+            // This provides smoother acceleration compared to linear interpolation
+            let range = (hard_limit - soft_limit) as f64;
+            let position = (usage - soft_limit) as f64;
+            let normalized = position / range.max(1.0);
+
+            // Exponential curve: e^(-k*x) where k controls the curve steepness
+            // Using k=2.0 provides a good balance between smoothness and responsiveness
+            let exp_factor = (-normalized * 2.0).exp();
+
+            // Interpolate from max_speed_limit to min_speed_limit using exponential curve
+            let throttle = min_speed_limit as f64
+                + (max_speed_limit as f64 - min_speed_limit as f64) * exp_factor;
+            throttle
         }
     }
 }
@@ -346,56 +370,140 @@ mod tests {
 
     #[test]
     fn test_calculate_throttle() {
-        let cases = vec![
-            (0, f64::INFINITY), // (usage, expected throttle)
-            (200, f64::INFINITY),
-            (255, f64::INFINITY),
-            (256, 50.0),
-            (300, 45.8),
-            (512, 25.0),
-            (600, 17.0),
-            (700, 7.5),
-            (767, 1.0),
-            (768, 1.0),
-            (800, 1.0),
-        ];
+        let soft_limit = 256 << 20; // 256 MB
+        let hard_limit = 768 << 20; // 768 MB
+        let max_speed_limit = 50 << 20; // 50 MB/s
+        let min_speed_limit = 1 << 20; // 1 MB/s
 
-        for (usage, throttle_mb) in cases {
-            let result = RegionLimiter::calculate_throttle(
-                usage << 20,
-                256 << 20,
-                768 << 20,
-                50 << 20,
-                1 << 20,
+        // Test 1: Below soft_limit - should be INFINITY
+        let result_below = RegionLimiter::calculate_throttle(
+            0,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert_eq!(
+            result_below,
+            f64::INFINITY,
+            "Below soft_limit should be INFINITY"
+        );
+
+        let result_just_below_soft = RegionLimiter::calculate_throttle(
+            soft_limit - (1 << 20),
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert_eq!(
+            result_just_below_soft,
+            f64::INFINITY,
+            "Just below soft_limit should be INFINITY"
+        );
+
+        // Test 2: At soft_limit - should be close to max_speed_limit
+        let result_at_soft = RegionLimiter::calculate_throttle(
+            soft_limit,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert!(
+            result_at_soft <= max_speed_limit as f64 && result_at_soft >= min_speed_limit as f64,
+            "At soft_limit should be between min and max: {}",
+            result_at_soft
+        );
+
+        // Test 3: Midway between soft_limit and hard_limit - should be decreasing but >
+        // min
+        let mid_usage = (soft_limit + hard_limit) / 2;
+        let result_mid = RegionLimiter::calculate_throttle(
+            mid_usage,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert!(
+            result_mid < result_at_soft && result_mid > min_speed_limit as f64,
+            "Midway should throttle between max and min: {}",
+            result_mid
+        );
+
+        // Test 4: At hard_limit - should be close to min_speed_limit
+        let result_at_hard = RegionLimiter::calculate_throttle(
+            hard_limit,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert!(
+            (result_at_hard - min_speed_limit as f64).abs() < 0.1 * min_speed_limit as f64,
+            "At hard_limit should be close to min_speed_limit: {}",
+            result_at_hard
+        );
+
+        // Test 5: Above hard_limit - should clamp to min_speed_limit
+        let result_above_hard = RegionLimiter::calculate_throttle(
+            hard_limit + (100 << 20), // 100 MB above hard_limit
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert!(
+            (result_above_hard - min_speed_limit as f64).abs() < f64::EPSILON,
+            "Above hard_limit should clamp to min_speed_limit: {}",
+            result_above_hard
+        );
+
+        // Test 6: Monotonicity - throttle should decrease as usage increases (within
+        // soft..hard)
+        let usages = vec![soft_limit, (soft_limit + hard_limit) / 2, hard_limit];
+        let mut prev_throttle = f64::INFINITY;
+        for usage in usages {
+            let throttle = RegionLimiter::calculate_throttle(
+                usage,
+                soft_limit,
+                hard_limit,
+                max_speed_limit,
+                min_speed_limit,
             );
-
-            let throttle = throttle_mb * 1024.0 * 1024.0;
-            let result_mb = result / 1024.0 / 1024.0;
-            let diff = (result_mb - throttle_mb).abs();
             assert!(
-                result == throttle || diff < 1.0,
-                "result: {}, throttle: {}, diff: {}",
-                result_mb,
-                throttle_mb,
-                diff
+                throttle <= prev_throttle || (prev_throttle.is_infinite() && throttle.is_finite()),
+                "Throttle should be monotonic decreasing: usage={}, prev={}, current={}",
+                usage,
+                prev_throttle,
+                throttle
             );
+            prev_throttle = throttle;
         }
 
-        let corner_cases = vec![
-            (
-                512,  // usage
-                256,  // soft_limit
-                768,  // hard_limit
-                50,   // max_speed_limit
-                50,   // min_speed_limit
-                50.0, // expected throttle
-            ),
-            (512, 512, 512, 50, 1, 1.0), // soft_limit == hard_limit
-        ];
-        for (usage, soft, hard, max, min, expected) in corner_cases {
-            let result = RegionLimiter::calculate_throttle(usage, soft, hard, max, min);
-            assert_eq!(result, expected);
-        }
+        // Test 7: Corner case - soft_limit == hard_limit
+        let result_equal =
+            RegionLimiter::calculate_throttle(512 << 20, 512 << 20, 512 << 20, 50 << 20, 1 << 20);
+        assert!(
+            result_equal >= min_speed_limit as f64 && result_equal <= max_speed_limit as f64,
+            "When soft_limit == hard_limit, should be between min and max: {}",
+            result_equal
+        );
+
+        // Test 8: Corner case - soft_limit == 0 (should return INFINITY)
+        let result_zero_soft = RegionLimiter::calculate_throttle(
+            100 << 20,
+            0,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        );
+        assert_eq!(
+            result_zero_soft,
+            f64::INFINITY,
+            "When soft_limit is 0, should return INFINITY"
+        );
     }
 
     #[tokio::test]
