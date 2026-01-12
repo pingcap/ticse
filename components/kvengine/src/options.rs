@@ -149,7 +149,7 @@ impl Default for Options {
             ia: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
-            build_fts_index: AtomicBool::new(true),
+            build_fts_index: AtomicBool::new(false),
             read_columnar: false,
             gc_lock_extra_cf: true,
             low_space_threshold: 0,
