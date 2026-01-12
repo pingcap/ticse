@@ -41,12 +41,8 @@ use protobuf::Message;
 use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
-use tikv::{
-    coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::decode_remote_cop_request,
-    },
-    server::status_server::StatusServer,
+use tikv::coprocessor::{
+    remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
 };
 use tikv_util::{
     deadline::Deadline,
@@ -184,7 +180,7 @@ where
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
-                            StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
+                            CloudStatusServer::dump_cpu_prof_to_resp(req).await
                         }
                         "/debug/pprof/heap" => CloudStatusServer::dump_heap_prof_to_resp(req),
                         "/debug/pprof/cmdline" => CloudStatusServer::get_cmdline(req),
