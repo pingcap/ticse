@@ -67,11 +67,6 @@ pub trait Dfs: Any + Sync + Send {
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 
-    /// get_s3fs returns the S3Fs if the DFS is backed by S3.
-    fn get_s3fs(self: Arc<Self>) -> Option<Arc<S3Fs>> {
-        None
-    }
-
     /// prefix returns the prefix used by the DFS.
     fn get_prefix(&self) -> String;
 

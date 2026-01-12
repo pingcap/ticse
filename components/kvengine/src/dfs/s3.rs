@@ -1382,10 +1382,6 @@ impl Dfs for S3Fs {
         self.runtime.as_ref().unwrap()
     }
 
-    fn get_s3fs(self: Arc<Self>) -> Option<Arc<Self>> {
-        Some(self)
-    }
-
     fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
