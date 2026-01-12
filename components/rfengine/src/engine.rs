@@ -21,9 +21,8 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use engine_traits::ObjectStorage;
 use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -57,53 +56,6 @@ pub const MAX_EPOCH_BACKWARD: u32 = 64;
 pub const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
-/// It stores part of raft logs and states(key/value pair) in memory and
-/// persists them to disk.
-///
-/// A typical directory structure is:
-///   .
-///   ├── {epoch}.wal
-///   ├── {epoch}.states
-///   ├── {epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog
-///   ├── {epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog
-///   ├── ...
-///   └── recycle
-///       └── {epoch}.wal
-///       └── {epoch}.wal
-///       └── ...
-///
-/// # Memory Layout
-///
-/// `RfEngine` contains all raft group states and non-truncated logs in memory,
-/// so that it can get raft logs quickly.
-///
-/// # WAL
-///
-/// `RfEngine` writes all raft groups' logs and states to a WAL file
-/// sequentially. When the WAL file size exceeds the threshold, it triggers
-/// rotation and switching to a new WAL file. The name of a WAL file is
-/// `{epoch}.wal`. Epoch increases when rotating.
-///
-/// ## Rotation
-///
-/// Rotation splits the data of a WAL file to several files:
-///   - `{epoch}.states`: Contains **all** raft groups states, not just states
-///     in the corresponding WAL file.
-///   The old states file will be removed after rewriting.
-///
-///   - `{epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog`: Contains
-///     logs in
-///   [first_log_index, last_log_index) of a single raft group.
-///
-/// After splitting, the WAL file is moved to the `recycle` directory for later
-/// use. `RfEngine` recycles old WAL files for better I/O performance. To
-/// distinguish between old data and new data, the data format of WAL contains
-/// epoch, i.e., valid data's epoch equals the epoch in the WAL file name.
-///
-/// # Garbage Collection
-///
-/// Raft logs that has been applied and persisted to FSM can be truncated. All
-/// in-memory logs and `rlog` files before the truncated index will be removed.
 #[derive(Clone)]
 pub struct RfEngine {
     core: Arc<RfEngineCore>,
@@ -271,16 +223,11 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<S3Fs>)> = if cfg
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if cfg
                 .lightweight_backup
                 && dfs.is_some()
             {
-                let s3fs = dfs.unwrap().get_s3fs();
-                if s3fs.is_none() {
-                    warn!("lightweight backup is enabled, but dfs is not configured for S3");
-                    None
-                } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
-                {
+                if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
                     en.dfs_worker_healthy.set_unhealthy();
                     error!(
@@ -297,7 +244,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                     );
-                    Some((cfg, s3fs.unwrap()))
+                    Some((cfg, dfs.unwrap()))
                 }
             } else {
                 None
@@ -646,7 +593,7 @@ fn restore_all_raft_logs_with_snap_rlog_file(
 }
 
 pub fn find_latest_snapshot(
-    object_storage: Arc<dyn ObjectStorage>,
+    dfs: Arc<dyn Dfs>,
     prefix: &str,
     store_id: u64,
     epoch_id: u32,
@@ -658,7 +605,7 @@ pub fn find_latest_snapshot(
     };
 
     // Find the latest snapshot smaller than cluster_backup epoch.
-    let snapshot = match object_storage.list_objects(
+    let snapshot = match dfs.list_objects(
         &snapshot_rlog_key_suffix(start_epoch - 1),
         Some(&snapshot_rlog_key_prefix(store_id)),
         Some(MAX_EPOCH_BACKWARD),
