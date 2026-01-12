@@ -17,8 +17,8 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use engine_traits::ObjectStorage;
-use kvengine::dfs::{Dfs, S3Fs};
+use fail::fail_point;
+use kvengine::dfs::Dfs;
 use protobuf::Message;
 use rfenginepb::StoreBackupMeta;
 use slog_global::*;
@@ -130,6 +130,29 @@ impl SnapshotState {
     }
 }
 
+#[cfg(feature = "failpoints")]
+static DFS_WORKER_FAILPOINT_TARGET_STORE_ID: AtomicU64 = AtomicU64::new(0);
+
+// To ensure that no more than one store becomes unhealthy in tests.
+// Currently we can only tolerate one unhealthy store.
+#[cfg(feature = "failpoints")]
+pub fn set_dfs_worker_failpoint_target_store_id(store_id: u64) {
+    DFS_WORKER_FAILPOINT_TARGET_STORE_ID.store(store_id, Ordering::Release);
+}
+
+#[cfg(feature = "failpoints")]
+fn failpoint_target_matches_store(store_id: u64) -> bool {
+    let target = DFS_WORKER_FAILPOINT_TARGET_STORE_ID.load(Ordering::Acquire);
+    target == 0 || target == store_id
+}
+
+#[cfg(not(feature = "failpoints"))]
+#[allow(dead_code)]
+#[inline]
+fn failpoint_target_matches_store(_: u64) -> bool {
+    false
+}
+
 pub(crate) struct ObjectStorageWorker {
     config: LightweightBackupConfig,
     engine_id: Arc<AtomicU64>,
@@ -142,7 +165,7 @@ pub(crate) struct ObjectStorageWorker {
     epoch_rotate_len: usize,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
-    s3fs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     healthy: Healthy,
     memory_limiter: MemoryLimiter,
     background_uploads: VecDeque<BackgroundWal>,
@@ -167,7 +190,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn new(
         config: LightweightBackupConfig,
-        s3fs: Arc<S3Fs>,
+        dfs: Arc<dyn Dfs>,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -191,7 +214,7 @@ impl ObjectStorageWorker {
             epoch_rotate_len,
             start_off: 0,
             sync_off: 0,
-            s3fs,
+            dfs,
             healthy: dfs_worker_healthy,
             memory_limiter,
             background_uploads: Default::default(),
@@ -231,7 +254,7 @@ impl ObjectStorageWorker {
             );
 
             // Chunks in an epoch should be listed in one iterate.
-            let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
+            let (chunks, has_more) = self.dfs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             let chunk_metas: Vec<WalChunkMeta> = chunks
                 .into_iter()
@@ -274,9 +297,9 @@ impl ObjectStorageWorker {
     }
 
     fn init_snapshot(&mut self) {
-        let prefix = self.s3fs.get_prefix();
+        let prefix = self.dfs.get_prefix();
         let store_id = self.get_engine_id();
-        match find_latest_snapshot(self.s3fs.clone(), &prefix, store_id, self.epoch_id) {
+        match find_latest_snapshot(self.dfs.clone(), &prefix, store_id, self.epoch_id) {
             Ok(snap_key) => {
                 if let Some(snap_delayed_to_epoch) =
                     parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref())
@@ -400,7 +423,7 @@ impl ObjectStorageWorker {
     }
 
     fn wait_upload(&mut self, upload: BackgroundWal) {
-        let join_res = self.s3fs.get_runtime().block_on(upload.join_handle);
+        let join_res = self.dfs.get_runtime().block_on(upload.join_handle);
         match join_res {
             Ok(Ok(())) => {
                 self.upload_results.push_back((upload.chunk, true));
@@ -444,6 +467,11 @@ impl ObjectStorageWorker {
             self.skip_sync_before_epoch = next_snap_epoch + 1;
         }
         self.healthy.set_unhealthy();
+        fail_point!(
+            "dfs_worker_set_unhealthy",
+            failpoint_target_matches_store(self.get_engine_id()),
+            |_| {}
+        );
     }
 
     fn try_wait_snap_and_recover_healthy(&mut self) {
@@ -457,7 +485,7 @@ impl ObjectStorageWorker {
         let Some(snap) = self.snapshot_state.try_take_background_snapshot() else {
             return;
         };
-        let join_res = self.s3fs.get_runtime().block_on(snap.join_handle);
+        let join_res = self.dfs.get_runtime().block_on(snap.join_handle);
         match join_res {
             Ok(Ok(())) => {
                 info!(
@@ -483,6 +511,11 @@ impl ObjectStorageWorker {
                         snap.delayed_to_epoch_id
                     );
                     self.healthy.set_healthy();
+                    fail_point!(
+                        "dfs_worker_recover_healthy",
+                        failpoint_target_matches_store(self.get_engine_id()),
+                        |_| {}
+                    );
                 }
             }
             res => {
@@ -520,9 +553,9 @@ impl ObjectStorageWorker {
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
         let chunk = self.take_chunk_data()?;
         let wal_chunk = self.new_wal_chunk(true);
-        let fs = self.s3fs.clone();
+        let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
-        let handle = self.s3fs.get_runtime().spawn_blocking(move || {
+        let handle = self.dfs.get_runtime().spawn_blocking(move || {
             let _acquired = mem_limiter.acquire(chunk.len())?;
             metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
             let res = fs
@@ -739,10 +772,10 @@ impl ObjectStorageWorker {
         // `rlog_obj` should be written to DFS at the end, as we scan for latest
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
-        let s3fs = self.s3fs.clone();
-        let join_handle: JoinHandle<Result<()>> = self.s3fs.get_runtime().spawn_blocking(move || {
+        let dfs = self.dfs.clone();
+        let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn_blocking(move || {
                 for obj in [meta_obj, prepared_snap.rlog_obj] {
-                    if let Err(err) = s3fs.put_objects(vec![obj]) {
+                    if let Err(err) = dfs.put_objects(vec![obj]) {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
                         return Err(Error::Dfs(err));
                     }
@@ -827,10 +860,10 @@ impl ObjectStorageWorker {
         let chunk_res = self.take_chunk_data();
         // chunk_res return only compress_lz4 error which is very unlikely.
         // So we keep the the error handling logic in one place for simplicity.
-        let fs = self.s3fs.clone();
+        let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
         let handle = {
-            self.s3fs.get_runtime().spawn_blocking(move || {
+            self.dfs.get_runtime().spawn_blocking(move || {
                 let chunk = chunk_res?;
                 info!(
                     "{}: put wal chunk {} len {} compress len {}",
@@ -840,6 +873,11 @@ impl ObjectStorageWorker {
                     chunk.len()
                 );
                 let _acquired = mem_limiter.acquire(chunk.len())?;
+                fail_point!(
+                    "dfs_worker_put_wal_chunk_error",
+                    failpoint_target_matches_store(store_id),
+                    |_| Err(Error::Dfs("dfs_worker_put_wal_chunk_error".to_string()))
+                );
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
                 let res = fs
                     .put_objects(vec![(file_key, Bytes::from(chunk))])
@@ -1108,7 +1146,7 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use kvengine::dfs::DFSConfig;
+    use kvengine::dfs::{DFSConfig, S3Fs};
     use rand::prelude::*;
 
     use super::*;
