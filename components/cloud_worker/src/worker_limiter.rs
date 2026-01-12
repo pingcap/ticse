@@ -56,7 +56,7 @@ pub struct CoprocessorLimiterConfig {
     // value)
     pub global_concurrency_factor: f64,
     // Max concurrency = factor * CPU cores. Default: HIGH_CONCURRENCY_FACTOR_THRESHOLD (2× base,
-    // allows headroom for scaling)
+    // allows headroom for adjustment)
     pub max_global_concurrency_factor: f64,
     // Per-keyspace concurrency factor. Default: 0.0 (disabled, currently not production ready yet)
     pub keyspace_concurrency_factor: f64,
@@ -548,7 +548,7 @@ impl WorkerLimiter {
 
     /// Calculate new concurrency based on current state and config.
     ///
-    /// Implements workload memory: once scaled up, concurrency stays elevated
+    /// Implements workload memory: once increased, concurrency stays elevated
     /// until CPU exceeds cpu_upper_guard. Middle zone (target_cpu_util ≤ CPU <
     /// cpu_upper_guard) maintains current concurrency, preventing thrashing.
     ///
@@ -1754,7 +1754,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.direction == Direction::Increase)
                 .count();
-            // Expect at least 2 increases to demonstrate scaling behavior
+            // Expect at least 2 increases to demonstrate adjustment behavior
             assert!(
                 increases >= 2,
                 "Expected at least 2 increases to demonstrate increase behavior, got {}",
@@ -1778,7 +1778,7 @@ mod tests {
                 .iter()
                 .filter(|r| r.direction == Direction::Decrease)
                 .count();
-            // Expect at least 2 decreases to demonstrate scaling behavior
+            // Expect at least 2 decreases to demonstrate adjustment behavior
             assert!(
                 decreases >= 2,
                 "Expected at least 2 decreases to demonstrate decrease behavior, got {}",
@@ -1911,7 +1911,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_scales_up_at_low_cpu() {
+    async fn test_increases_at_low_cpu() {
         let results = StressTestHarness::new()
             .with_cpu_range((0.3, 0.5)) // Low CPU usage range
             .with_cpu_pattern(CpuPattern::Increasing) // CPU gradually increases
@@ -1945,7 +1945,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_scales_down_at_high_cpu() {
+    async fn test_decreases_at_high_cpu() {
         let results = StressTestHarness::new()
             .with_cpu_range((0.8, 0.9)) // High CPU usage range
             .with_cpu_pattern(CpuPattern::Decreasing) // CPU gradually decreases
