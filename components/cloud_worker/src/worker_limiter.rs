@@ -47,8 +47,6 @@ const SCALE_UP_STEP_DIVISOR: usize = 5;
 const SCALE_DOWN_STEP_DIVISOR: usize = 2;
 // Timeout for semaphore resize operation in seconds (3 minutes)
 const RESIZE_TIMEOUT_SECS: u64 = 180;
-// Timeout for acquiring a single permit during resize (10 seconds)
-const RESIZE_SINGLE_PERMIT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -535,52 +533,17 @@ impl WorkerLimiter {
     /// Execute semaphore resize with metrics tracking.
     async fn execute_resize_with_metrics(
         &self,
-        requested: usize,
-        current: usize,
-        cpu_util: f64,
-        queue_len: i64,
+        new_concurrency: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let result = self.resize_global_semaphore(requested).await;
-        let actual = self.max_permits.load(Ordering::SeqCst);
-
-        // Fail-fast: if resize failed and no progress was made, return error
-        // immediately
-        if result.is_err() && actual == current {
-            return result;
+        match self.resize_global_semaphore(new_concurrency).await {
+            Ok(_) => {
+                WORKER_LIMITER_GLOBAL_CONCURRENCY
+                    .with_label_values(&[self.worker_type.as_str(), "current"])
+                    .set(new_concurrency as i64);
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-
-        // Update metrics with actual applied concurrency
-        WORKER_LIMITER_GLOBAL_CONCURRENCY
-            .with_label_values(&[self.worker_type.as_str(), "current"])
-            .set(actual as i64);
-
-        // Log the adjustment (whether complete or partial)
-        // After fail-fast check, actual != current is guaranteed
-        // Use info! level for visibility: concurrency adjustment is an important
-        // configuration change. Only logs when adjustment actually occurs, so
-        // frequency is low and won't flood logs.
-        if actual == requested {
-            info!(
-                "concurrency adjusted";
-                "old" => current,
-                "new" => actual,
-                "cpu_util" => format!("{:.1}%", cpu_util * 100.0),
-                "queue_len" => queue_len,
-            );
-        } else {
-            info!(
-                "concurrency adjusted (partial)";
-                "old" => current,
-                "new" => actual,
-                "requested" => requested,
-                "cpu_util" => format!("{:.1}%", cpu_util * 100.0),
-                "queue_len" => queue_len,
-            );
-        }
-
-        // If we reach here, either resize succeeded or partial progress was made
-        // In both cases, we consider it successful
-        Ok(())
     }
 
     /// Calculate new concurrency based on current state and config.
@@ -653,90 +616,45 @@ impl WorkerLimiter {
 
         let delta = current - target;
 
-        let start_time = Instant::now();
-        // Use Arc<AtomicUsize> instead of `let mut reduced = 0` because:
-        // 1. defer! closure captures reduced, preventing mutable borrow in loop
-        // 2. Arc is required for Send trait (async fn may switch threads at await
-        //    points)
-        let reduced = Arc::new(AtomicUsize::new(0));
-        let reduced_clone = reduced.clone();
-
-        defer!({
-            // Update max_permits to reflect actual capacity
-            // If all permits were reduced, current - reduced == target
-            // If partial progress, current - reduced reflects actual capacity
-            let reduced_count = reduced_clone.load(Ordering::SeqCst);
-            let actual = current.saturating_sub(reduced_count);
-            debug_assert!(
-                actual >= target,
-                "actual capacity {} should not be less than target {}",
-                actual,
-                target
-            );
-            self.max_permits.store(actual, Ordering::SeqCst);
-        });
-
-        // Decrease: reduce permits one by one with total timeout
+        // Decrease: async wait + 3min safety timeout
         //
-        // This waits asynchronously (task yields, thread not blocked) until permits
-        // are released. We reduce permits one at a time to make the process smoother.
-        // The total timeout (3 minutes) is a safety guard for pathological long-running
-        // tasks. Normal tasks complete within seconds to minutes.
+        // This waits asynchronously (task yields, thread not blocked) until enough
+        // tasks release their permits. The 3-minute timeout is a safety guard
+        // for pathological long-running tasks. Normal tasks complete within seconds
+        // to minutes.
         //
-        // Use defer! to ensure max_permits is always updated to reflect actual
-        // semaphore capacity (current - reduced), regardless of success or
-        // failure.
-        for i in 0..delta {
-            let reduced_count = reduced.load(Ordering::SeqCst);
-
-            // Check total timeout before each iteration
-            if start_time.saturating_elapsed().as_secs() >= RESIZE_TIMEOUT_SECS {
-                warn!(
-                    "semaphore resize timeout during gradual reduction";
-                    "timeout_secs" => RESIZE_TIMEOUT_SECS,
-                    "initial" => current,
-                    "target" => target,
-                    "reduced" => reduced_count,
-                    "remaining" => delta - reduced_count,
-                );
-                // defer! will update max_permits to current - reduced
-                return Err("resize timeout".into());
+        // Fairness and starvation:
+        // - tokio::Semaphore uses FIFO ordering: acquire_many() joins a wait queue and
+        //   will eventually get permits in order (prevents starvation)
+        // - However, if many tasks hold permits for a long time (close to 3 minutes),
+        //   this may timeout before acquiring enough permits
+        // - The timeout prevents infinite waiting: if 3 minutes pass without acquiring
+        //   enough permits, the adjustment is skipped for this round
+        match tokio::time::timeout(
+            Duration::from_secs(RESIZE_TIMEOUT_SECS),
+            self.global_semaphore.acquire_many(delta as u32),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => {
+                permit.forget();
+                self.max_permits.store(target, Ordering::SeqCst);
+                Ok(())
             }
-
-            // Try to acquire one permit with per-permit timeout
-            match tokio::time::timeout(
-                Duration::from_secs(RESIZE_SINGLE_PERMIT_TIMEOUT_SECS),
-                self.global_semaphore.acquire(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => {
-                    permit.forget();
-                    reduced.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(Err(e)) => {
-                    // defer! will update max_permits to current - reduced
-                    return Err(format!("semaphore acquire error: {}", e).into());
-                }
-                Err(_) => {
-                    // Single permit timeout: this permit is held by a long-running task.
-                    // Continue trying remaining permits - other tasks may complete faster.
-                    // The total timeout (3 minutes) ensures we don't wait indefinitely.
-                    warn!(
-                        "single permit acquire timeout during resize";
-                        "permit_timeout_secs" => RESIZE_SINGLE_PERMIT_TIMEOUT_SECS,
-                        "attempt" => i + 1,
-                        "total" => delta,
-                        "reduced" => reduced_count,
-                        "remaining" => delta - reduced_count,
-                    );
-                    // Continue to next permit
-                }
+            Ok(Err(e)) => Err(format!("semaphore acquire error: {}", e).into()),
+            Err(_) => {
+                // Timeout after 3 minutes indicates pathological long-running tasks.
+                // Log warning and skip this adjustment round.
+                warn!(
+                    "semaphore resize timeout";
+                    "timeout_secs" => RESIZE_TIMEOUT_SECS,
+                    "current" => current,
+                    "target" => target,
+                    "delta" => delta,
+                );
+                Err("resize timeout".into())
             }
         }
-
-        // defer! will update max_permits
-        Ok(())
     }
 
     /// Execute one round of concurrency adjustment.
@@ -763,8 +681,18 @@ impl WorkerLimiter {
             return Ok(());
         }
 
-        self.execute_resize_with_metrics(new_concurrency, current, cpu_util, queue_len)
-            .await?;
+        self.execute_resize_with_metrics(new_concurrency).await?;
+
+        // Use info! level for visibility: concurrency adjustment is an important
+        // configuration change. Only logs when adjustment actually occurs (conditions
+        // met), so frequency is low and won't flood logs.
+        info!(
+            "concurrency adjusted";
+            "old" => current,
+            "new" => new_concurrency,
+            "cpu_util" => format!("{:.1}%", cpu_util * 100.0),
+            "queue_len" => queue_len,
+        );
 
         Ok(())
     }
@@ -2023,7 +1951,7 @@ mod tests {
             .with_cpu_pattern(CpuPattern::Decreasing) // CPU gradually decreases
             .with_initial_cpu(0.9) // Start at high end
             .with_adjust_interval(Duration::from_millis(500)) // Adjustment interval: 500ms
-            .with_test_duration(Duration::from_secs(12)) // Test duration: 12 seconds (gradual decrease is slower, needs more time)
+            .with_test_duration(Duration::from_secs(5)) // Test duration: 5 seconds (long enough to reach base)
             .with_worker_hold_time(100, 300) // Worker hold time: 100-300ms
             .with_concurrency_factors(4, 6.0, 12.0) // min_cpu_cores=4, base_factor=6.0, max_factor=12.0
             .with_target_cpu_util(0.65) // Target CPU utilization: 0.65
@@ -2033,41 +1961,18 @@ mod tests {
             .run()
             .await;
 
-        // Gradual decrease implementation acquires permits one by one, which is
-        // slower than the previous acquire_many() approach. This is intentional
-        // (per review Comment 3) to make concurrency reduction smoother. Each
-        // permit acquisition may take 50-100ms waiting for workers to release,
-        // and with MissedTickBehavior::Delay, long adjustments push subsequent
-        // adjustments further apart. When reducing from max_concurrency (48) to
-        // base_concurrency (24), we need to reduce 24 permits, which can take
-        // 1-2 seconds per adjustment cycle. This significantly reduces the
-        // number of adjustments that can complete within the test duration.
-        // Allow substantial tolerance for this timing variability.
-        let expected_cycles = (results.harness.test_duration.as_secs_f64()
-            / results.harness.adjust_interval.as_secs_f64())
-        .floor() as usize;
-        let min_expected = expected_cycles.saturating_sub(16).max(5);
-        assert!(
-            results.records.len() >= min_expected,
-            "Expected at least {} adjustments (test_duration={:.1}s, adjust_interval={:.1}s), got {}",
-            min_expected,
-            results.harness.test_duration.as_secs_f64(),
-            results.harness.adjust_interval.as_secs_f64(),
-            results.records.len()
-        );
-
         results
+            .assert_min_records()
             .assert_bounds()
             .assert_decreases_occurred()
             .assert_step_sizes()
             .assert_trend_downward()
             .assert_high_cpu_sustained();
 
-        // Verify base_concurrency boundary is reached. Gradual decrease is slower,
-        // so allow more tolerance for final concurrency (within tolerance of 10).
+        // Verify base_concurrency boundary is reached (within tolerance of 5)
         let final_concurrency = results.records.last().unwrap().new_concurrency;
         assert!(
-            final_concurrency <= results.base_concurrency + 10,
+            final_concurrency <= results.base_concurrency + 5,
             "Should reach close to base_concurrency ({}), got {}",
             results.base_concurrency,
             final_concurrency
