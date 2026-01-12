@@ -18,7 +18,7 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
-use cloud_encryption::MasterKey;
+use cloud_encryption::{MasterKey, EncryptionKeyManager};
 use concurrency_manager::ConcurrencyManager;
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
 use engine_rocks::{
@@ -155,7 +155,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let runtime = tikv.dfs.get_runtime();
 
     let master_key = runtime.block_on(security_config.new_master_key());
-
+    let nextgen_encryption_key_manager = Arc::new(EncryptionKeyManager::new());
     let txn_chunk_mgr = TxnChunkManager::new(
         None,
         tikv.dfs.clone(),
@@ -175,6 +175,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         Some(master_key.clone()),
+        Some(nextgen_encryption_key_manager.clone()),
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr.clone(),
@@ -313,6 +314,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     );
 
     let master_key = runtime.block_on(security_config.new_master_key());
+    let nextgen_encryption_key_manager = Arc::new(EncryptionKeyManager::new());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         encryption_key_manager.clone(),
@@ -320,6 +322,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         Some(master_key),
+        Some(nextgen_encryption_key_manager),
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr,

@@ -1243,7 +1243,6 @@ where
                 data,
                 region_id,
                 entry.index as u32,
-                key_ver,
                 &mut self.decryption_buf,
             );
             util::parse_data_at(
