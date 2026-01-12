@@ -1050,7 +1050,9 @@ struct ApplyLogger {
     store_id: u64,
 }
 
+use kvengine::{IdVer, ShardTag};
 use log_wrappers::Value as LogValue;
+use protobuf::Message as _;
 use txn_types::Lock;
 
 impl ApplyObserver for ApplyLogger {
@@ -1061,7 +1063,6 @@ impl ApplyObserver for ApplyLogger {
         log_index: u64,
         wb: &kvengine::WriteBatch,
     ) {
-        use kvengine::{IdVer, ShardTag};
         let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
         let write_cf = wb.get_cf(WRITE_CF);
         write_cf.iterate(|entry, buf| {
@@ -1097,6 +1098,10 @@ impl ApplyObserver for ApplyLogger {
                 "log_index" => log_index,
             );
         });
+
+        if let Some(txn_file_refs_bin) = wb.get_property(kvengine::TXN_FILE_REF) {
+            self.on_apply_txn_file(tag, txn_file_refs_bin);
+        }
     }
 
     fn on_apply_admin(
@@ -1106,7 +1111,6 @@ impl ApplyObserver for ApplyLogger {
         log_index: u64,
         admin: &AdminRequest,
     ) {
-        use kvengine::{IdVer, ShardTag};
         if admin.has_splits()
             || admin.has_prepare_merge()
             || admin.has_commit_merge()
@@ -1120,4 +1124,14 @@ impl ApplyObserver for ApplyLogger {
     fn flush(&mut self) {}
 
     fn flush_region(&mut self, _region_id: u64) {}
+}
+
+impl ApplyLogger {
+    fn on_apply_txn_file(&self, tag: ShardTag, txn_file_refs_bin: &[u8]) {
+        let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
+        txn_file_refs
+            .merge_from_bytes(txn_file_refs_bin)
+            .unwrap_or_else(|err| panic!("{} failed to unmarshal TxnFileRefs: {:?}", tag, err));
+        debug!("{} on apppl txn file: {:?}", tag, txn_file_refs);
+    }
 }
