@@ -20,7 +20,6 @@ use std::{
         Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant as StdInstant},
-    u64,
 };
 
 use fail::fail_point;
@@ -95,7 +94,7 @@ impl RawClient {
     async fn connect(ctx: &ConnectContext) -> Result<Self> {
         // -1 means the max.
         let retries = match ctx.cfg.retry_max_count {
-            -1 => std::isize::MAX,
+            -1 => isize::MAX,
             v => v.saturating_add(1),
         };
         let connector = ctx.connector.lock().await;

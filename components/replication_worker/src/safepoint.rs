@@ -579,7 +579,7 @@ impl ServiceSafepointRunner {
                         .unwrap();
                     if ctx
                         .last_rep_gc_safepoint
-                        .map_or(true, |sp| sp < max_expired_checkpoint_ts)
+                        .is_none_or(|sp| sp < max_expired_checkpoint_ts)
                     {
                         let current_gc_safepoint_opt = Self::update_rep_pd_gc_safepoint(
                             ctx.keyspace_id,

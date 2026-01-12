@@ -9,7 +9,6 @@ use std::{
         Arc,
     },
     time::Duration,
-    u64,
 };
 
 use async_trait::async_trait;
@@ -94,7 +93,7 @@ impl RpcClient {
 
         // -1 means the max.
         let retries = match cfg.retry_max_count {
-            -1 => std::isize::MAX,
+            -1 => isize::MAX,
             v => v.saturating_add(1),
         };
         let monitor = Arc::new(

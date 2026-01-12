@@ -308,7 +308,7 @@ impl RecoverHandler {
                 } else {
                     None
                 };
-                if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
+                if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
                     if let Err(err) = applier.exec_custom_log(ctx, &custom, cs) {
                         // Only duplicated pre-split may fail, we can ignore this error.
                         warn!("{} failed to execute custom log {:?}", tag, err);

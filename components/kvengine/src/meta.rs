@@ -667,7 +667,7 @@ impl ShardMeta {
         let ingest_tables = ingest_files.get_table_creates();
         // Ingest tables should be sorted, but we still check here for safety.
         let is_sorted =
-            ingest_tables.is_sorted_by(|x, y| x.lower_bound().partial_cmp(&y.lower_bound()));
+            ingest_tables.is_sorted_by(|x, y| x.lower_bound() <= y.lower_bound());
 
         // Ingest files of load data will be in bottom level of WRITE_CF only.
         for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
@@ -1755,12 +1755,6 @@ pub fn new_change_set(shard_id: u64, shard_ver: u64) -> pb::ChangeSet {
 }
 
 pub const GLOBAL_SHARD_END_KEY: &[u8] = &[255, 255, 255, 255, 255, 255, 255, 255];
-
-trait MetaReader {
-    fn iterate_meta<F>(&self, f: F) -> Result<()>
-    where
-        F: Fn(&pb::ChangeSet) -> Result<()>;
-}
 
 #[derive(Default, Clone, Debug)]
 pub struct SchemaFileMeta {

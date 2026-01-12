@@ -1429,7 +1429,7 @@ impl StatusServer {
         let table_id = query_pairs.get("table_id");
         let columnar = query_pairs
             .get("columnar")
-            .map_or(false, |s| bool::from_str(s).unwrap_or(false));
+            .is_some_and(|s| bool::from_str(s).unwrap_or(false));
 
         let target_regions = if let Some(region_id) = region_id {
             let region_id = match u64::from_str(region_id) {

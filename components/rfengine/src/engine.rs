@@ -402,7 +402,7 @@ impl RfEngineCore {
         let dependants = self.dependants.pin();
         dependants
             .get(&region_id)
-            .map_or(false, |hs| !hs.read().unwrap().is_empty())
+            .is_some_and(|hs| !hs.read().unwrap().is_empty())
     }
 
     pub fn pending_compaction_wals(&self) -> u8 {
@@ -1090,7 +1090,7 @@ mod tests {
                     .unwrap()
                     .path()
                     .extension()
-                    .map_or(false, |e| e == "wal")
+                    .is_some_and(|e| e == "wal")
             })
             .count();
         assert_eq!(wal_cnt, 4);

@@ -106,7 +106,7 @@ pub(crate) fn gen_padding(rows: usize, rng: &mut ThreadRng, buf: &mut [u8]) -> u
         MAX_PADDING_SIZE,
     ];
     let trans_size = *TRANSACTION_SIZE.choose(rng).unwrap();
-    let row_size = (trans_size + rows - 1) / rows;
+    let row_size = trans_size.div_ceil(rows);
     rng.fill(&mut buf[..row_size]);
     row_size
 }
@@ -243,7 +243,7 @@ impl Drop for Transaction {
                     let _ = conn.detach();
                 }
             };
-            let _ = tokio::spawn(task);
+            drop(tokio::spawn(task));
         }
     }
 }

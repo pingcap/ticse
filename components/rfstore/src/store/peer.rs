@@ -1527,7 +1527,7 @@ impl Peer {
                 bucket_size *= 2;
             }
             let estimated_size = shard.get_estimated_size();
-            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
+            let expected_bucket_count = estimated_size.div_ceil(bucket_size);
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) =
                 shard.get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)
@@ -1968,7 +1968,7 @@ impl PreprocessErrors {
 }
 
 // TODO: move to individual file.
-impl<'a> PreprocessRef<'a> {
+impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
     /// (of kvengine, during restore from snapshot or backup). So it should
     /// be able to properly handle entries before `ShardMeta.seq`.
@@ -3291,7 +3291,7 @@ impl Peer {
     fn pre_read_index(&self) -> Result<()> {
         fail_point!(
             "before_propose_readindex",
-            |s| if s.map_or(true, |s| s.parse().unwrap_or(true)) {
+            |s| if s.is_none_or(|s| s.parse().unwrap_or(true)) {
                 Ok(())
             } else {
                 Err(box_err!(

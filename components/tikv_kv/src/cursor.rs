@@ -86,7 +86,7 @@ impl<I: Iterator> Cursor<I> {
         if self
             .max_key
             .as_ref()
-            .map_or(false, |k| k <= key.as_encoded())
+            .is_some_and(|k| k <= key.as_encoded())
         {
             self.iter.validate_key(key)?;
             return Ok(false);
@@ -133,7 +133,7 @@ impl<I: Iterator> Cursor<I> {
         if self
             .max_key
             .as_ref()
-            .map_or(false, |k| k <= key.as_encoded())
+            .is_some_and(|k| k <= key.as_encoded())
         {
             self.iter.validate_key(key)?;
             return Ok(false);
@@ -204,7 +204,7 @@ impl<I: Iterator> Cursor<I> {
         if self
             .min_key
             .as_ref()
-            .map_or(false, |k| k >= key.as_encoded())
+            .is_some_and(|k| k >= key.as_encoded())
         {
             self.iter.validate_key(key)?;
             return Ok(false);
@@ -241,7 +241,7 @@ impl<I: Iterator> Cursor<I> {
         if self
             .min_key
             .as_ref()
-            .map_or(false, |k| k >= key.as_encoded())
+            .is_some_and(|k| k >= key.as_encoded())
         {
             self.iter.validate_key(key)?;
             return Ok(false);

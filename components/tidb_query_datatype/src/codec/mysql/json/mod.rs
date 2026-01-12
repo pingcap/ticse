@@ -95,7 +95,7 @@ pub use self::{
 use super::super::{datum::Datum, Error, Result};
 use crate::{
     codec::{
-        convert::ConvertTo,
+        convert::{ConvertTo, ToStringValue},
         data_type::{BytesRef, Decimal, Real},
         mysql::{Duration, Time, TimeType},
     },
@@ -492,7 +492,7 @@ impl ConvertTo<f64> for Json {
     }
 }
 
-impl<'a> ConvertTo<f64> for JsonRef<'a> {
+impl ConvertTo<f64> for JsonRef<'_> {
     ///  Keep compatible with TiDB's `ConvertJSONToFloat` function.
     #[inline]
     fn convert(&self, ctx: &mut EvalContext) -> Result<f64> {
@@ -505,7 +505,7 @@ impl<'a> ConvertTo<f64> for JsonRef<'a> {
                 .map_or(0f64, |x| if x { 1f64 } else { 0f64 }),
             JsonType::String => self.get_str_bytes()?.convert(ctx)?,
             _ => ctx
-                .handle_truncate_err(Error::truncated_wrong_val("Float", self.to_string()))
+                .handle_truncate_err(Error::truncated_wrong_val("Float", self.to_string_value()))
                 .map(|_| 0f64)?,
         };
         Ok(d)

@@ -834,11 +834,12 @@ impl Applier {
     ///
     /// An apply operation can fail in the following situations:
     ///   1. it encounters an error that will occur on all stores, it can
-    /// continue applying next entry safely, like epoch not match for
-    /// example;   2. it encounters an error that may not occur on all
-    /// stores, in this case we should try to apply the entry again or
-    /// panic. Considering that this usually due to disk operation fail,
-    /// which is rare, so just panic is ok.
+    ///      continue applying next entry safely, like epoch not match for
+    ///      example;
+    ///   2. it encounters an error that may not occur on all stores, in this
+    ///      case we should try to apply the entry again or panic. Considering
+    ///      that this usually due to disk operation fail, which is rare, so
+    ///      just panic is ok.
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
@@ -893,7 +894,7 @@ impl Applier {
                     self.region = regions.last().unwrap().clone();
                 }
                 ExecResult::DeleteRange { .. } => {}
-                ExecResult::UnsafeDestroy { .. } => {}
+                ExecResult::UnsafeDestroy => {}
                 ExecResult::PrepareMerge { region } => {
                     self.region = region.clone();
                 }
@@ -1959,7 +1960,7 @@ impl Applier {
     ///
     /// 1. Preprocess restore shard
     /// 2. Prepare restore shard, pause applying of custom logs (until seq of
-    /// restore shard)
+    ///    restore shard)
     /// 3. Apply custom logs before seq of restore shard
     /// 4. Apply restore shard, resume applying of custom logs
     /// 5. Apply custom logs after seq of restore shard
@@ -2403,9 +2404,6 @@ pub(crate) fn region_apply_conf_change(
     Ok(region)
 }
 
-#[derive(Clone)]
-pub(crate) struct ApplyRouter {}
-
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
@@ -2584,7 +2582,7 @@ impl PausedApplyQueue {
             // Otherwise, this message would block following available entries.
             if front
                 .last_raft_index()
-                .map_or(true, |idx| !Self::index_should_pause(idx, seq))
+                .is_none_or(|idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
             } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {

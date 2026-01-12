@@ -184,7 +184,7 @@ pub struct TransactionProperties<'a> {
     pub txn_source: u64,
 }
 
-impl<'a> TransactionProperties<'a> {
+impl TransactionProperties<'_> {
     fn max_commit_ts(&self) -> TimeStamp {
         match &self.commit_kind {
             CommitKind::TwoPc => unreachable!(),
@@ -625,10 +625,9 @@ impl<'a> PrewriteMutation<'a> {
         let mut write = write;
 
         if write_loaded
-            && write.as_ref().map_or(
-                false,
-                |(w, _)| matches!(w.gc_fence, Some(gc_fence_ts) if !gc_fence_ts.is_zero()),
-            )
+            && write.as_ref().is_some_and(|(w, _)| {
+                matches!(w.gc_fence, Some(gc_fence_ts) if !gc_fence_ts.is_zero())
+            })
         {
             // The previously-loaded write record has an invalid gc_fence. Regard it as
             // none.
@@ -638,7 +637,7 @@ impl<'a> PrewriteMutation<'a> {
         // Load the most recent version if prev write is not loaded yet, or the prev
         // write is not a data version (`Put` or `Delete`)
         let need_reload = !write_loaded
-            || write.as_ref().map_or(false, |(w, _)| {
+            || write.as_ref().is_some_and(|(w, _)| {
                 w.write_type != WriteType::Put && w.write_type != WriteType::Delete
             });
         if need_reload {

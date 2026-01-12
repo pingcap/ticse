@@ -83,7 +83,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx.map(|ctx| {
+        let remote_ctx = remote_ctx.inspect(|_ctx| {
             let mut kv_ranges = Vec::with_capacity(ranges.len());
             for range in &ranges {
                 let kv_range = (
@@ -103,7 +103,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             );
             remote_req.key = format!("analyze:{}:{}", key, start_ts);
             remote_req.req_body = Bytes::from(req_body);
-            ctx
         });
         let store = CloudStore::new(
             snap,
@@ -581,9 +580,11 @@ trait RowSampleCollector: Send {
     );
     fn sampling(&mut self, data: &[Vec<u8>]);
     fn to_proto(&mut self) -> tipb::RowSampleCollector;
+    #[cfg(test)]
     fn get_reported_memory_usage(&mut self) -> usize {
         self.mut_base().reported_memory_usage
     }
+    #[cfg(test)]
     fn get_memory_usage(&mut self) -> usize {
         self.mut_base().memory_usage
     }

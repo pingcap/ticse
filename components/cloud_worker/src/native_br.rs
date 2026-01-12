@@ -76,7 +76,6 @@ const RESTORE_TASK_WORKING_PATH_PREFIX: &str = "r";
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
-
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManager>,
     req: hyper::Request<hyper::Body>,

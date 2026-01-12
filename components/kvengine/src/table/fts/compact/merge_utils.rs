@@ -118,7 +118,7 @@ where
 
         if current_pk
             .as_ref()
-            .map_or(true, |pk| pk.as_ref() != pk_encoded.as_ref())
+            .is_none_or(|pk| pk.as_ref() != pk_encoded.as_ref())
         {
             current_pk = Some(pk_encoded.clone());
             tail_state = TailState::NeedLowerVersion;

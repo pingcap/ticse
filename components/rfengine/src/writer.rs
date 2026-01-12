@@ -358,6 +358,7 @@ impl WalWriter {
                     .read(true)
                     .write(true)
                     .create(true)
+                    .truncate(false)
                     .open(filename)?
             }
             WriterType::CliMode => {
@@ -368,6 +369,7 @@ impl WalWriter {
                     .read(true)
                     .write(true)
                     .create(true)
+                    .truncate(false)
                     .open(filename)?
             }
         };
@@ -725,6 +727,7 @@ impl DoubleWriter {
             );
             let slower_file = File::options()
                 .create(true)
+                .truncate(false)
                 .write(true)
                 .open(slower_file_path)?;
             slower_file.write_all_at(&delta_buf, slower_file_off)?;

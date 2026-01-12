@@ -167,7 +167,7 @@ impl SnapAccess {
         Ok(Self { core })
     }
 
-    pub async fn construct_snapshot<'a>(
+    pub async fn construct_snapshot(
         tag: &str,
         ctx: &SnapCtx,
         mem_table_data: &[u8],
@@ -656,7 +656,7 @@ impl SnapAccessCore {
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
                 if skip_txn_file_with_start_ts
-                    .map_or(false, |start_ts| txn_file.start_ts() == start_ts)
+                    .is_some_and(|start_ts| txn_file.start_ts() == start_ts)
                 {
                     continue;
                 }
@@ -675,7 +675,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 {
+            if lh.tables.is_empty() {
                 continue;
             }
             if lh.tables.len() == 1 {
@@ -722,7 +722,7 @@ impl SnapAccessCore {
 
         let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 {
+            if lh.tables.is_empty() {
                 continue;
             }
             if lh.tables.len() == 1 {
@@ -775,7 +775,7 @@ impl SnapAccessCore {
 
         let scf = self.data.get_cf(WRITE_CF);
         for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 || lh.max_ts <= since_ts {
+            if lh.tables.is_empty() || lh.max_ts <= since_ts {
                 continue;
             }
             if lh.tables.len() == 1 {
@@ -1300,7 +1300,7 @@ impl SnapAccessCore {
         }
     }
 
-    fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'_> {
+    fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'a> {
         if txn_file.biggest() < self.data.inner_end() {
             buf.extend_from_slice(txn_file.biggest().deref());
             buf.push(0);
@@ -1483,9 +1483,7 @@ impl SnapAccessCore {
         columns: &[ColumnInfo],
         read_ts: u64,
     ) -> Option<ColumnarMvccReader> {
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            return None;
-        };
+        let schema = self.new_schema_from_columns(table_id, columns)?;
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);

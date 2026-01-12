@@ -790,7 +790,9 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            if !store.keyspace_size.is_empty() && store.keyspace_size.get(&keyspace_id).is_none() {
+            if !store.keyspace_size.is_empty()
+                && !store.keyspace_size.contains_key(&keyspace_id)
+            {
                 info!(
                     "Keyspace {} skip store {} which has no data",
                     cluster.tag(),
@@ -1260,7 +1262,7 @@ impl BackupCluster {
 
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
-        let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
+        let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
             assert!(last_idx >= snap.get_data_sequence());
             last_idx > snap.get_data_sequence()
         });

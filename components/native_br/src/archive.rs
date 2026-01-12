@@ -1630,14 +1630,13 @@ impl ArchiveReader {
                 .dfs
                 .get_runtime()
                 .block_on(get_archived_object(self.dfs.as_ref(), archive_addr.clone()))
-                .map_err(|e| {
+                .inspect_err(|e| {
                     error!(
                         "{}, file id {}, archive addr {:?}",
                         e.to_string(),
                         file_id,
                         archive_addr
                     );
-                    e
                 });
         }
         Err(Error::ArchiveError(format!(

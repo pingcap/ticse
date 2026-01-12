@@ -1630,7 +1630,7 @@ impl SchemaManagerCore {
     fn in_blacklist(&self, keyspace_id: u32) -> bool {
         self.blacklist_keyspaces
             .as_ref()
-            .map_or(false, |blacklist| blacklist.contains(&keyspace_id))
+            .is_some_and(|blacklist| blacklist.contains(&keyspace_id))
     }
 
     pub fn get_tikv_stores(&self) -> (Vec<Store>, Vec<Store> /* stores_not_match */) {

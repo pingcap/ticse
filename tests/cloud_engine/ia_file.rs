@@ -404,7 +404,7 @@ fn test_local_gc() {
         .unwrap();
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
-        let local_paths = vec![temp_dir.join("ia"), temp_dir.join("ia_extra")];
+        let local_paths = [temp_dir.join("ia"), temp_dir.join("ia_extra")];
         let segment_paths = vec![local_paths[0].join("seg"), local_paths[1].join("seg")];
         let meta_paths = vec![local_paths[0].join("meta"), local_paths[1].join("meta")];
         for segment_path in &segment_paths {

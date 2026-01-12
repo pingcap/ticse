@@ -109,7 +109,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
                     && !skip_keyspace_ids.contains(&keyspace_meta.id)
                     && params
                         .starts_from_keyspace_id
-                        .map_or(true, |id| keyspace_meta.id >= id)
+                        .is_none_or(|id| keyspace_meta.id >= id)
                 {
                     all_keyspace_ids.push(keyspace_meta.id);
                 }
@@ -672,6 +672,7 @@ impl BackupReader {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct NoopRecoverHandler {}
 
 impl kvengine::RecoverHandler for NoopRecoverHandler {

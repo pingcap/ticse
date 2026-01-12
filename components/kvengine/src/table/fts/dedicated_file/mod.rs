@@ -689,13 +689,13 @@ impl EDedicatedFile {
         // This `if` will be eliminated during compilation because TypeId::of()
         // is const.
         if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
-            return self.as_int().map(|lp| unsafe {
+            self.as_int().map(|lp| unsafe {
                 std::mem::transmute::<&DedicatedFile<IntPk>, &DedicatedFile<Pk>>(lp)
-            });
+            })
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
-            return self.as_common().map(|lp| unsafe {
+            self.as_common().map(|lp| unsafe {
                 std::mem::transmute::<&DedicatedFile<CommonPk>, &DedicatedFile<Pk>>(lp)
-            });
+            })
         } else {
             Err(anyhow!("Unsupported Pk type"))
         }

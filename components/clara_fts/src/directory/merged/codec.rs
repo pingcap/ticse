@@ -25,7 +25,7 @@ use prost::Message;
 use tantivy::directory::OwnedBytes;
 
 fn align_to_8_bytes(n: u64) -> u64 {
-    (n + 7) / 8 * 8
+    n.div_ceil(8) * 8
 }
 
 /// Wraps Mmap to implement StableDeref

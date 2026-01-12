@@ -321,9 +321,8 @@ impl EngineCore {
                 .as_ref()
                 .and_then(|reader| reader.get(id))
                 .map(|tm| tm.try_convert_to(fm.file_type))
-                .map(|typed_tm| {
+                .inspect(|_| {
                     PREPARE_COUNTER_VEC.tiny_meta_hit.inc();
-                    typed_tm
                 })
                 .unwrap_or_default();
 

@@ -38,8 +38,8 @@ pub struct BatchTopNExecutor<Src: BatchExecutor> {
     /// 1. `BatchTopNExecutor` is valid (i.e. not dropped).
     ///
     /// 2. The referenced `LazyBatchColumnVec` of the element must be valid,
-    /// which only happens when at least one of the row is in the `heap`.
-    /// Note that rows may be swapped out from    `heap` at any time.
+    ///    which only happens when at least one of the row is in the `heap`.
+    ///    Note that rows may be swapped out from `heap` at any time.
     ///
     /// This field is placed before `order_exprs` and `src` because it relies on
     /// data in those fields and we want this field to be dropped first.

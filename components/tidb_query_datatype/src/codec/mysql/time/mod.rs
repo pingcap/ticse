@@ -2493,7 +2493,7 @@ impl Time {
             'X' => {
                 let (year, _) = self.year_week(WeekMode::from_bits_truncate(2));
                 if year < 0 {
-                    write!(output, "{}", u32::max_value()).unwrap();
+                    write!(output, "{}", u32::MAX).unwrap();
                 } else {
                     write!(output, "{:04}", year).unwrap();
                 }
@@ -2501,7 +2501,7 @@ impl Time {
             'x' => {
                 let (year, _) = self.year_week(WeekMode::from_bits_truncate(3));
                 if year < 0 {
-                    write!(output, "{}", u32::max_value()).unwrap();
+                    write!(output, "{}", u32::MAX).unwrap();
                 } else {
                     write!(output, "{:04}", year).unwrap();
                 }

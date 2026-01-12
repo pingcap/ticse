@@ -190,7 +190,7 @@ impl ColumnarReader for VectorDistanceProjector {
         if block
             .columns
             .last()
-            .map_or(true, |c| c.col_id != VIRTUAL_DISTANCE_COLUMN_ID as i32)
+            .is_none_or(|c| c.col_id != VIRTUAL_DISTANCE_COLUMN_ID as i32)
         {
             return Err(Error::Other(
                 "block schema does not match VectorDistanceProjector schema".into(),

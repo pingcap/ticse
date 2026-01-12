@@ -1931,7 +1931,7 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = (shard_level_size + bucket_size - 1) / bucket_size;
+                let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {

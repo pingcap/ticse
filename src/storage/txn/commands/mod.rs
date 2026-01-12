@@ -107,19 +107,20 @@ pub enum Command {
 /// converted to this type via a series of transformations. That process is
 /// described below using `CommitRequest` as an example:
 /// 1. A `CommitRequest` is handled by the `future_commit` method in kv.rs,
-/// where it needs to be transformed to a `TypedCommand` before being passed to
-/// the `storage.sched_txn_command` method.
+///    where it needs to be transformed to a `TypedCommand` before being passed
+///    to the `storage.sched_txn_command` method.
 /// 2. The `From<CommitRequest>` impl for `TypedCommand` gets chosen, and its
-/// generic parameter indicates that the result type for this instance of
-/// `TypedCommand` is going to be `TxnStatus` - one of the variants of the
-/// `StorageCallback` enum. 3. In the above `from` method, the details of the
-/// commit request are captured by creating an instance of the struct
-/// `storage::txn::commands::commit::Command` via its `new` method.
+///    generic parameter indicates that the result type for this instance of
+///    `TypedCommand` is going to be `TxnStatus` - one of the variants of the
+///    `StorageCallback` enum.
+/// 3. In the above `from` method, the details of the commit request are
+///    captured by creating an instance of the struct
+///    `storage::txn::commands::commit::Command` via its `new` method.
 /// 4. This struct is wrapped in a variant of the enum
-/// `storage::txn::commands::Command`. This enum exists to facilitate generic
-/// operations over different commands. 5. Finally, the `Command` enum variant
-/// for `Commit` is converted to the `TypedCommand` using the `From<Command>`
-/// impl for `TypedCommand`.
+///    `storage::txn::commands::Command`. This enum exists to facilitate generic
+///    operations over different commands.
+/// 5. Finally, the `Command` enum variant for `Commit` is converted to the
+///    `TypedCommand` using the `From<Command>` impl for `TypedCommand`.
 ///
 /// For other requests, see the corresponding `future_` method, the `From` trait
 /// implementation and so on.
@@ -599,7 +600,7 @@ impl<'a, S: Snapshot> ReaderWithStats<'a, S> {
     }
 }
 
-impl<'a, S: Snapshot> Deref for ReaderWithStats<'a, S> {
+impl<S: Snapshot> Deref for ReaderWithStats<'_, S> {
     type Target = SnapshotReader<S>;
 
     fn deref(&self) -> &Self::Target {
@@ -607,13 +608,13 @@ impl<'a, S: Snapshot> Deref for ReaderWithStats<'a, S> {
     }
 }
 
-impl<'a, S: Snapshot> DerefMut for ReaderWithStats<'a, S> {
+impl<S: Snapshot> DerefMut for ReaderWithStats<'_, S> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.reader
     }
 }
 
-impl<'a, S: Snapshot> Drop for ReaderWithStats<'a, S> {
+impl<S: Snapshot> Drop for ReaderWithStats<'_, S> {
     fn drop(&mut self) {
         self.statistics.add(&self.reader.take_statistics())
     }

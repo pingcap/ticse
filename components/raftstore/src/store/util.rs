@@ -11,7 +11,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex, MutexGuard,
     },
-    u64,
 };
 
 use collections::HashSet;
@@ -833,7 +832,7 @@ pub trait ChangePeerI {
     fn to_confchange(&self, _: Vec<u8>) -> Self::CC;
 }
 
-impl<'a> ChangePeerI for &'a ChangePeerRequest {
+impl ChangePeerI for &ChangePeerRequest {
     type CC = eraftpb::ConfChange;
     type CP = Vec<ChangePeerRequest>;
 
@@ -946,7 +945,7 @@ pub fn check_conf_change(
             .get_peers()
             .iter()
             .find(|p| p.get_id() == peer.get_id())
-            .map_or(false, |p| p.get_is_witness() != peer.get_is_witness())
+            .is_some_and(|p| p.get_is_witness() != peer.get_is_witness())
         {
             return Err(box_err!(
                 "invalid conf change request: {:?}, can not switch witness in conf change",
@@ -1411,7 +1410,7 @@ impl RegionReadProgressCore {
         peer_id: u64,
     ) -> RegionReadProgressCore {
         // forbids stale read for witness
-        let is_witness = find_peer_by_id(region, peer_id).map_or(false, |p| p.is_witness);
+        let is_witness = find_peer_by_id(region, peer_id).is_some_and(|p| p.is_witness);
         RegionReadProgressCore {
             peer_id,
             region_id: region.get_id(),

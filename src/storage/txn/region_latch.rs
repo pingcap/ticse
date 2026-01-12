@@ -194,10 +194,10 @@ impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
         debug!("acquire_txn_lock {}", who; "lock" => ?lock);
         debug_assert!(lock.txn_file.is_some());
-        if !self
+        if self
             .waiting_tasks
             .first()
-            .is_some_and(|latch| latch.cid == who)
+            .is_none_or(|latch| latch.cid != who)
         {
             self.waiting_tasks.push(TxnFileLatch::from_lock(lock, who));
         }

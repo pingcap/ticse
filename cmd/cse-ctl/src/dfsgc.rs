@@ -40,16 +40,16 @@ use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
 ///
 /// * For files NOT in used:
 ///
-///     1. The file will be removed if it's NOT removed.
+///   1. The file will be removed if it's NOT removed.
 ///
-///     2. The file will be permanently removed when:
+///   2. The file will be permanently removed when:
 ///
-///         2a. The file IS removed, and,
+///   2a. The file IS removed, and,
 ///
-///         2b. `gc_lifetime` is configured, and,
+///   2b. `gc_lifetime` is configured, and,
 ///
-///         2c. the duration since file last modified is longer than
-/// `gc_lifetime`.
+///   2c. the duration since file last modified is longer than
+///   `gc_lifetime`.
 ///
 /// NOTE:
 ///
@@ -58,7 +58,7 @@ use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
 ///
 /// * A file is "removed" when it's in "STANDARD_IA" storage class or tagged
 ///   with "delete=true".
-
+///
 /// DFSGC arguments
 #[derive(Args)]
 pub struct DfsGcArgs {

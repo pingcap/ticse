@@ -134,13 +134,13 @@ impl PdStoreAddrResolver {
 }
 
 /// Creates a new `PdStoreAddrResolver`.
-pub fn new_resolver<RR: 'static>(
+pub fn new_resolver<RR>(
     pd_client: Arc<dyn PdClient>,
     worker: &Worker,
     router: RR,
 ) -> PdStoreAddrResolver
 where
-    RR: RaftStoreRouter,
+    RR: RaftStoreRouter + 'static,
 {
     let runner = Runner {
         pd_client,

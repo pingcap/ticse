@@ -431,7 +431,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
         //
         // When it switches to another key in prefix seek mode, creates a new cursor for
         // it because the current position of the cursor is seldom around `key`.
-        if self.scan_mode.is_none() && self.current_key.as_ref().map_or(true, |k| k != key) {
+        if self.scan_mode.is_none() && (self.current_key.as_ref() != Some(key)) {
             self.current_key = Some(key.clone());
             self.write_cursor.take();
         }
@@ -892,7 +892,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::{ops::Bound, u64};
+    use std::ops::Bound;
 
     use concurrency_manager::ConcurrencyManager;
     use engine_rocks::{RocksCfOptions, RocksDbOptions, RocksEngine};

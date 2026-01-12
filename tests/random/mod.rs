@@ -644,7 +644,7 @@ async fn must_split_region_for_keyspace(
     keyspace_id: u32,
     enable_encryption: bool,
 ) {
-    let keys = vec![
+    let keys = [
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
@@ -932,9 +932,9 @@ fn get_log_level_from_rust_log() -> slog::Level {
     if let Ok(log_env) = std::env::var("RUST_LOG") {
         // E.g., "info,raft=debug"
         for part in log_env.split(',') {
-            let level = part.split('=').last().unwrap_or(part);
+            let level = part.split('=').next_back().unwrap_or(part);
             if let Ok(level) = level.parse::<slog::Level>() {
-                if max_level.map_or(true, |x| x < level) {
+                if max_level.is_none_or(|x| x < level) {
                     max_level = Some(level);
                 }
             }

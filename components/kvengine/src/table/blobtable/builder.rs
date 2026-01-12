@@ -236,8 +236,8 @@ impl BlobTableBuilder {
         need_encrypt: bool,
     ) -> BlobRef {
         let key = inner_key.deref();
-        assert!(blob.len() <= ValueLength::max_value() as usize);
-        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::max_value() as usize);
+        assert!(blob.len() <= ValueLength::MAX as usize);
+        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::MAX as usize);
         if self.smallest_key.is_empty() || self.smallest_key.as_slice() > key {
             self.smallest_key.clear();
             self.smallest_key.extend_from_slice(key);

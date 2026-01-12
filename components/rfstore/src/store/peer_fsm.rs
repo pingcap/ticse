@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    u64,
 };
 
 use bytes::Buf;
@@ -216,7 +215,7 @@ pub(crate) struct PeerMsgHandler<'a> {
     pub(crate) ctx: &'a mut RaftContext,
 }
 
-impl<'a> Deref for PeerMsgHandler<'a> {
+impl Deref for PeerMsgHandler<'_> {
     type Target = PeerFsm;
 
     fn deref(&self) -> &Self::Target {
@@ -224,7 +223,7 @@ impl<'a> Deref for PeerMsgHandler<'a> {
     }
 }
 
-impl<'a> DerefMut for PeerMsgHandler<'a> {
+impl DerefMut for PeerMsgHandler<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.fsm
     }

@@ -1529,7 +1529,7 @@ impl Engine {
         let scf = data.get_cf(cf as usize);
         let upper_level = &scf.levels[level - 1];
         let lower_level = &scf.levels[level];
-        if upper_level.tables.len() == 0 {
+        if upper_level.tables.is_empty() {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
@@ -5514,7 +5514,7 @@ impl CompactRunner {
                     let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
                     info!("{} compaction paused", tag; "seq" => seq, "old_seq" => ?old_seq);
                     debug_assert!(
-                        old_seq.map_or(true, |old| old <= seq),
+                        old_seq.is_none_or(|old| old <= seq),
                         "{}: compaction paused old_seq {:?} > seq {}",
                         tag,
                         old_seq,

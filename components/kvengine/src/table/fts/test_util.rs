@@ -495,7 +495,7 @@ impl TestRowDatum for String {
     }
 }
 
-impl<'a> TestRowDatum for &'a str {
+impl TestRowDatum for &str {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> TestRowValue {
         match field_type {
             FieldTypeTp::VarChar
@@ -1333,7 +1333,7 @@ impl TestColumnarDatum for String {
     }
 }
 
-impl<'a> TestColumnarDatum for &'a str {
+impl TestColumnarDatum for &str {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
         let bytes = match field_type {
             FieldTypeTp::VarChar
@@ -1349,7 +1349,7 @@ impl<'a> TestColumnarDatum for &'a str {
     }
 }
 
-impl<'a> TestColumnarDatum for &'a [u8] {
+impl TestColumnarDatum for &[u8] {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
         let bytes = match field_type {
             FieldTypeTp::VarChar

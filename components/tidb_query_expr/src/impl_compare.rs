@@ -15,8 +15,6 @@ use tidb_query_datatype::{
 #[rpn_fn(nullable)]
 #[inline]
 pub fn compare<C: Comparer>(lhs: Option<&C::T>, rhs: Option<&C::T>) -> Result<Option<i64>>
-where
-    C: Comparer,
 {
     C::compare(lhs, rhs)
 }

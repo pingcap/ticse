@@ -1204,7 +1204,6 @@ mod tests {
     use std::{
         io::{self, BufWriter, Write},
         ops::Sub,
-        usize,
     };
 
     use engine_rocks::{collect_db, collect_sst, RocksSstWriter};

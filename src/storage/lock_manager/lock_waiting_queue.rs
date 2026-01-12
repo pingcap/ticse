@@ -496,7 +496,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             // recreated. Skip.
             if v.delayed_notify_all_state
                 .as_ref()
-                .map_or(true, |(id, ..)| *id != notify_id)
+                .is_none_or(|(id, ..)| *id != notify_id)
             {
                 return false;
             }
@@ -513,7 +513,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             while let Some((_, front)) = v.queue.peek() {
                 if front
                     .legacy_wake_up_index
-                    .map_or(false, |idx| idx >= legacy_wake_up_index)
+                    .is_some_and(|idx| idx >= legacy_wake_up_index)
                 {
                     // This entry is added after the legacy-wakeup that issued the current
                     // delayed_notify_all operation. Keep it and other remaining items in the queue.

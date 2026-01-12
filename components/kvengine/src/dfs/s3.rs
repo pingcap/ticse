@@ -414,7 +414,7 @@ impl S3FsCore {
             params.put("start-after", &start_after);
             params.put("prefix", &prefix);
             if let Some(max_keys) = max_keys {
-                params.put("max-keys", &max_keys.to_string());
+                params.put("max-keys", max_keys.to_string());
             }
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
@@ -665,10 +665,10 @@ impl S3FsCore {
         Ok(writer.into_inner().freeze())
     }
 
-    async fn read_body_to_writer<'a, W, F>(
+    async fn read_body_to_writer<W, F>(
         &self,
         resp: &mut Response,
-        build_writer: &'a F,
+        build_writer: &F,
     ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
     where
         W: ReservableWriter + Send + 'static,

@@ -37,7 +37,6 @@ pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 ///   chunk.
 ///
 ///   Return: { "chunk_id": <chunk_id> }
-
 pub(crate) async fn handle_txn_chunk(
     ctx: Arc<Context>,
     parts: Parts,

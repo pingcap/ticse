@@ -572,6 +572,12 @@ pub struct CompactKeeperCore {
 
 pub struct CompactPauseGuard(Arc<()>);
 
+impl CompactPauseGuard {
+    pub fn is_paused(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
+
 impl CompactKeeperCore {
     pub fn pause(&self) -> CompactPauseGuard {
         CompactPauseGuard(self.counter.clone())

@@ -200,7 +200,7 @@ pub fn year_week_with_mode(ctx: &mut EvalContext, t: &DateTime, mode: &Int) -> R
     let (year, week) = t.year_week(WeekMode::from_bits_truncate(*mode as u32));
     let result = i64::from(week + year * 100);
     if result < 0 {
-        return Ok(Some(i64::from(u32::max_value())));
+        return Ok(Some(i64::from(u32::MAX)));
     }
     Ok(Some(result))
 }
@@ -219,7 +219,7 @@ pub fn year_week_without_mode(ctx: &mut EvalContext, t: &DateTime) -> Result<Opt
     let (year, week) = t.year_week(WeekMode::from_bits_truncate(0u32));
     let result = i64::from(week + year * 100);
     if result < 0 {
-        return Ok(Some(i64::from(u32::max_value())));
+        return Ok(Some(i64::from(u32::MAX)));
     }
     Ok(Some(result))
 }
@@ -957,7 +957,7 @@ pub trait AddSubDateConvertToTime {
     fn to_time(&self, ctx: &mut EvalContext, metadata: &AddSubDateMeta) -> CodecResult<Time>;
 }
 
-impl<'a> AddSubDateConvertToTime for BytesRef<'a> {
+impl AddSubDateConvertToTime for BytesRef<'_> {
     #[inline]
     fn to_time(&self, ctx: &mut EvalContext, metadata: &AddSubDateMeta) -> CodecResult<Time> {
         let input = std::str::from_utf8(self).map_err(Error::Encoding)?;
@@ -1711,10 +1711,7 @@ fn get_micro_timestamp(time: &DateTime, tz: &Tz) -> Result<i64> {
 #[rpn_fn(capture = [ctx])]
 #[inline]
 pub fn unix_timestamp_int(ctx: &mut EvalContext, time: &DateTime) -> Result<Option<i64>> {
-    let timestamp = match get_micro_timestamp(time, &ctx.cfg.tz) {
-        Ok(val) => val,
-        Err(err) => return Err(err),
-    };
+    let timestamp = get_micro_timestamp(time, &ctx.cfg.tz)?;
 
     let res: std::result::Result<i64, Error> =
         unix_timestamp_to_mysql_unix_timestamp(ctx, timestamp, 1)?
@@ -1730,10 +1727,7 @@ pub fn unix_timestamp_decimal(
     extra: &RpnFnCallExtra,
     time: &DateTime,
 ) -> Result<Option<Decimal>> {
-    let timestamp = match get_micro_timestamp(time, &ctx.cfg.tz) {
-        Ok(val) => val,
-        Err(err) => return Err(err),
-    };
+    let timestamp = get_micro_timestamp(time, &ctx.cfg.tz)?;
 
     let res = unix_timestamp_to_mysql_unix_timestamp(
         ctx,

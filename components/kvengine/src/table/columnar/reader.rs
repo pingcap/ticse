@@ -2472,7 +2472,7 @@ pub mod tests {
                 false,
                 encryption_key.clone(),
             );
-            let files = vec![file_1, file_2, file_3];
+            let files = [file_1, file_2, file_3];
             let ref_rows = vec![
                 ref_1.pop().unwrap(),
                 ref_2.pop().unwrap(),
@@ -2526,7 +2526,7 @@ pub mod tests {
             let (file_1, ref_1) = build_table(1, &schema, 100, 150, 100);
             let (file_2, ref_2) = build_table(2, &schema, 160, 190, 100);
             let (file_3, ref_3) = build_table(3, &schema, 191, 240, 100);
-            let files = vec![file_1, file_2, file_3];
+            let files = [file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
             let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone(), None, columnar_meta_cache.clone()).unwrap()).collect();
             for _ in 0..50 {

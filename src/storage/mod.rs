@@ -397,10 +397,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     /// When config.api_version = V2: accept the following:
     ///   * Request of V1 from TiDB, for compatibility.
     ///   * Request of V2 with legal prefix.
-    /// See the following for detail:
-    ///   * rfc: https://github.com/tikv/rfcs/blob/master/text/0069-api-v2.md.
-    ///   * proto: https://github.com/pingcap/kvproto/blob/master/proto/kvrpcpb.proto,
-    ///     enum APIVersion.
+    ///     See the following for detail:
+    ///     * rfc: https://github.com/tikv/rfcs/blob/master/text/0069-api-v2.md.
+    ///     * proto: https://github.com/pingcap/kvproto/blob/master/proto/kvrpcpb.proto,
+    ///       enum APIVersion.
     // TODO: refactor to use `Api` parameter.
     fn check_api_version(
         storage_api_version: ApiVersion,
@@ -611,9 +611,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         res
                     };
                     // map storage::txn::Error -> storage::Error
-                    res.map_err(Error::from).map(|r| {
+                    res.map_err(Error::from).inspect(|_| {
                         KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                        r
                     })
                 };
                 metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1710,7 +1709,7 @@ impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
 
 pub struct TxnTestSnapshotExt<'a>(&'a Arc<TxnExt>);
 
-impl<'a> SnapshotExt for TxnTestSnapshotExt<'a> {
+impl SnapshotExt for TxnTestSnapshotExt<'_> {
     fn get_txn_ext(&self) -> Option<&Arc<TxnExt>> {
         Some(self.0)
     }
@@ -5636,12 +5635,25 @@ mod tests {
         // Check msg validation.
         match msg {
             Msg::WaitFor {
+                token,
+                region_id,
+                region_epoch,
+                term,
                 start_ts,
                 wait_info,
                 is_first_lock,
                 timeout,
-                ..
+                cancel_callback,
+                diag_ctx,
             } => {
+                let _ = (
+                    token,
+                    region_id,
+                    region_epoch,
+                    term,
+                    cancel_callback,
+                    diag_ctx,
+                );
                 assert_eq!(start_ts, TimeStamp::new(20));
                 assert_eq!(
                     wait_info.lock_digest,
@@ -5654,7 +5666,10 @@ mod tests {
                 assert_eq!(timeout, Some(WaitTimeout::Millis(100)));
             }
 
-            _ => panic!("unexpected msg"),
+            Msg::RemoveLockWait { token } => {
+                let _ = token;
+                panic!("unexpected msg");
+            }
         }
     }
 

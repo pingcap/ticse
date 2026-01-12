@@ -1121,7 +1121,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
             let end = start + BASIC_DATA_COUNT;
             client.put_kv(
                 start..end,
-                &gen_keyspace_key(keyspace_id),
+                gen_keyspace_key(keyspace_id),
                 i_to_val(BASIC_DATA_LEN),
             );
         }
@@ -1150,7 +1150,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
     for keyspace_id in [KEYSPACE_1, KEYSPACE_2] {
         client.put_kv(
             BASIC_DATA_COUNT..(BASIC_DATA_COUNT * 2),
-            &gen_keyspace_key(keyspace_id),
+            gen_keyspace_key(keyspace_id),
             i_to_val(FINAL_DATA_LEN),
         );
     }

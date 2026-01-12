@@ -21,8 +21,6 @@
 //! * null column ids: when flag == 1 (big), id is 4 bytes, otherwise 1 byte
 //! * non-null values offset: when big, offset is 4 bytes, otherwise 2 bytes
 
-use std::{i16, i32, i8, u16, u32, u8};
-
 use codec::prelude::*;
 use tipb::FieldType;
 
@@ -197,7 +195,7 @@ pub trait ScalarValueEncoder:
             ScalarValue::Duration(Some(v)) => self.encode_i64(v.to_nanos()).map_err(Error::from),
             ScalarValue::Json(Some(v)) => self.write_json(v.as_ref()),
             ScalarValue::VectorFloat32(Some(v)) => {
-                self.write_vector_float32(v.as_ref()).map_err(Error::from)
+                self.write_vector_float32(v.as_ref())
             }
             _ => unreachable!(),
         }

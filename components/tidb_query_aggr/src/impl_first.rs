@@ -298,11 +298,12 @@ mod tests {
         let function = AggrFnFirst::<&'static Int>::new();
         let mut state = function.create_state();
         let mut result = [VectorValue::with_capacity(0, EvalType::Int)];
+        let empty: [Option<Int>; 0] = [];
 
         update_vector!(
             state,
             &mut ctx,
-            ChunkedVecSized::from_slice(&[Some(0); 0]),
+            ChunkedVecSized::from_slice(&empty),
             &[]
         )
         .unwrap();

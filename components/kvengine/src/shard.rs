@@ -1187,9 +1187,7 @@ impl Shard {
         }
 
         // The vector index is removed from schema file, remove it.
-        let Some(schema_file) = data.schema_file.as_ref() else {
-            return None;
-        };
+        let schema_file = data.schema_file.as_ref()?;
         for vec_idx in data.vector_indexes.get_all() {
             if let Some(schema) = schema_file.get_table(vec_idx.table_id) {
                 if !schema
@@ -1591,7 +1589,7 @@ impl Shard {
 
     pub fn get_writable_mem_table(&self) -> memtable::CfTable {
         let guard = self.data.read().unwrap();
-        return guard.get_writable_mem_table().clone();
+        guard.get_writable_mem_table().clone()
     }
 
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
@@ -1931,7 +1929,7 @@ impl ShardDataBuilder {
         debug_assert!(
             schema_file
                 .as_ref()
-                .map_or(true, |x| x.get_version() == schema_version)
+                .is_none_or(|x| x.get_version() == schema_version)
         );
         self.schema = Some((schema_version, restore_version, schema_file));
     }

@@ -338,7 +338,7 @@ impl S3Fifo {
         let idx = fingerprint as usize % self.ghost_queue.len();
         self.ghost_queue[idx]
             .as_ref()
-            .map_or(false, |&x| x == ident)
+            .is_some_and(|&x| x == ident)
     }
 
     fn insert_ghost(&mut self, ident: FileSegmentIdent) {

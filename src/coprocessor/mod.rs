@@ -273,8 +273,8 @@ impl ReqContext {
 
     pub fn build_task_id(&self) -> u64 {
         const ID_SHIFT: u32 = 16;
-        const MASK: u64 = u64::max_value() >> ID_SHIFT;
-        const MAX_TS: u64 = u64::max_value();
+        const MASK: u64 = u64::MAX >> ID_SHIFT;
+        const MAX_TS: u64 = u64::MAX;
         let base = match self.txn_start_ts.into_inner() {
             0 | MAX_TS => thread_rng().next_u64(),
             start_ts => start_ts,

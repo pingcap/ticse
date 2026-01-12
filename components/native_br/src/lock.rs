@@ -487,7 +487,7 @@ impl TxnStatus {
         key: &[u8],
         lock: &Lock,
         reader_cache: &'a mut HashMap<u64, CloudReader>,
-    ) -> Result<&mut CloudReader> {
+    ) -> Result<&'a mut CloudReader> {
         let shard_id = self.get_shard_by_key(key);
         if shard_id.is_none() {
             return Err(box_err!(

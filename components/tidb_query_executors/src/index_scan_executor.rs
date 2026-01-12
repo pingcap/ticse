@@ -91,7 +91,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             });
         let is_int_handle = columns_info
             .get(columns_info.len() - 1 - pid_column_cnt - physical_table_id_column_cnt)
-            .map_or(false, |ci| ci.get_pk_handle());
+            .is_some_and(|ci| ci.get_pk_handle());
         let is_common_handle = primary_column_ids_len > 0;
         let (decode_handle_strategy, handle_column_cnt) = match (is_int_handle, is_common_handle) {
             (false, false) => (NoDecode, 0),
@@ -580,7 +580,7 @@ impl IndexScanExecutorImpl {
                 truncate_str
                     .iter()
                     .cloned()
-                    .chain(std::iter::repeat(PADDING_SPACE as _).take(space_num as _))
+                    .chain(std::iter::repeat_n(PADDING_SPACE as _, space_num as _))
                     .collect::<Vec<_>>()
             } else {
                 let original_data = row
@@ -886,7 +886,7 @@ impl IndexScanExecutorImpl {
     fn split_common_handle(value: &[u8]) -> Result<(&[u8], &[u8])> {
         if value
             .first()
-            .map_or(false, |c| *c == table::INDEX_VALUE_COMMON_HANDLE_FLAG)
+            .is_some_and(|c| *c == table::INDEX_VALUE_COMMON_HANDLE_FLAG)
         {
             let handle_len = (&value[1..]).read_u16().map_err(|_| {
                 other_err!(
@@ -908,7 +908,7 @@ impl IndexScanExecutorImpl {
     fn split_partition_id(value: &[u8]) -> Result<(&[u8], &[u8])> {
         if value
             .first()
-            .map_or(false, |c| *c == table::INDEX_VALUE_PARTITION_ID_FLAG)
+            .is_some_and(|c| *c == table::INDEX_VALUE_PARTITION_ID_FLAG)
         {
             if value.len() < 9 {
                 return Err(other_err!(
@@ -927,7 +927,7 @@ impl IndexScanExecutorImpl {
         Ok(
             if value
                 .first()
-                .map_or(false, |c| *c == table::INDEX_VALUE_RESTORED_DATA_FLAG)
+                .is_some_and(|c| *c == table::INDEX_VALUE_RESTORED_DATA_FLAG)
             {
                 (value, &value[value.len()..])
             } else {
@@ -1463,7 +1463,7 @@ mod tests {
         ];
 
         let columns = vec![Column::new(1, 2), Column::new(2, 3), Column::new(3, 4.0)];
-        let datums = vec![Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
+        let datums = [Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
 
         let mut value_prefix = vec![];
         let mut restore_data = vec![];
@@ -1619,7 +1619,7 @@ mod tests {
             FieldTypeTp::Double.into(),
         ];
 
-        let datums = vec![Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
+        let datums = [Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
 
         let common_handle = datum::encode_key(
             &mut EvalContext::default(),
@@ -1719,7 +1719,7 @@ mod tests {
         ];
 
         let columns = vec![Column::new(1, 2), Column::new(2, 3.0), Column::new(3, 4)];
-        let datums = vec![Datum::U64(2), Datum::F64(3.0), Datum::U64(4)];
+        let datums = [Datum::U64(2), Datum::F64(3.0), Datum::U64(4)];
         let index_data = datum::encode_key(&mut EvalContext::default(), &datums[0..2]).unwrap();
         let key = table::encode_index_seek_key(TABLE_ID, INDEX_ID, &index_data);
 
@@ -1909,7 +1909,7 @@ mod tests {
         ];
 
         let columns = vec![Column::new(1, 2), Column::new(2, 3), Column::new(3, 4.0)];
-        let datums = vec![Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
+        let datums = [Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
         let index_data = datum::encode_key(&mut EvalContext::default(), &datums).unwrap();
         let key = table::encode_index_seek_key(TABLE_ID, INDEX_ID, &index_data);
 
@@ -2019,7 +2019,7 @@ mod tests {
         ];
 
         let columns = vec![Column::new(1, 2), Column::new(2, 3), Column::new(3, 4.0)];
-        let datums = vec![Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
+        let datums = [Datum::U64(2), Datum::U64(3), Datum::F64(4.0)];
 
         let mut value_prefix = vec![];
         let mut restore_data = vec![];

@@ -3,7 +3,7 @@
 use std::{
     cmp,
     collections::{HashMap, VecDeque},
-    mem, u64, usize,
+    mem,
 };
 
 use kvproto::{

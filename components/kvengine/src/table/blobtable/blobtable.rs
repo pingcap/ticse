@@ -177,7 +177,7 @@ impl BlobTable {
         buf: &'a mut Vec<u8>,
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<&[u8]> {
+    ) -> Result<&'a [u8]> {
         let data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
             ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
         let meta_slice = &data[..BLOB_ENTRY_META_SIZE];

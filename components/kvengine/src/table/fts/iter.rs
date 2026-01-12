@@ -96,7 +96,7 @@ pub trait OrderedPkIterator {
     /// A note about encoded_pk:
     /// - For int PKs, i64 pk **in memory comparable form** is returned.
     /// - For common PKs, pk in bytes is returned.
-    /// None is returned when the iteration is finished.
+    ///   None is returned when the iteration is finished.
     #[allow(async_fn_in_trait)]
     async fn next(&mut self) -> Result<Option<(DocId, Bytes, u64, u8)>>;
 }

@@ -284,14 +284,14 @@ impl VectorIndex {
             results.retain(|item| {
                 let mut handle = item.handle.as_slice();
                 if is_common_handle {
-                    handle >= start_handle && end_handle.map_or(true, |e| handle < e)
+                    handle >= start_handle && end_handle.is_none_or(|e| handle < e)
                 } else {
                     let mut start_handle = start_handle;
                     let int_handle = handle.get_i64_le();
                     let start_int_handle = start_handle.get_i64_le();
                     let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
                     int_handle >= start_int_handle
-                        && end_int_handle.map_or(true, |e| int_handle < e)
+                        && end_int_handle.is_none_or(|e| int_handle < e)
                 }
             });
         }
@@ -788,7 +788,8 @@ impl VectorIndexFile {
         let versions = self.get_versions();
         let mut results = vec![];
         thread_local! {
-            static DELETED_HANDLES: std::cell::RefCell<Vec<Vec<u8>>> = std::cell::RefCell::new(Vec::new());
+            static DELETED_HANDLES: std::cell::RefCell<Vec<Vec<u8>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         let index = self.index();
         let matches = index

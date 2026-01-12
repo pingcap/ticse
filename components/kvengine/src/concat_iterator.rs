@@ -126,7 +126,7 @@ impl Iterator for ConcatIterator {
         // Correctness depends on the assumption that when `self.iter.is_next_sync()` is
         // true, the `self.iter` must have more data in current block, so the
         // `self.iter.next()` must be valid.
-        self.iter.as_ref().map_or(true, |iter| iter.is_next_sync())
+        self.iter.as_ref().is_none_or(|iter| iter.is_next_sync())
     }
 
     #[maybe_async]

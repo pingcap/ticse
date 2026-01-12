@@ -682,7 +682,7 @@ mod metrics {
 }
 
 thread_local! {
-    static REPORTER_TICKER: UnsafeCell<*mut ()> = UnsafeCell::new(std::ptr::null_mut());
+    static REPORTER_TICKER: UnsafeCell<*mut ()> = const { UnsafeCell::new(std::ptr::null_mut()) };
 }
 
 fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {

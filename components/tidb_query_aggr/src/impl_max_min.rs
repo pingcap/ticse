@@ -262,7 +262,9 @@ where
         let extreme_ref = self
             .extremum
             .as_ref()
-            .map(|x| EnumRef::from_owned_value(unsafe { std::mem::transmute(x) }));
+            .map(|x| {
+                EnumRef::from_owned_value(unsafe { std::mem::transmute::<&Enum, &Enum>(x) })
+            });
 
         if value.is_some()
             && (self.extremum.is_none()
@@ -347,7 +349,7 @@ where
         let extreme_ref = self
             .extremum
             .as_ref()
-            .map(|x| SetRef::from_owned_value(unsafe { std::mem::transmute(x) }));
+            .map(|x| SetRef::from_owned_value(unsafe { std::mem::transmute::<&Set, &Set>(x) }));
 
         if value.is_some()
             && (self.extremum.is_none()
@@ -437,7 +439,14 @@ where
         let extreme_ref = self
             .extremum_value
             .as_ref()
-            .map(|x| TT::from_owned_value(unsafe { std::mem::transmute(x) }));
+            .map(|x| {
+                TT::from_owned_value(unsafe {
+                    std::mem::transmute::<
+                        &<T as EvaluableRef<'_>>::EvaluableType,
+                        &<T as EvaluableRef<'_>>::EvaluableType,
+                    >(x)
+                })
+            });
         if value.is_some() && (self.extremum_value.is_none() || extreme_ref.cmp(&value) == E::ORD) {
             self.extremum_value = value.map(|x| x.into_owned_value());
         }
@@ -765,12 +774,7 @@ mod tests {
             assert_eq!(result[0].to_bytes_vec(), &[None]);
 
             for arg in args {
-                update!(
-                    state,
-                    &mut ctx,
-                    Some(&String::from(arg).into_bytes() as BytesRef<'_>)
-                )
-                .unwrap();
+                update!(state, &mut ctx, Some(arg.as_bytes())).unwrap();
             }
             result[0].clear();
             state.push_result(&mut ctx, &mut result).unwrap();

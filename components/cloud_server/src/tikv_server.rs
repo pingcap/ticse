@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Once},
-    thread, u64,
+    thread,
 };
 
 use api_version::{dispatch_api_version, KvFormat};

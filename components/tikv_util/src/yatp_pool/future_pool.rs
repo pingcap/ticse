@@ -128,7 +128,7 @@ impl PoolInner {
             max_tasks: 100,
         }));
 
-        if self.max_tasks == std::usize::MAX {
+        if self.max_tasks == usize::MAX {
             return Ok(());
         }
 

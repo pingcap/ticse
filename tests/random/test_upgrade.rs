@@ -471,7 +471,7 @@ enum Workers<'a> {
     ServerCluster(&'a RefCell<ServerCluster>),
 }
 
-impl<'a> Workers<'a> {
+impl Workers<'_> {
     fn tag(&self) -> &str {
         match self {
             Self::TikvWorkers(workers) => workers.tag(),
@@ -514,7 +514,7 @@ enum Servers<'a> {
     ServerCluster(&'a RefCell<ServerCluster>),
 }
 
-impl<'a> Servers<'a> {
+impl Servers<'_> {
     fn tag(&self) -> &str {
         match self {
             Self::TikvServers(servers) => servers.tag(),

@@ -93,6 +93,7 @@ impl Manifest {
         let file_path = manifest_path(dir);
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .read(true)
             .open(&file_path)?;

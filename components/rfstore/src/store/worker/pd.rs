@@ -649,7 +649,7 @@ impl PdRunner {
             let store_id = p.get_store_id();
             self.store_map
                 .get(&store_id)
-                .map_or(false, |is_tiflash| *is_tiflash)
+                .is_some_and(|is_tiflash| *is_tiflash)
         });
 
         // TODO: remove this after columnar kv size freshed.

@@ -1100,7 +1100,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         Some(batch_commands_request::request::Cmd::Get(req)) => {
             if batcher
                 .as_mut()
-                .map_or(false, |req_batch| req_batch.can_batch_get(&req))
+                .is_some_and(|req_batch| req_batch.can_batch_get(&req))
             {
                 batcher.as_mut().unwrap().add_get_request(req, id);
             } else {

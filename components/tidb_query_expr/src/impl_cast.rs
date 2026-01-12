@@ -1148,7 +1148,7 @@ pub fn cast_json_as_duration(
         JsonType::Time => Ok(Some(v.get_duration()?)),
         JsonType::String => cast_bytes_like_as_duration(ctx, extra, v.unquote()?.as_bytes(), false),
         _ => {
-            ctx.handle_truncate_err(Error::truncated_wrong_val("TIME", v.to_string()))?;
+            ctx.handle_truncate_err(Error::truncated_wrong_val("TIME", v.to_string_value()))?;
             Ok(None)
         }
     }
@@ -1342,7 +1342,7 @@ pub fn cast_json_as_time(
         }
         JsonType::String => cast_bytes_like_as_time(ctx, extra, v.unquote()?.as_bytes()),
         _ => {
-            ctx.handle_truncate_err(Error::truncated_wrong_val("DURATION", v.to_string()))?;
+            ctx.handle_truncate_err(Error::truncated_wrong_val("DURATION", v.to_string_value()))?;
             Ok(None)
         }
     }
@@ -1614,9 +1614,7 @@ mod tests {
         collections::BTreeMap,
         f32, f64,
         fmt::{Debug, Display},
-        i64,
         sync::Arc,
-        u64,
     };
 
     use tidb_query_datatype::{
@@ -4747,7 +4745,7 @@ mod tests {
     /// base_cs
     ///   - (cast_func_input, in_union, is_res_unsigned, base_result)
     ///   - the base_result is the result **should** produce by
-    /// the logic of cast func above `produce_dec_with_specified_tp`
+    ///     the logic of cast func above `produce_dec_with_specified_tp`
     fn test_as_decimal_helper<T: Clone, FnCast, FnToStr>(
         base_cs: Vec<(T, bool, bool, Decimal)>,
         cast_func: FnCast,

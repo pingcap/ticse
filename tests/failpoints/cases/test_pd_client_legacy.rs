@@ -73,8 +73,8 @@ fn test_pd_client_deadlock() {
         request!(client => block_on(get_store_stats_async(0))),
         request!(client => get_operator(0)),
         request!(client => block_on(get_tso())),
-        request!(client => load_global_config_by_names(vec![])),
-        request!(client => load_global_config_by_path("".to_string())),
+        request!(client => block_on(load_global_config_by_names(vec![]))),
+        request!(client => block_on(load_global_config_by_path("".to_string()))),
     ];
 
     for (name, func) in test_funcs {

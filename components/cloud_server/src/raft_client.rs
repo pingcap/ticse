@@ -455,7 +455,7 @@ where
         if let Some(tx) = self.lifetime.take() {
             let should_fallback = [sink_err, recv_err]
                 .iter()
-                .any(|e| e.as_ref().map_or(false, grpc_error_is_unimplemented));
+                .any(|e| e.as_ref().is_some_and(grpc_error_is_unimplemented));
 
             let res = if should_fallback {
                 // Asks backend to fallback.
@@ -695,7 +695,7 @@ async fn start<S, R>(
         // reuse channel if the address is the same.
         if addr_channel
             .as_ref()
-            .map_or(true, |(_, prev_addr)| prev_addr != &addr)
+            .is_none_or(|(_, prev_addr)| prev_addr != &addr)
         {
             addr_channel = Some((back_end.connect(&addr), addr.clone()));
         }

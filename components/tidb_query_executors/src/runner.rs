@@ -789,7 +789,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 }
             }
 
-            if drained.stop() || self.paging_size.map_or(false, |p| record_all >= p as usize) {
+            if drained.stop()
+                || self
+                    .paging_size
+                    .is_some_and(|p| record_all >= p as usize)
+            {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {

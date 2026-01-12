@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     cmp::Ordering,
     fmt::{self, Debug, Display, Formatter},
-    i64, str,
+    str,
 };
 
 use codec::{
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     codec::{
-        convert::{ConvertTo, ToInt},
+        convert::{ConvertTo, ToInt, ToStringValue},
         data_type::AsMySqlBool,
     },
     expr::EvalContext,
@@ -409,9 +409,9 @@ impl Datum {
             Datum::Time(t) => format!("{}", t),
             Datum::Dur(ref d) => format!("{}", d),
             Datum::Dec(ref d) => format!("{}", d),
-            Datum::Json(ref d) => d.to_string(),
-            Datum::Enum(ref e) => e.to_string(),
-            Datum::Set(ref s) => s.to_string(),
+            Datum::Json(ref d) => d.to_string_value(),
+            Datum::Enum(ref e) => e.to_string_value(),
+            Datum::Set(ref s) => s.to_string_value(),
             ref d => return Err(invalid_type!("can't convert {} to string", d)),
         };
         Ok(s)
@@ -746,7 +746,7 @@ impl Datum {
     pub fn checked_rem(self, _: &mut EvalContext, d: Datum) -> Result<Datum> {
         match d {
             Datum::I64(0) | Datum::U64(0) => return Ok(Datum::Null),
-            Datum::F64(f) if f == 0f64 => return Ok(Datum::Null),
+            Datum::F64(0f64) => return Ok(Datum::Null),
             _ => {}
         }
         match (self, d) {
@@ -854,7 +854,7 @@ impl<'a> From<&'a [u8]> for Datum {
     }
 }
 
-impl<'a> From<Cow<'a, [u8]>> for Datum {
+impl From<Cow<'_, [u8]>> for Datum {
     fn from(data: Cow<'_, [u8]>) -> Datum {
         data.into_owned().into()
     }
@@ -1182,8 +1182,10 @@ pub fn skip_n(buf: &mut &[u8], n: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::{
-        cmp::Ordering, i16, i32, i64, i8, slice::from_ref, str::FromStr, sync::Arc, u16, u32, u64,
-        u8,
+        cmp::Ordering,
+        slice::from_ref,
+        str::FromStr,
+        sync::Arc,
     };
 
     use super::*;

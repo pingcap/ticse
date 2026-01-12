@@ -107,7 +107,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             // TODO: Refine the code for rebuilding txn state.
             if txn
                 .as_ref()
-                .map_or(true, |t: &MvccTxn| t.start_ts != params.start_ts)
+                .is_none_or(|t: &MvccTxn| t.start_ts != params.start_ts)
             {
                 if let Some(prev_txn) = txn.replace(MvccTxn::new(
                     params.start_ts,

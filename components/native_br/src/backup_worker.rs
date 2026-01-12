@@ -294,7 +294,9 @@ impl BackupRunner {
         let now = Instant::now_coarse();
         let mut batches = self
             .pending_batches
-            .extract_if(|x| x.backup_time + self.config.backup_delay.0 <= now)
+            .extract_if(.., |x| {
+                x.backup_time + self.config.backup_delay.0 <= now
+            })
             .collect::<Vec<_>>();
         let mut last_batch = batches.pop()?;
         // Merge batch.
@@ -307,7 +309,7 @@ impl BackupRunner {
     }
 
     fn prepare_backup(&self) -> Result<u64 /* backup_ts */> {
-        backup::get_backup_ts(self.pd_client.as_ref()).map_err(Into::into)
+        backup::get_backup_ts(self.pd_client.as_ref())
     }
 
     fn do_lightweight_backup(&mut self, batch: BackupBatch) {

@@ -952,7 +952,7 @@ pub fn collect_snapshot_meta_rlog_files(
     object_cache_no_hook: Option<&ObjectCacheWithHook>,
 ) -> Result<StoreRlog> {
     // Must have no hook.
-    debug_assert!(object_cache_no_hook.map_or(true, |x| !x.has_hook()));
+    debug_assert!(object_cache_no_hook.is_none_or(|x| !x.has_hook()));
 
     let store_meta = cluster_backup
         .get_stores()

@@ -2,7 +2,6 @@
 
 use std::{
     sync::{Arc, Mutex},
-    usize,
 };
 
 use collections::{HashMap, HashSet};

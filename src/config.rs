@@ -10,12 +10,11 @@ use std::{
     collections::{HashMap, HashSet},
     convert::TryFrom,
     error::Error,
-    fs, i32,
+    fs,
     io::{Error as IoError, ErrorKind, Write},
     path::Path,
     str,
     sync::{Arc, RwLock},
-    usize,
 };
 
 use engine_rocks::{
@@ -76,7 +75,6 @@ pub const MIN_BLOCK_CACHE_SHARD_SIZE: usize = 128 * MIB as usize;
 
 /// Maximum of 15% of system memory can be used by Raft Engine. Normally its
 /// memory usage is much smaller than that.
-
 const LOCKCF_MIN_MEM: usize = 256 * MIB as usize;
 const LOCKCF_MAX_MEM: usize = GIB as usize;
 const RAFT_MIN_MEM: usize = 256 * MIB as usize;
@@ -209,10 +207,8 @@ fn get_background_job_limits_impl(
     let max_background_jobs = cmp::max(2, cmp::min(defaults.max_background_jobs, cpu_num - 1));
     // Scale flush threads proportionally to cpu cores. Also make sure the number of
     // flush threads doesn't exceed total jobs.
-    let max_background_flushes = cmp::min(
-        (max_background_jobs + 3) / 4,
-        defaults.max_background_flushes,
-    );
+    let max_background_flushes =
+        cmp::min(max_background_jobs.div_ceil(4), defaults.max_background_flushes);
     // Cap max_sub_compactions to allow at least two compactions.
     let max_compactions = max_background_jobs - max_background_flushes;
     let max_sub_compactions: u32 = (max_compactions - 1).clamp(1, defaults.max_sub_compactions);
@@ -3262,9 +3258,8 @@ pub fn persist_config(config: &TikvConfig) -> Result<(), String> {
     let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
     let tmp_cfg_path = store_path.join(TMP_CONFIG_FILE);
 
-    let same_as_last_cfg = fs::read_to_string(&last_cfg_path).map_or(false, |last_cfg| {
-        toml::to_string(&config).unwrap() == last_cfg
-    });
+    let same_as_last_cfg = fs::read_to_string(&last_cfg_path)
+        .is_ok_and(|last_cfg| toml::to_string(&config).unwrap() == last_cfg);
     if same_as_last_cfg {
         return Ok(());
     }

@@ -586,8 +586,8 @@ impl RaftWorker {
             self.active_aux_count = 0;
         } else {
             let expect_aux_usage = cpu_usage - cfg.main_worker_max_util;
-            self.active_aux_count = ((expect_aux_usage + cfg.aux_worker_max_util - 1)
-                / cfg.aux_worker_max_util)
+            self.active_aux_count = expect_aux_usage
+                .div_ceil(cfg.aux_worker_max_util)
                 .min(cfg.aux_worker_count);
         }
         if self.active_aux_count != origin_active_aux_count {

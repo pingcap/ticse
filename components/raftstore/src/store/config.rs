@@ -1,6 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::min, time::Duration, u64};
+use std::{cmp::min, time::Duration};
 
 use lazy_static::lazy_static;
 use online_config::OnlineConfig;

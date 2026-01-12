@@ -3,7 +3,6 @@
 use std::{
     error::Error as StdError,
     ffi::CString,
-    i32,
     io::Error as IoError,
     net::{AddrParseError, IpAddr, SocketAddr},
     result,

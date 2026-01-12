@@ -47,7 +47,7 @@ impl<S: Snapshot> ChecksumContext<S> {
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx.map(|ctx| {
+        let remote_ctx = remote_ctx.inspect(|_ctx| {
             let mut kv_ranges = Vec::with_capacity(ranges.len());
             for range in &ranges {
                 let kv_range = (
@@ -65,7 +65,6 @@ impl<S: Snapshot> ChecksumContext<S> {
             );
             remote_req.key = format!("checksum:{}", key);
             remote_req.req_body = Bytes::from(req_body);
-            ctx
         });
         let store = CloudStore::new(
             snap,

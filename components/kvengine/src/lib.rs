@@ -1,10 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(pointer_is_aligned)]
-#![feature(hash_extract_if)]
-#![feature(is_sorted)]
 #![feature(core_intrinsics)]
-#![feature(extract_if)]
 #![feature(assert_matches)]
 #![feature(cell_update)]
 #![feature(let_chains)]

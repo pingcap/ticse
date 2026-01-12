@@ -79,6 +79,7 @@ pub enum KvPairsWorkerMsg {
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     },
     Flush {
+        #[allow(dead_code)]
         writer_id: u64,
         flush_file_count: Option<usize>,
         cb: Box<dyn FnOnce(FlushStates) + Send>,
@@ -2215,7 +2216,7 @@ mod tests {
 
     #[test]
     fn test_get_common_prefix() {
-        let keys = vec![
+        let keys = [
             vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 1],
             vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 2],
             vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 3],

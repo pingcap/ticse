@@ -73,23 +73,24 @@ pub struct LockWaitContextSharedState {
     /// try to cancel the request. Therefore it leads to such a corner case:
     ///
     /// 1. (scheduler) A request enters lock waiting state, so an entry is
-    ///   pushed to the `LockWaitQueues`, and a    message is sent to
-    ///   `LockManager`.
+    ///    pushed to the `LockWaitQueues`, and a message is sent to
+    ///    `LockManager`.
     /// 2. (scheduler) After a while the entry is popped out and resumed
-    ///   from the `LockWaitQueues`.
+    ///    from the `LockWaitQueues`.
     /// 3. (scheduler) The request resumes execution but still finds lock
-    ///   on the key.
-    ///     * This is possible to be caused by delayed-waking up or encountering
-    ///       error when writing a lock-releasing command to the engine.
+    ///    on the key.
+    ///    * This is possible to be caused by delayed-waking up or encountering
+    ///      error when writing a lock-releasing command to the engine.
     /// 4. (lock_manager) At the same time, `LockManager` tries to cancel
-    ///   the request due to timeout. But when    calling `finish_request`,
-    ///   the entry cannot be found from the `LockWaitQueues`. So it
-    ///   believes that the entry is already popped out and resumed and does
-    ///   nothing.
+    ///    the request due to timeout. But when calling `finish_request`,
+    ///    the entry cannot be found from the `LockWaitQueues`. So it
+    ///    believes that the entry is already popped out and resumed and does
+    ///    nothing.
     /// 5. (scheduler) An entry is pushed to the `LockWaitQueues` due to
-    ///   encountering lock at step 3. 6. Then the request becomes unable to
-    ///   be canceled by timeout or other possible errors. In worst cases,
-    ///   the request may stuck in TiKV forever.
+    ///    encountering lock at step 3.
+    /// 6. Then the request becomes unable to be canceled by timeout or other
+    ///    possible errors. In worst cases, the request may stuck in TiKV
+    ///    forever.
     ///
     /// To solve this problem, a `is_canceled` flag should be set when
     /// `LockManager` tries to cancel it, before accessing the
