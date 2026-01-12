@@ -708,6 +708,151 @@ fn test_fts_l0_compaction_skips_untracked_indexes() {
 }
 
 #[test]
+fn test_fts_schema_drop_makes_l0_compaction_drop_data() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 93;
+    let kept_index = 16;
+    let dropped_index = 17;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema_with_two = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: kept_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .fts_index(FullTextIndexDef {
+            index_id: dropped_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_with_two = put_schema_file(&engine, id(), &[&schema_with_two]);
+
+    let l0_id = id();
+    let l0 = put_packed(
+        &engine,
+        l0_id,
+        new_packed(l0_id, 600)
+            .lp(table_id, kept_index, |d| {
+                d(1, 500, false, "kept alpha");
+                d(2, 500, false, "kept beta");
+            })
+            .lp(table_id, dropped_index, |d| {
+                d(100, 500, false, "dropped apple");
+                d(200, 500, false, "dropped grape");
+            }),
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, kept_index);
+    fts_levels.track_index(table_id, dropped_index);
+    fts_levels.mut_l0(|files| files.push(l0));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(
+        schema_file_with_two.get_version(),
+        0,
+        Some(schema_file_with_two),
+    );
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Drop one index from schema; it should become untracked and thus be dropped by
+    // compaction.
+    let schema_with_one = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id: kept_index,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_with_one = put_schema_file(&engine, id(), &[&schema_with_one]);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(
+        schema_file_with_one.get_version(),
+        0,
+        Some(schema_file_with_one),
+    );
+    shard.set_data(builder.build());
+
+    assert!(
+        shard
+            .get_data()
+            .fts_levels
+            .has_tracked_index(table_id, kept_index),
+        "kept index should remain tracked"
+    );
+    assert!(
+        shard
+            .get_data()
+            .fts_levels
+            .has_tracked_index(table_id, dropped_index),
+        "dropped index is still tracked until FtsDropIndex is applied"
+    );
+
+    shard.refresh_states();
+    let priority = shard
+        .get_compaction_priority()
+        .expect("fts drop index priority expected");
+    match &priority {
+        CompactionPriority::FtsDropIndex { dropped_indexes } => {
+            assert_eq!(dropped_indexes, &vec![(table_id, dropped_index)]);
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.has_tracked_index(table_id, kept_index)
+                && !data.fts_levels.has_tracked_index(table_id, dropped_index)
+        },
+        20,
+    );
+    assert!(ok, "fts drop index did not finish in time");
+
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+        },
+        30,
+    );
+    assert!(ok, "fts l0 compaction failed");
+
+    let l1_file = shard.get_data().fts_levels.l1()[0].clone();
+    let kept_hits = search_packed(&l1_file, table_id, kept_index, "kept");
+    assert!(!kept_hits.is_empty(), "kept index data should remain");
+
+    let dropped_hits = search_packed(&l1_file, table_id, dropped_index, "dropped");
+    assert!(
+        dropped_hits.is_empty(),
+        "dropped index data should be removed by compaction"
+    );
+}
+
+#[test]
 fn test_fts_cleanup_compaction_removes_orphans() {
     ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
@@ -849,6 +994,142 @@ fn test_fts_cleanup_compaction_removes_orphans() {
         vec![tracked_l2_id],
         "cleanup should retain only tracked L2 file"
     );
+}
+
+#[test]
+fn test_fts_schema_drop_untracks_and_cleans_files() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 96;
+    let index_id = 15;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema_with_fts = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file_with_fts = put_schema_file(&engine, id(), &[&schema_with_fts]);
+
+    let l1_id = id();
+    let l1 = put_packed(
+        &engine,
+        l1_id,
+        new_packed(l1_id, 0).lp(table_id, index_id, |d| {
+            d(1, 800, false, "tracked apple");
+            d(2, 800, false, "tracked berry");
+        }),
+    );
+    let l2_id = id();
+    let l2 = put_ded(
+        &engine,
+        l2_id,
+        new_ded(l2_id).lp(table_id, index_id, |d| {
+            d(1, 800, false, "tracked apple");
+            d(2, 800, false, "tracked berry");
+        }),
+    );
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.mut_l1(|files| files.push(l1));
+    fts_levels.insert_l2_file(l2);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(
+        schema_file_with_fts.get_version(),
+        0,
+        Some(schema_file_with_fts),
+    );
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Drop the fulltext index from schema.
+    let schema_without_fts = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .schema();
+    let schema_file_without_fts = put_schema_file(&engine, id(), &[&schema_without_fts]);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(
+        schema_file_without_fts.get_version(),
+        0,
+        Some(schema_file_without_fts),
+    );
+    shard.set_data(builder.build());
+
+    assert!(
+        shard
+            .get_data()
+            .fts_levels
+            .has_tracked_index(table_id, index_id),
+        "tracked index is still tracked until FtsDropIndex is applied"
+    );
+
+    shard.refresh_states();
+    let priority = shard
+        .get_compaction_priority()
+        .expect("fts drop index priority expected");
+    match &priority {
+        CompactionPriority::FtsDropIndex { dropped_indexes } => {
+            assert_eq!(dropped_indexes, &vec![(table_id, index_id)]);
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            !data.fts_levels.has_tracked_index(table_id, index_id)
+        },
+        20,
+    );
+    assert!(ok, "fts drop index did not finish in time");
+
+    let priority = shard
+        .test_get_fts_cleanup_priority()
+        .expect("cleanup priority expected after schema drop");
+    let (cleanup_l1, cleanup_l2) = match &priority {
+        CompactionPriority::FtsCleanup {
+            l1_file_ids,
+            l2_file_ids,
+        } => (l1_file_ids.clone(), l2_file_ids.clone()),
+        _ => panic!("unexpected priority {:?}", priority),
+    };
+    assert!(
+        cleanup_l1.contains(&l1_id),
+        "L1 file for dropped index should be scheduled for cleanup"
+    );
+    assert!(
+        cleanup_l2.contains(&l2_id),
+        "L2 file for dropped index should be scheduled for cleanup"
+    );
+
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+    engine.trigger_compact(shard.id_ver());
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            data.fts_levels.l1().is_empty() && data.fts_levels.l2().is_empty()
+        },
+        20,
+    );
+    assert!(ok, "fts cleanup after schema drop did not finish in time");
 }
 
 #[test]

@@ -1420,6 +1420,10 @@ impl EngineCore {
 
         let mut new_levels = (*data.fts_levels).clone();
 
+        for table_index_id in update.get_remove_tracked_indexes() {
+            new_levels.untrack_index(table_index_id.table_id, table_index_id.index_id);
+        }
+
         for table_index_id in update.get_add_tracked_indexes() {
             new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
         }
@@ -1496,9 +1500,10 @@ impl EngineCore {
         shard.set_data(builder.build());
 
         info!(
-            "{} applied FTS update: tracked {} indexes, L0 +{} / -{} files (+{} rows), L1 +{} / -{} files (+{} rows), L2 +{} / -{} files (+{} rows), new_l0_snap_version: {}",
+            "{} applied FTS update: add {} / drop {} indexes, L0 +{} / -{} files (+{} rows), L1 +{} / -{} files (+{} rows), L2 +{} / -{} files (+{} rows), new_l0_snap_version: {}",
             shard.tag(),
             update.get_add_tracked_indexes().len(),
+            update.get_remove_tracked_indexes().len(),
             update.get_l0_add_files().len(),
             update.get_l0_remove_files().len(),
             l0_add_rows,

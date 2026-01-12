@@ -135,6 +135,9 @@ fn merge_fts_update(target: &mut kvenginepb::FtsUpdate, mut source: kvenginepb::
     if source.get_set_snap_version() > target.get_set_snap_version() {
         target.set_set_snap_version(source.get_set_snap_version());
     }
+    for idx in source.take_remove_tracked_indexes().into_iter() {
+        target.mut_remove_tracked_indexes().push(idx);
+    }
     for idx in source.take_add_tracked_indexes().into_iter() {
         target.mut_add_tracked_indexes().push(idx);
     }
@@ -161,6 +164,7 @@ fn merge_fts_update(target: &mut kvenginepb::FtsUpdate, mut source: kvenginepb::
 fn is_fts_update_empty(update: &kvenginepb::FtsUpdate) -> bool {
     update.get_set_snap_version() == 0
         && update.get_add_tracked_indexes().is_empty()
+        && update.get_remove_tracked_indexes().is_empty()
         && update.get_l0_add_files().is_empty()
         && update.get_l0_remove_files().is_empty()
         && update.get_l1_add_files().is_empty()

@@ -1009,6 +1009,9 @@ impl Engine {
             Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
                 self.trigger_fts_add_index(&shard, new_indexes).await
             }
+            Some(CompactionPriority::FtsDropIndex { dropped_indexes }) => {
+                self.trigger_fts_drop_index(&shard, dropped_indexes)
+            }
             Some(CompactionPriority::FtsCleanup {
                 l1_file_ids,
                 l2_file_ids,
@@ -2383,6 +2386,72 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
+    pub(crate) fn trigger_fts_drop_index(
+        &self,
+        shard: &Shard,
+        dropped_indexes: Vec<(i64, i64)>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            info!("{} no schema file for FtsDropIndex", tag);
+            return None;
+        };
+
+        if dropped_indexes.is_empty() {
+            // This should not happen
+            info!("{} no FTS indexes to drop", tag);
+            return None;
+        }
+
+        let active: HashSet<(i64, i64)> = schema_file
+            .iter_tables()
+            .flat_map(|(&table_id, schema)| {
+                schema
+                    .fulltext_indexes
+                    .iter()
+                    .map(move |idx| (table_id, idx.index_id))
+            })
+            .collect();
+
+        let mut indexes_to_drop: Vec<(i64, i64)> = data
+            .fts_levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .filter(|pair| !active.contains(pair))
+            .collect();
+        indexes_to_drop.sort_unstable();
+        indexes_to_drop.dedup();
+
+        if indexes_to_drop.is_empty() {
+            return None;
+        }
+
+        let mut update = pb::FtsUpdate::new();
+        for (table_id, index_id) in indexes_to_drop.iter().copied() {
+            let mut tbl_idx_id = TableIndexId::new();
+            tbl_idx_id.set_table_id(table_id);
+            tbl_idx_id.set_index_id(index_id);
+            update.mut_remove_tracked_indexes().push(tbl_idx_id);
+        }
+
+        let mut cs = pb::ChangeSet::default();
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_fts_update(update);
+
+        info!(
+            "{} drop {} tracked FTS indexes due to schema change",
+            tag,
+            indexes_to_drop.len();
+            "dropped_indexes" => ?indexes_to_drop,
+        );
+
+        Some(Ok(cs))
+    }
+
     pub(crate) async fn trigger_fts_l0_compact(
         &self,
         shard: &Shard,
@@ -3137,6 +3206,9 @@ pub(crate) enum CompactionPriority {
     FtsAddIndex {
         new_indexes: Vec<(i64, i64)>,
     },
+    FtsDropIndex {
+        dropped_indexes: Vec<(i64, i64)>,
+    },
     FtsCompactL0,
     FtsCompactL2 {
         lp_key: Vec<u8>,
@@ -3167,6 +3239,7 @@ impl CompactionPriority {
             CompactionPriority::UpdateVectorIndex { score, .. } => *score,
             CompactionPriority::FtsCreateL0 { .. } => 2.1,
             CompactionPriority::FtsAddIndex { .. } => 2.2,
+            CompactionPriority::FtsDropIndex { .. } => 2.3,
             CompactionPriority::FtsCompactL0 => 1.9,
             CompactionPriority::FtsCompactL2 { .. } => 1.8,
             CompactionPriority::FtsCleanup { .. } => 1.7,
@@ -3191,6 +3264,7 @@ impl CompactionPriority {
             CompactionPriority::UpdateVectorIndex { .. } => -1,
             CompactionPriority::FtsCreateL0 { .. } => 0,
             CompactionPriority::FtsAddIndex { .. } => 0,
+            CompactionPriority::FtsDropIndex { .. } => 0,
             CompactionPriority::FtsCompactL0 => 0,
             CompactionPriority::FtsCompactL2 { .. } => 0,
             CompactionPriority::FtsCleanup { .. } => 0,
@@ -3215,6 +3289,7 @@ impl CompactionPriority {
             CompactionPriority::UpdateVectorIndex { .. } => -1,
             CompactionPriority::FtsCreateL0 { .. } => -1,
             CompactionPriority::FtsAddIndex { .. } => -1,
+            CompactionPriority::FtsDropIndex { .. } => -1,
             CompactionPriority::FtsCompactL0 => -1,
             CompactionPriority::FtsCompactL2 { .. } => -1,
             CompactionPriority::FtsCleanup { .. } => -1,

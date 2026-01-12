@@ -979,7 +979,9 @@ impl EngineCore {
                 || cs.has_truncate_ts()
                 || cs.has_trim_over_bound()
                 || cs.has_major_compaction()
-                || cs.has_columnar_compaction())
+                || cs.has_columnar_compaction()
+                || cs.has_update_vector_index()
+                || cs.has_fts_update())
         {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
