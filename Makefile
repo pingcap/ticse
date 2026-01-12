@@ -156,7 +156,7 @@ export TIKV_BUILD_GIT_TAG ?= $(shell \
 if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
 else \
-	echo ${PKG_VERSION}\+branch+${TIKV_BUILD_GIT_BRANCH}; \
+	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
 fi)
 else
 # If not in a git repository, fall back to the version in Cargo.toml.
