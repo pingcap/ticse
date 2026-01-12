@@ -5305,6 +5305,14 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_max(
+                            "kv_engine_mem_quota_bytes",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="memtable-quota",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
                             "kv_engine_dfs_load_memory_usage_bytes",
                             by_labels=[],  # instance-level
                         ),

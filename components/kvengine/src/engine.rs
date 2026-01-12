@@ -332,9 +332,12 @@ impl Engine {
         self.join_workers();
     }
 
-    pub fn notify_memtables_size(&self, size: u64) {
+    /// Updates the memtables usages in bytes and returns the hard limit of the
+    /// memory usage of memtables.
+    pub fn update_memtables_usage(&self, size: u64) -> u64 {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
         self.store_limiter.update_usage(&tag, size);
+        self.store_limiter.resource_max_limit()
     }
 }
 

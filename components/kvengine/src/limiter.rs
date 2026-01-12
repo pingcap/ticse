@@ -116,6 +116,17 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         self.limiter.total_bytes_consumed()
     }
 
+    /// Returns the hard resource limit in bytes.
+    ///
+    /// Returns the configured hard limit when enabled, or `0` when disabled.
+    pub fn resource_max_limit(&self) -> u64 {
+        if self.enabled() {
+            self.options.hard_limit
+        } else {
+            0
+        }
+    }
+
     pub fn speed_limit(&self) -> f64 {
         self.limiter.speed_limit()
     }
@@ -167,6 +178,11 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             info!("{} WriteRateLimiter::stop_throttle", tag; "pre_throttle" => pre);
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "stop_throttle"])
+                .inc();
+        }
+        if throttle.is_finite() {
+            ENGINE_THROTTLE_ACTION_COUNTER
+                .with_label_values(&[Lv::TAG, "throttling"])
                 .inc();
         }
         self.update_statistics();
