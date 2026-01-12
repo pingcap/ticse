@@ -222,6 +222,21 @@ pub struct KeyspaceStates {
 }
 
 impl KeyspaceStates {
+    pub fn new_provisioned(pd_url: String, cdc_addr: String) -> Self {
+        let mut states = Self::default();
+        states.pd_url = pd_url;
+        states.cdc_addr = cdc_addr;
+        states
+    }
+
+    pub fn pd_url(&self) -> &str {
+        &self.pd_url
+    }
+
+    pub fn cdc_addr(&self) -> &str {
+        &self.cdc_addr
+    }
+
     pub(crate) fn marshal(&self) -> Bytes {
         serde_json::to_vec(self).unwrap().into()
     }

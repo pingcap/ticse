@@ -342,6 +342,87 @@ impl ClusterClient {
         &self.pd_client
     }
 
+    /// Send `kv_scan_lock` requests that cover regions in `[raw_start,
+    /// raw_end)`.
+    ///
+    /// `raw_start`/`raw_end` are raw keys (not encoded) and are only used for
+    /// locating regions. The scan-lock request itself scans the full region and
+    /// is always sent to `store_id` (useful for replication worker's merged
+    /// store).
+    pub fn scan_locks(&mut self, store_id: u64, raw_start: &[u8], raw_end: &[u8]) -> Result<()> {
+        let stat_time = Instant::now();
+        let mut last_err: Option<Error> = None;
+        let mut tag = ShardTag::default();
+
+        while stat_time.saturating_elapsed() < self.opts.req_timeout {
+            let regions = self.scan_regions(raw_start, raw_end)?;
+            let mut need_retry = false;
+
+            for region in regions {
+                let mut ctx = Context::default();
+                ctx.set_api_version(kvrpcpb::ApiVersion::V1);
+                ctx.set_region_id(region.id);
+                ctx.set_region_epoch(region.epoch.clone());
+                let mut peer = Peer::default();
+                peer.set_store_id(store_id);
+                ctx.set_peer(peer);
+                tag = Self::tag_from_ctx(&ctx);
+
+                let mut req = kvrpcpb::ScanLockRequest::default();
+                req.set_context(ctx);
+                req.set_max_version(u64::MAX);
+
+                let kv_client = self.get_kv_client(store_id);
+                let result = kv_client.kv_scan_lock(&req);
+                if result.is_err() {
+                    last_err = Some(box_err!(
+                        "{} kv_scan_lock error: {:?}",
+                        tag,
+                        result.unwrap_err()
+                    ));
+                    warn!("{:?}", last_err);
+                    self.update_cache_by_id(region.id, None);
+                    need_retry = true;
+                    break;
+                }
+
+                let mut resp = result.unwrap();
+                if resp.has_region_error() {
+                    let region_err = resp.take_region_error();
+                    last_err = Some(box_err!(
+                        "{} kv_scan_lock: region_err {:?}",
+                        tag,
+                        region_err
+                    ));
+                    warn!("{:?}", last_err);
+                    if self.handle_retryable_error(&tag, &region_err) {
+                        need_retry = true;
+                        break;
+                    }
+                    if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                        need_retry = true;
+                        break;
+                    }
+                    return Err(Error::RegionError(region_err));
+                }
+            }
+
+            if !need_retry {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100));
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            Error::Other(box_err!(
+                "{} kv_scan_lock timeout, start {}, end {}",
+                tag,
+                Value::key(raw_start),
+                Value::key(raw_end)
+            ))
+        }))
+    }
+
     pub fn get_ts(&self) -> TimeStamp {
         must_wait_result(
             || {

@@ -4,7 +4,7 @@
 mod util;
 mod check_txn_status;
 mod commit;
-mod helper;
+pub mod helper;
 mod ia;
 mod optimistic_2pc;
 mod pessimistic;
