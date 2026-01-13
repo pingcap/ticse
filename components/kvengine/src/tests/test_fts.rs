@@ -3,36 +3,36 @@
 use std::{convert::TryInto, sync::Arc};
 
 use bytes::Bytes;
+use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
-use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
+use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
 use tikv_util::config::ReadableSize;
 
 use crate::{
+    DEL_PREFIXES_KEY, DeletePrefixes,
     compaction::CompactionPriority,
     dfs,
     dfs::FileType,
     shard::ShardDataBuilder,
     table::{
+        SnapVersion,
         columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache},
         file::{File, InMemFile},
         fts::{
-            lp_key,
-            test_util::{
-                new_columnar, new_ded, new_packed, SchemaBuilder, TestColumnarFileBuilder,
-                TestDedicatedFileBuilder, TestPackedFileBuilder,
-            },
             EDedicatedFile, FtsCache, FtsLevels, IntPk, OrderedPkIterator, PackedFile, PkReader,
-            PkType,
+            PkType, lp_key,
+            test_util::{
+                SchemaBuilder, TestColumnarFileBuilder, TestDedicatedFileBuilder,
+                TestPackedFileBuilder, new_columnar, new_ded, new_packed,
+            },
         },
-        schema_file::{build_schema_file, Schema, SchemaFile},
-        SnapVersion,
+        schema_file::{Schema, SchemaFile, build_schema_file},
     },
     tests::{
-        keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
-        prepare_table_region, try_wait, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
+        DEF_BLOCK_SIZE, KEYSPACE_ID, TestEngine, keyspace_prefix, new_test_engine_opt,
+        new_test_engine_opt_with_custom_options, prepare_table_region, try_wait,
     },
-    DeletePrefixes, DEL_PREFIXES_KEY,
 };
 
 #[test]
@@ -1586,10 +1586,12 @@ fn search_packed(file: &PackedFile, table_id: i64, index_id: i64, term: &str) ->
             }
             let reader = lp.read_tantivy_index().unwrap();
             let mut results = Vec::new();
-            reader
-                .search_no_score(term, &clara_fts::BitmapFilter::all_match(), &mut results)
-                .unwrap();
-            return results;
+            let query = make_unscored_query(&PlainFtsQueryInfo {
+                query: term.to_string(),
+                ..Default::default()
+            });
+            reader.search(&query, &mut results).unwrap();
+            return results.into_iter().map(|r| r.doc_id).collect();
         }
         Vec::new()
     })
@@ -1600,10 +1602,12 @@ fn search_l2(file: &EDedicatedFile, term: &str) -> Vec<u32> {
         let dedicated = file.as_int().unwrap();
         let reader = dedicated.cached_read_index().await.unwrap();
         let mut results = Vec::new();
-        reader
-            .search_no_score(term, &clara_fts::BitmapFilter::all_match(), &mut results)
-            .unwrap();
-        results
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: term.to_string(),
+            ..Default::default()
+        });
+        reader.search(&query, &mut results).unwrap();
+        results.into_iter().map(|r| r.doc_id).collect()
     })
 }
 
