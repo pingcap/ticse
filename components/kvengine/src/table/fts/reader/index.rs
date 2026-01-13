@@ -257,9 +257,10 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
         let top_k = super::effective_top_k(&self.query);
         let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
-            // We perform cross-source visibility check (`has_newer_versions`) after collecting
-            // hits. For small K, shrinking to K*2 too early may significantly reduce recall
-            // because many top-scoring hits can be filtered out by the visibility check.
+            // We perform cross-source visibility check (`has_newer_versions`) after
+            // collecting hits. For small K, shrinking to K*2 too early may
+            // significantly reduce recall because many top-scoring hits can be
+            // filtered out by the visibility check.
             //
             // Keep a soft limit with enough redundancy before the visibility check.
             const MIN_SOFT_LIMIT: usize = 1000;
@@ -656,8 +657,9 @@ mod tests {
 
     #[tokio::test]
     async fn top_k_soft_limit_keeps_candidates_after_visibility_filter() {
-        // Regression test: When TopK is small, shrinking to `TopK*2` before visibility filtering
-        // can drop all results if the top hits are shadowed by newer versions.
+        // Regression test: When TopK is small, shrinking to `TopK*2` before visibility
+        // filtering can drop all results if the top hits are shadowed by newer
+        // versions.
         let l0_new = new_packed(71, 1_000)
             .lp(TABLE_ID, INDEX_ID, |d| {
                 d(1, 6, false, "noise");
@@ -668,8 +670,18 @@ mod tests {
             .finish_as_file();
         let l0_old = new_packed(72, 900)
             .lp(TABLE_ID, INDEX_ID, |d| {
-                d(1, 5, false, "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha");
-                d(2, 5, false, "alpha alpha alpha alpha alpha alpha alpha alpha alpha");
+                d(
+                    1,
+                    5,
+                    false,
+                    "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha",
+                );
+                d(
+                    2,
+                    5,
+                    false,
+                    "alpha alpha alpha alpha alpha alpha alpha alpha alpha",
+                );
                 d(3, 5, false, "alpha");
                 d(4, 5, false, "alpha alpha");
                 d(5, 5, false, "alpha alpha alpha");
