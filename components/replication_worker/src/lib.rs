@@ -426,7 +426,24 @@ impl ReplicationService {
         };
         if shard.ver != ctx.get_region_epoch().get_version() {
             let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
+            let mut epoch_not_match = EpochNotMatch::default();
+
+            let mut current_region = metapb::Region::default();
+            current_region.set_id(region_id);
+            current_region.set_start_key(shard.inner_start().to_vec());
+            current_region.set_end_key(shard.inner_end().to_vec());
+
+            let mut peer = metapb::Peer::default();
+            peer.set_id(1);
+            peer.set_store_id(kv.get_engine_id());
+            current_region.mut_peers().push(peer);
+
+            let mut region_epoch = RegionEpoch::default();
+            region_epoch.set_conf_ver(1);
+            region_epoch.set_version(shard.ver);
+            current_region.set_region_epoch(region_epoch);
+
+            epoch_not_match.mut_current_regions().push(current_region);
             region_err.set_epoch_not_match(epoch_not_match);
             return Err(region_err);
         }
@@ -833,7 +850,11 @@ impl Tikv for ReplicationService {
     }
 }
 
-async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: String) -> Result<()> {
+pub async fn bootstrap(
+    pd_client: Arc<dyn PdClient>,
+    store_id: u64,
+    advertise_addr: String,
+) -> Result<()> {
     let bootstrapped = pd_client.is_cluster_bootstrapped()?;
     if !bootstrapped {
         let mut store = metapb::Store::new();

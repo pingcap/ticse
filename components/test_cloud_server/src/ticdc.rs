@@ -1,6 +1,24 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    collections::HashMap,
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use grpcio::{ChannelBuilder, EnvBuilder, Environment};
+use hyper::{http::StatusCode, service::service_fn, Body, Method, Request, Response};
+use pd_client::PdClient;
+use replication_worker::{KeyspaceService, KeyspaceStates};
+use security::SecurityConfig;
 use serde_derive::Serialize;
+use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
+use tokio::sync::oneshot;
+
+use crate::client::{ClusterClient, ClusterClientOptions, RefStore};
 
 // Ref: https://docs.pingcap.com/tidb/stable/ticdc-open-api-v2/#parameter-descriptions.
 #[rustfmt::skip]
@@ -41,38 +59,22 @@ pub struct ChangefeedFilter {
     pub rules: Vec<String>,
 }
 
-use std::{
-    collections::HashMap,
-    net::TcpListener,
-    sync::{Arc, Mutex},
-    thread,
-};
-
-use async_trait::async_trait;
-use grpcio::{ChannelBuilder, EnvBuilder, Environment};
-use hyper::{http::StatusCode, service::service_fn, Body, Method, Request, Response};
-use pd_client::PdClient;
-use replication_worker::{KeyspaceService, KeyspaceStates};
-use security::SecurityConfig;
-use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
-use tikv_client::codec::ApiV1TxnCodec;
-
-use crate::client::{ClusterClient, ClusterClientOptions, RefStore};
-
-pub struct TestCdcClient {
+pub struct TestTiCdc {
     addr: String,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl TestCdcClient {
+impl TestTiCdc {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
         let handle = thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_name("test_ticdc")
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap();
@@ -115,7 +117,7 @@ impl TestCdcClient {
     }
 }
 
-impl Drop for TestCdcClient {
+impl Drop for TestTiCdc {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -134,7 +136,7 @@ pub struct KeyspaceTestService {
     cdc_addr: String,
 
     _pd: PdWrapper,
-    _cdc: TestCdcClient,
+    _cdc: TestTiCdc,
 
     states: KeyspaceStates,
     pd_client: Arc<TestPdClient>,
@@ -144,7 +146,7 @@ impl KeyspaceTestService {
     pub fn new(keyspace_id: u32, merged_store_id: u64, advertise_addr: String) -> Self {
         let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
         let pd_client = pd.test_client().unwrap();
-        let cdc = TestCdcClient::start();
+        let cdc = TestTiCdc::start();
         let pd_url = pd
             .endpoints()
             .and_then(|e| e.first())
@@ -185,8 +187,10 @@ impl KeyspaceTestService {
         let stores = self.pd_client.get_all_stores(true).expect("get_all_stores");
         for store in stores {
             let channel = ChannelBuilder::new(env.clone())
-                .keepalive_time(std::time::Duration::from_secs(1))
-                .keepalive_timeout(std::time::Duration::from_secs(1))
+                .keepalive_time(Duration::from_secs(1))
+                .keepalive_timeout(Duration::from_secs(1))
+                .max_reconnect_backoff(Duration::from_secs(1))
+                .initial_reconnect_backoff(Duration::from_secs(1))
                 .connect(store.get_address());
             channels.insert(store.get_id(), channel);
         }
@@ -205,14 +209,10 @@ impl KeyspaceTestService {
         }
     }
 
-    pub async fn new_txn_client(&self) -> tikv_client::TransactionClient<ApiV1TxnCodec> {
-        tikv_client::TransactionClient::new_with_codec(
-            vec![self.pd_url.clone()],
-            tikv_client::Config::default(),
-            ApiV1TxnCodec::default(),
-        )
-        .await
-        .unwrap()
+    pub async fn new_txn_client(&self) -> tikv_client::TransactionClient {
+        tikv_client::TransactionClient::new(vec![self.pd_url.clone()])
+            .await
+            .unwrap()
     }
 }
 
@@ -223,26 +223,12 @@ impl KeyspaceService for KeyspaceTestService {
     }
 
     async fn start(&mut self) -> replication_worker::Result<()> {
-        if !self.pd_client.is_cluster_bootstrapped()? {
-            let mut store = kvproto::metapb::Store::new();
-            store.set_id(self.merged_store_id);
-            store.set_address(self.advertise_addr.clone());
-            store.set_node_state(kvproto::metapb::NodeState::Serving);
-
-            let mut initial_region = kvproto::metapb::Region::new();
-            initial_region.set_id(1);
-            let mut initial_peer = kvproto::metapb::Peer::new();
-            initial_peer.set_id(1);
-            initial_peer.set_store_id(self.merged_store_id);
-            initial_region.set_peers(vec![initial_peer].into());
-            let mut initial_epoch = kvproto::metapb::RegionEpoch::new();
-            initial_epoch.set_version(1);
-            initial_epoch.set_conf_ver(1);
-            initial_region.set_region_epoch(initial_epoch);
-
-            self.pd_client.bootstrap_cluster(store, initial_region)?;
-        }
-        Ok(())
+        replication_worker::bootstrap(
+            self.pd_client.clone(),
+            self.merged_store_id,
+            self.advertise_addr.clone(),
+        )
+        .await
     }
 
     async fn destroy(&mut self) -> replication_worker::Result<()> {
