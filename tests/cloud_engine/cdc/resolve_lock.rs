@@ -11,7 +11,7 @@ use hyper::{Body, Method, Request};
 use native_br::{backup, backup_worker};
 use pd_client::Config as PdConfig;
 use test_cloud_server::{
-    alloc_node_id_vec,
+    ServerClusterBuilder, alloc_node_id_vec,
     client::{CommitAction, MutateOptions, PrewriteExt},
     keyspace::make_row_key,
     must_wait_result,
@@ -19,7 +19,6 @@ use test_cloud_server::{
     ticdc::KeyspaceTestService,
     try_wait_result,
     util::Mutation,
-    ServerClusterBuilder,
 };
 use test_util::{alloc_port, init_log_for_test};
 use tikv::config::TikvConfig;

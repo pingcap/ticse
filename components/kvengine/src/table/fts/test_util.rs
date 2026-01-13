@@ -6,6 +6,7 @@ use bytes::Bytes;
 use clara_fts::index_for_test;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
         data_type::ScalarValue,
         datum,
@@ -14,29 +15,29 @@ use tidb_query_datatype::{
         table::{encode_common_handle_row_key, encode_row_key},
     },
     expr::EvalContext,
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
 };
 use tipb::ColumnInfo;
 
 use crate::{
+    Iterator, WRITE_CF,
     table::{
+        ChecksumType, InnerKey, SnapVersion, Value,
         columnar::{
             Block, ColumnarFile, ColumnarFileBuilder, ColumnarMetaCache, ColumnarTableBuildOptions,
             ColumnarTableBuilder,
         },
         file::{File, InMemFile},
         fts::{
+            FtsCache,
             dedicated_file::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile},
             iter::{CommonPk, IntPk, PkType},
             packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
-            FtsCache,
+            reader::VIRTUAL_SCORE_COLUMN_ID,
         },
         memtable::{CfTable, WriteBatch},
-        schema_file::{build_schema_file, Schema, SchemaBuf, SchemaFile},
+        schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
         sstable::{BlockCache, L0Builder, L0Table},
-        ChecksumType, InnerKey, SnapVersion, Value,
     },
-    Iterator, WRITE_CF,
 };
 
 /// Helper utility to build a table [`Schema`] for tests.
@@ -49,6 +50,7 @@ use crate::{
 /// let schema = SchemaBuilder::<IntPk>::new(table_id)
 ///     .column(1, FieldTypeTp::LongLong)
 ///     .column(2, FieldTypeTp::String)
+///     .fts_score_column(false)
 ///     .schema();
 /// ```
 pub struct SchemaBuilder<Pk: PkType> {
@@ -113,6 +115,17 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
 
     pub fn pk_col_ids(mut self, pk_col_ids: Vec<i64>) -> Self {
         self.pk_col_ids = pk_col_ids;
+        self
+    }
+
+    pub fn fts_score_column(mut self, nullable: bool) -> Self {
+        let mut col = ColumnInfo::new();
+        col.set_column_id(VIRTUAL_SCORE_COLUMN_ID);
+        col.set_tp(FieldTypeTp::Float as i32);
+        if !nullable {
+            col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        }
+        self.columns.push(col);
         self
     }
 
@@ -495,7 +508,7 @@ impl TestRowDatum for String {
     }
 }
 
-impl<'a> TestRowDatum for &'a str {
+impl TestRowDatum for &str {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> TestRowValue {
         match field_type {
             FieldTypeTp::VarChar
@@ -1333,7 +1346,7 @@ impl TestColumnarDatum for String {
     }
 }
 
-impl<'a> TestColumnarDatum for &'a str {
+impl TestColumnarDatum for &str {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
         let bytes = match field_type {
             FieldTypeTp::VarChar
@@ -1349,7 +1362,7 @@ impl<'a> TestColumnarDatum for &'a str {
     }
 }
 
-impl<'a> TestColumnarDatum for &'a [u8] {
+impl TestColumnarDatum for &[u8] {
     fn materialize(&self, field_type: FieldTypeTp, _is_unsigned: bool) -> Option<Vec<u8>> {
         let bytes = match field_type {
             FieldTypeTp::VarChar

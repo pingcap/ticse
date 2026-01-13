@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use grpcio::{ChannelBuilder, EnvBuilder, Environment};
-use hyper::{http::StatusCode, service::service_fn, Body, Method, Request, Response};
+use hyper::{Body, Method, Request, Response, http::StatusCode, service::service_fn};
 use pd_client::PdClient;
 use replication_worker::{KeyspaceService, KeyspaceStates};
 use security::SecurityConfig;

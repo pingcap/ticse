@@ -1,6 +1,5 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(option_get_or_insert_default)]
 #![feature(let_chains)]
 
 mod apply_observer;
@@ -28,10 +27,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId, MemoryQuota};
 pub use error::{Error, Result};
-use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
+use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{table::SnapVersion, Shard, ShardMeta, ShardTag, SnapAccess, LOCK_CF, WRITE_CF};
+use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -46,7 +45,7 @@ use kvproto::{
     tikvpb_grpc::Tikv,
 };
 use merged_engine::MergedEngineConfig;
-use pd_client::{PdClient, RpcClient};
+use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
@@ -54,7 +53,7 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_client::{
-    backoff::OPTIMISTIC_BACKOFF, proto::kvrpcpb as client_kvrpcpb, TransactionClient,
+    TransactionClient, backoff::OPTIMISTIC_BACKOFF, proto::kvrpcpb as client_kvrpcpb,
 };
 use tikv_util::{
     box_try,
