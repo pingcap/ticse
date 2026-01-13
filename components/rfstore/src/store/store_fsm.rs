@@ -28,6 +28,7 @@ use health_controller::{
     HealthController,
 };
 use kvproto::{
+    disk_usage::DiskUsage,
     metapb::{self, Region, RegionEpoch},
     pdpb,
     pdpb::SyncRegionResponse,
@@ -250,6 +251,7 @@ impl RaftBatchSystem {
             coprocessor_host,
             importer,
             disk_check_schedulers: Arc::new(disk_check_schedulers),
+            disk_usage: DiskUsage::Normal,
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
@@ -918,6 +920,10 @@ pub(crate) struct GlobalContext {
     pub(crate) coprocessor_host: CoprocessorHost<kvengine::Engine>,
     pub(crate) importer: Arc<SstImporter>,
     pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFacor. */
+    /// Disk usage for the store itself.
+    ///
+    /// TODO: add disk full checker for it.
+    pub(crate) disk_usage: DiskUsage,
     /// Saves destroying regions in one loop. It's used to solve the race
     /// between peer gc and split, i.e., split won't create a destroying
     /// region if they are in the same loop with checking it.

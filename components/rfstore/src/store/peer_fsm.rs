@@ -42,9 +42,9 @@ use strum::{EnumCount, VariantNames};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info, slow_log, spawn_anonymous_thread_with,
+    debug, error, info, info_or_debug, slow_log, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
-    sys::thread::StdThreadBuildWrapper,
+    sys::{disk::DiskUsage, thread::StdThreadBuildWrapper},
     time::{duration_to_sec, SlowTimer},
     trace, txn_debug, warn,
     worker::Scheduler,
@@ -566,7 +566,10 @@ impl<'a> PeerMsgHandler<'a> {
         if self.fsm.stopped {}
     }
 
-    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
+    // NOTE: This method is used by both the leader and the follower.
+    // Both the request and response for transfer-leader share the MessageType
+    // `MsgTransferLeader`.
+    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message, peer_disk_usage: DiskUsage) {
         // log_term is set by original leader, represents the term last log is written
         // in, which should be equal to the original leader's term.
         if msg.get_log_term() != self.fsm.peer.term() {
@@ -597,17 +600,26 @@ impl<'a> PeerMsgHandler<'a> {
                     self.fsm.peer.transfer_leader(&from);
                 }
             }
-        } else {
-            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+        } else if !self
+            .fsm
+            .peer
+            .maybe_reject_transfer_leader_msg(self.ctx, msg, peer_disk_usage)
+        {
+            // Do not transfer leader.
+            //
+            // TODO: warm up caches if necessary.
         }
+        self.fsm.peer.execute_transfer_leader(self.ctx, msg);
     }
 
     fn on_raft_message(&mut self, mut msg: RaftMessage) -> Result<()> {
         let msg_debug = MsgDebug(&msg);
+        let peer_disk_usage = msg.disk_usage;
         debug!(
             "handle raft message";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
+            "peer_disk_usage" => ?peer_disk_usage,
             "message" => %msg_debug,
         );
 
@@ -666,7 +678,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg.get_message().get_msg_type() == MessageType::MsgTransferLeader {
-            self.on_transfer_leader_msg(msg.get_message());
+            self.on_transfer_leader_msg(msg.get_message(), peer_disk_usage);
             Ok(())
         } else {
             // This can be a message that sent when it's still a follower. Nevertheleast,
@@ -1216,10 +1228,22 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
+        // Save important details from `msg` so we can log them later if the proposal
+        // fails. This is a workaround because `msg` gets moved when proposed.
+        let is_admin_request = msg.has_admin_request();
+        let admin_cmd_type = is_admin_request.then(|| msg.get_admin_request().get_cmd_type());
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
+        if !self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp) {
+            info_or_debug!(
+                is_admin_request;
+                "failed to propose";
+                "region_id" => self.region_id(),
+                "peer_id" => self.fsm.peer_id(),
+                "admin_cmd_type" => ?admin_cmd_type,
+            );
+        }
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
