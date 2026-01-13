@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 use anyhow::{Context, Result};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, future::paired_future_callback, info};
+use tikv_util::{error, future::paired_future_callback, info, time::Instant};
 
 use crate::tidb::ConnParams;
 
@@ -284,6 +284,8 @@ impl SyncDiffer {
         fs::create_dir_all(&work_dir).unwrap();
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
+            wait_syncpoint_table(&downstream).unwrap();
+
             let use_snapshot = true;
             // Tolerate the error when the "create table" has not been synced.
             let skip_non_existing_table = true;
@@ -382,6 +384,98 @@ impl SyncDiffRunner {
         }
         Some(summary)
     }
+}
+
+fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
+    const SYNCPOINT_SCHEMA: &str = "tidb_cdc";
+    const SYNCPOINT_TABLE: &str = "syncpoint_v1";
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+
+    runtime.block_on(async move {
+        let start = Instant::now_coarse();
+        let mut pool: Option<sqlx::MySqlPool> = None;
+
+        loop {
+            if start.saturating_elapsed() > WAIT_TIMEOUT {
+                return Err(anyhow::anyhow!(
+                    "wait syncpoint table timeout: {SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE} \
+                        is not created after {:?} (downstream {}:{})",
+                    WAIT_TIMEOUT,
+                    downstream.host,
+                    downstream.port,
+                ));
+            }
+
+            if pool.is_none() {
+                let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+                    .host(&downstream.host)
+                    .port(downstream.port)
+                    .username(&downstream.user)
+                    .database("information_schema");
+                if !downstream.password.is_empty() {
+                    opts = opts.password(&downstream.password);
+                }
+                match sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(opts)
+                    .await
+                {
+                    Ok(p) => pool = Some(p),
+                    Err(e) => {
+                        info!(
+                            "wait syncpoint table: connect downstream tidb failed, retrying";
+                            "err" => ?e,
+                            "host" => &downstream.host,
+                            "port" => downstream.port,
+                        );
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
+            }
+
+            let exists = match sqlx::query_scalar::<_, i32>(
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                    WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1",
+            )
+            .bind(SYNCPOINT_SCHEMA)
+            .bind(SYNCPOINT_TABLE)
+            .fetch_optional(pool.as_ref().unwrap())
+            .await
+            {
+                Ok(v) => v.is_some(),
+                Err(e) => {
+                    info!(
+                        "wait syncpoint table: query failed, retrying";
+                        "err" => ?e,
+                        "host" => &downstream.host,
+                        "port" => downstream.port,
+                    );
+                    pool = None;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+
+            if exists {
+                info!(
+                    "wait syncpoint table: table is created";
+                    "table" => format!("{SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE}"),
+                    "host" => &downstream.host,
+                    "port" => downstream.port,
+                    "elapsed" => ?start.saturating_elapsed(),
+                );
+                return Ok(());
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
 }
 
 #[cfg(test)]
