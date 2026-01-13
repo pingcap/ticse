@@ -2,10 +2,10 @@
 
 use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
-use anyhow::{Context, Error, Result, bail};
+use anyhow::{Context, Error, Result};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, future::paired_future_callback, info, warn};
+use tikv_util::{box_err, error, errors::BoxError, future::paired_future_callback, info};
 
 use crate::tidb::ConnParams;
 
@@ -13,10 +13,16 @@ const OUTPUT_DIR: &str = "output";
 const DIFF_CONFIG_FILE: &str = "diff_config.toml";
 const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
 
-const SUMMARY_FILE_NOT_EXISTS_MSG: &str = "summary file not exists";
-const CONNECTION_REFUSED_MSG: &str = "connect: connection refused";
+const SYNC_POINT_TABLE_NOT_READY: &str = "Table 'tidb_cdc.syncpoint_v1' doesn't exist";
+const TOLERATE_ERROR_MSGS: &[&str] = &[SYNC_POINT_TABLE_NOT_READY];
 
-const RETRYABLE_ERROR_MSGS: &[&str] = &[SUMMARY_FILE_NOT_EXISTS_MSG, CONNECTION_REFUSED_MSG];
+#[derive(Debug, thiserror::Error)]
+pub enum ErrorInner {
+    #[error("tolerated error {0}")]
+    ToleratedError(BoxError),
+    #[error(transparent)]
+    Other(#[from] BoxError),
+}
 
 pub struct SyncDiffInspectorOptions {
     pub use_snapshot: bool,
@@ -90,18 +96,15 @@ impl SyncDiffInspector {
             info!("sync_diff_inspector success"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
         } else {
             error!("sync_diff_inspector failed"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
-            if stdout.as_ref().contains(CONNECTION_REFUSED_MSG) {
-                bail!(CONNECTION_REFUSED_MSG);
+            for msg in TOLERATE_ERROR_MSGS {
+                if stdout.contains(msg) || stderr.contains(msg) {
+                    return Err(ErrorInner::ToleratedError(box_err!("{}", msg)))
+                        .context("sync_diff_inspector");
+                }
             }
         }
 
         let summary_file = self.work_dir.join(OUTPUT_DIR).join("summary.txt");
-        if !summary_file.try_exists().unwrap() {
-            warn!("summary file not exists"; "path" => %summary_file.display());
-            // Happens when table 'tidb_cdc.syncpoint_v1' is not created yet.
-            // The first sync point is later than first resolved ts (in v8.5).
-            bail!(SUMMARY_FILE_NOT_EXISTS_MSG);
-        }
         let mut summary = CompareSummary {
             success,
             ..Default::default()
@@ -334,7 +337,7 @@ impl SyncDiffer {
                 task_rx,
                 compare_interval,
                 skip_until_snapshot: None,
-                compare_ok: false,
+                success_count: 0,
             };
             runner.run();
         });
@@ -373,8 +376,7 @@ struct SyncDiffRunner {
     task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
     compare_interval: Duration,
     skip_until_snapshot: Option<u64>,
-    // To check that not all compare result are ignored errors.
-    compare_ok: bool,
+    success_count: usize,
 }
 
 impl SyncDiffRunner {
@@ -387,7 +389,8 @@ impl SyncDiffRunner {
                         cb(summary);
                     }
                     SyncDiffTask::Stop(cb) => {
-                        assert!(self.compare_ok);
+                        // To avoid all compare are failed but tolerated and silently ignored.
+                        assert!(self.success_count > 0);
                         cb(());
                         return;
                     }
@@ -408,7 +411,7 @@ impl SyncDiffRunner {
     fn compare(&mut self) -> Option<CompareSummary> {
         let summary = match self.sync_diff_inspector.compare() {
             Ok(summary) => {
-                self.compare_ok = true;
+                self.success_count += 1;
                 summary
             }
             Err(e) if self.is_err_retryable(&e) => {
@@ -431,9 +434,10 @@ impl SyncDiffRunner {
     }
 
     fn is_err_retryable(&self, err: &Error) -> bool {
-        RETRYABLE_ERROR_MSGS
-            .iter()
-            .any(|msg| err.to_string().contains(msg))
+        match err.downcast_ref::<ErrorInner>() {
+            Some(ErrorInner::ToleratedError(_)) => true,
+            _ => false,
+        }
     }
 }
 
