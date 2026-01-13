@@ -11,8 +11,8 @@ debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 [dependencies]
 anyhow = "1.0"
 api_version = { path = "../api_version" }
-async-trait = "0.1"
 async-stream = "0.2"
+async-trait = "0.1"
 bstr = "0.2.17"
 builtin_dfs = { path = "../builtin_dfs" }
 bytes = "1"
@@ -46,8 +46,8 @@ quick-xml = { version = "0.23.1", features = ["serialize"] }
 raftstore = { workspace = true }
 rand = "0.8"
 regex = "1.5"
-reqwest = { version = "0.11", default-features = false, features = ["blocking", "json"] }
 replication_worker = { path = "../replication_worker" }
+reqwest = { version = "0.11", default-features = false, features = ["blocking", "json"] }
 rfengine = { path = "../rfengine" }
 rfstore = { path = "../rfstore" }
 rstest = "0.18"

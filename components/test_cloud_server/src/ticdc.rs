@@ -55,6 +55,7 @@ use pd_client::PdClient;
 use replication_worker::{KeyspaceService, KeyspaceStates};
 use security::SecurityConfig;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
+use tikv_client::codec::ApiV1TxnCodec;
 
 use crate::client::{ClusterClient, ClusterClientOptions, RefStore};
 
@@ -179,10 +180,6 @@ impl KeyspaceTestService {
     }
 
     pub fn new_cluster_client(&self) -> ClusterClient {
-        self.new_cluster_client_with_pd(self.pd_client.clone())
-    }
-
-    pub fn new_cluster_client_with_pd(&self, pd_client: Arc<dyn PdClientExt>) -> ClusterClient {
         let env: Arc<Environment> = Arc::new(EnvBuilder::new().cq_count(1).build());
         let mut channels = HashMap::default();
         let stores = self.pd_client.get_all_stores(true).expect("get_all_stores");
@@ -196,7 +193,7 @@ impl KeyspaceTestService {
 
         ClusterClient {
             opts: ClusterClientOptions::default(),
-            pd_client,
+            pd_client: self.pd_client.clone(),
             channels,
             region_ranges: Default::default(),
             regions: Default::default(),
@@ -206,6 +203,16 @@ impl KeyspaceTestService {
             lock_resolver: None,
             txn_file_helper: None,
         }
+    }
+
+    pub async fn new_txn_client(&self) -> tikv_client::TransactionClient<ApiV1TxnCodec> {
+        tikv_client::TransactionClient::new_with_codec(
+            vec![self.pd_url.clone()],
+            tikv_client::Config::default(),
+            ApiV1TxnCodec::default(),
+        )
+        .await
+        .unwrap()
     }
 }
 

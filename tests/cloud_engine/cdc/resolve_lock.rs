@@ -8,7 +8,6 @@ use std::{
 use cloud_worker::CloudWorker;
 use http::Uri;
 use hyper::{Body, Method, Request};
-use kvengine::GLOBAL_SHARD_END_KEY;
 use native_br::{backup, backup_worker};
 use pd_client::Config as PdConfig;
 use test_cloud_server::{
@@ -50,10 +49,10 @@ fn has_write(info: &kvproto::kvrpcpb::MvccInfo, commit_ts: u64, op: kvproto::kvr
 }
 
 #[test]
-fn test_replication_worker_kv_scan_lock() {
+fn test_resolve_lock() {
     init_log_for_test();
 
-    let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_kv_scan_lock_");
+    let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_resolve_lock_");
 
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
@@ -169,7 +168,8 @@ fn test_replication_worker_kv_scan_lock() {
         10,
         || "wait replication worker store registered".into(),
     );
-    let mut rep_client = keyspace_svc.new_cluster_client();
+    let rep_txn_client = rt.block_on(keyspace_svc.new_txn_client());
+    let current_ts = rt.block_on(rep_txn_client.current_timestamp()).unwrap();
 
     // Create 3 transaction states on upstream:
     // 1) not committed
@@ -283,9 +283,10 @@ fn test_replication_worker_kv_scan_lock() {
     let wait_start = Instant::now();
     let _ = try_wait_result(
         || -> Result<(), String> {
-            rep_client
-                .scan_locks(merged_store_id, b"", GLOBAL_SHARD_END_KEY)
+            let locks = rt
+                .block_on(rep_txn_client.scan_locks(&current_ts, .., 1024))
                 .map_err(|e| format!("scan_locks failed: {e:?}"))?;
+            assert!(locks.is_empty(), "locks: {:?}", locks); // Replication worker always return empty.
 
             for k in no_commit_keys.iter() {
                 let Some(info) = get_mvcc_info(&mut client, k) else {
