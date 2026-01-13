@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
-use anyhow::{bail, Context, Error, Result};
+use anyhow::{Context, Error, Result, bail};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
 use tikv_util::{error, future::paired_future_callback, info, warn};
