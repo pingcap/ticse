@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
-use crate::table::{schema_file::SchemaFile, SnapVersion};
+use crate::table::{SnapVersion, schema_file::SchemaFile};
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
