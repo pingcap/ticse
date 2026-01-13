@@ -300,6 +300,7 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_DIFF_COMPARE_INTERVAL,
+        "info".into(),
     );
 
     // Start workload.

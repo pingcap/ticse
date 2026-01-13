@@ -2,10 +2,10 @@
 
 use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, future::paired_future_callback, info};
+use tikv_util::{box_err, error, errors::BoxError, future::paired_future_callback, info};
 
 use crate::tidb::ConnParams;
 
@@ -13,9 +13,37 @@ const OUTPUT_DIR: &str = "output";
 const DIFF_CONFIG_FILE: &str = "diff_config.toml";
 const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
 
+const SYNC_POINT_TABLE_NOT_READY: &str = "Table 'tidb_cdc.syncpoint_v1' doesn't exist";
+const TOLERATE_ERROR_MSGS: &[&str] = &[SYNC_POINT_TABLE_NOT_READY];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ErrorInner {
+    #[error("tolerated error {0}")]
+    ToleratedError(BoxError),
+    #[error(transparent)]
+    Other(#[from] BoxError),
+}
+
+pub struct SyncDiffInspectorOptions {
+    pub use_snapshot: bool,
+    pub skip_non_existing_table: bool,
+    pub log_level: String,
+}
+
+impl Default for SyncDiffInspectorOptions {
+    fn default() -> Self {
+        Self {
+            use_snapshot: true,
+            skip_non_existing_table: false,
+            log_level: "info".to_string(),
+        }
+    }
+}
+
 /// Wrapper of sync_diff_inspector https://github.com/pingcap/tidb-tools/tree/master/sync_diff_inspector
 pub struct SyncDiffInspector {
     work_dir: PathBuf,
+    log_level: String,
 }
 
 impl SyncDiffInspector {
@@ -25,36 +53,39 @@ impl SyncDiffInspector {
         upstream: ConnParams,
         downstream: ConnParams,
         tables: Vec<String>,
-        use_snapshot: bool,
-        skip_non_existing_table: bool,
+        opts: SyncDiffInspectorOptions,
     ) -> Self {
         fs::create_dir_all(&work_dir).unwrap();
         let config = Config {
             check_thread_count: 4,
             export_fix_sql: true,
             check_struct_only: false,
-            skip_non_existing_table,
+            skip_non_existing_table: opts.skip_non_existing_table,
             task: Task {
                 output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
                 target_check_tables: tables,
                 ..Default::default()
             },
             data_sources: DataSources {
-                upstream: DbConfig::new(upstream, use_snapshot),
-                downstream: DbConfig::new(downstream, use_snapshot),
+                upstream: DbConfig::new(upstream, opts.use_snapshot),
+                downstream: DbConfig::new(downstream, opts.use_snapshot),
             },
         };
         let toml = toml::to_string(&config).unwrap();
         let config_file = work_dir.join(DIFF_CONFIG_FILE);
         fs::write(config_file, toml).unwrap();
 
-        Self { work_dir }
+        Self {
+            work_dir,
+            log_level: opts.log_level,
+        }
     }
 
     pub fn compare(&self) -> Result<CompareSummary> {
         let config_file = self.work_dir.join(DIFF_CONFIG_FILE);
         let mut cmd = Command::new(SYNC_DIFF_INSPECTOR_BIN);
-        cmd.arg(format!("--config={}", config_file.display()));
+        cmd.arg(format!("--config={}", config_file.display()))
+            .arg(format!("--log-level={}", self.log_level));
         let output = cmd.output().expect("failed to execute sync_diff_inspector");
 
         let success = output.status.success();
@@ -65,6 +96,12 @@ impl SyncDiffInspector {
             info!("sync_diff_inspector success"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
         } else {
             error!("sync_diff_inspector failed"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
+            for msg in TOLERATE_ERROR_MSGS {
+                if stdout.contains(msg) || stderr.contains(msg) {
+                    return Err(ErrorInner::ToleratedError(box_err!("{}", msg)))
+                        .context("sync_diff_inspector");
+                }
+            }
         }
 
         let summary_file = self.work_dir.join(OUTPUT_DIR).join("summary.txt");
@@ -280,27 +317,27 @@ impl SyncDiffer {
         downstream: ConnParams,
         tables: Vec<String>,
         compare_interval: Duration,
+        log_level: String,
     ) -> Self {
         fs::create_dir_all(&work_dir).unwrap();
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
-            let use_snapshot = true;
             // Tolerate the error when the "create table" has not been synced.
             let skip_non_existing_table = true;
-            let sync_diff_inspector = SyncDiffInspector::new(
-                work_dir,
-                upstream,
-                downstream,
-                tables,
-                use_snapshot,
+            let opts = SyncDiffInspectorOptions {
                 skip_non_existing_table,
-            );
+                log_level,
+                ..Default::default()
+            };
+            let sync_diff_inspector =
+                SyncDiffInspector::new(work_dir, upstream, downstream, tables, opts);
 
             let mut runner = SyncDiffRunner {
                 sync_diff_inspector,
                 task_rx,
                 compare_interval,
                 skip_until_snapshot: None,
+                success_count: 0,
             };
             runner.run();
         });
@@ -339,6 +376,7 @@ struct SyncDiffRunner {
     task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
     compare_interval: Duration,
     skip_until_snapshot: Option<u64>,
+    success_count: usize,
 }
 
 impl SyncDiffRunner {
@@ -351,6 +389,8 @@ impl SyncDiffRunner {
                         cb(summary);
                     }
                     SyncDiffTask::Stop(cb) => {
+                        // To avoid all compare are failed but tolerated and silently ignored.
+                        assert!(self.success_count > 0);
                         cb(());
                         return;
                     }
@@ -369,7 +409,17 @@ impl SyncDiffRunner {
 
     /// Return `None` when the snapshot of compare result is skipped.
     fn compare(&mut self) -> Option<CompareSummary> {
-        let summary = self.sync_diff_inspector.compare().unwrap();
+        let summary = match self.sync_diff_inspector.compare() {
+            Ok(summary) => {
+                self.success_count += 1;
+                summary
+            }
+            Err(e) if self.is_err_retryable(&e) => {
+                info!("sync_diff_inspector ignore error: {:?}", e);
+                return None;
+            }
+            Err(e) => panic!("compare failed: {:?}", e),
+        };
         if let (Some(skip_until), Some(upstream_snapshot)) =
             (self.skip_until_snapshot, summary.upstream_snapshot)
         {
@@ -381,6 +431,13 @@ impl SyncDiffRunner {
             }
         }
         Some(summary)
+    }
+
+    fn is_err_retryable(&self, err: &Error) -> bool {
+        match err.downcast_ref::<ErrorInner>() {
+            Some(ErrorInner::ToleratedError(_)) => true,
+            _ => false,
+        }
     }
 }
 
