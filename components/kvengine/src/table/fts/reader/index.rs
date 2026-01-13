@@ -257,9 +257,15 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
     async fn collect_hits(&self, sources: &[SearchSource<Pk>]) -> Result<Vec<Hit>> {
         let top_k = super::effective_top_k(&self.query);
         let (shrink_threshold, shrink_to) = if let Some(top_k) = top_k {
-            // Keep TopK*2 final results, because some may be filtered out later due to
-            // MVCC.
-            (top_k * 4, top_k * 2)
+            // We perform cross-source visibility check (`has_newer_versions`) after collecting
+            // hits. For small K, shrinking to K*2 too early may significantly reduce recall
+            // because many top-scoring hits can be filtered out by the visibility check.
+            //
+            // Keep a soft limit with enough redundancy before the visibility check.
+            const MIN_SOFT_LIMIT: usize = 1000;
+            let shrink_to = std::cmp::max(MIN_SOFT_LIMIT, top_k.saturating_mul(2));
+            let shrink_threshold = shrink_to.saturating_mul(2);
+            (shrink_threshold, shrink_to)
         } else {
             (usize::MAX, usize::MAX)
         };
@@ -312,7 +318,13 @@ impl<Pk: PkType> FtsIndexReader<Pk> {
             }
         }
 
-        // Now perform a full visibility check for the result K*2 results.
+        // Cap the candidate set before the full visibility check to bound the number of
+        // `has_newer_versions` calls.
+        if hits.len() > shrink_to {
+            shrink_top_k(&mut hits, shrink_to);
+        }
+
+        // Now perform a full visibility check for the candidates.
         // We do this in-place to avoid extra allocation.
         {
             let len = hits.len();
@@ -639,6 +651,54 @@ mod tests {
         );
         let hits = reader.search(&[]).await.unwrap();
         assert_eq!(hits.len(), 1);
+        assert!(hits[0].score.is_finite());
+    }
+
+    #[tokio::test]
+    async fn top_k_soft_limit_keeps_candidates_after_visibility_filter() {
+        // Regression test: When TopK is small, shrinking to `TopK*2` before visibility filtering
+        // can drop all results if the top hits are shadowed by newer versions.
+        let l0_new = new_packed(71, 1_000)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 6, false, "noise");
+                d(2, 6, false, "noise");
+                d(4, 6, false, "noise");
+                d(5, 6, false, "noise");
+            })
+            .finish_as_file();
+        let l0_old = new_packed(72, 900)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 5, false, "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha");
+                d(2, 5, false, "alpha alpha alpha alpha alpha alpha alpha alpha alpha");
+                d(3, 5, false, "alpha");
+                d(4, 5, false, "alpha alpha");
+                d(5, 5, false, "alpha alpha alpha");
+            })
+            .finish_as_file();
+
+        let mut levels = build_levels();
+        levels.mut_l0(|files| {
+            files.push(l0_old);
+            files.push(l0_new);
+        });
+
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            10,
+            None,
+            None,
+            make_scored_query(&PlainFtsQueryInfo {
+                query: "alpha".into(),
+                top_k: 1,
+                index_id: INDEX_ID,
+                ..Default::default()
+            }),
+        );
+        let hits = reader.search(&[]).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(IntPk::decode(hits[0].pk.as_ref()).unwrap(), 3);
+        assert_eq!(hits[0].version, 5);
         assert!(hits[0].score.is_finite());
     }
 
