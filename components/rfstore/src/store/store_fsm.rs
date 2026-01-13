@@ -2,7 +2,7 @@
 
 use core::panic;
 use std::{
-    collections::{btree_map::BTreeMap, HashMap, HashSet},
+    collections::{btree_map::BTreeMap, HashMap, HashSet, VecDeque},
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut,
@@ -257,6 +257,7 @@ impl RaftBatchSystem {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
             })),
+            peer_io_task_tracker: Arc::new(Mutex::new(HashMap::default())),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta.lock().unwrap())?;
         let readers = store_meta.lock().unwrap().readers.clone();
@@ -925,6 +926,12 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+    /// Tracks the last sent raft index per peer to ensure per-peer ordering.
+    /// When multiple RaftAuxWorker threads process tasks for the same peer,
+    /// this ensures messages are sent to IoWorker in sequential raft index
+    /// order. Key is peer_id, value is the last sent raft index (0 means no
+    /// task sent yet).
+    pub(crate) peer_io_task_tracker: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 pub(crate) struct BusyApplyStatus {
@@ -948,6 +955,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) pending_flushes: VecDeque<IoWorkerTask>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -1022,6 +1030,7 @@ impl RaftContext {
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             remove_dependents: vec![],
+            pending_flushes: VecDeque::new(),
             current_time: None,
             raft_metrics: RaftMetrics::new(false),
             cfg,
