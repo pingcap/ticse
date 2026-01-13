@@ -703,7 +703,6 @@ pub(crate) fn start_workloads(
                 &tpc_bin,
                 tpc_idx,
                 TPCC_RUN_DURATION,
-                switches.enable_tidb_chaos,
                 running.clone(),
             ));
         }
@@ -1074,7 +1073,6 @@ pub(crate) struct Switches {
     pub tidb_gc_lifetime: String, // ReadableDuration, e.g. "90s".
     pub rfengine_target_file_size: ReadableSize,
     pub enable_oss_chaos: bool,
-    pub enable_tidb_chaos: bool,
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
@@ -1109,7 +1107,6 @@ impl Switches {
         let tidb_gc_lifetime = env_param("TIDB_GC_LIFETIME", TIDB_GC_LIFETIME.to_string());
         let rfengine_target_file_size = ReadableSize::mb(8);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
-        let enable_tidb_chaos = env_switch("ENABLE_TIDB_CHAOS");
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
@@ -1136,7 +1133,6 @@ impl Switches {
             tidb_gc_lifetime,
             rfengine_target_file_size,
             enable_oss_chaos,
-            enable_tidb_chaos,
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,

@@ -58,11 +58,6 @@ fn test_random_replication() {
     // Randomly choose from 8MB, 2MB and 512KB to make WAL rotate slower or faster.
     switches.rfengine_target_file_size =
         ReadableSize(*[8 << 20, 2 << 20, 512 << 10].choose(&mut rng).unwrap());
-    if switches.enable_tidb_chaos {
-        switches.tpc_switch_on = false;
-    } else {
-        switches.jepsen_switch_on = false;
-    }
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.
@@ -334,13 +329,6 @@ fn test_random_replication() {
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
-    if switches.enable_tidb_chaos {
-        tc.start_tidb_chaos(
-            Duration::from_secs(10),
-            Duration::from_secs(0),
-            VERIFY_HEALTHY_TIMEOUT,
-        );
-    }
 
     if !async_handles.is_empty() {
         // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS
@@ -360,12 +348,8 @@ fn test_random_replication() {
 
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
-        let sql = format!("replace into `{table_name}` values ({i}, {i}, '{val}')");
-        must_wait_result(
-            || block_on(sqlx::query(&sql).execute(&pool)),
-            30,
-            || "insert data".into(),
-        );
+        let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
 
@@ -484,11 +468,7 @@ fn test_random_replication() {
     let row_key_1 = encode_pd_table_key(table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
-        must_wait_result(
-            || block_on(sqlx::query(&sql).execute(&pool)),
-            30,
-            || format!("update id {}", i),
-        );
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     info!(
@@ -506,11 +486,7 @@ fn test_random_replication() {
     let update_count = 20;
     for _ in 0..update_count {
         let sql = format!("update `{table_name}` set col_i = col_i + 1");
-        must_wait_result(
-            || block_on(sqlx::query(&sql).execute(&pool)),
-            30,
-            || "update workload".into(),
-        );
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
     }
 
     // Restart the replication worker.
@@ -521,11 +497,7 @@ fn test_random_replication() {
     info!("delete workload");
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
-        must_wait_result(
-            || block_on(sqlx::query(&sql).execute(&pool)),
-            30,
-            || format!("delete id {}", i),
-        );
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
@@ -554,9 +526,6 @@ fn test_random_replication() {
 
         // Finish workloads.
         info!("test finished, stop workloads");
-        if switches.enable_tidb_chaos {
-            runtime.block_on(tc.stop_tidb_chaos());
-        }
         running.stop();
         runtime.block_on(async {
             for handle in async_handles {
@@ -602,13 +571,9 @@ fn test_random_replication() {
         let id: i32 = row.get("id");
         let col_i: i32 = row.get("col_i");
         info!("id: {}, col_i: {}", id, col_i);
-        if !switches.enable_tidb_chaos {
-            assert_eq!(id + 1 + update_count, col_i);
-        }
+        assert_eq!(id + 1 + update_count, col_i);
     }
-    if !switches.enable_tidb_chaos {
-        assert_eq!(result.len(), 5);
-    }
+    assert_eq!(result.len(), 5);
 
     // Remove task.
     info!("remove task");

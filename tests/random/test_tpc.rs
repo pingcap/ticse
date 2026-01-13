@@ -99,7 +99,6 @@ pub(crate) fn spawn_tpcc(
     tpc_bin: &str,
     tpc_idx: usize,
     run_duration: Duration,
-    ignore_conn_err: bool,
     running: Running,
 ) -> tokio::task::JoinHandle<()> {
     let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
@@ -131,7 +130,6 @@ pub(crate) fn spawn_tpcc(
                 let params = tc.tidb.conn_params(tidb_idx);
 
                 let mut tpc = Tpc::new(tag, tpc_bin.clone());
-                tpc.ignore_conn_err(ignore_conn_err);
                 tpc.tpcc()
                     .host(&params.host)
                     .port(params.port)
