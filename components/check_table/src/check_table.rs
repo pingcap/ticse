@@ -18,7 +18,11 @@ use kvengine::{
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs, S3Fs},
-    table::{columnar::ColumnarMetaCache, sstable::BlockCache},
+    table::{
+        columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
+        sstable::BlockCache,
+    },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
@@ -524,6 +528,8 @@ impl BackupReader {
             block_cache: BlockCache::None,
             vector_index_cache: None,
             columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
