@@ -557,8 +557,8 @@ mod tests {
     use std::{
         ops::Sub,
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         },
         thread,
         time::{Duration, SystemTime},

@@ -25,13 +25,13 @@ use codec::prelude::*;
 use tipb::FieldType;
 
 use crate::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
-        data_type::ScalarValue,
-        mysql::{decimal::DecimalEncoder, json::JsonEncoder, VectorFloat32Encoder},
         Error, Result,
+        data_type::ScalarValue,
+        mysql::{VectorFloat32Encoder, decimal::DecimalEncoder, json::JsonEncoder},
     },
     expr::EvalContext,
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
 };
 
 const MAX_I8: i64 = i8::MAX as i64;
@@ -194,9 +194,7 @@ pub trait ScalarValueEncoder:
             }
             ScalarValue::Duration(Some(v)) => self.encode_i64(v.to_nanos()).map_err(Error::from),
             ScalarValue::Json(Some(v)) => self.write_json(v.as_ref()),
-            ScalarValue::VectorFloat32(Some(v)) => {
-                self.write_vector_float32(v.as_ref())
-            }
+            ScalarValue::VectorFloat32(Some(v)) => self.write_vector_float32(v.as_ref()),
             _ => unreachable!(),
         }
     }
@@ -233,7 +231,7 @@ mod tests {
     use crate::{
         codec::{
             data_type::ScalarValue,
-            mysql::{duration::NANOS_PER_SEC, Decimal, Duration, Json, Time},
+            mysql::{Decimal, Duration, Json, Time, duration::NANOS_PER_SEC},
         },
         expr::EvalContext,
     };

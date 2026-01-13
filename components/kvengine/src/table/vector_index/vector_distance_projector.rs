@@ -4,17 +4,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_query_datatype::{
-    codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref},
     FieldTypeTp,
+    codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref},
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 
 use crate::{
     ia::types::FileSegmentIdent,
     table::{
+        Error, Result,
         columnar::{Block, ColumnBuffer, ColumnarReader},
         schema_file::{Schema, SchemaBuf},
-        Error, Result,
     },
 };
 

@@ -24,7 +24,7 @@ use tikv_util::{
 use crate::{
     backup,
     backup::{
-        update_service_safe_point, BackupConfig, IncrementalBackupFile, Result, SharedResult,
+        BackupConfig, IncrementalBackupFile, Result, SharedResult, update_service_safe_point,
     },
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
@@ -294,9 +294,7 @@ impl BackupRunner {
         let now = Instant::now_coarse();
         let mut batches = self
             .pending_batches
-            .extract_if(.., |x| {
-                x.backup_time + self.config.backup_delay.0 <= now
-            })
+            .extract_if(.., |x| x.backup_time + self.config.backup_delay.0 <= now)
             .collect::<Vec<_>>();
         let mut last_batch = batches.pop()?;
         // Merge batch.

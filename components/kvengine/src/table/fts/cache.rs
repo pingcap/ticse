@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::Result;
 use clara_fts::IndexReader as ClaraIndexReader;
-use quick_cache::{sync::Cache, Equivalent, Weighter};
+use quick_cache::{Equivalent, Weighter, sync::Cache};
 use tikv_util::sys::SysQuota;
 
 use crate::table::{

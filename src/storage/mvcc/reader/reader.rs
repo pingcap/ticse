@@ -8,7 +8,7 @@ use kvproto::{
     errorpb::{self, EpochNotMatch, StaleCommand},
     kvrpcpb::Context,
 };
-use tikv_kv::{SnapshotExt, SEEK_BOUND};
+use tikv_kv::{SEEK_BOUND, SnapshotExt};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteRef, WriteType};
 
 use crate::storage::{
@@ -16,9 +16,8 @@ use crate::storage::{
         Cursor, CursorBuilder, Error as KvError, ScanMode, Snapshot as EngineSnapshot, Statistics,
     },
     mvcc::{
-        default_not_found_error,
-        reader::{cloud_reader::CloudReader, OverlappedWrite, TxnCommitRecord},
-        Result,
+        Result, default_not_found_error,
+        reader::{OverlappedWrite, TxnCommitRecord, cloud_reader::CloudReader},
     },
 };
 
@@ -896,7 +895,7 @@ pub mod tests {
 
     use concurrency_manager::ConcurrencyManager;
     use engine_rocks::{RocksCfOptions, RocksDbOptions, RocksEngine};
-    use engine_traits::{IterOptions, ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
+    use engine_traits::{ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE, IterOptions};
     use kvproto::{
         kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*},
         metapb::{Peer, Region},
@@ -906,13 +905,13 @@ pub mod tests {
 
     use super::*;
     use crate::storage::{
-        kv::Modify,
-        mvcc::{tests::write, MvccReader, MvccTxn},
-        txn::{
-            acquire_pessimistic_lock, cleanup, commit, prewrite, CommitKind, TransactionKind,
-            TransactionProperties,
-        },
         Engine, TestEngineBuilder,
+        kv::Modify,
+        mvcc::{MvccReader, MvccTxn, tests::write},
+        txn::{
+            CommitKind, TransactionKind, TransactionProperties, acquire_pessimistic_lock, cleanup,
+            commit, prewrite,
+        },
     };
 
     pub struct RegionEngine {

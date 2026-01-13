@@ -13,13 +13,13 @@ use std::{
     ops::Deref,
     path::Path,
     rc::Rc,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{Arc, atomic::AtomicU64},
     thread,
     time::Duration,
     vec,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -37,9 +37,9 @@ use crate::{
     ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     table::{
+        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
-        BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,

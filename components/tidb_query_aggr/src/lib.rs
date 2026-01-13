@@ -111,55 +111,47 @@ pub trait ConcreteAggrFunctionState: std::fmt::Debug + Send + 'static {
 
 #[macro_export]
 macro_rules! update_concrete {
-    ($state:expr, $ctx:expr, $value:expr) => {
-        {
-            let value = $value;
-            unsafe { $state.update_concrete_unsafe($ctx, value.unsafe_into()) }
-        }
-    };
+    ($state:expr, $ctx:expr, $value:expr) => {{
+        let value = $value;
+        unsafe { $state.update_concrete_unsafe($ctx, value.unsafe_into()) }
+    }};
 }
 
 #[macro_export]
 macro_rules! update_vector {
-    ($state:expr, $ctx:expr, $physical_values:expr, $logical_rows:expr) => {
-        {
-            let physical_values = $physical_values;
-            let logical_rows = $logical_rows;
-            unsafe {
-                $state.update_vector_unsafe(
-                    $ctx,
-                    physical_values.phantom_data().unsafe_into(),
-                    physical_values.unsafe_into(),
-                    logical_rows,
-                )
-            }
+    ($state:expr, $ctx:expr, $physical_values:expr, $logical_rows:expr) => {{
+        let physical_values = $physical_values;
+        let logical_rows = $logical_rows;
+        unsafe {
+            $state.update_vector_unsafe(
+                $ctx,
+                physical_values.phantom_data().unsafe_into(),
+                physical_values.unsafe_into(),
+                logical_rows,
+            )
         }
-    };
+    }};
 }
 
 #[macro_export]
 #[allow(clippy::macro_metavars_in_unsafe)]
 macro_rules! update_repeat {
-    ($state:expr, $ctx:expr, $value:expr, $repeat_times:expr) => {
-        {
-            let value = $value;
-            let repeat_times = $repeat_times;
-            unsafe { $state.update_repeat_unsafe($ctx, value.unsafe_into(), repeat_times) }
-        }
-    };
+    ($state:expr, $ctx:expr, $value:expr, $repeat_times:expr) => {{
+        let value = $value;
+        let repeat_times = $repeat_times;
+        unsafe { $state.update_repeat_unsafe($ctx, value.unsafe_into(), repeat_times) }
+    }};
 }
 
 #[macro_export]
 macro_rules! update {
-    ($state:expr, $ctx:expr, $value:expr) => {
-        {
-            let value = $value;
-            #[allow(clippy::macro_metavars_in_unsafe)]
-            unsafe {
-                $state.update_unsafe($ctx, value.unsafe_into())
-            }
+    ($state:expr, $ctx:expr, $value:expr) => {{
+        let value = $value;
+        #[allow(clippy::macro_metavars_in_unsafe)]
+        unsafe {
+            $state.update_unsafe($ctx, value.unsafe_into())
         }
-    };
+    }};
 }
 
 #[macro_export]

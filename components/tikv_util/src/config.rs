@@ -9,16 +9,16 @@ use std::{
     path::{Path, PathBuf},
     str::{self, FromStr},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use online_config::ConfigValue;
 use serde::{
-    de::{self, Unexpected, Visitor},
     Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, Unexpected, Visitor},
 };
 use thiserror::Error;
 
@@ -926,7 +926,7 @@ mod check_data_dir {
 
     use lazy_static::lazy_static;
 
-    use super::{canonicalize_path, ConfigError};
+    use super::{ConfigError, canonicalize_path};
 
     #[derive(Debug, Default)]
     struct FsInfo {
@@ -2037,7 +2037,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_check_kernel() {
-        use super::check_kernel::{check_kernel_params, Checker};
+        use super::check_kernel::{Checker, check_kernel_params};
 
         // The range of vm.swappiness is from 0 to 100.
         let table: Vec<(&str, i64, Box<Checker>, bool)> = vec![

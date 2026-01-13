@@ -12,10 +12,10 @@ use std::{
 
 use collections::HashSet;
 use kvengine::{
+    IoContext,
     context::IaCtx,
     ia::gc::{IaGcConfig, IaGcRunner},
     table::sstable,
-    IoContext,
 };
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;

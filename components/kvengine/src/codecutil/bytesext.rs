@@ -2,7 +2,7 @@
 
 use std::ops::RangeBounds;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 

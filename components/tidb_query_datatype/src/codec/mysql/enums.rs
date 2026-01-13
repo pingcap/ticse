@@ -9,9 +9,12 @@ use codec::prelude::*;
 use tipb::FieldType;
 
 use crate::{
-    codec::{convert::{ToInt, ToStringValue}, Result},
-    expr::EvalContext,
     FieldTypeTp,
+    codec::{
+        Result,
+        convert::{ToInt, ToStringValue},
+    },
+    expr::EvalContext,
 };
 
 #[derive(Clone, Debug)]

@@ -6,15 +6,15 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::BlobCreate;
 
-use super::{builder::*, BlobRef};
+use super::{BlobRef, builder::*};
 use crate::{
     error::IoContext,
     ia::types::FileSegmentIdent,
     table::{
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION,
+        Result, ZSTD_COMPRESSION,
         file::File,
         sstable::{Index, PROP_KEY_ENCRYPTION_VER},
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Result, LZ4_COMPRESSION,
-        NO_COMPRESSION, ZSTD_COMPRESSION,
     },
 };
 
@@ -452,18 +452,18 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use cloud_encryption::EncryptionKey;
-    use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
+    use rand::{Rng, distributions::Alphanumeric, rngs::ThreadRng};
     use rstest::rstest;
     use test_util::init_log_for_test;
 
     use super::*;
     use crate::table::{
+        Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Value, ZSTD_COMPRESSION,
         blobtable::{
-            builder::{BlobTableBuilder, BLOB_ENTRY_META_SIZE},
             BlobRef,
+            builder::{BLOB_ENTRY_META_SIZE, BlobTableBuilder},
         },
         file::InMemFile,
-        Error, InnerKey, Value, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     };
 
     const BLOB_BLOCK_SIZE: u32 = 32 * 1024;

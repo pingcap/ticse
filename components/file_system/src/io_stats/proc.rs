@@ -177,7 +177,7 @@ mod tests {
     };
 
     use libc::O_DIRECT;
-    use maligned::{AsBytes, AsBytesMut, A512};
+    use maligned::{A512, AsBytes, AsBytesMut};
     use tempfile::{tempdir, tempdir_in};
 
     use super::*;

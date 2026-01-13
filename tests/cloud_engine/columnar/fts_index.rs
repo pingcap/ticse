@@ -11,23 +11,24 @@ use kvengine::{
     dfs::FileType,
     table::{
         columnar::{
-            new_int_handle_column_info, new_version_column_info, Block, ColumnarFilterReader,
+            Block, ColumnarFilterReader, new_int_handle_column_info, new_version_column_info,
         },
-        schema_file::{build_schema_file, Schema, SchemaBuf},
+        schema_file::{Schema, SchemaBuf, build_schema_file},
     },
 };
 use schema::schema::StorageClassSpec;
 use test_cloud_server::{
-    copr::{build_row_key, build_row_val_for_fts, SCORE_SAMPLE_DOCS},
-    must_wait, ServerCluster,
+    ServerCluster,
+    copr::{SCORE_SAMPLE_DOCS, build_row_key, build_row_val_for_fts},
+    must_wait,
 };
-use tidb_query_datatype::{expr::EvalContext, FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, expr::EvalContext};
 use tipb::{ColumnInfo, FtsQueryInfo};
 
 use crate::{
     alloc_node_id,
     columnar::{
-        build_where_expr, create_keyspace_and_split_tables, send_schema_file_request, TableScanCtx,
+        TableScanCtx, build_where_expr, create_keyspace_and_split_tables, send_schema_file_request,
     },
 };
 

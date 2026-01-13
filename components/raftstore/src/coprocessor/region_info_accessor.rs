@@ -3,7 +3,7 @@
 use std::{
     collections::Bound::{Excluded, Unbounded},
     fmt::{Display, Formatter, Result as FmtResult},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -18,8 +18,8 @@ use tikv_util::{
 };
 
 use super::{
-    metrics::*, BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost,
-    ObserverContext, RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver,
+    BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost, ObserverContext,
+    RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver, metrics::*,
 };
 
 /// `RegionInfoAccessor` is used to collect all regions' information on this

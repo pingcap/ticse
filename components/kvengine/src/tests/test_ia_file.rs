@@ -7,6 +7,7 @@ use test_util::init_log_for_test;
 use tikv_util::time::Instant;
 
 use crate::{
+    Iterator,
     ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
     next, next_async,
     table::{
@@ -16,7 +17,6 @@ use crate::{
     },
     tests::{new_table, new_test_engine_opt},
     util::test_util::KeyBuilder,
-    Iterator,
 };
 
 #[rstest::rstest]

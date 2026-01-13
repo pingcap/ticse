@@ -3,7 +3,7 @@ use std::{convert::TryInto, fmt::Display, io, sync::Arc};
 
 use async_trait::async_trait;
 use cloud::{
-    blob::{none_to_empty, BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty},
+    blob::{BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty, none_to_empty},
     metrics,
 };
 use futures_util::{
@@ -12,7 +12,7 @@ use futures_util::{
     stream::{StreamExt, TryStreamExt},
 };
 use http::HeaderValue;
-use hyper::{client::HttpConnector, Body, Client, Request, Response, StatusCode};
+use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
 use tame_gcs::{
@@ -22,7 +22,7 @@ use tame_gcs::{
 };
 use tame_oauth::gcp::{ServiceAccountAccess, ServiceAccountInfo, TokenOrRequest};
 use tikv_util::{
-    stream::{error_stream, AsyncReadAsSyncStreamOfBytes, RetryError},
+    stream::{AsyncReadAsSyncStreamOfBytes, RetryError, error_stream},
     time::Instant,
 };
 

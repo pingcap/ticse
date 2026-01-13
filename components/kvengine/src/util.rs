@@ -10,8 +10,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
+    DEL_PREFIXES_KEY, DeletePrefixes, ShardMeta, ShardTag, UserMeta,
     table::{SnapVersion, TxnFile},
-    DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
 };
 
 /// A helper function to evenly distribute `total` into `count` parts.

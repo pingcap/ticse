@@ -9,10 +9,11 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::time::Instant;
 
 use crate::{
+    PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
     engine::PeerData,
     log_batch::RaftLogBlock,
     metrics::{ENGINE_APPLY_DURATION_HISTOGRAM, ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM},
-    region_state_key, PeerStats, WriteBatch, TRUNCATE_ALL_INDEX,
+    region_state_key,
 };
 
 #[derive(Default)]

@@ -5,8 +5,8 @@ use std::{
     io::Cursor,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -17,12 +17,12 @@ use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
 use crate::table::{
+    ChecksumType,
     file::{File, InMemFile},
     fts::{
-        iter::{CommonPk, IntPk, PkReader},
         FtsCache,
+        iter::{CommonPk, IntPk, PkReader},
     },
-    ChecksumType,
 };
 
 #[cfg(any(test, feature = "testexport"))]

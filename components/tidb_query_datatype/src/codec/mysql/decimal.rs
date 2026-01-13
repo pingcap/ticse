@@ -16,10 +16,10 @@ use tikv_util::escape;
 
 use crate::{
     codec::{
+        Error, Result, TEN_POW,
         convert::{self, ConvertTo, ToStringValue},
         data_type::*,
         mysql::DEFAULT_DIV_FRAC_INCR,
-        Error, Result, TEN_POW,
     },
     expr::EvalContext,
 };
@@ -3605,12 +3605,12 @@ mod tests {
         for (frac_incr, lhs_str, rhs_str, div_exp, rem_exp) in cases {
             let lhs: Decimal = lhs_str.parse().unwrap();
             let rhs: Decimal = rhs_str.parse().unwrap();
-            let res =
-                super::do_div_mod(&lhs, &rhs, frac_incr, false).map(|d| d.unwrap().to_string_value());
+            let res = super::do_div_mod(&lhs, &rhs, frac_incr, false)
+                .map(|d| d.unwrap().to_string_value());
             assert_eq!(res, div_exp.map(|s| s.to_owned()));
 
-            let res =
-                super::do_div_mod(&lhs, &rhs, frac_incr, true).map(|d| d.unwrap().to_string_value());
+            let res = super::do_div_mod(&lhs, &rhs, frac_incr, true)
+                .map(|d| d.unwrap().to_string_value());
             assert_eq!(res, rem_exp.map(|s| s.to_owned()));
         }
 

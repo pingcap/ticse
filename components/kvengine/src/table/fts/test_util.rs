@@ -6,6 +6,7 @@ use bytes::Bytes;
 use clara_fts::index_for_test;
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::{
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
         data_type::ScalarValue,
         datum,
@@ -14,29 +15,28 @@ use tidb_query_datatype::{
         table::{encode_common_handle_row_key, encode_row_key},
     },
     expr::EvalContext,
-    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
 };
 use tipb::ColumnInfo;
 
 use crate::{
+    Iterator, WRITE_CF,
     table::{
+        ChecksumType, InnerKey, SnapVersion, Value,
         columnar::{
             Block, ColumnarFile, ColumnarFileBuilder, ColumnarMetaCache, ColumnarTableBuildOptions,
             ColumnarTableBuilder,
         },
         file::{File, InMemFile},
         fts::{
+            FtsCache,
             dedicated_file::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile},
             iter::{CommonPk, IntPk, PkType},
             packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
-            FtsCache,
         },
         memtable::{CfTable, WriteBatch},
-        schema_file::{build_schema_file, Schema, SchemaBuf, SchemaFile},
+        schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
         sstable::{BlockCache, L0Builder, L0Table},
-        ChecksumType, InnerKey, SnapVersion, Value,
     },
-    Iterator, WRITE_CF,
 };
 
 /// Helper utility to build a table [`Schema`] for tests.

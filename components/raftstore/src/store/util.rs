@@ -8,8 +8,8 @@ use std::{
     fmt::Display,
     option::Option,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
 };
 
@@ -22,21 +22,20 @@ use kvproto::{
 };
 use protobuf::{self, Message};
 use raft::{
+    Changer, INVALID_INDEX, RawNode,
     eraftpb::{self, ConfChangeType, ConfState, MessageType, Snapshot},
-    Changer, RawNode, INVALID_INDEX,
 };
 use raft_proto::ConfChangeI;
 use tikv_util::{
-    box_err, debug, info,
+    Either, box_err, debug, info,
     store::{find_peer_by_id, region},
     time::monotonic_raw_now,
-    Either,
 };
 use time::{Duration, Timespec};
 use txn_types::{TimeStamp, WriteBatchFlags};
 
-use super::{metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage, Config};
-use crate::{coprocessor::CoprocessorHost, store::snap::SNAPSHOT_VERSION, Error, Result};
+use super::{Config, metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage};
+use crate::{Error, Result, coprocessor::CoprocessorHost, store::snap::SNAPSHOT_VERSION};
 
 const INVALID_TIMESTAMP: u64 = u64::MAX;
 

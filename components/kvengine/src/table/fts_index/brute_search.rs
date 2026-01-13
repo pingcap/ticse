@@ -5,15 +5,15 @@ use std::{borrow::Cow, sync::Arc};
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
 use tidb_query_datatype::{
-    codec::collation::{encoding::*, Encoding},
     Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+    codec::collation::{Encoding, encoding::*},
 };
 use tipb::{ColumnInfo, FtsQueryInfo};
 
 use crate::table::{
+    Error, Result,
     columnar::{Block, ColumnBuffer, ColumnarFilterReader},
     schema_file::{Schema, SchemaBuf},
-    Error, Result,
 };
 
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;

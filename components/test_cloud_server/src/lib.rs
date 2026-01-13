@@ -58,7 +58,7 @@ fn random_alloc_node_id() -> u16 {
         sync::Mutex,
     };
 
-    use libc::{fcntl, flock, F_SETLK, F_WRLCK, SEEK_SET};
+    use libc::{F_SETLK, F_WRLCK, SEEK_SET, fcntl, flock};
     use rand::Rng;
 
     lazy_static::lazy_static! {

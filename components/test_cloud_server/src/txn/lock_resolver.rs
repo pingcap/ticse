@@ -33,8 +33,8 @@ impl TxnStatus {
     /// If transaction is already committed, the result could be cached.
     /// Otherwise:
     ///   - If l.lock_type is pessimistic lock type:
-    ///     - If its primary lock is pessimistic too, the check txn status result
-    ///       should not be cached.
+    ///     - If its primary lock is pessimistic too, the check txn status
+    ///       result should not be cached.
     ///     - If its primary lock is prewrite lock type, the check txn status
     ///       could be cached.
     ///   - If l.lock_type is prewrite lock type:

@@ -299,7 +299,7 @@ mod tests {
 
     use super::{
         super::encoder_for_test::{Column, RowEncoder},
-        read_le_bytes, RowSlice,
+        RowSlice, read_le_bytes,
     };
     use crate::{codec::data_type::ScalarValue, expr::EvalContext};
 
@@ -367,8 +367,7 @@ mod tests {
         assert_eq!(row.search_in_non_null_ids(33).unwrap(), None);
         assert_eq!(row.search_in_non_null_ids(35).unwrap(), None);
         assert_eq!(
-            row.search_in_non_null_ids(i64::from(u8::MAX) + 2)
-                .unwrap(),
+            row.search_in_non_null_ids(i64::from(u8::MAX) + 2).unwrap(),
             None
         );
         assert_eq!(Some((0, 2)), row.search_in_non_null_ids(1).unwrap());

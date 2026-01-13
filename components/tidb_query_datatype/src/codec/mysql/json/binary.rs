@@ -4,7 +4,7 @@ use std::convert::TryInto;
 
 use codec::number::NumberCodec;
 
-use super::{constants::*, JsonRef, JsonType, ERR_CONVERT_FAILED};
+use super::{ERR_CONVERT_FAILED, JsonRef, JsonType, constants::*};
 use crate::codec::{Result, convert::ToStringValue, mysql::json::path_expr::ArrayIndex};
 
 impl<'a> JsonRef<'a> {

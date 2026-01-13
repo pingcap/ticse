@@ -16,10 +16,10 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
+    Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
     metrics::{REP_KEYSPACE_SERVICE_SAFEPOINT, REP_SAFEPOINT_EVENTS_COUNTER},
     ticdc_util::{ReplicationTaskItem, ReplicationTaskList},
     util::read_from_ticdc,
-    Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
 };
 
 const GC_WORKER_SERVICE_SAFEPOINT_ID: &str = "gc_worker";

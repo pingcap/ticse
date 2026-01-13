@@ -18,16 +18,16 @@ use std::{
 };
 
 use engine_rocks::{
+    RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
     config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
     raw::{
         BlockBasedOptions, Cache, ChecksumType, CompactionPriority, DBCompactionStyle,
         DBCompressionType, DBRateLimiterMode, DBRecoveryMode, LRUCacheOptions,
         PrepopulateBlockCache,
     },
-    RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
 };
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
-use kvengine::{dfs::DFSConfig, KvEngineConfig};
+use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
@@ -41,12 +41,12 @@ use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
 use security::SecurityConfig;
 use serde::{
-    de::{Error as DError, Unexpected},
     Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error as DError, Unexpected},
 };
-use serde_json::{to_value, Map, Value};
+use serde_json::{Map, Value, to_value};
 use tikv_util::{
-    config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
+    config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level},
     sys::SysQuota,
     time::duration_to_sec,
@@ -56,8 +56,8 @@ use tikv_util::{
 use crate::{
     import::Config as ImportConfig,
     server::{
-        gc_worker::GcConfig, lock_manager::Config as PessimisticTxnConfig, Config as ServerConfig,
-        CONFIG_ROCKSDB_GAUGE,
+        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, gc_worker::GcConfig,
+        lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
 };
@@ -207,8 +207,10 @@ fn get_background_job_limits_impl(
     let max_background_jobs = cmp::max(2, cmp::min(defaults.max_background_jobs, cpu_num - 1));
     // Scale flush threads proportionally to cpu cores. Also make sure the number of
     // flush threads doesn't exceed total jobs.
-    let max_background_flushes =
-        cmp::min(max_background_jobs.div_ceil(4), defaults.max_background_flushes);
+    let max_background_flushes = cmp::min(
+        max_background_jobs.div_ceil(4),
+        defaults.max_background_flushes,
+    );
     // Cap max_sub_compactions to allow at least two compactions.
     let max_compactions = max_background_jobs - max_background_flushes;
     let max_sub_compactions: u32 = (max_compactions - 1).clamp(1, defaults.max_sub_compactions);
@@ -3724,8 +3726,8 @@ mod tests {
     use crate::{
         server::config::ServerConfigManager,
         storage::{
-            lock_manager::MockLockManager, txn::flow_controller::FlowController, Storage,
-            TestStorageBuilder,
+            Storage, TestStorageBuilder, lock_manager::MockLockManager,
+            txn::flow_controller::FlowController,
         },
     };
 

@@ -9,8 +9,8 @@ use kvproto::{
 };
 use protobuf::Message;
 use tidb_query_common::storage::{
-    scanner::{RangesScanner, RangesScannerOptions},
     Range,
+    scanner::{RangesScanner, RangesScannerOptions},
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::time::Instant;
@@ -20,12 +20,12 @@ use crate::{
     coprocessor::{
         dag::TikvStorage,
         remote_dispatcher::{
-            encode_remote_request_body, remote_handle_request_with_retry, RemoteContext,
-            RemoteRequest,
+            RemoteContext, RemoteRequest, encode_remote_request_body,
+            remote_handle_request_with_retry,
         },
         *,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics},
+    storage::{Snapshot, Statistics, txn::CloudStore},
 };
 
 // `ChecksumContext` is used to handle `ChecksumRequest`

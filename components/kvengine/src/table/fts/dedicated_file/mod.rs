@@ -5,10 +5,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use bytes::{Buf, Bytes};
 use hexhex::hex;
-use kvenginepb::{fts as ftspb, FtsDedFileInfo};
+use kvenginepb::{FtsDedFileInfo, fts as ftspb};
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
@@ -16,9 +16,9 @@ use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
     codecutil::BytesExt,
     table::{
+        BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
         fts::{CacheKeyRef, FtsCache, FtsCacheValue},
-        BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
 };
 

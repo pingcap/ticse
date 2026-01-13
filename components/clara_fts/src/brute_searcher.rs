@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use tantivy::tokenizer::TextAnalyzer;
 
 /// Search for a specified query within a dataset without any index.

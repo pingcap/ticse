@@ -7,13 +7,13 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::*, *},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb::{self as pb, TxnFileRef};
@@ -32,7 +32,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
-        self,
+        self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
@@ -43,9 +43,8 @@ use crate::{
         sstable::{L0Table, SsTable},
         tiny_meta::TypedTinyMeta,
         vector_index::{VectorIndex, VectorIndexes},
-        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
     },
-    util::{evenly_distribute, TxnFileRefPropertyHelper},
+    util::{TxnFileRefPropertyHelper, evenly_distribute},
     *,
 };
 

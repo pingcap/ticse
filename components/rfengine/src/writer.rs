@@ -10,8 +10,8 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -879,6 +879,7 @@ mod tests {
 
     use super::DmaBuffer;
     use crate::{
+        BATCH_HEADER_SIZE, Error, RfEngine, WalHeader, WriteBatch,
         compact_worker::wal_file_name,
         config::Config,
         iterator::WalIterator,
@@ -887,7 +888,6 @@ mod tests {
             prepare_rfengine_with_idx,
         },
         writer::Version::V2,
-        Error, RfEngine, WalHeader, WriteBatch, BATCH_HEADER_SIZE,
     };
 
     #[test]

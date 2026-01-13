@@ -5,7 +5,7 @@ use std::{
     collections::BinaryHeap,
 };
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use bytes::Bytes;
 use clara_fts::TrackedDirectory;
 use tantivy::{
@@ -375,7 +375,7 @@ fn save_metas(metas: &tantivy::IndexMeta, directory: &dyn tantivy::Directory) ->
 
 #[cfg(test)]
 mod tests {
-    use tantivy::{common::BitSet, DocAddress, DocSet};
+    use tantivy::{DocAddress, DocSet, common::BitSet};
 
     use super::*;
 

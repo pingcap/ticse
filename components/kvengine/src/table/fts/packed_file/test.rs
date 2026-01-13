@@ -12,12 +12,12 @@ use schema::schema::StorageClass;
 
 use super::*;
 use crate::table::{
+    SnapVersion,
     file::{File, FileMmapGuard, InMemFile, LocalFile, MmapData},
     fts::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
     },
-    SnapVersion,
 };
 
 #[cfg(any(test, feature = "testexport"))]

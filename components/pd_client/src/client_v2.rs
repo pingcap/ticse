@@ -16,8 +16,8 @@ use std::{
     fmt::Debug,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant as StdInstant},
 };
@@ -53,19 +53,19 @@ use tikv_util::{
     error, info,
     mpsc::future as mpsc,
     slow_log, thd_name,
-    time::{duration_to_sec, Instant},
+    time::{Instant, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
     warn,
 };
-use tokio::sync::{broadcast, mpsc as tokio_mpsc, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc as tokio_mpsc};
 use txn_types::TimeStamp;
 
 use super::{
+    Config, Error, FeatureGate, REQUEST_TIMEOUT as REQUEST_TIMEOUT_SEC, RegionInfo, Result,
+    UnixSecs,
     client::{CLIENT_PREFIX, CQ_COUNT},
     metrics::*,
-    util::{check_resp_header, PdConnector, TargetInfo},
-    Config, Error, FeatureGate, RegionInfo, Result, UnixSecs,
-    REQUEST_TIMEOUT as REQUEST_TIMEOUT_SEC,
+    util::{PdConnector, TargetInfo, check_resp_header},
 };
 use crate::PdFuture;
 

@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rand::{
-    prelude::{SliceRandom, ThreadRng},
     Rng,
+    prelude::{SliceRandom, ThreadRng},
 };
-use sqlx::{pool::PoolConnection, Executor, MySql, MySqlPool, Row};
+use sqlx::{Executor, MySql, MySqlPool, Row, pool::PoolConnection};
 use tikv_util::{error, info, time::Instant};
 
 use crate::test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE};

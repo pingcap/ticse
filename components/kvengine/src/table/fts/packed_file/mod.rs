@@ -5,20 +5,20 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use bytes::{Buf, Bytes};
 use hexhex::hex;
-use kvenginepb::{fts as ftspb, FtsPackedFileInfo};
+use kvenginepb::{FtsPackedFileInfo, fts as ftspb};
 use protobuf::Message;
 use xorf::{BinaryFuse8, Filter};
 
 use super::iter::{CommonPk, IntPk, PkType};
 use crate::{
-    codecutil::{next_aligned_offset, BytesExt},
+    codecutil::{BytesExt, next_aligned_offset},
     table::{
-        file::{File, FileMmapGuard, TtlCache},
-        fts::{dedicated_file::BytesDirRO, CacheKeyRef, FtsCache, FtsCacheValue},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
+        file::{File, FileMmapGuard, TtlCache},
+        fts::{CacheKeyRef, FtsCache, FtsCacheValue, dedicated_file::BytesDirRO},
     },
 };
 

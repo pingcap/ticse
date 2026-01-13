@@ -8,14 +8,14 @@ use std::{
     io::{self, BufWriter},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     thread,
 };
 
 use log::{self, SetLoggerError};
-use slog::{self, slog_o, Drain, FnValue, Key, OwnedKVList, PushFnValue, Record, KV};
+use slog::{self, Drain, FnValue, KV, Key, OwnedKVList, PushFnValue, Record, slog_o};
 pub use slog::{FilterFn, Level};
 use slog_async::{Async, AsyncGuard, OverflowStrategy};
 use slog_term::{Decorator, PlainDecorator, RecordDecorator};
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn test_log_format_json() {
-        use serde_json::{from_str, Value};
+        use serde_json::{Value, from_str};
         let drain = Mutex::new(json_format(TestWriter, true)).map(slog::Fuse);
         let logger = slog::Logger::root_typed(drain, slog_o!()).into_erased();
 

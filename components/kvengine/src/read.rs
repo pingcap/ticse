@@ -8,8 +8,8 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -22,11 +22,11 @@ use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tidb_query_datatype::{
+    FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
         table::{decode_common_handle, decode_int_handle, decode_table_id},
     },
-    FieldTypeFlag,
 };
 use tikv_util::{
     box_try,
@@ -46,11 +46,14 @@ use crate::{
     limiter::RegionLimiter,
     metrics::{COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM, COLUMNAR_PREFETCH_HISTOGRAM},
     table::{
+        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
+        Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
+        Value,
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            filter::TableScanCtx, Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader,
-            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
+            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, filter::TableScanCtx,
         },
         fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
@@ -58,9 +61,6 @@ use crate::{
         sstable::SsTable,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
-        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
-        Value,
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
@@ -3016,7 +3016,7 @@ impl ConstraintChecker for TxnFileConstraintChecker<'_> {
 mod tests {
     use std::{collections::BTreeMap, iter::Iterator, ops::Deref, sync::Arc};
 
-    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+    use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
     use cloud_encryption::{EncryptionKey, MasterKey};
     use futures::executor::block_on;
@@ -3026,23 +3026,23 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
+        ChangeSet, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess, UserMeta,
+        WRITE_CF,
         apply::create_snapshot_tables,
-        context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
+        context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
-            self,
+            self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
+            TxnFileId,
             columnar::ColumnarMetaCache,
             file::InMemFile,
             memtable::CfTable,
-            sstable::{test_util::build_test_table_with_kvs, BlockCache},
-            InnerKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT,
+            sstable::{BlockCache, test_util::build_test_table_with_kvs},
         },
-        txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+        txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
         util::test_util::KeyBuilder,
-        ChangeSet, Shard, ShardRange, SnapAccess, UserMeta, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
-        WRITE_CF,
     };
 
     const KEYSPACE_ID: u32 = 42;

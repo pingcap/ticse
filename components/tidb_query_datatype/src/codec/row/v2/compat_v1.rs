@@ -5,8 +5,8 @@
 use codec::{number::NumberCodec, prelude::BufferWriter};
 
 use crate::{
-    codec::{datum, datum_codec::DatumFlagAndPayloadEncoder, Error, Result},
     FieldTypeAccessor, FieldTypeTp,
+    codec::{Error, Result, datum, datum_codec::DatumFlagAndPayloadEncoder},
 };
 
 #[inline]
@@ -146,9 +146,9 @@ mod tests {
         V1CompatibleEncoder,
     };
     use crate::{
+        FieldTypeTp,
         codec::{data_type::*, datum_codec::RawDatumDecoder},
         expr::EvalContext,
-        FieldTypeTp,
     };
 
     fn encode_to_v1_compatible(ctx: &mut EvalContext, col: &Column) -> Vec<u8> {

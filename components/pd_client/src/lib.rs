@@ -46,8 +46,8 @@ pub use self::{
     errors::{Error, Result},
     feature_gate::{Feature, FeatureGate},
     util::{
-        merge_bucket_stats, new_bucket_stats, new_bucket_write_stats,
-        simple_merge_bucket_write_stats, PdConnector, REQUEST_RECONNECT_INTERVAL,
+        PdConnector, REQUEST_RECONNECT_INTERVAL, merge_bucket_stats, new_bucket_stats,
+        new_bucket_write_stats, simple_merge_bucket_write_stats,
     },
 };
 

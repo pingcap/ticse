@@ -412,7 +412,7 @@ mod tests {
     use pd_client::BucketMeta;
     use tikv_kv::RocksEngine;
 
-    use super::{ReqContext, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
+    use super::{ReqContext, ReqTag, TLS_COP_METRICS, TimeStamp, Tracker};
     use crate::{coprocessor::ReqContextInner, storage::Statistics};
 
     #[test]

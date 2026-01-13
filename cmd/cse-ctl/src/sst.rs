@@ -11,13 +11,13 @@ use std::{
 use clap::Args;
 use futures::future::join_all;
 use kvengine::{
+    IoContext,
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
     table::{
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},
     },
-    IoContext,
 };
 
 #[derive(Args)]

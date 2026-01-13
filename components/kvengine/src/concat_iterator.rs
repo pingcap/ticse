@@ -3,13 +3,11 @@
 use std::{fmt, iter::Iterator as _};
 
 use crate::{
-    next, next_async, next_version, next_version_async,
+    LevelHandler, next, next_async, next_version, next_version_async,
     table::{
-        search,
+        InnerKey, Iterator, Value, search,
         sstable::{SsTable, TableIterator},
-        InnerKey, Iterator, Value,
     },
-    LevelHandler,
 };
 
 // ConcatIterator concatenates the sequences defined by several iterators.  (It
@@ -217,8 +215,8 @@ mod tests {
         concat_iterator::ConcatIterator,
         next, next_async, next_version, next_version_async,
         table::{
-            sstable::{test_util::*, SsTable},
             InnerKey, Iterator,
+            sstable::{SsTable, test_util::*},
         },
     };
 

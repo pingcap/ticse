@@ -3,23 +3,23 @@
 use std::{
     cell::{RefCell, RefMut},
     cmp::min,
-    collections::{vec_deque, HashMap, VecDeque},
+    collections::{HashMap, VecDeque, vec_deque},
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
-    sync::{atomic::AtomicU64, Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
     vec::Drain,
 };
 
-use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
+use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WriteBatch,
     encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
-    ChangeSet, Engine, FilePrepareType, PrepareOpts, SnapAccess, UserMeta, WriteBatch,
-    ENCRYPTION_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -31,12 +31,12 @@ use kvproto::{
     },
 };
 use log_wrappers::Value;
-use pd_client::{new_bucket_write_stats, BucketStat};
+use pd_client::{BucketStat, new_bucket_write_stats};
 use prometheus::local::LocalHistogram;
 use protobuf::{Message, RepeatedField};
 use raft::{
-    eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
     StateRole,
+    eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
 };
 use raft_proto::eraftpb;
 use raftstore::store::{
@@ -49,7 +49,7 @@ use rand::Rng;
 use tikv_util::{
     box_err, debug, error, info,
     store::{find_peer, find_peer_mut, remove_peer},
-    time::{duration_to_sec, Instant},
+    time::{Instant, duration_to_sec},
     warn,
 };
 use time::Timespec;
@@ -57,12 +57,12 @@ use txn_types::LockType;
 
 use super::*;
 use crate::{
+    RaftRouter, RaftStoreRouter,
     errors::*,
     store::{
         cmd_resp::{bind_term, err_resp},
         metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
     },
-    RaftRouter, RaftStoreRouter,
 };
 
 pub(crate) struct PendingCmd {

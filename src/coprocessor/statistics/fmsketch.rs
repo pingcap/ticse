@@ -94,7 +94,7 @@ mod tests {
     use std::{iter::repeat_n, slice::from_ref};
 
     use tidb_query_datatype::{
-        codec::{datum, datum::Datum, Result},
+        codec::{Result, datum, datum::Datum},
         expr::EvalContext,
     };
 

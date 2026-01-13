@@ -18,17 +18,17 @@ use clap::Args;
 use engine_traits::ListObjectContent;
 use kvengine::{
     dfs,
-    dfs::{try_parse_all_file_id, DFSConfig, Dfs, FileType, S3Fs},
+    dfs::{DFSConfig, Dfs, FileType, S3Fs, try_parse_all_file_id},
 };
 use kvproto::metapb::Store;
 use native_br::{
     common::create_pd_client,
     error::{Error, Result},
 };
-use pd_client::{util::get_all_stores_except_tiflash, RpcClient};
+use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
-use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, mpsc::Sender};
 
 /// DFS GC Rules:
 ///

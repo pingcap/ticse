@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
-use prometheus::{local::LocalHistogram, Histogram};
+use prometheus::{Histogram, local::LocalHistogram};
 use yatp::{
-    pool::{CloneRunnerBuilder, Local, Runner},
-    queue::{multilevel, QueueType, TaskCell as _},
-    task::future::{Runner as FutureRunner, TaskCell},
     ThreadPool,
+    pool::{CloneRunnerBuilder, Local, Runner},
+    queue::{QueueType, TaskCell as _, multilevel},
+    task::future::{Runner as FutureRunner, TaskCell},
 };
 
 use crate::{

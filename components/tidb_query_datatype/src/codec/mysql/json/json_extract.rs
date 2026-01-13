@@ -4,8 +4,8 @@ use collections::HashSet;
 
 use super::{
     super::Result,
-    path_expr::{PathExpression, PathLeg},
     Json, JsonRef, JsonType,
+    path_expr::{PathExpression, PathLeg},
 };
 use crate::codec::mysql::json::path_expr::{ArrayIndex, ArraySelection, KeySelection};
 
@@ -200,13 +200,15 @@ mod tests {
 
     use super::{
         super::path_expr::{
-            PathExpressionFlag, PATH_EXPRESSION_CONTAINS_ASTERISK,
-            PATH_EXPRESSION_CONTAINS_DOUBLE_ASTERISK,
+            PATH_EXPRESSION_CONTAINS_ASTERISK, PATH_EXPRESSION_CONTAINS_DOUBLE_ASTERISK,
+            PathExpressionFlag,
         },
         *,
     };
-    use crate::codec::convert::ToStringValue;
-    use crate::codec::mysql::json::path_expr::{ArrayIndex, PATH_EXPRESSION_CONTAINS_RANGE};
+    use crate::codec::{
+        convert::ToStringValue,
+        mysql::json::path_expr::{ArrayIndex, PATH_EXPRESSION_CONTAINS_RANGE},
+    };
 
     fn select_from_left(index: usize) -> PathLeg {
         PathLeg::ArraySelection(ArraySelection::Index(ArrayIndex::Left(index as u32)))

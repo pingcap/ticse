@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use clara_fts::BitmapFilter;
 
-use super::{lp_key, merge_fts_l0_l1, PackedFileMergeOpt};
+use super::{PackedFileMergeOpt, lp_key, merge_fts_l0_l1};
 use crate::table::fts::{
     dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
     iter::{IntPk, OrderedPkIterator, PkReader, PkType},

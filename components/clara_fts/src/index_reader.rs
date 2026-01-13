@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 
 /// IndexReader reads index file for full text searching.
 pub struct IndexReader {

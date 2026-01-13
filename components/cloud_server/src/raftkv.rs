@@ -11,8 +11,8 @@ use std::{
     pin::Pin,
     result,
     sync::{
-        atomic::{AtomicU8, Ordering},
         Arc,
+        atomic::{AtomicU8, Ordering},
     },
     task::Poll,
     time::Duration,
@@ -21,7 +21,7 @@ use std::{
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{task::AtomicWaker, Future, Stream, StreamExt};
+use futures::{Future, Stream, StreamExt, task::AtomicWaker};
 use kvproto::{
     errorpb,
     kvrpcpb::{Context, IsolationLevel},
@@ -31,19 +31,18 @@ use kvproto::{
     },
 };
 use raft::{
-    eraftpb::{self, MessageType},
     StateRole,
+    eraftpb::{self, MessageType},
 };
 use raftstore::coprocessor::{
-    dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
+    Coprocessor, CoprocessorHost, ReadIndexObserver, dispatcher::BoxReadIndexObserver,
 };
 use rfstore::{
-    store,
+    Error as RaftServerError, RaftStoreRouter, store,
     store::{
-        rlog, Callback as StoreCallback, CustomBuilder, LocalReader, ReadIndexContext,
-        ReadResponse, RegionSnapshot, WriteResponse,
+        Callback as StoreCallback, CustomBuilder, LocalReader, ReadIndexContext, ReadResponse,
+        RegionSnapshot, WriteResponse, rlog,
     },
-    Error as RaftServerError, RaftStoreRouter,
 };
 use thiserror::Error;
 use tikv::{
@@ -966,7 +965,7 @@ fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
 mod tests {
     use std::{
         iter::FromIterator,
-        sync::{mpsc, Mutex},
+        sync::{Mutex, mpsc},
     };
 
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
@@ -1052,8 +1051,8 @@ mod tests {
     fn test_custom_raft_log() {
         use kvproto::kvrpcpb::AssertionLevel;
         use tikv::storage::{
-            kv::TestEngineBuilder, lock_manager::MockLockManager, test_util::expect_ok_callback,
-            txn::commands, TestStorageBuilderApiV1,
+            TestStorageBuilderApiV1, kv::TestEngineBuilder, lock_manager::MockLockManager,
+            test_util::expect_ok_callback, txn::commands,
         };
         use txn_types::Mutation;
 

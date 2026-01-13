@@ -4,8 +4,8 @@ use std::io::Read;
 
 use byteorder::{ByteOrder, LittleEndian};
 use flate2::{
-    read::{ZlibDecoder, ZlibEncoder},
     Compression,
+    read::{ZlibDecoder, ZlibEncoder},
 };
 use openssl::hash::{self, MessageDigest};
 use tidb_query_codegen::rpn_fn;

@@ -3,10 +3,10 @@
 use std::convert::TryInto;
 
 use super::{
-    bit_vec::BitVec, ChunkRef, ChunkedVec, UnsafeRefInto, VectorFloat32, VectorFloat32Ref,
+    ChunkRef, ChunkedVec, UnsafeRefInto, VectorFloat32, VectorFloat32Ref, bit_vec::BitVec,
 };
 use crate::{
-    codec::{datum, Error, Result},
+    codec::{Error, Result, datum},
     impl_chunked_vec_common,
 };
 

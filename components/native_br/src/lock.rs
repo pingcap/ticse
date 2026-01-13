@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{hash_map::Entry::Vacant, HashMap},
+    collections::{HashMap, hash_map::Entry::Vacant},
     default::Default,
     sync::Arc,
 };
@@ -19,9 +19,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use txn_types::{Lock, LockType, ReqType, TimeStamp};
 
 use crate::{
+    Result,
     common::{RawRegion, RegionMetaGetter},
     error::Error,
-    Result,
 };
 
 // Limit the batch size to avoid exceed the size of mem tables.

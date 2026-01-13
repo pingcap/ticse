@@ -7,21 +7,21 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt::{Display, Formatter},
     fs,
-    fs::{create_dir_all, File, OpenOptions},
+    fs::{File, OpenOptions, create_dir_all},
     mem,
     ops::{Deref, DerefMut},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
+use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
@@ -40,7 +40,7 @@ use tikv_util::{
 use crate::{
     config::Config,
     log_batch::{RaftLogBlock, RaftLogs},
-    manifest::{manifest_path, persist_change_set, Manifest},
+    manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
     service_worker::{ServiceTask, ServiceWorker, WalProgress},

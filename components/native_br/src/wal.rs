@@ -13,8 +13,8 @@ use rfengine::WalChunkMeta;
 use tikv_util::error;
 
 use crate::{
-    common::{LocalObject, TempLocalObject},
     Result,
+    common::{LocalObject, TempLocalObject},
 };
 
 /// Data of remote WAL chunk. Resides in memory or local file.

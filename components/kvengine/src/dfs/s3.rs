@@ -6,8 +6,8 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -21,10 +21,10 @@ use futures::StreamExt;
 use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use rusoto_core::{
+    HttpClient, HttpDispatchError, Region, RusotoError,
     param::{Params, ServiceParams},
     request::{BufferedHttpResponse, HttpResponse},
     signature::SignedRequest,
-    HttpClient, HttpDispatchError, Region, RusotoError,
 };
 use rusoto_s3::{
     CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
@@ -34,10 +34,9 @@ use tikv_util::{box_join_err, errors::BoxError, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self,
+    self, Dfs, Error, Options, ReservableWriter,
     config::{Config, ConnOptions},
     metrics::*,
-    Dfs, Error, Options, ReservableWriter,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -1565,7 +1564,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        dfs::{test_util::new_test_s3fs, FileType},
+        dfs::{FileType, test_util::new_test_s3fs},
         table::{
             file::{File, LocalFile},
             sstable::new_filename,

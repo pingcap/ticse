@@ -93,8 +93,7 @@ impl FlowControlHelper {
     }
 
     pub fn enabled(&self) -> bool {
-        self.flow_controller.enabled()
-            || self.region_limiter.as_ref().is_some_and(|s| s.enabled())
+        self.flow_controller.enabled() || self.region_limiter.as_ref().is_some_and(|s| s.enabled())
     }
 
     pub fn is_unlimited(&self) -> bool {
