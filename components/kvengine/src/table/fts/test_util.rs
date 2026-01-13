@@ -28,11 +28,11 @@ use crate::{
         },
         file::{File, InMemFile},
         fts::{
+            FtsCache,
             dedicated_file::{DedicatedFileBuilder, DedicatedFileBuilderOptions, EDedicatedFile},
             iter::{CommonPk, IntPk, PkType},
             packed_file::{PackedFile, PackedFileBuilder, PackedFileBuilderOptions},
             reader::VIRTUAL_SCORE_COLUMN_ID,
-            FtsCache,
         },
         memtable::{CfTable, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},

@@ -13,7 +13,7 @@ use kvengine::{
     LOCK_CF,
     read::Iterator,
     table::{
-        columnar::{filter::TableScanCtx, Block, ColumnarFilterReader, HANDLE_COL_ID},
+        columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
         fts,
     },
 };

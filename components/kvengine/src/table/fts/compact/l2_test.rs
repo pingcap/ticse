@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
+use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 
 use super::merge_fts_l2_files;
 use crate::table::{

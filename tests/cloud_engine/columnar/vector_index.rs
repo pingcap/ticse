@@ -23,7 +23,7 @@ use kvengine::{
             new_int_handle_column_info, new_version_column_info,
         },
         fts::{FtsCache, FtsDeltaCache},
-        schema_file::{build_schema_file, Schema, SchemaBuf},
+        schema_file::{Schema, SchemaBuf, build_schema_file},
         sstable::BlockCache,
         vector_index::{VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache, VectorIndexConfig},
     },

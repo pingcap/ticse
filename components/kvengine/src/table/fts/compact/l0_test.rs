@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use clara_fts::test_util::{make_unscored_query, PlainFtsQueryInfo};
+use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 use kvenginepb::fts::FullTextIndexDef;
 use tidb_query_datatype::FieldTypeTp;
 

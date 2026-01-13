@@ -26,12 +26,12 @@ use kvengine::{
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
+        ChecksumType,
         columnar::ColumnarMetaCache,
         file::File,
         fts::{FtsCache, FtsDeltaCache},
         schema_file::SchemaFile,
         sstable::BlockCache,
-        ChecksumType,
     },
     txn_chunk_manager::TxnChunkManager,
 };

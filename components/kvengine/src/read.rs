@@ -56,8 +56,8 @@ use crate::{
             GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, filter::TableScanCtx,
         },
         fts::{
-            validate_schema, FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
-            FtsDropScoreNullableReader, FtsJoinReader,
+            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
+            FtsDropScoreNullableReader, FtsJoinReader, validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
