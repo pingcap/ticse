@@ -371,18 +371,19 @@ impl SyncDiffer {
                         } else {
                             let elapsed = last_upstream_time.saturating_elapsed();
                             if elapsed > no_progress_timeout {
-                                panic!("sync_diff: no progress for {:?}", elapsed);
+                                panic!("sync_diff: no progress for {:?}, snapshot {}", elapsed, upstream_snapshot);
                             }
                         }
                     }
                     ok
                 },
                 || {
+                    let last_snapshot = last_upstream_snapshot.get();
                     let lag = Duration::from_millis(
-                        TimeStamp::from(sync_ts.saturating_sub(last_upstream_snapshot.get()))
+                        TimeStamp::from(sync_ts.saturating_sub(last_snapshot))
                             .physical(),
                     );
-                    format!("sync_diff: wait sync to {sync_ts} timeout, lag: {lag:?}")
+                    format!("sync_diff: wait sync to {sync_ts} timeout, lag: {lag:?}, last_snapshot: {last_snapshot}")
                 },
             );
     }
