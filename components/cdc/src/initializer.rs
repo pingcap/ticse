@@ -26,7 +26,7 @@ use rfstore::{
 };
 use tikv::storage::{
     kv::Snapshot,
-    mvcc::{CloudReader, InMemoryLockContext},
+    mvcc::CloudReader,
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
 };
 use tikv_util::{
@@ -248,21 +248,8 @@ impl Initializer {
             // should be the whole region span instead of subscribed span,
             // because those locks will be shared between multiple Downstreams.
             let mut reader = CloudReader::new(snap.get_kvengine_snap().unwrap().clone(), false);
-            let in_memory_ctx = snap.txn_ext.as_ref().map(|txn_ext| {
-                let term = snap.term.map(|t| t.get()).unwrap_or(0);
-                let version = snap
-                    .region
-                    .as_ref()
-                    .map(|r| r.get_region_epoch().get_version())
-                    .unwrap_or(0);
-                InMemoryLockContext {
-                    txn_ext: txn_ext.clone(),
-                    term,
-                    version,
-                }
-            });
             let (key_locks, has_remain) =
-                reader.scan_locks(in_memory_ctx, None, None, |_| true, 0)?;
+                reader.scan_locks_from_storage(None, None, |_| true, 0)?;
             assert!(!has_remain);
             let mut locks = BTreeMap::<Key, MiniLock>::new();
             for (key, lock) in key_locks {
