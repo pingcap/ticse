@@ -444,7 +444,7 @@ where
         let cdc_handle_clone = cdc_handle.clone();
         let req = async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let callback = Callback::Read(Box::new(move |resp| {
+            let callback = Callback::read(Box::new(move |resp| {
                 let resp = if resp.response.get_header().has_error() {
                     None
                 } else {
