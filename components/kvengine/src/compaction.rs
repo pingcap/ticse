@@ -2406,10 +2406,6 @@ impl Engine {
             return None;
         }
 
-        if dropped_indexes.is_empty() {
-            return None;
-        }
-
         let mut update = pb::FtsUpdate::new();
         for (table_id, index_id) in dropped_indexes.iter().copied() {
             let mut tbl_idx_id = TableIndexId::new();
