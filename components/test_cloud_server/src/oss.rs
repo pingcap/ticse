@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -53,6 +53,11 @@ struct ServiceContext {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
+
+    // Optional features for testing Copy Immutable behavior.
+    copy_immutable_supported: Arc<AtomicBool>,
+    record_object_hash: Arc<AtomicBool>,
+    object_hashes: Mutex<HashMap<String /* file path */, String /* hash */>>,
 }
 
 impl ServiceContext {
@@ -79,6 +84,14 @@ impl ServiceContext {
 
     fn remove_tags(&self, file_path: String) {
         self.tagging.lock().unwrap().remove(&file_path);
+    }
+
+    fn set_hash(&self, file_path: String, hash: String) {
+        self.object_hashes.lock().unwrap().insert(file_path, hash);
+    }
+
+    fn get_hash(&self, file_path: &str) -> Option<String> {
+        self.object_hashes.lock().unwrap().get(file_path).cloned()
     }
 
     async fn do_delay(&self) {
@@ -121,6 +134,10 @@ pub struct ObjectStorageService {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
+
+    // Optional features for Copy Immutable tests.
+    copy_immutable_supported: Arc<AtomicBool>,
+    record_object_hash: Arc<AtomicBool>,
 }
 
 impl ObjectStorageService {
@@ -141,7 +158,25 @@ impl ObjectStorageService {
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
+
+            copy_immutable_supported: Arc::new(AtomicBool::new(false)),
+            record_object_hash: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Enable/disable honoring `If-None-Match: *` for CopyObject.
+    ///
+    /// Default is disabled (incompatible), to preserve existing test behavior.
+    pub fn set_copy_immutable_supported(&self, supported: bool) {
+        self.copy_immutable_supported
+            .store(supported, Ordering::Relaxed);
+    }
+
+    /// Enable/disable recording a comparable hash header for HEAD.
+    ///
+    /// Default is disabled (no hash headers returned).
+    pub fn set_record_object_hash(&self, enabled: bool) {
+        self.record_object_hash.store(enabled, Ordering::Relaxed);
     }
 
     pub fn port(&self) -> u16 {
@@ -264,8 +299,14 @@ impl ObjectStorageService {
             tmp_file_path.to_str().unwrap()
         );
 
+        let record_hash = ctx.record_object_hash.load(Ordering::Relaxed);
+        let mut crc32 = crc32fast::Hasher::new();
         while let Some(chunk) = body.next().await {
-            file.write_all(chunk?.chunk()).await?;
+            let chunk = chunk?;
+            if record_hash {
+                crc32.update(chunk.chunk());
+            }
+            file.write_all(chunk.chunk()).await?;
         }
         file.sync_all().await?;
         let len = file.metadata().await?.len();
@@ -280,6 +321,12 @@ impl ObjectStorageService {
             file_path.to_str().unwrap(),
             len
         );
+
+        if record_hash {
+            let hash = format!("{:08x}", crc32.finalize());
+            ctx.set_hash(file_path.to_str().unwrap().to_owned(), hash);
+        }
+
         let resp = Response::new(Body::from(format!("file length {}", len)));
         Ok(resp)
     }
@@ -328,7 +375,16 @@ impl ObjectStorageService {
             file_path.to_str().unwrap()
         );
         let res = match fs::metadata(file_path.to_str().unwrap()).await {
-            Ok(_) => Response::new(Body::empty()),
+            Ok(meta) => {
+                let mut resp = Response::builder();
+                resp = resp.header("Content-Length", meta.len().to_string());
+                if ctx.record_object_hash.load(Ordering::Relaxed) {
+                    if let Some(h) = ctx.get_hash(file_path.to_str().unwrap()) {
+                        resp = resp.header("x-cse-hash-crc32", h);
+                    }
+                }
+                resp.status(StatusCode::OK).body(Body::empty()).unwrap()
+            }
             Err(_) => {
                 info!("handle_get_object: path not found: {}", parts.uri.path());
                 Self::not_found()
@@ -472,6 +528,20 @@ impl ObjectStorageService {
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
 
+        // Optional Copy Immutable support: honor `If-None-Match: *`.
+        if ctx.copy_immutable_supported.load(Ordering::Relaxed) {
+            if let Some(v) = parts.headers.get("If-None-Match") {
+                if v.to_str().unwrap_or_default().trim() == "*" {
+                    if fs::metadata(file_path.to_str().unwrap()).await.is_ok() {
+                        return Ok(Response::builder()
+                            .status(StatusCode::PRECONDITION_FAILED)
+                            .body(Body::from("PreconditionFailed"))
+                            .unwrap());
+                    }
+                }
+            }
+        }
+
         if copy_source != target {
             let source = Self::make_file_path(&ctx.store_path, &format!("/{}", copy_source));
             let parent = file_path.parent().unwrap();
@@ -486,6 +556,17 @@ impl ObjectStorageService {
                     file_path.display(),
                 )
             })?;
+
+            if ctx.record_object_hash.load(Ordering::Relaxed) {
+                let src = source.as_os_str().to_str().unwrap();
+                let dst = file_path.as_os_str().to_str().unwrap();
+                if let Some(h) = ctx.get_hash(src) {
+                    ctx.set_hash(dst.to_owned(), h);
+                } else if let Ok(bytes) = std::fs::read(&source) {
+                    let h = format!("{:08x}", crc32fast::hash(&bytes));
+                    ctx.set_hash(dst.to_owned(), h);
+                }
+            }
         }
 
         ctx.maybe_override_mtime(&file_path)?;
@@ -719,6 +800,10 @@ impl ObjectStorageService {
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
             as_if_date: self.as_if_date.clone(),
+
+            copy_immutable_supported: self.copy_immutable_supported.clone(),
+            record_object_hash: self.record_object_hash.clone(),
+            object_hashes: Default::default(),
         });
         let make_svc = make_service_fn(move |_conn| {
             let ctx = ctx.clone();

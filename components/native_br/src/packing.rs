@@ -47,6 +47,12 @@ use crate::{
 
 const WORKING_PATH_PREFIX: &str = "pack";
 
+async fn probe_copy_immutable_best_effort(dfs: &S3Fs) -> bool {
+    dfs.probe_copy_immutable_compatibility()
+        .await
+        .unwrap_or(false)
+}
+
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
 
@@ -391,9 +397,29 @@ pub struct MigratePackEnv {
     dfs: Arc<S3Fs>,
     packed: PackedBackup,
     exotic_path: String,
+    use_copy_immutable: bool,
 }
 
 impl MigratePackEnv {
+    async fn probe_copy_immutable_best_effort(&mut self) -> bool {
+        let supported = probe_copy_immutable_best_effort(&self.dfs).await;
+        self.use_copy_immutable = supported;
+        supported
+    }
+
+    async fn raw_copy_object(&self, source_key: String, target_key: String) -> Result<()> {
+        if self.use_copy_immutable {
+            self.dfs
+                .raw_copy_object_immutable(&source_key, &target_key, None, None)
+                .await
+        } else {
+            self.dfs
+                .raw_copy_object(&source_key, &target_key, None, None)
+                .await
+        }?;
+        Ok(())
+    }
+
     pub fn get_packed_backup(&self) -> &PackedBackup {
         &self.packed
     }
@@ -455,6 +481,8 @@ impl MigratePackEnv {
             dfs: s3fs,
             packed,
             exotic_path: exotic_path.to_owned(),
+            // Probe is done by callers (copy/unpack runs) so we can cleanly fall back.
+            use_copy_immutable: false,
         })
     }
 }
@@ -565,6 +593,7 @@ impl CopyPackedRun {
     }
 
     pub async fn execute(&mut self) -> Result<CopiedPackedBackup> {
+        self.menv.probe_copy_immutable_best_effort().await;
         let new_files = self.copy_ssts().await?;
 
         self.reporter.report_step(CopyStep::SaveMeta);
@@ -609,8 +638,7 @@ impl CopyPackedRun {
             let mut new_file = file.clone();
             futures.push(async move {
                 self.menv
-                    .dfs
-                    .raw_copy_object(&source_key, &target_key, None, None)
+                    .raw_copy_object(source_key, target_key.clone())
                     .await?;
                 new_file.set_file_abs_path(target_key);
                 Result::Ok(new_file)
@@ -684,6 +712,8 @@ impl UnpackRun {
                 self.menv.packed.unpacked_from
             )));
         }
+        self.menv.probe_copy_immutable_best_effort().await;
+
         self.unpack_ssts().await?;
 
         let packed_backup_name = Utc::now()
@@ -725,7 +755,11 @@ impl UnpackRun {
                 futures::future::ok(())
             })
             .await?;
-        self.move_files().await?;
+        if self.menv.use_copy_immutable {
+            self.move_files_immutable().await?;
+        } else {
+            self.move_files_overwrite().await?;
+        }
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
             self.rewrite_changeset(shard)?;
@@ -734,9 +768,8 @@ impl UnpackRun {
         Ok(())
     }
 
-    async fn paged_allocate_new_ids(&self) -> Result<Vec<u64>> {
+    async fn paged_allocate_ids(&self, to_allocate: usize) -> Result<Vec<u64>> {
         let id_alloc = PdIdAllocator::new(self.pd_client.clone());
-        let to_allocate = self.menv.packed.get_content_file_refs().len();
         let mut new_ids = Vec::with_capacity(to_allocate);
         while new_ids.len() < to_allocate {
             // PD's default configuration allows allocate 1 << 18 tso per `tso` call.
@@ -746,18 +779,17 @@ impl UnpackRun {
             let allocate_batch = Ord::min(MAX_ID_BATCH, need_to_allocate);
             new_ids.extend(id_alloc.alloc_id_async(allocate_batch).await?);
         }
-        assert_eq!(
-            new_ids.len(),
-            self.menv.packed.get_content_file_refs().len()
-        );
+        assert_eq!(new_ids.len(), to_allocate);
         Ok(new_ids)
     }
 
-    async fn move_files(&mut self) -> Result<()> {
+    async fn move_files_overwrite(&mut self) -> Result<()> {
         let max_conc = 128;
         let mut futures = FuturesUnordered::new();
         self.reporter.report_step(UnpackStep::AllocateNewIds);
-        let new_ids = self.paged_allocate_new_ids().await?;
+        let new_ids = self
+            .paged_allocate_ids(self.menv.packed.get_content_file_refs().len())
+            .await?;
         let total = self.menv.packed.content_file_refs.len();
         let mut finished = 0usize;
 
@@ -791,10 +823,8 @@ impl UnpackRun {
                     Error::Other(box_err!("unknown file type {}", file.file_type))
                 })?,
             );
-            let dfs = self.menv.dfs.as_ref();
-            futures.push(async move {
-                dfs.raw_copy_object(&source_key, &target_key, None, None)
-                    .await?;
+            futures.push(async {
+                self.menv.raw_copy_object(source_key, target_key).await?;
                 Result::Ok(())
             });
         }
@@ -808,6 +838,153 @@ impl UnpackRun {
                 futures::future::ok(())
             })
             .await?;
+        Ok(())
+    }
+
+    async fn move_files_immutable(&mut self) -> Result<()> {
+        enum MoveOutcome {
+            Done {
+                old_id: u64,
+            },
+            Conflict {
+                file: FileRef,
+                source_key: String,
+                file_type: FileType,
+            },
+        }
+
+        let max_conc = 128;
+        let mut futures = FuturesUnordered::new();
+        let total = self.menv.packed.content_file_refs.len();
+        let mut finished = 0usize;
+        let mut conflicts: Vec<(FileRef, String, FileType)> = vec![];
+
+        for file in self.menv.packed.get_content_file_refs().iter() {
+            self.reporter
+                .report_step(UnpackStep::MoveTableFiles { total, finished });
+
+            if futures.len() > max_conc {
+                match futures.try_next().await?.unwrap() {
+                    MoveOutcome::Done { old_id } => {
+                        self.id_remap.insert(old_id, old_id);
+                        finished += 1;
+                    }
+                    MoveOutcome::Conflict {
+                        file,
+                        source_key,
+                        file_type,
+                    } => {
+                        conflicts.push((file, source_key, file_type));
+                    }
+                }
+            }
+
+            let source_key = format!(
+                "{}/{}",
+                self.menv.packed.content_bucket,
+                file.get_file_abs_path()
+            );
+            let file_cloned = file.clone();
+            let target_id = file.file_id;
+            let file_type = FileType::from_u8(file.file_type as u8)
+                .ok_or_else(|| Error::Other(box_err!("unknown file type {}", file.file_type)))?;
+            let target_key = self.menv.dfs.file_key(target_id, file_type);
+            let menv = &self.menv;
+
+            futures.push(async move {
+                match menv
+                    .raw_copy_object(source_key.clone(), target_key.clone())
+                    .await
+                {
+                    Ok(()) => Result::Ok(MoveOutcome::Done {
+                        old_id: file_cloned.file_id,
+                    }),
+                    Err(err) => {
+                        // Only treat it as an ID conflict when the target already exists.
+                        let exists = menv
+                            .dfs
+                            .exist(target_key.clone(), target_key.clone())
+                            .await?;
+                        if exists {
+                            Result::Ok(MoveOutcome::Conflict {
+                                file: file_cloned,
+                                source_key,
+                                file_type,
+                            })
+                        } else {
+                            Err(err.into())
+                        }
+                    }
+                }
+            });
+        }
+
+        while let Some(out) = futures.try_next().await? {
+            match out {
+                MoveOutcome::Done { old_id } => {
+                    self.id_remap.insert(old_id, old_id);
+                }
+                MoveOutcome::Conflict {
+                    file,
+                    source_key,
+                    file_type,
+                } => {
+                    conflicts.push((file, source_key, file_type));
+                }
+            }
+            finished += 1;
+            self.reporter
+                .report_step(UnpackStep::MoveTableFiles { total, finished });
+        }
+
+        // Blob files cannot be rewritten, so any conflict here is fatal.
+        for (file, ..) in &conflicts {
+            if file.file_type == FileType::Blob as u32 {
+                return Err(Error::Incompatible(format!(
+                    "blob file id {} conflicts and cannot be rewritten",
+                    file.file_id
+                )));
+            }
+        }
+
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+
+        // Allocate new IDs only for the files that truly conflict.
+        self.reporter.report_step(UnpackStep::AllocateNewIds);
+        let new_ids = self.paged_allocate_ids(conflicts.len()).await?;
+
+        let max_conc = 128;
+        let mut futures = FuturesUnordered::new();
+        let mut finished = 0usize;
+        for ((file, source_key, file_type), new_id) in
+            conflicts.into_iter().zip(new_ids.into_iter())
+        {
+            self.reporter
+                .report_step(UnpackStep::MoveTableFiles { total, finished });
+            if futures.len() > max_conc {
+                futures.try_next().await?;
+                finished += 1;
+            }
+
+            self.id_remap.insert(file.file_id, new_id);
+            let target_key = self.menv.dfs.file_key(new_id, file_type);
+            futures.push(async {
+                self.menv.raw_copy_object(source_key, target_key).await?;
+                Result::Ok(())
+            });
+        }
+
+        futures
+            .try_for_each(|()| {
+                finished += 1;
+                self.reporter
+                    .report_step(UnpackStep::MoveTableFiles { total, finished });
+                futures::future::ok(())
+            })
+            .await?;
+
         Ok(())
     }
 
@@ -838,18 +1015,20 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
 
-        // NOTE: maybe parallelize this? this might be slow once there are many blob
-        // files.
-        for blob_file in changeset.get_snapshot().get_blob_creates() {
-            let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
-            let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
-            if conflicting_blob {
-                // Note: after a failed restoration this may make the backup cannot be
-                // restored forever, perhaps we need to compare the sha256 between the files.
-                return Err(Error::Incompatible(format!(
-                    "the blob create {:?} conflicts",
-                    blob_file
-                )));
+        if !self.menv.use_copy_immutable {
+            // NOTE: maybe parallelize this? this might be slow once there are many blob
+            // files.
+            for blob_file in changeset.get_snapshot().get_blob_creates() {
+                let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
+                let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
+                if conflicting_blob {
+                    // Note: after a failed restoration this may make the backup cannot be
+                    // restored forever, perhaps we need to compare the sha256 between the files.
+                    return Err(Error::Incompatible(format!(
+                        "the blob create {:?} conflicts",
+                        blob_file
+                    )));
+                }
             }
         }
         Ok(())
@@ -869,8 +1048,10 @@ impl UnpackRun {
                     old_id
                 ))
             })?;
-            info!("remapping table id."; "old_id" => old_id, "new_id" => *new_id, "type" => %ty);
-            *id = *new_id;
+            if old_id != *new_id {
+                info!("remapping table id."; "old_id" => old_id, "new_id" => *new_id, "type" => %ty);
+                *id = *new_id;
+            }
             Ok(())
         };
 
@@ -1037,5 +1218,479 @@ pub mod offline_pd {
 
     fn keyspace_prefix_key(cluster_id: u64) -> Vec<u8> {
         format!("/pd/{}/keyspaces/id/", cluster_id).into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use bytes::Bytes;
+    use kvengine::dfs::{DFSConfig, FileType, S3Fs};
+    use tempfile::TempDir;
+    use test_cloud_server::oss::{prepare_dfs, ObjectStorageService};
+
+    use super::*;
+
+    const SRC_BUCKET: &str = "srcbucket";
+    const DST_BUCKET: &str = "dstbucket";
+    const SRC_PREFIX: &str = "srcprefix";
+    const DST_PREFIX: &str = "dstprefix";
+
+    struct TestSuite {
+        _tmp: TempDir,
+        oss: ObjectStorageService,
+        base_conf: DFSConfig,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl TestSuite {
+        fn new(name: &str) -> Self {
+            let (_tmp, oss, base_conf) = prepare_dfs(name);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            Self {
+                _tmp,
+                oss,
+                base_conf,
+                rt,
+            }
+        }
+
+        fn enable_copy_immutable(&mut self) {
+            self.oss.set_copy_immutable_supported(true);
+            self.oss.set_record_object_hash(true);
+        }
+
+        fn dfs_conf(&self, bucket: &str, prefix: &str) -> DFSConfig {
+            let mut c = self.base_conf.clone();
+            c.s3_bucket = bucket.to_string();
+            c.prefix = prefix.to_string();
+            c
+        }
+
+        fn s3(&self, bucket: &str, prefix: &str) -> Arc<S3Fs> {
+            Arc::new(S3Fs::new_from_config(self.dfs_conf(bucket, prefix)))
+        }
+
+        fn file_ref(file_id: u64, file_type: FileType, file_abs_path: String) -> FileRef {
+            let mut file_ref = FileRef::new();
+            file_ref.file_id = file_id;
+            file_ref.file_type = file_type as u32;
+            file_ref.file_abs_path = file_abs_path;
+            file_ref
+        }
+
+        fn packed_with_files(
+            cluster_id: u64,
+            content_bucket: &str,
+            file_refs: Vec<FileRef>,
+        ) -> PackedBackup {
+            let mut packed = PackedBackup::new();
+            packed.set_cluster_id(cluster_id);
+            packed.set_content_bucket(content_bucket.to_string());
+            packed.set_content_file_refs(file_refs.into());
+            packed
+        }
+
+        async fn put_bytes(s3: &S3Fs, key: impl Into<String>, bytes: Bytes) {
+            let key = key.into();
+            s3.put_object(key.clone(), bytes, key).await.unwrap();
+        }
+
+        async fn get_bytes(s3: &S3Fs, key: impl Into<String>) -> Bytes {
+            let key = key.into();
+            s3.get_object(key, "read".to_string(), Default::default())
+                .await
+                .unwrap()
+        }
+
+        async fn put_file(s3: &S3Fs, file_id: u64, file_type: FileType, bytes: Bytes) -> String {
+            let key = s3.file_key(file_id, file_type);
+            Self::put_bytes(s3, key.clone(), bytes).await;
+            key
+        }
+
+        async fn put_file_ref_with_content(
+            s3: &S3Fs,
+            file_id: u64,
+            file_type: FileType,
+            bytes: Bytes,
+        ) -> (FileRef, Bytes) {
+            let key = Self::put_file(s3, file_id, file_type, bytes.clone()).await;
+            (Self::file_ref(file_id, file_type, key), bytes)
+        }
+
+        async fn offline_pd_client(cluster_id: u64) -> Arc<offline_pd::OfflinePd> {
+            Arc::new(
+                offline_pd::OfflinePd::new(cluster_id, HashMap::new())
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        fn packed_one_file(
+            cluster_id: u64,
+            content_bucket: &str,
+            file_id: u64,
+            file_type: FileType,
+            file_abs_path: String,
+        ) -> PackedBackup {
+            let file_ref = Self::file_ref(file_id, file_type, file_abs_path);
+            Self::packed_with_files(cluster_id, content_bucket, vec![file_ref])
+        }
+
+        fn expected_copied_target_key(
+            dst: &S3Fs,
+            target_prefix: &str,
+            cluster_id: u64,
+            file_id: u64,
+            file_type: FileType,
+        ) -> String {
+            let rel = dst.rel_file_key(file_id, file_type);
+            format!(
+                "{}/{}/{}/{}",
+                dst.get_prefix().trim_matches('/'),
+                target_prefix.trim_matches('/'),
+                cluster_id,
+                rel
+            )
+        }
+
+        /// Call this after dropping all S3 clients created by this suite.
+        fn shutdown(mut self) {
+            self.oss.graceful_shutdown();
+        }
+    }
+
+    #[test]
+    fn test_copy_packed_copy_immutable_idempotent_and_conflict() {
+        test_util::init_log_for_test();
+
+        let mut suite = TestSuite::new("test_copy_packed_copy_immutable");
+        suite.enable_copy_immutable();
+
+        let src = suite.s3(SRC_BUCKET, SRC_PREFIX);
+        let dst = suite.s3(DST_BUCKET, DST_PREFIX);
+        let dst2 = suite.s3(DST_BUCKET, DST_PREFIX);
+
+        let src_in = Arc::clone(&src);
+        let dst_in = Arc::clone(&dst);
+        let dst2_in = Arc::clone(&dst2);
+
+        suite.rt.block_on(async move {
+            // Ensure probe required: a fresh client must probe before using Copy Immutable.
+            let err = dst2_in
+                .raw_copy_object_immutable("srcbucket/does-not-exist", "x", None, None)
+                .await
+                .err();
+            assert!(err.is_some());
+
+            let file_id = 0x1234_u64;
+            let src_bytes = Bytes::from_static(b"hello-copy-immutable");
+            let abs_src_key =
+                TestSuite::put_file(src_in.as_ref(), file_id, FileType::Sst, src_bytes.clone())
+                    .await;
+
+            let packed =
+                TestSuite::packed_one_file(42, SRC_BUCKET, file_id, FileType::Sst, abs_src_key);
+
+            // Probe destination once.
+            assert!(dst_in.probe_copy_immutable_compatibility().await.unwrap());
+
+            // Run copy packed once.
+            let menv = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed: packed.clone(),
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run = CopyPackedRun::new(menv, "copied", Arc::new(NoopReporter));
+            let copied = run.execute().await.unwrap();
+            assert_eq!(copied.files_copied, 1);
+
+            let expected_target_key = TestSuite::expected_copied_target_key(
+                dst_in.as_ref(),
+                "copied",
+                42,
+                file_id,
+                FileType::Sst,
+            );
+
+            let got = dst_in
+                .get_object(
+                    expected_target_key.clone(),
+                    "read".to_string(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(got, src_bytes);
+
+            // Run again: should be idempotent (target exists with same hash).
+            let menv2 = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed: packed.clone(),
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run2 = CopyPackedRun::new(menv2, "copied", Arc::new(NoopReporter));
+            run2.execute().await.unwrap();
+
+            // Conflict with different content should error and must not overwrite.
+            let bad_bytes = Bytes::from_static(b"different-content");
+            TestSuite::put_bytes(
+                dst_in.as_ref(),
+                expected_target_key.clone(),
+                bad_bytes.clone(),
+            )
+            .await;
+            let menv3 = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed,
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run3 = CopyPackedRun::new(menv3, "copied", Arc::new(NoopReporter));
+            assert!(run3.execute().await.is_err());
+
+            let got = dst_in
+                .get_object(expected_target_key, "read".to_string(), Default::default())
+                .await
+                .unwrap();
+            assert_eq!(got, bad_bytes);
+        });
+
+        drop(src);
+        drop(dst);
+        drop(dst2);
+        suite.shutdown();
+    }
+
+    #[test]
+    fn test_unpack_no_rewrite_when_no_conflict_with_copy_immutable() {
+        test_util::init_log_for_test();
+
+        let mut suite = TestSuite::new("test_unpack_no_rewrite_copy_immutable");
+        suite.enable_copy_immutable();
+
+        let src = suite.s3(SRC_BUCKET, SRC_PREFIX);
+        let dst = suite.s3(DST_BUCKET, DST_PREFIX);
+
+        let src_in = Arc::clone(&src);
+        let dst_in = Arc::clone(&dst);
+
+        suite.rt.block_on(async move {
+            // Unpack two files:
+            // - one has no ID conflict and should keep its original ID
+            // - one has an ID conflict and should be remapped to a new ID
+            let ok_id = 0x8888_u64;
+            let conflict_id = 0x9999_u64;
+
+            let (ok_file, ok_src_bytes) = TestSuite::put_file_ref_with_content(
+                src_in.as_ref(),
+                ok_id,
+                FileType::Sst,
+                Bytes::from_static(b"unpack-keep-id"),
+            )
+            .await;
+            let (conflict_file, conflict_src_bytes) = TestSuite::put_file_ref_with_content(
+                src_in.as_ref(),
+                conflict_id,
+                FileType::Sst,
+                Bytes::from_static(b"unpack-remap-id"),
+            )
+            .await;
+
+            // Pre-create a conflicting destination object at the original conflict ID.
+            // Copy-immutable should never overwrite it.
+            let preexisting_bytes = Bytes::from_static(b"preexisting-dst");
+            let conflict_dst_key = TestSuite::put_file(
+                dst_in.as_ref(),
+                conflict_id,
+                FileType::Sst,
+                preexisting_bytes.clone(),
+            )
+            .await;
+
+            let mut packed =
+                TestSuite::packed_with_files(7, SRC_BUCKET, vec![ok_file, conflict_file]);
+            // No shard changesets are needed for this test.
+            packed.clear_shards();
+
+            let pd = TestSuite::offline_pd_client(999).await;
+            let menv = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed,
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run = UnpackRun::new(menv, pd, Arc::new(NoopReporter));
+            run.execute().await.unwrap();
+
+            // Verify ID mapping: keep the non-conflict file as-is, remap the conflict one.
+            assert_eq!(run.id_remap.get(&ok_id).copied(), Some(ok_id));
+            let remapped = run.id_remap.get(&conflict_id).copied().unwrap();
+            assert_ne!(remapped, conflict_id);
+
+            // Non-conflict file copied to original key.
+            let ok_dst_key = dst_in.file_key(ok_id, FileType::Sst);
+            let got = TestSuite::get_bytes(dst_in.as_ref(), ok_dst_key).await;
+            assert_eq!(got, ok_src_bytes);
+
+            // Conflict: original object must not be overwritten.
+            let got = TestSuite::get_bytes(dst_in.as_ref(), conflict_dst_key.clone()).await;
+            assert_eq!(got, preexisting_bytes);
+
+            // Conflict: source is copied to the remapped new ID.
+            let remapped_dst_key = dst_in.file_key(remapped, FileType::Sst);
+            let got = TestSuite::get_bytes(dst_in.as_ref(), remapped_dst_key).await;
+            assert_eq!(got, conflict_src_bytes);
+        });
+
+        drop(src);
+        drop(dst);
+        suite.shutdown();
+    }
+
+    #[test]
+    fn test_unpack_no_overwrite_when_copy_immutable_unsupported_even_if_id_conflicts() {
+        test_util::init_log_for_test();
+
+        // OSS defaults: copy immutable is NOT supported.
+        let suite = TestSuite::new("test_unpack_no_overwrite_when_copy_immutable_unsupported");
+
+        let src = suite.s3(SRC_BUCKET, SRC_PREFIX);
+        let dst = suite.s3(DST_BUCKET, DST_PREFIX);
+
+        let src_in = Arc::clone(&src);
+        let dst_in = Arc::clone(&dst);
+
+        suite.rt.block_on(async move {
+            let file_id = 0x4242_u64;
+
+            let (file_ref, src_bytes) = TestSuite::put_file_ref_with_content(
+                src_in.as_ref(),
+                file_id,
+                FileType::Sst,
+                Bytes::from_static(b"unpack-src"),
+            )
+            .await;
+
+            let mut packed = TestSuite::packed_with_files(7, SRC_BUCKET, vec![file_ref]);
+            packed.clear_shards();
+
+            // Pre-create a conflicting object at the same ID in destination.
+            let preexisting = Bytes::from_static(b"unpack-preexisting");
+
+            let dst_key =
+                TestSuite::put_file(dst_in.as_ref(), file_id, FileType::Sst, preexisting.clone())
+                    .await;
+
+            let pd = TestSuite::offline_pd_client(999).await;
+            let menv = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed,
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run = UnpackRun::new(menv, pd, Arc::new(NoopReporter));
+            run.execute().await.unwrap();
+
+            // In overwrite-fallback mode, IDs are always remapped for non-blob files.
+            let remapped = run.id_remap.get(&file_id).copied().unwrap();
+            assert_ne!(remapped, file_id);
+
+            // The preexisting object must not be overwritten.
+            let got = TestSuite::get_bytes(dst_in.as_ref(), dst_key).await;
+            assert_eq!(got, preexisting);
+
+            // The source content must be present at the remapped ID.
+            let remapped_key = dst_in.file_key(remapped, FileType::Sst);
+            let got = TestSuite::get_bytes(dst_in.as_ref(), remapped_key).await;
+            assert_eq!(got, src_bytes);
+        });
+
+        drop(src);
+        drop(dst);
+        suite.shutdown();
+    }
+
+    #[test]
+    fn test_copy_packed_falls_back_to_overwrite_when_copy_immutable_unsupported() {
+        test_util::init_log_for_test();
+
+        // OSS defaults: copy immutable + hash headers are NOT supported.
+        let suite = TestSuite::new("test_copy_packed_fallback_overwrite");
+
+        let src = suite.s3(SRC_BUCKET, SRC_PREFIX);
+        let dst = suite.s3(DST_BUCKET, DST_PREFIX);
+
+        let src_in = Arc::clone(&src);
+        let dst_in = Arc::clone(&dst);
+
+        suite.rt.block_on(async move {
+            let file_id = 0x5555_u64;
+            let abs_src_key = src_in.file_key(file_id, FileType::Sst);
+
+            let packed = TestSuite::packed_one_file(
+                314,
+                SRC_BUCKET,
+                file_id,
+                FileType::Sst,
+                abs_src_key.clone(),
+            );
+
+            let expected_target_key = TestSuite::expected_copied_target_key(
+                dst_in.as_ref(),
+                "copied",
+                314,
+                file_id,
+                FileType::Sst,
+            );
+
+            // Pre-create a conflicting object in destination.
+            let preexisting = Bytes::from_static(b"old");
+            TestSuite::put_bytes(
+                dst_in.as_ref(),
+                expected_target_key.clone(),
+                preexisting.clone(),
+            )
+            .await;
+
+            // First copy should overwrite.
+            let src_bytes1 = Bytes::from_static(b"v1");
+            TestSuite::put_bytes(src_in.as_ref(), abs_src_key.clone(), src_bytes1.clone()).await;
+            let menv = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed: packed.clone(),
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run = CopyPackedRun::new(menv, "copied", Arc::new(NoopReporter));
+            run.execute().await.unwrap();
+            let got = TestSuite::get_bytes(dst_in.as_ref(), expected_target_key.clone()).await;
+            assert_eq!(got, src_bytes1);
+
+            // Second copy should also overwrite (simulate changed source).
+            let src_bytes2 = Bytes::from_static(b"v2");
+            TestSuite::put_bytes(src_in.as_ref(), abs_src_key.clone(), src_bytes2.clone()).await;
+            let menv2 = MigratePackEnv {
+                dfs: dst_in.clone(),
+                packed,
+                exotic_path: format!("{}/dummy", SRC_BUCKET),
+                use_copy_immutable: false,
+            };
+            let mut run2 = CopyPackedRun::new(menv2, "copied", Arc::new(NoopReporter));
+            run2.execute().await.unwrap();
+            let got = TestSuite::get_bytes(dst_in.as_ref(), expected_target_key).await;
+            assert_eq!(got, src_bytes2);
+        });
+
+        drop(src);
+        drop(dst);
+        suite.shutdown();
     }
 }

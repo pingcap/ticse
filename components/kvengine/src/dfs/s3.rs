@@ -32,7 +32,7 @@ use rusoto_s3::{
     ListObjectsV2Error, PutObjectError,
 };
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::OnceCell};
 
 use crate::dfs::{
     self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, ReservableWriter,
@@ -55,6 +55,21 @@ pub const STORAGE_CLASS_GLACIER_IR: &str = "GLACIER_IR";
 const AWS_DOMAIN_STRING: &str = "amazonaws";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
+
+// Hash headers to compare when handling "target already exists" for Copy
+// Immutable.
+//
+// Order matters: prefer more explicit checksum headers when present.
+const COPY_IMMUTABLE_HASH_HEADERS: &[&str] = &[
+    "x-amz-checksum-crc32",
+    "x-amz-checksum-crc32c",
+    "x-amz-checksum-sha1",
+    "x-amz-checksum-sha256",
+    // Standard S3 header.
+    "etag",
+    // Test OSS mock header (optional).
+    "x-cse-hash-crc32",
+];
 
 #[derive(Clone)]
 pub struct S3Fs {
@@ -152,6 +167,15 @@ pub struct S3FsCore {
     // Whether to move removed files to STANDARD_IA storage class.
     // If false, removed files will keep their current storage class.
     removed_files_to_ia: AtomicBool,
+
+    // Cached result of Copy Immutable compatibility probe.
+    //
+    // - `None` means the caller hasn't probed yet.
+    // - `Some(true/false)` means probe completed and the result is cached.
+    //
+    // If the probe returns an error, the cell is NOT filled, so callers may
+    // retry probing later.
+    copy_immutable_supported: OnceCell<bool>,
 }
 
 impl S3FsCore {
@@ -246,7 +270,262 @@ impl S3FsCore {
             virtual_host,
             use_http,
             removed_files_to_ia: AtomicBool::new(false),
+            copy_immutable_supported: OnceCell::new(),
         }
+    }
+
+    /// Probe whether the configured endpoint supports Copy Immutable semantics.
+    ///
+    /// Returns:
+    /// - `Ok(true)` if support is confirmed.
+    /// - `Ok(false)` if confirmed unsupported.
+    ///
+    /// This function is safe to call multiple times; probing is performed at
+    /// most once per `S3FsCore` instance.
+    pub async fn probe_copy_immutable_compatibility(&self) -> crate::dfs::Result<bool> {
+        let supported = self
+            .copy_immutable_supported
+            .get_or_try_init(|| async { self.probe_copy_immutable_compatibility_inner().await })
+            .await?;
+        Ok(*supported)
+    }
+
+    fn ensure_copy_immutable_ready(&self) -> crate::dfs::Result<()> {
+        match self.copy_immutable_supported.get() {
+            Some(true) => Ok(()),
+            Some(false) => Err(dfs::Error::Other(
+                "copy immutable is not supported by this endpoint".to_string(),
+            )),
+            None => Err(dfs::Error::Other(
+                "copy immutable probe not completed: call probe_copy_immutable_compatibility() first"
+                    .to_string(),
+            )),
+        }
+    }
+
+    async fn probe_copy_immutable_compatibility_inner(&self) -> crate::dfs::Result<bool> {
+        use rand::Rng;
+
+        // In Amazon S3, "If-None-Match: *" should be supported.
+        // Skip checking to save request.
+        if self.is_on_aws() {
+            return Ok(true);
+        }
+
+        // Use random keys under current prefix.
+        let nonce: u64 = rand::thread_rng().gen();
+        let probe_prefix = format!(
+            "{}/__cse_copy_immutable_probe__/{:016x}",
+            self.prefix, nonce
+        );
+        let source_key = format!("{}/source", probe_prefix);
+        let target_key = format!("{}/target", probe_prefix);
+
+        let src_bytes = Bytes::from_static(b"copy-immutable-probe-src");
+        let dst_bytes = Bytes::from_static(b"copy-immutable-probe-dst");
+
+        // Create both objects so the CopyObject must fail if `If-None-Match: *`
+        // is honored.
+        self.put_object(source_key.clone(), src_bytes.clone(), source_key.clone())
+            .await?;
+        self.put_object(target_key.clone(), dst_bytes.clone(), target_key.clone())
+            .await?;
+
+        let full_source_key = format!("{}/{}", self.bucket, source_key);
+
+        let attempt = self
+            .dispatch_copy_object(
+                &full_source_key,
+                &target_key,
+                None,
+                None,
+                // if_none_match_star
+                true,
+            )
+            .await;
+
+        // Read back target to see whether it was overwritten.
+        let after = self
+            .get_object(
+                target_key.clone(),
+                "copy-immutable-probe".to_string(),
+                GetObjectOptions::default(),
+            )
+            .await;
+
+        // Best-effort cleanup.
+        let _ = self
+            .delete_object(source_key.clone(), "copy-immutable-probe".to_string())
+            .await;
+        let _ = self
+            .delete_object(target_key.clone(), "copy-immutable-probe".to_string())
+            .await;
+
+        match attempt {
+            Ok(()) => {
+                // If the endpoint ignored the header, it likely overwrote target.
+                // Treat as unsupported.
+                Ok(false)
+            }
+            Err(err) => {
+                // If it failed and the target stayed unchanged, we treat it as supported.
+                if self.is_copy_immutable_precondition_failed(&err) {
+                    if let Ok(after) = after {
+                        return Ok(after == dst_bytes);
+                    }
+                }
+                // Other error types are treated as unsupported.
+                Ok(false)
+            }
+        }
+    }
+
+    fn is_copy_immutable_precondition_failed(&self, err: &RusotoError<CopyObjectError>) -> bool {
+        match err {
+            RusotoError::Unknown(resp) => {
+                resp.status == StatusCode::PRECONDITION_FAILED
+                // For KS3
+                    || resp.body.contains_str("<Code>ObjectAlreayExists</Code>")
+            }
+            _ => {
+                let s = format!("{:?}", err);
+                s.contains("PreconditionFailed")
+                    || s.contains("Precondition Failed")
+                    || s.contains("ObjectAlreadyExists")
+                    || s.contains("ObjectAlreayExists")
+            }
+        }
+    }
+
+    fn new_request_for_bucket(&self, method: &str, bucket: &str, key: &str) -> SignedRequest {
+        let key = key.trim_start_matches('/');
+        let path = if self.virtual_host {
+            format!("/{}", key)
+        } else {
+            format!("/{}/{}", bucket, key)
+        };
+        let mut req = SignedRequest::new(method, "s3", &self.region, &path);
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
+        req
+    }
+
+    fn hostname_for_bucket(&self, bucket: &str) -> String {
+        if !self.virtual_host {
+            return self.hostname.clone();
+        }
+        // hostname is formatted as "{self.bucket}.{endpoint}".
+        let mut parts = self.hostname.splitn(2, '.');
+        let _ = parts.next();
+        let base = parts.next().unwrap_or(&self.hostname);
+        format!("{}.{}", bucket, base)
+    }
+
+    async fn head_object_raw(
+        &self,
+        bucket: &str,
+        key: &str,
+        file_name: String,
+    ) -> Result<http::HeaderMap<String>, dfs::Error> {
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = self.new_request_for_bucket("HEAD", bucket, key);
+            req.set_hostname(Some(self.hostname_for_bucket(bucket)));
+            let result = self
+                .s3c
+                .sign_and_dispatch_timeout(req, DISPATCH_TIMEOUT)
+                .await;
+            let err: RusotoError<HeadObjectError> = match result {
+                Ok(mut resp) => {
+                    if resp.status.is_success() {
+                        return Ok(resp.headers.clone());
+                    }
+                    let buffered = resp
+                        .buffer()
+                        .await
+                        .map_err(RusotoError::<HeadObjectError>::HttpDispatch)?;
+                    HeadObjectError::from_response(buffered)
+                }
+                Err(err) => err.into(),
+            };
+            if let RusotoError::Service(HeadObjectError::NoSuchKey(_)) = &err {
+                return Err(dfs::Error::NoSuchKey(file_name));
+            }
+            if self.is_err_not_found(&err) {
+                return Err(dfs::Error::NoSuchKey(file_name));
+            }
+            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+            {
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+
+    fn try_parse_bucket_and_key_from_copy_source(
+        &self,
+        copy_source: &str,
+    ) -> Option<(String, String)> {
+        let s = copy_source.trim();
+        if s.starts_with("arn:") || s.contains(":accesspoint/") {
+            return None;
+        }
+        let s = s.trim_start_matches('/');
+        let (bucket, key) = s.split_once('/')?;
+        Some((bucket.to_string(), key.to_string()))
+    }
+
+    fn shared_hash_equal(
+        &self,
+        src_headers: &http::HeaderMap<String>,
+        dst_headers: &http::HeaderMap<String>,
+    ) -> bool {
+        for name in COPY_IMMUTABLE_HASH_HEADERS {
+            let Some(a) = src_headers.get(*name) else {
+                continue;
+            };
+            let Some(b) = dst_headers.get(*name) else {
+                continue;
+            };
+            let a = a.trim();
+            let b = b.trim();
+            if !a.is_empty() && a == b {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn dispatch_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+        if_none_match_star: bool,
+    ) -> Result<(), RusotoError<CopyObjectError>> {
+        let mut req = self.new_request("PUT", target_key);
+        req.add_header("x-amz-copy-source", source_key);
+        req.add_header("x-amz-metadata-directive", "REPLACE");
+        if if_none_match_star {
+            req.add_header("If-None-Match", "*");
+        }
+        if let Some(target_tagging) = target_tagging {
+            req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
+            req.add_header("x-amz-tagging-directive", "REPLACE");
+        }
+        if let Some(target_storage_class) = target_storage_class.as_ref() {
+            if self.is_on_aws() {
+                req.add_header("x-amz-storage-class", target_storage_class);
+            }
+        }
+
+        // Use the existing dispatch implementation (it sets hostname based on
+        // this client).
+        self.dispatch(req, CopyObjectError::from_response)
+            .await
+            .map(|_| ())
     }
 
     pub fn new(
@@ -1198,6 +1477,119 @@ impl S3FsCore {
                 .get(MetricsFileType::from(file_type))
                 .inc();
             return Ok(());
+        }
+    }
+
+    /// Copy object from `source_key` to `target_key` without overwriting.
+    ///
+    /// It always sends `If-None-Match: *`.
+    ///
+    /// If the server responds with PreconditionFailed (412) /
+    /// ObjectAlreadyExists, it will `HEAD` both source and target and
+    /// compare a set of known hash headers. If a comparable hash exists and
+    /// matches, this operation returns success without doing anything.
+    ///
+    /// Note: callers must invoke `probe_copy_immutable_compatibility()` once
+    /// before using this API; otherwise this returns an error.
+    pub async fn raw_copy_object_immutable(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
+        self.ensure_copy_immutable_ready()?;
+
+        let start_time_with_retry = Instant::now();
+        let file_type = self.get_file_type_from_key(target_key);
+        let mut retry_cnt = 0;
+
+        loop {
+            let start_time = Instant::now_coarse();
+            let result = self
+                .dispatch_copy_object(
+                    source_key,
+                    target_key,
+                    target_tagging,
+                    target_storage_class,
+                    // if_none_match_star
+                    true,
+                )
+                .await;
+
+            match result {
+                Ok(()) => {
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .copy
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .copy
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .copy
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    return Ok(());
+                }
+                Err(err) => {
+                    if self.is_copy_immutable_precondition_failed(&err) {
+                        // Compare source/target hash headers. If equal, treat as success.
+                        let original_err = dfs::Error::S3(format!("{:?}", err));
+
+                        let Some((src_bucket, src_key)) =
+                            self.try_parse_bucket_and_key_from_copy_source(source_key)
+                        else {
+                            return Err(original_err);
+                        };
+
+                        let (src_headers_res, dst_headers_res) = tokio::join!(
+                            self.head_object_raw(
+                                &src_bucket,
+                                &src_key,
+                                format!("copy-immutable-src({})", src_key)
+                            ),
+                            self.head_object_raw(
+                                &self.bucket,
+                                target_key,
+                                format!("copy-immutable-dst({})", target_key)
+                            )
+                        );
+
+                        let (Ok(src_headers), Ok(dst_headers)) = (src_headers_res, dst_headers_res)
+                        else {
+                            return Err(original_err);
+                        };
+
+                        if self.shared_hash_equal(&src_headers, &dst_headers) {
+                            return Ok(());
+                        }
+                        return Err(original_err);
+                    }
+
+                    if self.is_err_retryable(&err) {
+                        if retry_cnt < MAX_RETRY_COUNT {
+                            KVENGINE_DFS_RETRY_COUNTER
+                                .copy
+                                .get(MetricsFileType::from(file_type))
+                                .inc();
+                            retry_cnt += 1;
+                            let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                            warn!(
+                                "retry copy-immutable file {}, retry count {}, retry after {}ms, err {:?}",
+                                target_key, retry_cnt, retry_sleep, err,
+                            );
+                            tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                            continue;
+                        }
+                    }
+
+                    return Err(err.into());
+                }
+            }
         }
     }
 
