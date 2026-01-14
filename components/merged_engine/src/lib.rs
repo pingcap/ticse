@@ -80,7 +80,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     manifest::{Manifest, UncommittedEntries},
-    preprocessor::Preprocessor,
+    preprocessor::{Preprocessor, RecoverTxnFileLocksContext},
     util::RegionPersistProgress,
 };
 
@@ -480,12 +480,14 @@ impl MergedEngine {
         };
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
+        let mut recover_txn_file_locks_ctx =
+            RecoverTxnFileLocksContext::new(merged_store_id, &raft);
         for (region_id, _) in raft.get_region_peer_map() {
             if region_id == 0 || tombstone_regions.contains_key(&region_id) {
                 continue;
             }
             tikv_util::set_current_region(region_id);
-            let Some(processor) =
+            let Some(mut processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
                 error!(
@@ -495,11 +497,21 @@ impl MergedEngine {
                 debug_assert!(false);
                 continue;
             };
+            let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
+            if let Err(err) = processor.recover_txn_file_locks(&mut recover_pre_ctx) {
+                error!(
+                    "{} recover txn file locks failed: {:?}",
+                    processor.tag(),
+                    err
+                );
+                return Err(box_err!(err));
+            };
             if let Some(merge_state) = processor.pending_merge_state() {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
             preprocessors.insert(region_id, processor);
         }
+        drop(recover_txn_file_locks_ctx);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
