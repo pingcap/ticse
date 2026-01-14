@@ -35,9 +35,11 @@ const KEYSPACE_ID: u32 = 1;
 // Interval for TiCDC to generate sync points.
 // Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
 const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
-// Wait up to 300s for replication to sync to current timestamp.
+
+// Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
-// Wait up to 60s for replication makes no progress.
+
+// Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
@@ -345,13 +347,6 @@ fn test_random_replication() {
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
-    }
-
-    // Check `wait_syncpoint_table` is completed before pause changefeed / remove
-    // task.
-    if let Some(summary) = runtime.block_on(sync_differ.compare()) {
-        info!("initial sync_diff: compare result: {:?}", summary);
-        assert!(summary.success);
     }
 
     let pause = rng.gen_bool(0.5); // Pause or remove keyspace.

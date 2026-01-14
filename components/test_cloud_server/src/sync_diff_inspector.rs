@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use futures::executor::block_on;
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
-use tikv_util::{error, future::paired_future_callback, info, time::Instant};
+use tikv_util::{error, future::paired_future_callback, info, time::Instant, warn};
 use txn_types::TimeStamp;
 
 use crate::{TryWaiter, tidb::ConnParams};
@@ -284,10 +284,13 @@ impl SyncDiffer {
         compare_interval: Duration,
     ) -> Self {
         fs::create_dir_all(&work_dir).unwrap();
+
+        let downstream_cp = downstream.clone();
+        let wait_syncpoint_task =
+            thread::spawn(move || wait_syncpoint_table(&downstream_cp, Duration::from_secs(120)));
+
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
-            wait_syncpoint_table(&downstream, compare_interval * 10).unwrap();
-
             let use_snapshot = true;
             // Tolerate the error when the "create table" has not been synced.
             let skip_non_existing_table = true;
@@ -305,6 +308,7 @@ impl SyncDiffer {
                 task_rx,
                 compare_interval,
                 skip_until_snapshot: None,
+                wait_syncpoint_task: Some(wait_syncpoint_task),
             };
             runner.run();
         });
@@ -389,6 +393,7 @@ struct SyncDiffRunner {
     task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
     compare_interval: Duration,
     skip_until_snapshot: Option<u64>,
+    wait_syncpoint_task: Option<thread::JoinHandle<Result<()>>>,
 }
 
 impl SyncDiffRunner {
@@ -397,10 +402,12 @@ impl SyncDiffRunner {
             if let Ok(task) = self.task_rx.recv_timeout(self.compare_interval) {
                 match task {
                     SyncDiffTask::Compare(cb) => {
+                        self.wait_syncpoint_task_finished_blocking();
                         let summary = self.compare();
                         cb(summary);
                     }
                     SyncDiffTask::Stop(cb) => {
+                        self.wait_syncpoint_task_finished_blocking();
                         cb(());
                         return;
                     }
@@ -410,11 +417,39 @@ impl SyncDiffRunner {
                         cb(());
                     }
                 }
-            } else if let Some(summary) = self.compare() {
+            } else {
+                if !self.try_wait_syncpoint_task_finished() {
+                    warn!("sync_diff_inspector: syncpoint table not ready, skip periodic compare");
+                    continue;
+                }
+                let Some(summary) = self.compare() else {
+                    continue;
+                };
                 info!("sync_diff_inspector compare"; "summary" => ?summary);
                 assert!(summary.success);
             }
         }
+    }
+
+    fn wait_syncpoint_task_finished_blocking(&mut self) {
+        let Some(handle) = self.wait_syncpoint_task.take() else {
+            return;
+        };
+        match handle.join() {
+            Ok(res) => res.unwrap_or_else(|e| panic!("wait syncpoint table failed: {e:#}")),
+            Err(panic_err) => std::panic::resume_unwind(panic_err),
+        }
+    }
+
+    fn try_wait_syncpoint_task_finished(&mut self) -> bool {
+        let Some(handle) = self.wait_syncpoint_task.as_ref() else {
+            return true;
+        };
+        if !handle.is_finished() {
+            return false;
+        }
+        self.wait_syncpoint_task_finished_blocking();
+        true
     }
 
     /// Return `None` when the snapshot of compare result is skipped.
