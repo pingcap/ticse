@@ -1,0 +1,84 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Workload generator for stress testing.
+//!
+//! Generates random put/get/delete operations for crash consistency testing.
+
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use crate::config::StressConfig;
+
+/// Types of operations supported by the stress test.
+#[derive(Debug, Clone)]
+pub enum Operation {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Get { key: Vec<u8> },
+    Delete { key: Vec<u8> },
+}
+
+/// Generator for random workload operations.
+pub struct WorkloadGenerator {
+    rng: StdRng,
+    thread_id: u32,
+    key_range: u64,
+    value_size: usize,
+}
+
+impl WorkloadGenerator {
+    pub fn new(thread_id: u32, config: &StressConfig) -> Self {
+        // Use thread_id as part of seed for reproducibility
+        let seed = 12345u64.wrapping_add(thread_id as u64);
+        Self {
+            rng: StdRng::seed_from_u64(seed),
+            thread_id,
+            key_range: config.key_range,
+            value_size: config.value_size,
+        }
+    }
+
+    /// Generate the next operation.
+    ///
+    /// Operations are distributed as:
+    /// - 70% Put
+    /// - 20% Get
+    /// - 10% Delete
+    pub fn next_op(&mut self) -> Operation {
+        let op_type = self.rng.gen_range(0..100);
+
+        if op_type < 70 {
+            let key = self.generate_key();
+            let value = self.generate_value();
+            Operation::Put { key, value }
+        } else if op_type < 90 {
+            let key = self.generate_key();
+            Operation::Get { key }
+        } else {
+            let key = self.generate_key();
+            Operation::Delete { key }
+        }
+    }
+
+    /// Generate a key in this thread's key range.
+    ///
+    /// Keys are sharded by thread to avoid conflicts:
+    /// Thread N owns keys [N * key_range, (N+1) * key_range)
+    fn generate_key(&mut self) -> Vec<u8> {
+        let base = self.thread_id as u64 * self.key_range;
+        let offset = self.rng.gen_range(0..self.key_range);
+        let key_num = base + offset;
+
+        // Keys must start with 'x' for API V2 (TXN_KEY_PREFIX = 0x78 = 'x')
+        format!("xstress_{:016}", key_num).into_bytes()
+    }
+
+    /// Generate a random value of the configured size.
+    fn generate_value(&mut self) -> Vec<u8> {
+        let mut value = vec![0u8; self.value_size];
+        self.rng.fill(&mut value[..]);
+        value
+    }
+}
+
+// WorkloadRunner removed - operation execution is now in worker.rs
+// The dual-process architecture runs workload on the main thread to avoid
+// Send trait issues with ServerCluster.
