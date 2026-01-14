@@ -175,6 +175,7 @@ raft_log_engine = { workspace = true }
 raftstore = { workspace = true }
 rand = "0.8.3"
 replication_worker = { workspace = true }
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", package = "rocksdb" }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
