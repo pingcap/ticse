@@ -152,13 +152,15 @@ ifeq ($(HAS_GIT_TAG),0)
 # When a git tag exists:
 # - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
 # - If the branch does NOT start with 'release', fall back to output the branch name.
+#
+# Sanitize TIKV_BUILD_GIT_BRANCH: keep only characters valid in semver build metadata
+# (alphanumeric, hyphen, and dot)
 export TIKV_BUILD_GIT_TAG ?= $(shell \
 if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
 else \
-	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
+	echo ${PKG_VERSION}\+branch-`echo ${TIKV_BUILD_GIT_BRANCH} | sed 's/[^0-9A-Za-z.-]/-/g' | sed 's/^-*//; s/-*$$//'`; \
 fi)
-else
 # If not in a git repository, fall back to the version in Cargo.toml.
 export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
 endif

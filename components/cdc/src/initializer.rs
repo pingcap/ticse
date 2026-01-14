@@ -136,7 +136,7 @@ impl Initializer {
             // NOTE: raftstore handles requests in serial for every region.
             // That's why we can determine whether to build a lock resolver or not
             // without check and compare snapshot sequence number.
-            Callback::Read(Box::new(move |resp| {
+            Callback::read(Box::new(move |resp| {
                 if let Err(e) = sched.schedule(Task::InitDownstream {
                     region_id,
                     observe_id,
