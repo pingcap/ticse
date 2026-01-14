@@ -14,7 +14,7 @@ use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
-    TryWaiter, must_wait, must_wait_result, oss::prepare_dfs, sync_diff_inspector::*, ticdc::*,
+    must_wait, must_wait_result, oss::prepare_dfs, sync_diff_inspector::*, ticdc::*,
     tidb::ConnParams,
 };
 use tidb_query_datatype::codec::table::encode_row_key;
@@ -32,9 +32,15 @@ const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_ID: u32 = 1;
 
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5); // Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
+// Interval for TiCDC to generate sync points.
+// Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
+
+// Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
-const WAIT_SYNC_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn test_random_replication() {
@@ -309,7 +315,6 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
-        "debug".into(),
     );
 
     // Start workload.
@@ -543,32 +548,13 @@ fn test_random_replication() {
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
-    let mut last_upstream_snapshot = 0;
-    let mut last_upstream_time = Instant::now_coarse();
-    TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
-        .interval_dur(SYNC_POINT_INTERVAL)
-        .must_wait(
-            || {
-                let Some(summary) = runtime.block_on(sync_differ.compare()) else {
-                    return false;
-                };
-                info!("sync_diff: compare result: {:?}", summary; "verify_ts" => verify_ts);
-                assert!(summary.success);
+    sync_differ.must_wait_sync_to(
+        verify_ts,
+        WAIT_SYNC_TIMEOUT,
+        NO_PROGRESS_TIMEOUT,
+        SYNC_POINT_INTERVAL,
+    );
 
-                let upstream_snapshot = summary.upstream_snapshot.unwrap_or_default();
-                let ok = upstream_snapshot >= verify_ts;
-                if !ok {
-                    if last_upstream_snapshot != upstream_snapshot {
-                        last_upstream_snapshot = upstream_snapshot;
-                        last_upstream_time = Instant::now_coarse();
-                    } else if last_upstream_time.saturating_elapsed() > WAIT_SYNC_PROGRESS_TIMEOUT {
-                        panic!("sync_diff: no progress");
-                    }
-                }
-                ok
-            },
-            || "wait for sync timeout".into(),
-        );
     let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
