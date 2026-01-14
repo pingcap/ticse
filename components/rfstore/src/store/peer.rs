@@ -66,6 +66,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use trace_event::types::TraceContext;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -115,6 +116,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -1172,8 +1182,66 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
@@ -1776,6 +1844,27 @@ impl Peer {
         if !ready.messages().is_empty() {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1783,6 +1872,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1813,6 +1921,8 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
                 self.heartbeat_pd(ctx)
@@ -1931,13 +2041,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -2756,7 +2869,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -4440,7 +4560,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 

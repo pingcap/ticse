@@ -7493,6 +7493,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "smallvec",
  "sst_importer",
  "strum 0.20.0",
  "strum_macros 0.24.3",
