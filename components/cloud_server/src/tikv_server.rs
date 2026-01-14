@@ -220,11 +220,9 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let dfs: Arc<dyn Dfs> = match dfs_conf.backend {
-            kvengine::dfs::DFSBackend::Azure => {
-                kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
-            }
-            kvengine::dfs::DFSBackend::S3 => {
+        let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
+            "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
+            _ => {
                 if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
                     info!("disable IA because builtin DFS is used");
                     config.kvengine.ia = IaConfig::disabled();

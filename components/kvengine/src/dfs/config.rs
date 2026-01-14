@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{env, error::Error, str::FromStr, time::Duration};
+use std::{env, error::Error, time::Duration};
 
 use tikv_util::config::ReadableDuration;
 
@@ -8,7 +8,7 @@ use tikv_util::config::ReadableDuration;
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
-    pub backend: DfsBackend,
+    pub backend: String,
 
     pub prefix: String,
 
@@ -22,8 +22,6 @@ pub struct Config {
 
     pub s3_region: String,
 
-    pub azure: AzureConfig,
-
     pub remote_compactor_addr: String,
 
     pub zstd_compression_level: String,
@@ -34,24 +32,26 @@ pub struct Config {
     pub read_only: bool,
 
     pub conn_options: ConnOptions,
+
+    pub azure: AzureConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            backend: DfsBackend::default(),
+            backend: "s3".to_string(),
             prefix: "".to_string(),
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
-            azure: AzureConfig::default(),
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
-            conn_options: ConnOptions::default(),
             read_only: false,
+            conn_options: ConnOptions::default(),
+            azure: AzureConfig::default(),
         }
     }
 }
@@ -69,14 +69,6 @@ impl Config {
         }
     }
 
-    fn env_or_default_backend(name: &str, val: &mut DfsBackend) {
-        if let Ok(v) = env::var(name) {
-            if let Ok(parsed) = DfsBackend::from_str(&v) {
-                *val = parsed;
-            }
-        }
-    }
-
     fn env_or_default_bool(name: &str, val: &mut bool) {
         if let Ok(v) = env::var(name) {
             *val = v == "true";
@@ -84,7 +76,7 @@ impl Config {
     }
 
     pub fn override_from_env(&mut self) {
-        Self::env_or_default_backend("DFS_BACKEND", &mut self.backend);
+        Self::env_or_default("DFS_BACKEND", &mut self.backend);
         Self::env_or_default("DFS_S3_BUCKET", &mut self.s3_bucket);
         Self::env_or_default("DFS_S3_ENDPOINT", &mut self.s3_endpoint);
         Self::env_or_default("DFS_PREFIX", &mut self.prefix);
@@ -99,26 +91,6 @@ impl Config {
         );
 
         Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum DfsBackend {
-    #[default]
-    S3,
-    Azure,
-}
-
-impl FromStr for DfsBackend {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_lowercase().as_str() {
-            "s3" => Ok(DfsBackend::S3),
-            "azure" => Ok(DfsBackend::Azure),
-            other => Err(format!("invalid dfs backend {}", other)),
-        }
     }
 }
 

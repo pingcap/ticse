@@ -24,7 +24,6 @@ pub use azure::*;
 use bytes::Bytes;
 pub use config::{
     AzureConfig as DFSAzureConfig, Config as DFSConfig, ConnOptions as DFSConnOptions,
-    DfsBackend as DFSBackend,
 };
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
@@ -204,16 +203,16 @@ pub trait Dfs: Any + Sync + Send {
 }
 
 pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
-    match conf.backend {
-        DFSBackend::S3 => Arc::new(S3Fs::new_from_config(conf)),
-        DFSBackend::Azure => Arc::new(AzureFs::new_from_config(conf)),
+    match conf.backend.to_ascii_lowercase().as_str() {
+        "azure" => Arc::new(AzureFs::new_from_config(conf)),
+        _ => Arc::new(S3Fs::new_from_config(conf)),
     }
 }
 
 pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {
-    match conf.backend {
-        DFSBackend::S3 => Box::new(S3Fs::new_from_config(conf)),
-        DFSBackend::Azure => Box::new(AzureFs::new_from_config(conf)),
+    match conf.backend.to_ascii_lowercase().as_str() {
+        "azure" => Box::new(AzureFs::new_from_config(conf)),
+        _ => Box::new(S3Fs::new_from_config(conf)),
     }
 }
 

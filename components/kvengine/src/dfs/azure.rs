@@ -994,7 +994,7 @@ mod tests {
 
     use super::DEVELOPMENT_STORAGE_CONNECTION_STRING;
     use crate::dfs::{
-        DFSBackend, FileType, Options, StorageClass,
+        FileType, Options, StorageClass,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
@@ -1003,7 +1003,7 @@ mod tests {
         let mut rng = rand::thread_rng();
         let suffix = rng.gen::<u64>();
         Config {
-            backend: DFSBackend::Azure,
+            backend: "azure".to_string(),
             prefix: format!("azurite-{}", suffix),
             azure: AzureConfig {
                 connection_string: DEVELOPMENT_STORAGE_CONNECTION_STRING.to_string(),

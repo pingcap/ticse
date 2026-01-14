@@ -185,12 +185,12 @@ impl ServerCluster {
 
     fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
-        match dfs_conf.backend {
-            kvengine::dfs::DFSBackend::Azure => {
+        match dfs_conf.backend.to_ascii_lowercase().as_str() {
+            "azure" => {
                 info!("prepare_dfs: use Azure");
                 kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
             }
-            kvengine::dfs::DFSBackend::S3 => {
+            _ => {
                 if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
                     || dfs_conf.s3_endpoint == "local"
                 {
