@@ -37,7 +37,7 @@ const KEYSPACE_ID: u32 = 1;
 const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 // Wait up to 300s for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
-// Wait up to 30s for replication makes no progress.
+// Wait up to 60s for replication makes no progress.
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
