@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
-use crate::table::{SnapVersion, schema_file::SchemaFile};
+use crate::table::SnapVersion;
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
@@ -225,39 +225,6 @@ impl FtsLevels {
         if indexes.is_empty() {
             self.tracked_indexes.remove(&table_id);
         }
-        if self.tracked_indexes.is_empty() {
-            self.pending_columnar_l0_ids.clear();
-        }
-    }
-
-    /// Retain tracked indexes that still exist in the provided schema file.
-    ///
-    /// This is used to untrack dropped fulltext indexes (schema DDL), so that
-    /// compaction/cleanup can eventually drop their corresponding FTS data.
-    pub fn retain_tracked_indexes_by_schema(&mut self, schema_file: &SchemaFile) {
-        if self.tracked_indexes.is_empty() {
-            return;
-        }
-
-        let mut active: HashMap<i64, HashSet<i64>> = HashMap::new();
-        for (&table_id, table_schema) in schema_file.iter_tables() {
-            if table_schema.fulltext_indexes.is_empty() {
-                continue;
-            }
-            let entry = active.entry(table_id).or_default();
-            for fts_index in &table_schema.fulltext_indexes {
-                entry.insert(fts_index.index_id);
-            }
-        }
-
-        self.tracked_indexes.retain(|table_id, index_ids| {
-            let Some(active_index_ids) = active.get(table_id) else {
-                return false;
-            };
-            index_ids.retain(|index_id| active_index_ids.contains(index_id));
-            !index_ids.is_empty()
-        });
-
         if self.tracked_indexes.is_empty() {
             self.pending_columnar_l0_ids.clear();
         }
