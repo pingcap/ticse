@@ -391,6 +391,30 @@ impl CloudReader {
         Ok(OldValue::None)
     }
 
+    fn create_lock_iter_on_range(
+        &mut self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+    ) -> Result<kvengine::read::Iterator> {
+        let mut lock_iter =
+            self.snapshot
+                .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
+        let lower_bound: Bytes = if let Some(start) = start {
+            Bytes::from(start.to_raw()?)
+        } else {
+            Bytes::copy_from_slice(self.snapshot.get_start_key())
+        };
+        let upper_bound = if let Some(k) = end {
+            Bytes::from(k.to_raw()?)
+        } else {
+            self.snapshot.clone_end_key()
+        };
+        if lock_iter.set_range(lower_bound, upper_bound) {
+            self.statistics.lock.seek += 1;
+        }
+        Ok(lock_iter)
+    }
+
     /// Scan locks that satisfies `filter(lock)` returns true, from the given
     /// start key `start`. At most `limit` locks will be returned. If
     /// `limit` is set to `0`, it means unlimited.
@@ -412,42 +436,28 @@ impl CloudReader {
         F: Fn(&Lock) -> bool,
     {
         let mut locks = vec![];
-        let mut lock_iter =
-            self.snapshot
-                .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        let lower_bound: Bytes = if let Some(start) = start {
-            Bytes::from(start.to_raw()?)
-        } else {
-            Bytes::copy_from_slice(self.snapshot.get_start_key())
-        };
-        let upper_bound = if let Some(k) = end {
-            Bytes::from(k.to_raw()?)
-        } else {
-            self.snapshot.clone_end_key()
-        };
-        if lock_iter.set_range(lower_bound, upper_bound) {
-            self.statistics.lock.seek += 1;
-        }
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
+            self.statistics.lock.flow_stats.read_keys += 1;
+            self.statistics.lock.flow_stats.read_bytes += key.len();
             if let Some(end) = end {
                 if key >= *end {
                     return Ok((locks, false));
                 }
             }
             let val = lock_iter.val();
-            self.statistics.lock.next += 1;
-            self.statistics.lock.flow_stats.read_keys += 1;
             self.statistics.lock.flow_stats.read_bytes += val.len();
-            self.statistics.lock.processed_keys += 1;
             let lock = Lock::parse(val)?;
             if filter(&lock) {
+                self.statistics.lock.processed_keys += 1;
                 locks.push((key, lock));
                 if limit > 0 && locks.len() == limit {
                     return Ok((locks, true));
                 }
             }
             lock_iter.next();
+            self.statistics.lock.next += 1;
         }
         Ok((locks, false))
     }
@@ -464,7 +474,7 @@ impl CloudReader {
     where
         F: Fn(&Lock) -> bool,
     {
-        let (mem_locks, mem_has_remain) = match in_memory_ctx {
+        let (memory_locks, memory_has_remain) = match in_memory_ctx {
             Some(ctx) => {
                 let locks = ctx.txn_ext.pessimistic_locks.read();
                 ctx.check_term_version_status(&locks)?;
@@ -481,52 +491,91 @@ impl CloudReader {
             None => (Vec::new(), false),
         };
 
-        let (storage_locks, storage_has_remain) =
-            self.scan_locks_from_storage(start, end, &filter, limit)?;
-        if mem_locks.is_empty() {
-            return Ok((storage_locks, storage_has_remain));
+        if memory_locks.is_empty() {
+            return self.scan_locks_from_storage(start, end, filter, limit);
         }
-        // Merge the two sorted lists, with in-memory locks taking precedence
-        let effective_limit = if limit > 0 { limit } else { usize::MAX };
-        let mut result =
-            Vec::with_capacity(effective_limit.min(storage_locks.len() + mem_locks.len()));
 
-        let mut storage_iter = storage_locks.into_iter().peekable();
-        let mut mem_iter = mem_locks.into_iter().peekable();
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
+        let mut storage_iteration_finished = false;
+        let mut next_pair_from_storage = || -> Result<Option<(Key, Lock)>> {
+            // In case the next key is greater than `end`, the flag avoid parsing and
+            // comparing more than once.
+            if storage_iteration_finished {
+                return Ok(None);
+            }
 
-        while result.len() < effective_limit {
-            match (storage_iter.peek(), mem_iter.peek()) {
-                (Some((sk, _)), Some((mk, _))) => {
-                    use std::cmp::Ordering;
-                    match sk.cmp(mk) {
-                        Ordering::Less => {
-                            result.push(storage_iter.next().unwrap());
-                        }
-                        Ordering::Greater => {
-                            result.push(mem_iter.next().unwrap());
-                        }
-                        Ordering::Equal => {
-                            // In-memory lock takes precedence
-                            result.push(mem_iter.next().unwrap());
-                            storage_iter.next(); // Skip the storage lock
-                        }
+            while lock_iter.valid() {
+                let key = Key::from_raw(lock_iter.key());
+                self.statistics.lock.flow_stats.read_keys += 1;
+                self.statistics.lock.flow_stats.read_bytes += key.len();
+
+                if let Some(end) = end
+                    && key >= *end
+                {
+                    storage_iteration_finished = true;
+                    return Ok(None);
+                }
+
+                let val = lock_iter.val();
+                let lock = Lock::parse(val)?;
+                self.statistics.lock.flow_stats.read_bytes += val.len();
+
+                // The initial state of the iterator is on the first element, and we don't call
+                // `next` before retrieving the value; instead, it should be called before
+                // returning.
+                lock_iter.next();
+                self.statistics.lock.next += 1;
+
+                if filter(&lock) {
+                    self.statistics.lock.processed_keys += 1;
+                    return Ok(Some((key, lock)));
+                }
+            }
+            storage_iteration_finished = true;
+            Ok(None)
+        };
+
+        let mut locks: Vec<(Key, Lock)> = Vec::with_capacity(limit.min(memory_locks.len()));
+        let mut memory_iter = memory_locks.into_iter();
+        let mut memory_pair = memory_iter.next();
+        let mut storage_pair = next_pair_from_storage()?;
+
+        let has_remain = loop {
+            let next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+                (Some((memory_key, _)), Some((storage_key, _))) => {
+                    if storage_key <= memory_key {
+                        let next_key = storage_pair.take().unwrap();
+                        storage_pair = next_pair_from_storage()?;
+                        next_key
+                    } else {
+                        let next_key = memory_pair.take().unwrap();
+                        memory_pair = memory_iter.next();
+                        next_key
                     }
                 }
                 (Some(_), None) => {
-                    result.push(storage_iter.next().unwrap());
+                    let next_key = memory_pair.take().unwrap();
+                    memory_pair = memory_iter.next();
+                    next_key
                 }
                 (None, Some(_)) => {
-                    result.push(mem_iter.next().unwrap());
+                    let next_key = storage_pair.take().unwrap();
+                    storage_pair = next_pair_from_storage()?;
+                    next_key
                 }
-                (None, None) => break,
+                (None, None) => break memory_has_remain,
+            };
+            // The same key could exist in both memory and storage when there is ongoing
+            // leader transfer, split or merge on this region. In this case, duplicated
+            // keys should be ignored.
+            if locks.is_empty() || locks.last().unwrap().0 != next_key.0 {
+                locks.push(next_key);
             }
-        }
-
-        let has_remain = storage_iter.peek().is_some()
-            || mem_iter.peek().is_some()
-            || mem_has_remain
-            || storage_has_remain;
-        Ok((result, has_remain))
+            if limit > 0 && locks.len() >= limit {
+                break memory_pair.is_some() || storage_pair.is_some() || memory_has_remain;
+            }
+        };
+        Ok((locks, has_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
