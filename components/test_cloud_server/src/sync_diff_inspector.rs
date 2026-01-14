@@ -287,7 +287,7 @@ impl SyncDiffer {
 
         let downstream_cp = downstream.clone();
         let wait_syncpoint_task =
-            thread::spawn(move || wait_syncpoint_table(&downstream_cp, Duration::from_secs(120)));
+            thread::spawn(move || wait_syncpoint_table(&downstream_cp, Duration::from_secs(180)));
 
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
