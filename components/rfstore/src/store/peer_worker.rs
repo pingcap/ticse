@@ -6,7 +6,7 @@ use std::{
     fmt::Debug,
     mem,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use crossbeam::channel::RecvTimeoutError;
@@ -17,6 +17,7 @@ use raft_proto::eraftpb::MessageType;
 use raftstore::{
     coprocessor::CoprocessorHost,
     store::{
+        local_metrics::StoreWriteMetrics,
         metrics::{
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
             STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
@@ -115,8 +116,13 @@ impl PeerInbox {
                 .saturating_sub(peer_fsm.peer.raft_group.raft.r.raft_log.persisted);
             STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM.observe(apply_ahead_delta as f64);
             peer_fsm.may_change_apply_worker();
-            let msgs = mem::take(&mut ctx.apply_msgs.msgs);
-            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
+            let mut msgs = mem::take(&mut ctx.apply_msgs.msgs);
+            let now = StdInstant::now();
+            let mut estimated_size = 0;
+            for msg in &mut msgs {
+                estimated_size += msg.estimated_size();
+                msg.on_schedule(&ctx.raft_metrics, now);
+            }
             let peer_batch = ApplyBatch {
                 msgs,
                 estimated_size,
@@ -616,8 +622,13 @@ impl RaftWorker {
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &mut PeerFsm) {
         if !self.ctx.apply_msgs.msgs.is_empty() {
             peer_fsm.may_change_apply_worker();
-            let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
-            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
+            let mut msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
+            let now = StdInstant::now();
+            let mut estimated_size = 0;
+            for msg in &mut msgs {
+                estimated_size += msg.estimated_size();
+                msg.on_schedule(&self.ctx.raft_metrics, now);
+            }
             let peer_batch = ApplyBatch {
                 msgs,
                 estimated_size,
@@ -777,11 +788,14 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
     ctx.global.engines.raft.apply(&raft_wb);
+    let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
     let io_task = IoTask {
         raft_wb,
         readies,
         remove_dependents,
+        raft_wb_entry_trackers,
+        send_time: Instant::now(),
     };
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
 }
@@ -808,6 +822,8 @@ pub(crate) struct IoWorker {
     // min write duration is used to avoid too frequent write to raft db to avoid write
     // amplification.
     min_write_duration: Duration,
+
+    metrics: StoreWriteMetrics,
 }
 
 impl IoWorker {
@@ -818,6 +834,7 @@ impl IoWorker {
         max_batch_size: usize,
         min_write_duration: Duration,
         io_notify_capacity: usize,
+        waterfall_metrics: bool,
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -834,9 +851,20 @@ impl IoWorker {
                 wb: Default::default(),
                 max_batch_size,
                 min_write_duration,
+                metrics: StoreWriteMetrics::new(waterfall_metrics),
             },
             sender,
         )
+    }
+
+    fn handle_io_task(&self, io_task: IoTask, tasks: &mut Vec<IoTask>) -> usize {
+        self.metrics
+            .task_wait
+            .observe(duration_to_sec(io_task.send_time.saturating_elapsed()));
+
+        let size = io_task.raft_wb.estimated_size();
+        tasks.push(io_task);
+        size
     }
 
     pub(crate) fn run(&mut self) {
@@ -846,8 +874,7 @@ impl IoWorker {
                     let len = self.receiver.len();
                     let mut tasks = Vec::with_capacity(len + 1);
 
-                    let mut total_estimated_size: usize = io_task.raft_wb.estimated_size();
-                    tasks.push(io_task);
+                    let mut total_estimated_size = self.handle_io_task(io_task, &mut tasks);
                     for _ in 0..len {
                         if total_estimated_size >= self.max_batch_size {
                             break;
@@ -858,9 +885,8 @@ impl IoWorker {
                             return;
                         }
                         match task.unwrap() {
-                            IoWorkerTask::IoTask(task) => {
-                                total_estimated_size += task.raft_wb.estimated_size();
-                                tasks.push(task);
+                            IoWorkerTask::IoTask(io_task) => {
+                                total_estimated_size += self.handle_io_task(io_task, &mut tasks);
                             }
                             IoWorkerTask::UpdateConfig {
                                 max_batch_size,
@@ -870,12 +896,7 @@ impl IoWorker {
                             }
                         }
                     }
-                    for task in &mut tasks {
-                        if !task.raft_wb.is_empty() {
-                            let wb = mem::take(&mut task.raft_wb);
-                            self.wb.merge_write_batch(wb);
-                        }
-                    }
+
                     self.handle_tasks(tasks);
                 }
                 IoWorkerTask::UpdateConfig {
@@ -902,13 +923,32 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, tasks: Vec<IoTask>) {
-        let timer = tikv_util::time::Instant::now();
+    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
+        let now = StdInstant::now();
+        for task in &mut tasks {
+            if !task.raft_wb.is_empty() {
+                let wb = mem::take(&mut task.raft_wb);
+                self.wb.merge_write_batch(wb);
+            }
+            // Waterfall metrics: record the timestamp right before persisting raft entries.
+            if self.metrics.waterfall_metrics {
+                for trackers in &mut task.raft_wb_entry_trackers {
+                    for tracker in trackers {
+                        tracker.observe(now, &self.metrics.wf_before_write, |t| {
+                            &mut t.metrics.wf_before_write_nanos
+                        });
+                        tracker.reset(now);
+                    }
+                }
+            }
+        }
+
+        let timer = StdInstant::now();
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
             let write_size = self.engine.persist(wb).unwrap();
-            after_write = tikv_util::time::Instant::now();
+            after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {
                 info!(
@@ -919,7 +959,21 @@ impl IoWorker {
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
         }
-        for task in tasks {
+
+        // Waterfall metrics: record the timestamp when raft entries are persisted.
+        let now = StdInstant::now();
+        for mut task in tasks {
+            if self.metrics.waterfall_metrics {
+                for trackers in &mut task.raft_wb_entry_trackers {
+                    for tracker in trackers {
+                        tracker.observe(now, &self.metrics.wf_write_end, |t| {
+                            &mut t.metrics.wf_write_end_nanos
+                        });
+                        tracker.reset(now);
+                    }
+                }
+            }
+
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
                 for msg in raft_messages {
@@ -945,7 +999,7 @@ impl IoWorker {
         if self.trans.need_flush() {
             self.trans.flush();
         }
-        let end_time = tikv_util::time::Instant::now();
+        let end_time = StdInstant::now();
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
             let duration = self.min_write_duration - handle_time;
@@ -954,6 +1008,7 @@ impl IoWorker {
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
+        self.metrics.flush();
     }
 }
 

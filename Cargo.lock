@@ -7942,6 +7942,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "smallvec",
  "sst_importer",
  "tempfile",
  "test_pd_client",

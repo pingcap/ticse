@@ -61,10 +61,11 @@ use tikv_util::{
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
-    time::{Instant, duration_to_sec},
+    time::{Instant, InstantExt, duration_to_sec},
     warn,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
@@ -945,7 +946,6 @@ impl Applier {
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
         let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
         STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
@@ -1053,6 +1053,10 @@ impl Applier {
         }
 
         if let Some(cmd_cb) = cmd_cb {
+            let now = std::time::Instant::now();
+            for tracker in cmd_cb.write_trackers() {
+                tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
+            }
             cmd_cb.invoke_with_response(response);
         }
     }
@@ -2111,7 +2115,19 @@ impl Applier {
         }
 
         match msg {
-            ApplyMsg::Apply(apply) => {
+            ApplyMsg::Apply { start, apply } => {
+                let apply_wait = start.saturating_elapsed();
+                ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                for tracker in apply
+                    .cbs
+                    .iter()
+                    .flat_map(|p| p.cb.write_trackers())
+                    .flat_map(|ts| ts.as_tracker_token())
+                {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.apply_wait_nanos = apply_wait.as_nanos() as u64;
+                    });
+                }
                 self.handle_apply(ctx, apply);
             }
             ApplyMsg::Registration(reg) => {

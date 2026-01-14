@@ -20,6 +20,7 @@ use tikv_util::{
     time::{ThreadReadId, monotonic_raw_now},
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 
 use crate::{
     Error, RaftRouter, Result,
@@ -391,6 +392,12 @@ impl LocalReader {
                     }
                     _ => unreachable!(),
                 };
+                cb.read_tracker().map(|tracker| {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.local_read = true;
+                    })
+                });
+
                 response.txn_extra_op = delegate.txn_extra_op.load();
                 cmd_resp::bind_term(&mut response.response, delegate.term);
                 if let Some(snap) = response.snapshot.as_mut() {

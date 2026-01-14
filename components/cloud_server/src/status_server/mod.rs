@@ -737,7 +737,7 @@ impl StatusServer {
             .and_then(|s| u64::from_str(s).ok());
 
         let (cb, fut) = paired_future_callback();
-        let callback = Callback::Read(Box::new(move |res| {
+        let callback = Callback::read(Box::new(move |res| {
             cb(res);
         }));
         router.send_casual_msg(

@@ -47,6 +47,7 @@ use tikv_util::{
     trace, warn,
     worker::Scheduler,
 };
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
 use super::{RequestInspector, SchemaTask, WorkerType};
@@ -283,10 +284,21 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
                 PeerMsg::RaftCommand(cmd) => {
+                    let propose_time = cmd.send_time.saturating_elapsed();
                     self.ctx
                         .raft_metrics
                         .propose_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
+                        .observe(propose_time.as_secs_f64());
+                    // Waterfall metrics: record when this read-only raft command finishes waiting
+                    // and is ready to be proposed.
+                    if self.ctx.raft_metrics.waterfall_metrics {
+                        cmd.callback.read_tracker().map(|tracker| {
+                            GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                                t.metrics.read_index_propose_wait_nanos =
+                                    propose_time.as_nanos() as u64;
+                            })
+                        });
+                    }
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -460,7 +472,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
-            Callback::Read(Box::new(move |resp| {
+            Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
                     cb.invoke_read(resp);
@@ -1273,6 +1285,17 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+
+        // Waterfall metrics: record when this raft command finishes waiting and is
+        // ready to be proposed.
+        if self.ctx.raft_metrics.waterfall_metrics {
+            let now = std::time::Instant::now();
+            for tracker in cb.write_trackers() {
+                tracker.observe(now, &self.ctx.raft_metrics.wf_batch_wait, |t| {
+                    &mut t.metrics.wf_batch_wait_nanos
+                });
+            }
+        }
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
