@@ -4,7 +4,7 @@
 //!
 //! Generates random put/get/delete operations for crash consistency testing.
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::ThreadRng, Rng};
 
 use crate::config::StressConfig;
 
@@ -17,8 +17,12 @@ pub enum Operation {
 }
 
 /// Generator for random workload operations.
+///
+/// Keys are randomly chosen from a fixed key space [0, key_range) per thread.
+/// This allows data to accumulate across crashes (new keys) while also testing
+/// overwrites (repeated keys).
 pub struct WorkloadGenerator {
-    rng: StdRng,
+    rng: ThreadRng,
     thread_id: u32,
     key_range: u64,
     value_size: usize,
@@ -26,10 +30,8 @@ pub struct WorkloadGenerator {
 
 impl WorkloadGenerator {
     pub fn new(thread_id: u32, config: &StressConfig) -> Self {
-        // Use thread_id as part of seed for reproducibility
-        let seed = 12345u64.wrapping_add(thread_id as u64);
         Self {
-            rng: StdRng::seed_from_u64(seed),
+            rng: rand::thread_rng(),
             thread_id,
             key_range: config.key_range,
             value_size: config.value_size,

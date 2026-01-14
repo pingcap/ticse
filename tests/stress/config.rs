@@ -110,7 +110,7 @@ impl StressConfig {
         Self {
             duration: Duration::from_secs(30),
             threads: 2,
-            key_range: 1000,
+            key_range: 100_000,
             value_size: 256,
             min_crash_interval: Duration::from_secs(5),
             max_crash_interval: Duration::from_secs(10),
