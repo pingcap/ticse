@@ -1,13 +1,15 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
+use std::{cell::Cell, fs, path::PathBuf, process::Command, thread, time::Duration};
 
 use anyhow::{Context, Result};
+use futures::executor::block_on;
 use lazy_static::lazy_static;
 use serde_derive::Serialize;
 use tikv_util::{error, future::paired_future_callback, info, time::Instant};
+use txn_types::TimeStamp;
 
-use crate::tidb::ConnParams;
+use crate::{TryWaiter, tidb::ConnParams};
 
 const OUTPUT_DIR: &str = "output";
 const DIFF_CONFIG_FILE: &str = "diff_config.toml";
@@ -284,7 +286,7 @@ impl SyncDiffer {
         fs::create_dir_all(&work_dir).unwrap();
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
-            wait_syncpoint_table(&downstream).unwrap();
+            wait_syncpoint_table(&downstream, compare_interval * 10).unwrap();
 
             let use_snapshot = true;
             // Tolerate the error when the "create table" has not been synced.
@@ -333,6 +335,52 @@ impl SyncDiffer {
             })
             .unwrap();
         fut.await.unwrap();
+    }
+
+    #[track_caller]
+    pub fn must_wait_sync_to(
+        &self,
+        sync_ts: u64,
+        wait_timeout: Duration,
+        no_progress_timeout: Duration,
+        retry_interval: Duration,
+    ) {
+        let last_upstream_snapshot = Cell::new(0);
+        let mut last_upstream_time = Instant::now_coarse();
+
+        TryWaiter::timeout_dur(wait_timeout)
+            .interval_dur(retry_interval)
+            .must_wait(
+                || {
+                    let Some(summary) = block_on(self.compare()) else {
+                        return false;
+                    };
+                    info!("sync_diff: compare result: {:?}", summary; "sync_ts" => sync_ts);
+                    assert!(summary.success);
+
+                    let upstream_snapshot = summary.upstream_snapshot.unwrap_or_default();
+                    let ok = upstream_snapshot >= sync_ts;
+                    if !ok {
+                        if last_upstream_snapshot.get() != upstream_snapshot {
+                            last_upstream_snapshot.set(upstream_snapshot);
+                            last_upstream_time = Instant::now_coarse();
+                        } else {
+                            let elapsed = last_upstream_time.saturating_elapsed();
+                            if elapsed > no_progress_timeout {
+                                panic!("sync_diff: no progress for {:?}", elapsed);
+                            }
+                        }
+                    }
+                    ok
+                },
+                || {
+                    let lag = Duration::from_millis(
+                        TimeStamp::from(sync_ts.saturating_sub(last_upstream_snapshot.get()))
+                            .physical(),
+                    );
+                    format!("sync_diff: wait sync to {sync_ts} timeout, lag: {lag:?}")
+                },
+            );
     }
 }
 
@@ -386,10 +434,9 @@ impl SyncDiffRunner {
     }
 }
 
-fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
+fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()> {
     const SYNCPOINT_SCHEMA: &str = "tidb_cdc";
     const SYNCPOINT_TABLE: &str = "syncpoint_v1";
-    const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -401,11 +448,11 @@ fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
         let mut pool: Option<sqlx::MySqlPool> = None;
 
         loop {
-            if start.saturating_elapsed() > WAIT_TIMEOUT {
+            if start.saturating_elapsed() > timeout {
                 return Err(anyhow::anyhow!(
                     "wait syncpoint table timeout: {SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE} \
-                        is not created after {:?} (downstream {}:{})",
-                    WAIT_TIMEOUT,
+                        is not ready after {:?} (downstream {}:{})",
+                    timeout,
                     downstream.host,
                     downstream.port,
                 ));
@@ -439,8 +486,8 @@ fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
                 }
             }
 
-            let exists = match sqlx::query_scalar::<_, i32>(
-                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+            let table_rows = match sqlx::query_scalar::<_, i64>(
+                "SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES \
                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1",
             )
             .bind(SYNCPOINT_SCHEMA)
@@ -448,7 +495,7 @@ fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
             .fetch_optional(pool.as_ref().unwrap())
             .await
             {
-                Ok(v) => v.is_some(),
+                Ok(v) => v,
                 Err(e) => {
                     info!(
                         "wait syncpoint table: query failed, retrying";
@@ -462,9 +509,9 @@ fn wait_syncpoint_table(downstream: &ConnParams) -> Result<()> {
                 }
             };
 
-            if exists {
+            if table_rows.unwrap_or_default() > 0 {
                 info!(
-                    "wait syncpoint table: table is created";
+                    "wait syncpoint table: table is ready";
                     "table" => format!("{SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE}"),
                     "host" => &downstream.host,
                     "port" => downstream.port,
