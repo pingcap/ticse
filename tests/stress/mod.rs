@@ -125,7 +125,7 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
         .env("STRESS_PENDING_DIR", config.pending_dir.to_string_lossy().to_string())
         // For nextest: run exact test name
         .arg("--exact")
-        .arg("test_stress_short")
+        .arg("test_stress")
         .arg("--nocapture")
         // Inherit stdout/stderr for debugging
         .stdout(std::process::Stdio::inherit())
@@ -174,7 +174,7 @@ pub fn stress_test_main(config: StressConfig) -> Result<()> {
 }
 
 #[test]
-fn test_stress_short() {
+fn test_stress() {
     // Check if running as worker subprocess first
     if is_worker_process() {
         worker::worker_main();
@@ -184,8 +184,8 @@ fn test_stress_short() {
     // Initialize logger for debugging
     test_util::init_log_for_test();
 
-    // Short stress test for CI
-    let config = StressConfig::short_test();
+    // Parse config from command line arguments
+    let config = StressConfig::from_args();
 
     // Clean up previous test data
     let _ = std::fs::remove_dir_all(&config.data_dir);

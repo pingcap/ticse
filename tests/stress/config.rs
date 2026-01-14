@@ -105,9 +105,23 @@ impl StressConfig {
         config
     }
 
-    /// Create config for short test (CI).
-    pub fn short_test() -> Self {
-        Self {
+    /// Parse config from command line arguments.
+    ///
+    /// Uses `key=value` format to avoid conflicts with libtest's argument parser.
+    ///
+    /// Supported arguments (after `--`):
+    /// - `duration=<secs>`: Total test duration (default: 30)
+    /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
+    /// - `threads=<n>`: Number of worker threads (default: 2)
+    /// - `key_range=<n>`: Key range per thread (default: 100000)
+    /// - `value_size=<n>`: Value size in bytes (default: 256)
+    ///
+    /// Example:
+    /// ```sh
+    /// cargo test -p tests --test stress test_stress -- duration=600 crash_interval=120
+    /// ```
+    pub fn from_args() -> Self {
+        let mut config = Self {
             duration: Duration::from_secs(30),
             threads: 2,
             key_range: 100_000,
@@ -117,6 +131,42 @@ impl StressConfig {
             data_dir: std::env::temp_dir().join("stress_test_data"),
             refstore_path: std::env::temp_dir().join("stress_test_refstore"),
             pending_dir: std::env::temp_dir().join("stress_test_pending"),
+        };
+
+        for arg in std::env::args() {
+            if let Some((key, value)) = arg.split_once('=') {
+                match key {
+                    "duration" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.duration = Duration::from_secs(secs);
+                        }
+                    }
+                    "crash_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.min_crash_interval = Duration::from_secs(secs.saturating_sub(5));
+                            config.max_crash_interval = Duration::from_secs(secs.saturating_add(5));
+                        }
+                    }
+                    "threads" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.threads = n;
+                        }
+                    }
+                    "key_range" => {
+                        if let Ok(n) = value.parse::<u64>() {
+                            config.key_range = n;
+                        }
+                    }
+                    "value_size" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.value_size = n;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
+
+        config
     }
 }
