@@ -39,6 +39,11 @@ name = "rfstore"
 path = "rfstore/mod.rs"
 required-features = ["testexport"]
 
+[[test]]
+name = "stress"
+path = "stress/mod.rs"
+required-features = ["testexport"]
+
 [[bench]]
 name = "raftstore"
 harness = false
