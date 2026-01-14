@@ -68,11 +68,6 @@ use crate::{
     metrics::{REP_LIVE_LOCKS, REP_RESOLVED_LOCKS},
 };
 
-const CDC_CHANNEL_CAPACITY: usize = 128;
-const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
-const SCAN_LOCK_MAX_BATCH_SIZE: usize = 64;
-const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-
 #[derive(Clone, Default)]
 struct ApiV2NoPrefixCodec {}
 
@@ -169,6 +164,8 @@ impl ReplicationWorkerConfig {
     }
 
     pub fn is_kube_mode(&self) -> bool {
+        const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+
         !self.pd_sts_name.is_empty()
             && !self.cdc_sts_name.is_empty()
             && !self.namespace.is_empty()
@@ -370,6 +367,8 @@ impl ReplicationService {
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
     ) -> Result<Self> {
+        const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
+
         let mut client_config = tikv_client::Config::default()
             .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
@@ -512,6 +511,8 @@ impl ReplicationService {
         outer_start_key: Bytes,
         outer_end_key: Bytes,
     ) -> Vec<kvproto::kvrpcpb::LockInfo> {
+        const SCAN_LOCK_MAX_BATCH_SIZE: usize = 1024;
+
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);
         let mut locks = Vec::new();
@@ -543,6 +544,8 @@ impl ReplicationService {
         mut sink: DuplexSink<ChangeDataEvent>,
         _event_feed_v2: bool,
     ) {
+        const CDC_CHANNEL_CAPACITY: usize = 128;
+
         // TODO: parse header for event_feed_v2.
 
         let (event_sink, mut event_drain) =

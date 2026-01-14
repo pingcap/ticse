@@ -330,6 +330,10 @@ fn test_random_replication() {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
 
+    let commit_lock_not_found_fp = "txn::commit_process_write_lock_not_found";
+    fail::cfg(commit_lock_not_found_fp, "5%return").unwrap();
+    tikv_util::defer!(fail::remove(commit_lock_not_found_fp));
+
     if !async_handles.is_empty() {
         // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS
         // worker is healthy before test end.

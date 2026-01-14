@@ -69,6 +69,22 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             context.statistics,
         );
 
+        fail::fail_point!("txn::commit_process_write_lock_not_found", |_| {
+            let key = self
+                .keys
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Key::from_raw(b""));
+            let key = key.into_raw().unwrap_or_default();
+            Err(Error::from_mvcc(
+                crate::storage::mvcc::ErrorInner::TxnLockNotFound {
+                    start_ts: self.lock_ts,
+                    commit_ts: self.commit_ts,
+                    key,
+                },
+            ))
+        });
+
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
