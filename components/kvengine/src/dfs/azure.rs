@@ -12,13 +12,13 @@ use std::{
 
 use async_trait::async_trait;
 use azure_core::{
-    Error as AzureError, RetryOptions,
+    Error as AzureError, ExponentialRetryOptions, RetryOptions,
     error::ErrorKind,
-    prelude::{Delimiter, MaxResults, Metadata, NextMarker, Prefix, Range},
+    prelude::{Delimiter, MaxResults, NextMarker, Prefix, Range},
 };
 use azure_storage::{CloudLocation, ConnectionString, EndpointProtocol, StorageCredentials};
-use azure_storage_blobs::prelude::{AccessTier, BlobClient, ClientBuilder, ContainerClient};
-use bytes::Bytes;
+use azure_storage_blobs::prelude::{AccessTier, BlobClient, ClientBuilder, ContainerClient, Tags};
+use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use futures::StreamExt;
 use http::StatusCode;
@@ -26,7 +26,7 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    Dfs, Error, Options, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
+    Dfs, Error, Options, ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
     STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
     StorageClass,
     config::{AzureConfig, Config, ConnOptions},
@@ -35,7 +35,8 @@ use crate::dfs::{
 
 #[cfg(test)]
 const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true";
-const METADATA_DELETED_KEY: &str = "deleted";
+const TAG_DELETED_KEY: &str = "deleted";
+const MAX_DELAY_DURATION: Duration = Duration::from_secs(00);
 
 #[derive(Clone)]
 pub struct AzureFs {
@@ -91,7 +92,8 @@ impl AzureFsCore {
             .build()
             .unwrap();
 
-        let container_client = Self::build_container_client(&azure)?;
+        let retry_options = Self::retry_options(&conn_options);
+        let container_client = Self::build_container_client(&azure, &retry_options)?;
         if prefix.is_empty() {
             prefix.push_str("default");
         }
@@ -107,7 +109,19 @@ impl AzureFsCore {
         Ok(core)
     }
 
-    fn build_container_client(azure: &AzureConfig) -> crate::dfs::Result<Arc<ContainerClient>> {
+    fn retry_options(opts: &ConnOptions) -> RetryOptions {
+        RetryOptions::exponential(
+            ExponentialRetryOptions::default()
+                .initial_delay(opts.retry_sleep_interval.0)
+                .max_retries(opts.max_retry_count)
+                .max_delay(MAX_DELAY_DURATION),
+        )
+    }
+
+    fn build_container_client(
+        azure: &AzureConfig,
+        retry_options: &RetryOptions,
+    ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
         if !azure.connection_string.is_empty() {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
@@ -115,7 +129,7 @@ impl AzureFsCore {
             if connection_string.use_development_storage == Some(true) {
                 return Ok(Arc::new(
                     ClientBuilder::emulator()
-                        .retry(RetryOptions::none())
+                        .retry(retry_options.clone())
                         .container_client(container),
                 ));
             }
@@ -128,7 +142,7 @@ impl AzureFsCore {
             let cloud_location =
                 Self::cloud_location_from_connection_string(&connection_string, account_name);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .retry(RetryOptions::none())
+                .retry(retry_options.clone())
                 .container_client(container);
             return Ok(Arc::new(container_client));
         }
@@ -149,7 +163,7 @@ impl AzureFsCore {
                 }
             };
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .retry(RetryOptions::none())
+                .retry(retry_options.clone())
                 .container_client(container);
             return Ok(Arc::new(container_client));
         }
@@ -196,32 +210,16 @@ impl AzureFsCore {
     fn ensure_container(&self) {
         let runtime = self.runtime.as_ref().unwrap();
         runtime.block_on(async {
-            let mut retry_cnt = 0;
-            loop {
-                let result = self
-                    .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                        self.container_client.create().await
-                    })
-                    .await;
-                match result {
-                    Ok(_) => return,
-                    Err(err) if is_status_code(&err, StatusCode::CONFLICT) => return,
-                    Err(err) => {
-                        if self
-                            .retry_backoff(
-                                &mut retry_cnt,
-                                "create container",
-                                self.container_client.container_name(),
-                                &err,
-                                None,
-                            )
-                            .await
-                        {
-                            continue;
-                        }
-                        warn!("failed to create azure container: {}", err);
-                        return;
-                    }
+            let result = self
+                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                    self.container_client.create().await
+                })
+                .await;
+            match result {
+                Ok(_) => {}
+                Err(err) if is_status_code(&err, StatusCode::CONFLICT) => {}
+                Err(err) => {
+                    warn!("failed to create azure container: {}", err);
                 }
             }
         });
@@ -244,73 +242,18 @@ impl AzureFsCore {
         }
     }
 
-    fn is_err_retryable(err: &AzureError) -> bool {
-        match err.kind() {
-            ErrorKind::HttpResponse { status, .. } => {
-                status.is_server_error() || *status == 408 || *status == 429
-            }
-            ErrorKind::Io => true,
-            ErrorKind::Credential | ErrorKind::DataConversion | ErrorKind::MockFramework => false,
-            ErrorKind::Other => false,
-        }
-    }
-
-    async fn retry_backoff(
-        &self,
-        retry_cnt: &mut u32,
-        action: &str,
-        target: &str,
-        err: &AzureError,
-        metric_label: Option<&str>,
-    ) -> bool {
-        if !Self::is_err_retryable(err) {
-            return false;
-        }
-        if *retry_cnt >= self.opts.max_retry_count {
-            error!(
-                "{} {}, reach max retry count {}, err {}",
-                action, target, self.opts.max_retry_count, err
-            );
-            return false;
-        }
-        *retry_cnt += 1;
-        if let Some(label) = metric_label {
-            KVENGINE_DFS_RETRY_COUNTER_VEC
-                .with_label_values(&[label])
-                .inc();
-        }
-        let retry_sleep = 2u32.pow(*retry_cnt) * self.opts.retry_sleep_interval.0;
-        warn!(
-            "retry {} {}, err {}, retry_cnt {}, retry_after {:?}",
-            action, target, err, retry_cnt, retry_sleep
-        );
-        tokio::time::sleep(retry_sleep).await;
-        true
-    }
-
     async fn object_size_inner(&self, key: &str) -> crate::dfs::Result<u64> {
-        let mut retry_cnt = 0;
-        loop {
-            let result = self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    self.blob_client(key).get_properties().await
-                })
-                .await;
-            match result {
-                Ok(resp) => return Ok(resp.blob.properties.content_length),
-                Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
-                    return Err(Error::NoSuchKey(key.to_string()));
-                }
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "head", key, &err, Some("head"))
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure head error: {}", err)));
-                }
+        let result = self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                self.blob_client(key).get_properties().await
+            })
+            .await;
+        match result {
+            Ok(resp) => Ok(resp.blob.properties.content_length),
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
+                Err(Error::NoSuchKey(key.to_string()))
             }
+            Err(err) => Err(Error::Other(format!("azure head error: {}", err))),
         }
     }
 
@@ -325,10 +268,10 @@ impl AzureFsCore {
         if let (Some(start_off), Some(end_off)) = (opts.start_off, opts.end_off) {
             return Ok(Some(Range::new(start_off, end_off)));
         }
-        let size = self.object_size_inner(key).await?;
         let range = match (opts.start_off, opts.end_off) {
-            (Some(start_off), None) => Range::new(start_off, size),
+            (Some(start_off), None) => (start_off..).into(),
             (None, Some(len)) => {
+                let size = self.object_size_inner(key).await?;
                 let start = size.saturating_sub(len);
                 Range::new(start, size)
             }
@@ -337,74 +280,87 @@ impl AzureFsCore {
         Ok(Some(range))
     }
 
-    async fn get_object_bytes(
+    pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
+        _file_name: String,
         opts: GetObjectOptions,
-    ) -> crate::dfs::Result<Bytes> {
+        build_writer: F,
+    ) -> crate::dfs::Result<(W, u64)>
+    where
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
+    {
         let start_time = Instant::now_coarse();
-        let mut retry_cnt = 0;
+        let range = self.get_range(&key, opts).await?;
+        let blob_client = self.blob_client(&key);
+        let builder = if let Some(range) = range {
+            blob_client.get().range(range)
+        } else {
+            blob_client.get()
+        };
+        let mut stream = builder.into_stream();
+        let mut writer = build_writer()?;
+        let mut read_len = 0;
+        let mut err = None;
+
         loop {
-            let range = self.get_range(&key, opts).await?;
-            let blob_client = self.blob_client(&key);
-            let builder = if let Some(range) = range {
-                blob_client.get().range(range)
-            } else {
-                blob_client.get()
+            let response = match self
+                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                    stream.next().await.transpose()
+                })
+                .await
+            {
+                Ok(Some(response)) => response,
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
             };
-            let mut stream = builder.into_stream();
-            let mut buffer = Vec::new();
-            let mut err = None;
 
-            loop {
-                let response = match self
-                    .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                        stream.next().await.transpose()
-                    })
-                    .await
-                {
-                    Ok(Some(response)) => response,
-                    Ok(None) => break,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
+            let content_len = response.blob.properties.content_length;
+            writer.reserve_capacity(content_len);
+            let mut body = response.data;
+            let response_len = {
+                let writer = &mut writer;
+                self.timeout_or_io_err(self.opts.read_body_timeout.0, async move {
+                    let mut response_len = 0;
+                    while let Some(chunk) = body.next().await.transpose()? {
+                        response_len += chunk.len() as u64;
+                        writer.write_all(&chunk).map_err(|err| {
+                            AzureError::message(ErrorKind::Io, format!("write_all: {}", err))
+                        })?;
                     }
-                };
-                let chunk = match self
-                    .timeout_or_io_err(self.opts.read_body_timeout.0, response.data.collect())
-                    .await
-                {
-                    Ok(chunk) => chunk,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                };
-                buffer.extend_from_slice(&chunk);
-            }
-
-            if let Some(err) = err {
-                if is_status_code(&err, StatusCode::NOT_FOUND) {
-                    return Err(Error::NoSuchKey(key));
+                    Ok(response_len)
+                })
+                .await
+            };
+            match response_len {
+                Ok(response_len) => {
+                    read_len += response_len;
                 }
-                if self
-                    .retry_backoff(&mut retry_cnt, "read", &key, &err, Some("read"))
-                    .await
-                {
-                    continue;
+                Err(e) => {
+                    err = Some(e);
+                    break;
                 }
-                return Err(Error::Other(format!("azure get error: {}", err)));
             }
-
-            let data = Bytes::from(buffer);
-            KVENGINE_DFS_THROUGHPUT_VEC
-                .with_label_values(&["read"])
-                .inc_by(data.len() as u64);
-            KVENGINE_DFS_LATENCY_VEC
-                .with_label_values(&["read"])
-                .observe(start_time.saturating_elapsed().as_millis() as f64);
-            return Ok(data);
         }
+
+        if let Some(err) = err {
+            if is_status_code(&err, StatusCode::NOT_FOUND) {
+                return Err(Error::NoSuchKey(key));
+            }
+            return Err(Error::Other(format!("azure get error: {}", err)));
+        }
+
+        KVENGINE_DFS_THROUGHPUT_VEC
+            .with_label_values(&["read"])
+            .inc_by(read_len);
+        KVENGINE_DFS_LATENCY_VEC
+            .with_label_values(&["read"])
+            .observe(start_time.saturating_elapsed().as_millis() as f64);
+        Ok((writer, read_len))
     }
 
     async fn put_object_with_tier(
@@ -418,38 +374,27 @@ impl AzureFsCore {
         }
         let start_time = Instant::now_coarse();
         let data_len = data.len();
-        let mut retry_cnt = 0;
         let data_mb = data_len as u32 / (1024 * 1024);
         let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
-        loop {
-            let blob_client = self.blob_client(&key);
-            let mut builder = blob_client.put_block_blob(data.clone());
-            if let Some(access_tier) = access_tier {
-                builder = builder.access_tier(access_tier);
+        let blob_client = self.blob_client(&key);
+        let mut builder = blob_client.put_block_blob(data);
+        if let Some(access_tier) = access_tier {
+            builder = builder.access_tier(access_tier);
+        }
+        let result = self
+            .timeout_or_io_err(timeout, async { builder.await })
+            .await;
+        match result {
+            Ok(_) => {
+                KVENGINE_DFS_THROUGHPUT_VEC
+                    .with_label_values(&["write"])
+                    .inc_by(data_len as u64);
+                KVENGINE_DFS_LATENCY_VEC
+                    .with_label_values(&["write"])
+                    .observe(start_time.saturating_elapsed().as_millis() as f64);
+                Ok(())
             }
-            let result = self
-                .timeout_or_io_err(timeout, async { builder.await })
-                .await;
-            match result {
-                Ok(_) => {
-                    KVENGINE_DFS_THROUGHPUT_VEC
-                        .with_label_values(&["write"])
-                        .inc_by(data_len as u64);
-                    KVENGINE_DFS_LATENCY_VEC
-                        .with_label_values(&["write"])
-                        .observe(start_time.saturating_elapsed().as_millis() as f64);
-                    return Ok(());
-                }
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "write", &key, &err, Some("write"))
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure put error: {}", err)));
-                }
-            }
+            Err(err) => Err(Error::Other(format!("azure put error: {}", err))),
         }
     }
 
@@ -458,79 +403,60 @@ impl AzureFsCore {
             return Err(Error::ReadOnly);
         }
         let blob_client = self.blob_client(key);
-        let mut retry_cnt = 0;
-        loop {
-            let mut metadata = match self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    blob_client.get_metadata().await
-                })
-                .await
-            {
-                Ok(resp) => resp.metadata,
-                Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Metadata::new(),
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "get metadata", key, &err, None)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure get metadata error: {}", err)));
-                }
-            };
-            if deleted {
-                metadata.insert(METADATA_DELETED_KEY.to_string(), "true".to_string());
-            } else {
-                metadata.as_mut().remove(METADATA_DELETED_KEY);
-            }
-            let result = self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    blob_client.set_metadata().metadata(metadata).await
-                })
-                .await;
-            match result {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "set metadata", key, &err, None)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure set metadata error: {}", err)));
+        let mut tags = match self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                blob_client.get_tags().await
+            })
+            .await
+        {
+            Ok(resp) => resp.tags,
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Tags::new(),
+            Err(err) => return Err(Error::Other(format!("azure get tags error: {}", err))),
+        };
+        if deleted {
+            let mut updated = false;
+            for tag in tags.tag_set.tags.iter_mut() {
+                if tag.key == TAG_DELETED_KEY {
+                    tag.value = "true".to_string();
+                    updated = true;
+                    break;
                 }
             }
+            if !updated {
+                tags.insert(TAG_DELETED_KEY, "true");
+            }
+        } else {
+            tags.tag_set.tags.retain(|tag| tag.key != TAG_DELETED_KEY);
+        }
+        let result = self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                blob_client.set_tags(tags).await
+            })
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) => Err(Error::Other(format!("azure set tags error: {}", err))),
         }
     }
 
-    async fn get_metadata_deleted(&self, key: &str) -> crate::dfs::Result<bool> {
+    async fn get_tag_deleted(&self, key: &str) -> crate::dfs::Result<bool> {
         let blob_client = self.blob_client(key);
-        let mut retry_cnt = 0;
-        loop {
-            let result = self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    blob_client.get_metadata().await
-                })
-                .await;
-            match result {
-                Ok(resp) => {
-                    return Ok(resp
-                        .metadata
-                        .get(METADATA_DELETED_KEY)
-                        .map(|value| value.as_ref() == b"true")
-                        .unwrap_or(false));
-                }
-                Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => return Ok(false),
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "get metadata", key, &err, None)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure get metadata error: {}", err)));
-                }
-            }
+        let result = self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                blob_client.get_tags().await
+            })
+            .await;
+        match result {
+            Ok(resp) => Ok(resp
+                .tags
+                .tag_set
+                .tags
+                .iter()
+                .find(|tag| tag.key == TAG_DELETED_KEY)
+                .map(|tag| tag.value == "true")
+                .unwrap_or(false)),
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Ok(false),
+            Err(err) => Err(Error::Other(format!("azure get tags error: {}", err))),
         }
     }
 
@@ -723,42 +649,31 @@ impl Dfs for AzureFs {
     ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
         let prefix = format!("{}/{}", self.prefix, prefix.unwrap_or_default());
         let start_after = format!("{}{}", prefix, start_after);
-        let mut retry_cnt = 0;
-        let response = loop {
-            let mut builder = self
-                .container_client
-                .list_blobs()
-                .prefix(Prefix::new(prefix.clone()));
-            if let Some(max_keys) = max_keys {
-                if let Some(max_results) = NonZeroU32::new(max_keys) {
-                    builder = builder.max_results(MaxResults::new(max_results));
-                }
+        let mut builder = self
+            .container_client
+            .list_blobs()
+            .prefix(Prefix::new(prefix.clone()));
+        if let Some(max_keys) = max_keys {
+            if let Some(max_results) = NonZeroU32::new(max_keys) {
+                builder = builder.max_results(MaxResults::new(max_results));
             }
-            if !start_after.is_empty() {
-                builder = builder.marker(NextMarker::new(start_after.clone()));
+        }
+        if !start_after.is_empty() {
+            builder = builder.marker(NextMarker::new(start_after.clone()));
+        }
+        let mut stream = builder.into_stream();
+        let response = match self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                stream.next().await.transpose()
+            })
+            .await
+        {
+            Ok(Some(resp)) => resp,
+            Ok(None) => return Ok((vec![], false, None)),
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
+                return Ok((vec![], false, None));
             }
-            let mut stream = builder.into_stream();
-            let result = self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    stream.next().await.transpose()
-                })
-                .await;
-            match result {
-                Ok(Some(resp)) => break resp,
-                Ok(None) => return Ok((vec![], false, None)),
-                Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
-                    return Ok((vec![], false, None));
-                }
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "list", &prefix, &err, None)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure list error: {}", err)));
-                }
-            }
+            Err(err) => return Err(Error::Other(format!("azure list error: {}", err))),
         };
 
         let contents = response
@@ -786,46 +701,37 @@ impl Dfs for AzureFs {
     async fn get_object(
         &self,
         key: String,
-        _file_name: String,
-        opts: GetObjectOptions,
-    ) -> crate::dfs::Result<Bytes> {
-        self.get_object_bytes(key, opts).await
-    }
-
-    async fn get_object_with_cache(
-        &self,
-        key: String,
         file_name: String,
         opts: GetObjectOptions,
-        cache_with_hook: Option<&ObjectCacheWithHook>,
     ) -> crate::dfs::Result<Bytes> {
-        if let Some(cache_with_hook) = cache_with_hook {
-            let ObjectCacheWithHook { cache, hook } = cache_with_hook;
-            let with = async {
-                let data = self.get_object(key.clone(), file_name, opts).await?;
-                hook.invoke(data).map_err(Error::Hook)
-            };
-            return cache.get_or_insert_async(&key, with).await;
-        }
-        self.get_object(key, file_name, opts).await
+        let (writer, _) = self
+            .get_object_to_writer(key, file_name, opts, &|| Ok(BytesMut::new().writer()))
+            .await?;
+        Ok(writer.into_inner().freeze())
     }
 
     async fn get_object_to_path(
         &self,
         key: String,
-        _file_name: String,
+        file_name: String,
         opts: GetObjectOptions,
         path: &Path,
     ) -> crate::dfs::Result<u64> {
-        let data = self.get_object_bytes(key, opts).await?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true)
-            .open(path)?;
-        file.write_all(&data)?;
-        Ok(data.len() as u64)
+        let path = path.to_path_buf();
+        let build_writer = move || -> std::io::Result<_> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(&path)?;
+            Ok(std::io::BufWriter::new(file))
+        };
+        let (mut writer, len) = self
+            .get_object_to_writer(key, file_name, opts, build_writer)
+            .await?;
+        writer.flush()?;
+        Ok(len)
     }
 
     async fn put_object(
@@ -864,26 +770,15 @@ impl Dfs for AzureFs {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut retry_cnt = 0;
-        loop {
-            let result = self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    self.blob_client(&key).delete().await
-                })
-                .await;
-            match result {
-                Ok(_) => return Ok(()),
-                Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => return Ok(()),
-                Err(err) => {
-                    if self
-                        .retry_backoff(&mut retry_cnt, "delete", &key, &err, Some("delete"))
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(Error::Other(format!("azure delete error: {}", err)));
-                }
-            }
+        let result = self
+            .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                self.blob_client(&key).delete().await
+            })
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Ok(()),
+            Err(err) => Err(Error::Other(format!("azure delete error: {}", err))),
         }
     }
 
@@ -898,50 +793,41 @@ impl Dfs for AzureFs {
     ) -> crate::dfs::Result<Vec<String>> {
         let delimiter = delimiter.unwrap_or("/");
         let prefix = format!("{}/{}", self.prefix, prefix);
-        let mut retry_cnt = 0;
+        let mut folders = Vec::new();
+        let builder = self
+            .container_client
+            .list_blobs()
+            .prefix(Prefix::new(prefix.clone()))
+            .delimiter(Delimiter::new(delimiter.to_string()));
+        let mut stream = builder.into_stream();
+        let mut err = None;
         loop {
-            let mut folders = Vec::new();
-            let builder = self
-                .container_client
-                .list_blobs()
-                .prefix(Prefix::new(prefix.clone()))
-                .delimiter(Delimiter::new(delimiter.to_string()));
-            let mut stream = builder.into_stream();
-            let mut err = None;
-            loop {
-                let response = match self
-                    .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                        stream.next().await.transpose()
-                    })
-                    .await
-                {
-                    Ok(Some(resp)) => resp,
-                    Ok(None) => break,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                };
-                folders.extend(response.blobs.prefixes().map(|p| p.name.clone()));
-            }
-            if let Some(err) = err {
-                if is_status_code(&err, StatusCode::NOT_FOUND) {
-                    return Ok(vec![]);
+            let response = match self
+                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                    stream.next().await.transpose()
+                })
+                .await
+            {
+                Ok(Some(resp)) => resp,
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
                 }
-                if self
-                    .retry_backoff(&mut retry_cnt, "list folders", &prefix, &err, None)
-                    .await
-                {
-                    continue;
-                }
-                return Err(Error::Other(format!("azure list error: {}", err)));
-            }
-            return Ok(folders);
+            };
+            folders.extend(response.blobs.prefixes().map(|p| p.name.clone()));
         }
+        if let Some(err) = err {
+            if is_status_code(&err, StatusCode::NOT_FOUND) {
+                return Ok(vec![]);
+            }
+            return Err(Error::Other(format!("azure list error: {}", err)));
+        }
+        Ok(folders)
     }
 
     async fn is_removed(&self, file_key: &str) -> crate::dfs::Result<bool> {
-        self.get_metadata_deleted(file_key).await
+        self.get_tag_deleted(file_key).await
     }
 
     fn list_objects(

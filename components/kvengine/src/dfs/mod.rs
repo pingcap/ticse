@@ -103,8 +103,16 @@ pub trait Dfs: Any + Sync + Send {
         key: String,
         file_name: String,
         opts: GetObjectOptions,
-        _cache: Option<&ObjectCacheWithHook>,
-    ) -> Result<Bytes> {
+        cache_with_hook: Option<&ObjectCacheWithHook>,
+    ) -> crate::dfs::Result<Bytes> {
+        if let Some(cache_with_hook) = cache_with_hook {
+            let ObjectCacheWithHook { cache, hook } = cache_with_hook;
+            let with = async {
+                let data = self.get_object(key.clone(), file_name, opts).await?;
+                hook.invoke(data).map_err(Error::Hook)
+            };
+            return cache.get_or_insert_async(&key, with).await;
+        }
         self.get_object(key, file_name, opts).await
     }
 
