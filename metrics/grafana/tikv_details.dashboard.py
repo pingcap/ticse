@@ -3302,39 +3302,10 @@ def FlowControl() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Scheduler discard ratio",
-                description="",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_scheduler_discard_ratio",
-                            by_labels=["type"],
-                        ).extra(" / 10000000"),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
             heatmap_panel(
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
-            ),
-            graph_panel(
-                title="Scheduler throttled CF",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_simple(
-                            "tikv_scheduler_throttle_cf",
-                        ).extra(" != 0"),
-                        legend_format="{{instance}}-{{cf}}",
-                    ),
-                ],
             ),
         ]
     )
