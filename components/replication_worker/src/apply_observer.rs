@@ -3,19 +3,27 @@
 use std::{collections::HashMap, fmt};
 
 use api_version::ApiV2;
+use bytes::Buf;
 use kvengine::{
-    IdVer, LOCK_CF, ShardTag, SnapAccess, UserMeta, WRITE_CF, WriteBatch,
-    table::memtable::WriteBatchEntry,
+    IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
+    WriteBatch,
+    table::{
+        memtable::WriteBatchEntry,
+        txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
+    },
+    util::TxnFileRefExt,
 };
+use kvenginepb::TxnFileRefs;
 use kvproto::{cdcpb, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
+use protobuf::Message;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
 use tikv_util::{error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
-use txn_types::Lock;
+use txn_types::{Lock, TimeStamp};
 
-use crate::CdcMsg;
+use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
 
 pub struct CdcApplyObserver {
     store_id: u64,
@@ -127,6 +135,20 @@ impl CdcApplyObserver {
 
 impl ApplyObserver for CdcApplyObserver {
     fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
+        if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
+            assert_eq!(wb.num_entries(), 0);
+            return self.on_apply_txn_file(
+                region_id,
+                region_version,
+                log_index,
+                txn_file_refs_bin.chunk(),
+            );
+        }
+
+        if wb.num_entries() == 0 {
+            return;
+        }
+
         let write_cf = wb.get_cf(WRITE_CF);
         let snap_access = self.kv.get_snap_access(region_id).unwrap();
         debug_assert_eq!(snap_access.get_version(), region_version);
@@ -203,6 +225,11 @@ impl EventBuilder {
         self.snap_access.get_version()
     }
 
+    #[inline]
+    fn tag(&self) -> ShardTag {
+        self.snap_access.get_tag()
+    }
+
     fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
@@ -223,7 +250,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        trace!("{} add_row", self.snap_access.get_tag();
+        trace!("{} add_row", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
@@ -241,7 +268,7 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            trace!("{} add_lock (untrack)", self.snap_access.get_tag();
+            trace!("{} add_lock (untrack)", self.tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "log_index" => self.index,
@@ -251,11 +278,59 @@ impl EventBuilder {
         let lock = Lock::parse(entry.value(buf)).unwrap();
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
-        trace!("{} add_lock", self.snap_access.get_tag();
+
+        trace!("{} add_lock", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,
             "lock.ty" => ?lock.lock_type,
+            "log_index" => self.index,
+        );
+    }
+
+    fn add_txn_file_row(&mut self, key: &[u8], value: kvengine::table::Value, start_ts: u64) {
+        let value_bytes = value.get_value();
+
+        let mut event_row = cdcpb::EventRow::default();
+        event_row.set_key(key.to_vec());
+        event_row.set_value(value_bytes.to_vec());
+        event_row.set_commit_ts(value.version);
+        event_row.set_start_ts(start_ts);
+        if value_bytes.is_empty() {
+            event_row.set_op_type(cdcpb::EventRowOpType::Delete);
+        } else {
+            event_row.set_op_type(cdcpb::EventRowOpType::Put);
+        }
+        event_row.set_type(cdcpb::EventLogType::Committed);
+        self.rows.mut_entries().push(event_row);
+
+        trace!("{} add_txn_file_row", self.tag();
+            "key" => LogValue::key(key),
+            "commit_ts" => value.version,
+            "start_ts" => start_ts,
+            "log_index" => self.index,
+        );
+    }
+
+    #[inline]
+    fn track_txn_file_lock(&mut self, key: &[u8], lock_ts: TimeStamp) {
+        self.tracked_locks
+            .push((key.to_vec(), lock_ts.into_inner()));
+
+        trace!("{} track_txn_file_lock", self.tag();
+            "key" => LogValue::key(key),
+            "lock_ts" => lock_ts,
+            "log_index" => self.index,
+        );
+    }
+
+    #[inline]
+    fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
+        self.tracked_locks.push((key.to_vec(), 0));
+
+        trace!("{} untrack_txn_file_lock", self.tag();
+            "key" => LogValue::key(key),
+            "start_ts" => start_ts,
             "log_index" => self.index,
         );
     }
@@ -284,6 +359,120 @@ impl EventBuilder {
         event.region_id = self.snap_access.get_id();
         event.mut_entries().set_entries(self.rows.take_entries());
         event
+    }
+}
+
+impl CdcApplyObserver {
+    // Panic on error. Otherwise, events may be lost.
+    fn on_apply_txn_file(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        log_index: u64,
+        txn_file_refs_bin: &[u8],
+    ) {
+        let snap_access = self.kv.get_snap_access(region_id).unwrap();
+        assert_eq!(snap_access.get_version(), region_version);
+
+        let tag = snap_access.get_tag();
+
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs
+            .merge_from_bytes(txn_file_refs_bin)
+            .unwrap_or_else(|err| panic!("{} failed to unmarshal TxnFileRefs: {:?}", tag, err));
+        assert_eq!(
+            txn_file_refs.txn_file_refs.len(),
+            1,
+            "{} expected exactly one TxnFileRef",
+            tag
+        );
+        let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
+        info!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
+
+        let is_locked = txn_file_ref.is_locked();
+        let lock_prefix = is_locked.then(|| {
+            Lock::parse(txn_file_ref.get_lock_val_prefix())
+                .unwrap_or_else(|err| panic!("{} failed to parse lock_val_prefix: {:?}", tag, err))
+        });
+
+        let (is_commit, is_rollback) = txn_file_ref.get_commit_or_rollback();
+        let start_ts = (is_commit || is_rollback)
+            .then(|| UserMeta::from_slice(txn_file_ref.get_user_meta()).start_ts);
+
+        let txn_chunk_manager = self.kv.get_txn_chunk_manager();
+        let encryption_key = snap_access.get_encryption_key().clone();
+        let runtime = self.runtime.clone();
+
+        let mut event_builder = EventBuilder::new(snap_access, log_index);
+        let task = async move {
+            let prepare_task = runtime.spawn_blocking(move || {
+                // Set to false to handle the case when apply is slow and the prepared txn file
+                // is already GCed.
+                let is_prepared = false;
+                txn_chunk_manager.load_txn_file_from_ref(
+                    region_id,
+                    region_version,
+                    &txn_file_ref,
+                    is_prepared,
+                    encryption_key,
+                )
+            });
+            let txn_file = prepare_task
+                .await
+                .expect("task panic/cancelled")
+                .unwrap_or_else(|err| panic!("{} load_txn_file_from_ref failed: {:?}", tag, err));
+
+            let reverse = false;
+            let txn_file_iter = TxnFileIterator::new(txn_file, reverse);
+            let mut iter = SkipOpTxnFileIterator::new(
+                txn_file_iter,
+                true, // skip_lock, we need PUT/DELETE only.
+                true, // skip_check_not_exist
+            );
+            iter.rewind();
+
+            if is_locked {
+                let lock_ts = lock_prefix.unwrap().ts;
+                while iter.valid() {
+                    let key = iter.key();
+                    if !is_index_key(&key) {
+                        event_builder.track_txn_file_lock(&key, lock_ts);
+                    }
+                    iter.next();
+                }
+                REP_TXN_FILE_COUNTER_VEC.lock.inc();
+            } else if is_commit {
+                let start_ts = start_ts.unwrap();
+                while iter.valid() {
+                    let key = iter.key();
+                    if !is_index_key(&key) {
+                        let value = iter.value();
+                        event_builder.add_txn_file_row(&key, value, start_ts);
+                        event_builder.untrack_txn_file_lock(&key, start_ts);
+                    }
+                    iter.next();
+                }
+                event_builder.fetch_old_values().await;
+                REP_TXN_FILE_COUNTER_VEC.commit.inc();
+            } else if is_rollback {
+                let start_ts = start_ts.unwrap();
+                while iter.valid() {
+                    let key = iter.key();
+                    if !is_index_key(&key) {
+                        event_builder.untrack_txn_file_lock(&key, start_ts);
+                    }
+                    iter.next();
+                }
+                REP_TXN_FILE_COUNTER_VEC.rollback.inc();
+            } else {
+                unreachable!()
+            }
+
+            event_builder
+        };
+
+        let handle = self.runtime.spawn(task);
+        self.join_handles.entry(region_id).or_default().push(handle);
     }
 }
 

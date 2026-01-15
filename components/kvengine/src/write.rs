@@ -2,7 +2,7 @@
 
 use std::{cmp, collections::HashMap, iter::Iterator};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -17,7 +17,7 @@ use crate::{
 pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
-    properties: HashMap<String, BytesMut>,
+    properties: HashMap<String, Bytes>,
     sequence: u64,
     switch_mem_table: bool,
 }
@@ -90,10 +90,11 @@ impl WriteBatch {
     }
 
     pub fn set_property(&mut self, key: &str, val: &[u8]) {
-        self.properties.insert(key.to_string(), BytesMut::from(val));
+        self.properties
+            .insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
-    pub fn get_property(&self, key: &str) -> Option<&BytesMut> {
+    pub fn get_property(&self, key: &str) -> Option<&Bytes> {
         self.properties.get(key)
     }
 
@@ -206,7 +207,8 @@ impl Engine {
         // be inconsistent.
         let is_property_duplicated = wb.sequence <= shard.get_meta_sequence();
 
-        for (k, v) in std::mem::take(&mut wb.properties) {
+        let properties = std::mem::take(&mut wb.properties);
+        for (k, v) in &properties {
             match k.as_str() {
                 DEL_PREFIXES_KEY => {
                     // Use property value, other than merged del_prefixes, to make switch mem-table
@@ -268,6 +270,7 @@ impl Engine {
                 mem_tbl.add_unpersisted_props_size(k.len() + v.len());
             }
         }
+        wb.properties = properties; // restore properties for apply observer.
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
