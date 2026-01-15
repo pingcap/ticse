@@ -16,42 +16,82 @@
 //! - Sync count: 1 + 1/N per op
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
-    fs::{self, File},
-    io::Write,
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions},
+    io::{Seek, SeekFrom, Write},
+    path::Path,
 };
 
 /// Tracks in-flight operations for a single thread.
+///
+/// Uses O_APPEND mode to batch multiple pending keys in a single file.
+/// Keys are newline-separated. CLEAR truncates to 0 bytes and syncs.
+///
+/// Uses RefCell<File> for interior mutability because set() and clear()
+/// take &self (to allow calling from multiple places without mut reference).
+/// Safe because each PendingTracker is used by only one thread.
 pub struct PendingTracker {
-    path: PathBuf,
+    file: RefCell<File>,
 }
 
 impl PendingTracker {
     /// Create a new PendingTracker for the given thread.
+    ///
+    /// Opens the pending file with O_APPEND mode for batched writes.
     pub fn new(dir: &Path, thread_id: u32) -> Self {
         fs::create_dir_all(dir).expect("failed to create pending directory");
         let path = dir.join(format!("thread_{}", thread_id));
-        Self { path }
+
+        // Open with O_APPEND mode for batched writes
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("failed to open pending file");
+
+        Self {
+            file: RefCell::new(file),
+        }
     }
 
-    /// Mark a key as pending (sync write).
+    /// Mark a key as pending (append + fdatasync).
+    ///
+    /// Appends key + newline to the pending file and syncs.
     pub fn set(&self, key: &[u8]) {
-        let mut file = File::create(&self.path).expect("failed to create pending file");
+        let mut file = self.file.borrow_mut();
+
+        // Append key + newline
         file.write_all(key).expect("failed to write pending key");
-        file.sync_all().expect("failed to sync pending file");
+        file.write_all(b"\n").expect("failed to write newline");
+
+        // Sync data to ensure key is durable (fdatasync)
+        file.sync_data().expect("failed to sync pending file");
     }
 
-    /// Clear the pending marker.
+    /// Clear pending markers (truncate to 0 + fdatasync).
+    ///
+    /// This batched clear is called after refstore sync completes.
+    /// Truncates file to 0 bytes and syncs to ensure clear is durable.
     pub fn clear(&self) {
-        let _ = fs::remove_file(&self.path);
+        let mut file = self.file.borrow_mut();
+
+        // Truncate to 0 bytes
+        file.set_len(0).expect("failed to truncate pending file");
+
+        // Sync data to ensure truncation is durable (fdatasync)
+        file.sync_data().expect("failed to sync pending file");
+
+        // Seek back to start for next append
+        file.seek(SeekFrom::Start(0))
+            .expect("failed to seek pending file");
     }
 }
 
 /// Load all pending keys from the directory.
 ///
 /// Reads all thread pending files and returns the set of keys that were
-/// in-flight when crash occurred.
+/// in-flight when crash occurred. Each file contains newline-separated keys.
 pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
     let mut keys = HashSet::new();
 
@@ -63,9 +103,12 @@ pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() {
-            if let Ok(content) = fs::read(&path) {
-                if !content.is_empty() {
-                    keys.insert(content);
+            // Read file as string and parse newline-separated keys
+            if let Ok(content) = fs::read_to_string(&path) {
+                for line in content.lines() {
+                    if !line.is_empty() {
+                        keys.insert(line.as_bytes().to_vec());
+                    }
                 }
             }
         }

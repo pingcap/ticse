@@ -41,17 +41,17 @@ impl WorkloadGenerator {
     /// Generate the next operation.
     ///
     /// Operations are distributed as:
-    /// - 70% Put
+    /// - 40% Put
     /// - 20% Get
-    /// - 10% Delete
+    /// - 40% Delete (HACK: increased to reproduce crash timing problem faster)
     pub fn next_op(&mut self) -> Operation {
         let op_type = self.rng.gen_range(0..100);
 
-        if op_type < 70 {
+        if op_type < 40 {
             let key = self.generate_key();
             let value = self.generate_value();
             Operation::Put { key, value }
-        } else if op_type < 90 {
+        } else if op_type < 60 {
             let key = self.generate_key();
             Operation::Get { key }
         } else {

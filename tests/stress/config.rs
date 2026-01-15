@@ -31,6 +31,14 @@ pub struct StressConfig {
 
     /// Directory for pending operation files.
     pub pending_dir: PathBuf,
+
+    /// Number of operations before syncing RefStore and clearing pending files.
+    ///
+    /// After this many operations, batch sync RefStore WAL and clear all
+    /// pending files. Set to 1 to sync after every operation (for
+    /// performance comparison). Note: Each operation already syncs to TiKV
+    /// and pending file individually.
+    pub ops_per_refstore_sync: u64,
 }
 
 impl Default for StressConfig {
@@ -45,6 +53,7 @@ impl Default for StressConfig {
             data_dir: PathBuf::from("/tmp/stress_test_data"),
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
+            ops_per_refstore_sync: 100,
         }
     }
 }
@@ -102,12 +111,19 @@ impl StressConfig {
             config.pending_dir = PathBuf::from(val);
         }
 
+        if let Ok(val) = std::env::var("STRESS_OPS_PER_REFSTORE_SYNC") {
+            if let Ok(ops) = val.parse::<u64>() {
+                config.ops_per_refstore_sync = ops;
+            }
+        }
+
         config
     }
 
     /// Parse config from command line arguments.
     ///
-    /// Uses `key=value` format to avoid conflicts with libtest's argument parser.
+    /// Uses `key=value` format to avoid conflicts with libtest's argument
+    /// parser.
     ///
     /// Supported arguments (after `--`):
     /// - `duration=<secs>`: Total test duration (default: 30)
@@ -115,10 +131,12 @@ impl StressConfig {
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
     /// - `value_size=<n>`: Value size in bytes (default: 256)
+    /// - `ops_per_refstore_sync=<n>`: Ops before refstore sync (default: 100,
+    ///   set to 1 for per-op)
     ///
     /// Example:
     /// ```sh
-    /// cargo test -p tests --test stress test_stress -- duration=600 crash_interval=120
+    /// cargo test -p tests --test stress test_stress -- duration=600 ops_per_refstore_sync=100
     /// ```
     pub fn from_args() -> Self {
         let mut config = Self {
@@ -131,6 +149,7 @@ impl StressConfig {
             data_dir: std::env::temp_dir().join("stress_test_data"),
             refstore_path: std::env::temp_dir().join("stress_test_refstore"),
             pending_dir: std::env::temp_dir().join("stress_test_pending"),
+            ops_per_refstore_sync: 100,
         };
 
         for arg in std::env::args() {
@@ -160,6 +179,11 @@ impl StressConfig {
                     "value_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size = n;
+                        }
+                    }
+                    "ops_per_refstore_sync" => {
+                        if let Ok(n) = value.parse::<u64>() {
+                            config.ops_per_refstore_sync = n;
                         }
                     }
                     _ => {}

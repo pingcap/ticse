@@ -75,6 +75,16 @@ pub fn verify_data(
 
     if !mismatches.is_empty() {
         let first = &mismatches[0];
+        error!(
+            "VERIFICATION MISMATCH DETECTED";
+            "key" => ?String::from_utf8_lossy(&first.key),
+            "refstore_has_key" => first.expected.is_some(),
+            "refstore_value_len" => ?first.expected.as_ref().map(|v| v.len()),
+            "cluster_has_key" => first.actual.is_some(),
+            "cluster_value_len" => ?first.actual.as_ref().map(|v| v.len()),
+            "total_mismatches" => mismatches.len(),
+            "interpretation" => "refstore expects key but cluster doesn't have it - looks like data loss"
+        );
         bail!(
             "Verification failed: {} mismatches. First: key={:?}, expected_len={:?}, actual_len={:?}",
             mismatches.len(),
