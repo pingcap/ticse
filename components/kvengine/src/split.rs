@@ -695,12 +695,16 @@ impl Engine {
                 {
                     continue;
                 }
-                let file = source
-                    .fts_l0_files
-                    .get(&file_ref.get_id())
-                    .cloned()
-                    .expect("missing FTS L0 file in changeset");
-                new_files.push(file);
+                if let Some(file) = source.fts_l0_files.get(&file_ref.get_id()) {
+                    new_files.push(file.clone());
+                } else {
+                    warn!(
+                        "FTS L0 file {} missing in changeset {:?}",
+                        file_ref.get_id(),
+                        source_snap
+                    );
+                    debug_assert!(false, "missing FTS L0 file in changeset");
+                }
             }
             fts_levels.mut_l0(move |l0| l0.extend(new_files));
         }
@@ -714,27 +718,36 @@ impl Engine {
                 {
                     continue;
                 }
-                let file = source
-                    .fts_l1_files
-                    .get(&file_ref.get_id())
-                    .cloned()
-                    .expect("missing FTS L1 file in changeset");
-                new_files.push(file);
+                if let Some(file) = source.fts_l1_files.get(&file_ref.get_id()) {
+                    new_files.push(file.clone());
+                } else {
+                    warn!(
+                        "FTS L1 file {} missing in changeset {:?}",
+                        file_ref.get_id(),
+                        source_snap
+                    );
+                    debug_assert!(false, "missing FTS L1 file in changeset");
+                }
             }
             fts_levels.mut_l1(move |l1| l1.extend(new_files));
         }
         for file_ref in source_snap.get_fts_l2_files() {
-            let file = source
-                .fts_l2_files
-                .get(&file_ref.get_id())
-                .cloned()
-                .expect("missing FTS L2 file in changeset");
+            let Some(file) = source.fts_l2_files.get(&file_ref.get_id()) else {
+                warn!(
+                    "FTS L2 file {} missing in changeset {:?}",
+                    file_ref.get_id(),
+                    source_snap
+                );
+                debug_assert!(false, "missing FTS L2 file in changeset");
+                continue;
+            };
+
             if let Some(l2_files) = fts_levels.l2().get(file.props().get_lp_key()) {
                 if l2_files.iter().any(|f| f.id() == file_ref.get_id()) {
                     continue;
                 }
             }
-            fts_levels.insert_l2_file(file);
+            fts_levels.insert_l2_file(file.clone());
         }
         fts_levels.l0_snap_version = max(
             fts_levels.l0_snap_version,
