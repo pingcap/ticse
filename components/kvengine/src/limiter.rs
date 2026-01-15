@@ -210,7 +210,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         }
     }
 
-    pub fn update_usage(&self, tag: &ShardTag, usage: u64, forcely_throttling: impl Fn() -> bool) {
+    pub fn update_usage(&self, tag: &ShardTag, usage: u64, forcibly_throttling: impl Fn() -> bool) {
         if !self.options.enable {
             return;
         }
@@ -221,7 +221,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             self.options.hard_limit,
             self.options.max_speed_limit,
             self.options.min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         debug!("{} ShardLimiter::update_usage", tag;
             "usage" => usage,
@@ -250,7 +250,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         hard_limit: u64,
         max_speed_limit: u64,
         min_speed_limit: u64,
-        forcely_throttling: impl Fn() -> bool,
+        forcibly_throttling: impl Fn() -> bool,
     ) -> f64 {
         debug_assert!(hard_limit >= soft_limit);
         debug_assert!(max_speed_limit >= min_speed_limit);
@@ -284,7 +284,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             let throttle = min_speed_limit as f64
                 + (max_speed_limit as f64 - min_speed_limit as f64) * exp_factor;
             throttle.max(min_speed_limit as f64)
-        } else if usage < bursting_threshold && !forcely_throttling() {
+        } else if usage < bursting_threshold && !forcibly_throttling() {
             // Zone 3: Bursting mechanism between hard_limit and hard_limit * 1.1
             // This provides a smoother transition from the exponential curve result
             // at hard_limit down to min_speed_limit at bursting_threshold
@@ -416,7 +416,7 @@ mod tests {
         let max_speed_limit = 50 << 20; // 50 MB/s
         let min_speed_limit = 1 << 20; // 1 MB/s
         let bursting_threshold = (hard_limit as f64 * 1.1) as u64; // 110% of hard_limit
-        let forcely_throttling = || false;
+        let forcibly_throttling = || false;
 
         // Test 1: Below soft_limit - should be INFINITY
         let result_below = RegionLimiter::calculate_throttle(
@@ -425,7 +425,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert_eq!(
             result_below,
@@ -439,7 +439,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert_eq!(
             result_just_below_soft,
@@ -454,7 +454,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert!(
             result_at_soft.is_finite()
@@ -471,7 +471,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert!(
             result_mid.is_finite()
@@ -488,7 +488,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert!(
             result_at_hard >= min_speed_limit as f64,
@@ -503,7 +503,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert!(
             result_in_bursting >= min_speed_limit as f64 && result_in_bursting <= result_at_hard,
@@ -518,7 +518,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert_eq!(
             result_at_bursting_threshold, min_speed_limit as f64,
@@ -533,7 +533,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert_eq!(
             result_above_bursting, min_speed_limit as f64,
@@ -559,7 +559,7 @@ mod tests {
                 hard_limit,
                 max_speed_limit,
                 min_speed_limit,
-                forcely_throttling,
+                forcibly_throttling,
             );
             assert!(
                 throttle <= prev_throttle || (prev_throttle.is_infinite() && throttle.is_finite()),
@@ -571,14 +571,14 @@ mod tests {
             prev_throttle = throttle;
         }
 
-        // Test 7: Corner case - soft_limit == hard_limit
+        // Test 9: Corner case - soft_limit == hard_limit
         let result_equal = RegionLimiter::calculate_throttle(
             512 << 20,
             512 << 20,
             512 << 20,
             50 << 20,
             1 << 20,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert!(
             result_equal >= min_speed_limit as f64 && result_equal <= max_speed_limit as f64,
@@ -586,14 +586,14 @@ mod tests {
             result_equal
         );
 
-        // Test 8: Corner case - soft_limit == 0 (should return INFINITY)
+        // Test 10: Corner case - soft_limit == 0 (should return INFINITY)
         let result_zero_soft = RegionLimiter::calculate_throttle(
             100 << 20,
             0,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcely_throttling,
+            forcibly_throttling,
         );
         assert_eq!(
             result_zero_soft,
