@@ -45,26 +45,36 @@ impl RefStore {
         let mut opts = DBOptions::new();
         opts.create_if_missing(true);
         let path_str = path.to_str().context("invalid path")?;
-        let db = DB::open(opts, path_str).map_err(|e| anyhow::anyhow!("failed to open db: {}", e))?;
+        let db =
+            DB::open(opts, path_str).map_err(|e| anyhow::anyhow!("failed to open db: {}", e))?;
         Ok(Self { db: Arc::new(db) })
     }
 
-    /// Record a put operation with sync write.
+    /// Record a put operation (buffered write, no sync).
+    ///
+    /// The write is buffered in RocksDB WAL. Call sync() to ensure durability.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.db
             .put(key, value)
             .map_err(|e| anyhow::anyhow!("refstore put failed: {}", e))?;
-        self.db
-            .sync_wal()
-            .map_err(|e| anyhow::anyhow!("refstore sync failed: {}", e))?;
         Ok(())
     }
 
-    /// Record a delete operation with sync write.
+    /// Record a delete operation (buffered write, no sync).
+    ///
+    /// The write is buffered in RocksDB WAL. Call sync() to ensure durability.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         self.db
             .delete(key)
             .map_err(|e| anyhow::anyhow!("refstore delete failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Sync RocksDB WAL to disk.
+    ///
+    /// Call this after a batch of put/delete operations to ensure durability.
+    /// This forces all buffered writes to persist to disk.
+    pub fn sync(&self) -> Result<()> {
         self.db
             .sync_wal()
             .map_err(|e| anyhow::anyhow!("refstore sync failed: {}", e))?;
