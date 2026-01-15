@@ -58,7 +58,7 @@ use tikv_client::{
 use tikv_util::{
     box_try,
     config::{AbsoluteOrPercentSize, ReadableDuration},
-    error, info, warn,
+    debug, error, info, warn,
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use worker::ReplicationWorker;
@@ -482,10 +482,11 @@ impl ReplicationService {
         if locks.is_empty() {
             return Ok(ScanLockResponse::default());
         }
+        let total_locks = locks.len();
+        debug!("{} kv_scan_lock: resolving locks", tag; "total" => total_locks, "locks" => ?&locks[..locks.len().min(5)]);
 
         let timestamp = box_try!(txn_client.current_timestamp().await);
         let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
-        let total_locks = client_locks.len();
         let live_locks = box_try!(
             txn_client
                 .resolve_locks(client_locks, timestamp, OPTIMISTIC_BACKOFF)
@@ -498,6 +499,11 @@ impl ReplicationService {
         if !live_locks.is_empty() {
             warn!("{} kv_scan_lock: still has live locks", tag;
                 "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks);
+            debug!(
+                "{} kv_scan_lock: live locks {:?}",
+                tag,
+                &live_locks[..live_locks.len().min(5)]
+            );
             REP_LIVE_LOCKS.inc_by(live_locks.len() as u64);
         } else {
             info!("{} kv_scan_lock: locks resolved", tag; "resolved_locks" => resolved_locks);

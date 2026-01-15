@@ -105,8 +105,8 @@ fn test_random_replication() {
     let mut backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(1),
     );
     let backup_ts = runtime
         .block_on(backup_worker.instant_backup())
@@ -176,7 +176,7 @@ fn test_random_replication() {
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
-        *[(0, 10), (10, 20), (30, 60)].choose(&mut rng).unwrap();
+        *[(0, 60), (20, 60), (60, 120)].choose(&mut rng).unwrap();
     rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
     rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.

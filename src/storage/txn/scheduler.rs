@@ -609,6 +609,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
+        if matches!(
+            cmd,
+            Command::ResolveLock(_)
+                | Command::ResolveLockLite(_)
+                | Command::ResolveLockReadPhase(_)
+        ) {
+            info!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        }
 
         let tag = cmd.tag();
         let priority_tag = get_priority_tag(cmd.priority());
@@ -898,7 +906,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         StorageError: From<ER>,
     {
         let err = StorageError::from(err);
-        debug!("write command finished with error"; "cid" => cid, "err" => ?err);
+        info!("write command finished with error"; "cid" => cid, "err" => ?err);
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
