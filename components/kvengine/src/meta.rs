@@ -1608,6 +1608,19 @@ impl ShardMeta {
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
+        fn effective_vec_idx_snap_version(vec_idx: &VectorIndex) -> u64 {
+            let snap_version = vec_idx.get_snap_version();
+            if snap_version != 0 {
+                return snap_version;
+            }
+            vec_idx
+                .get_files()
+                .iter()
+                .map(|f| f.get_snap_version())
+                .max()
+                .unwrap_or(0)
+        }
+
         if let Some(old_idx) = self
             .vector_indexes
             .iter_mut()
@@ -1619,8 +1632,20 @@ impl ShardMeta {
                     old_idx.files.push(file.clone());
                 }
             }
+            let snap_version = std::cmp::max(
+                effective_vec_idx_snap_version(old_idx),
+                effective_vec_idx_snap_version(vec_idx),
+            );
+            if snap_version != 0 {
+                old_idx.set_snap_version(snap_version);
+            }
         } else {
-            self.vector_indexes.push(vec_idx.clone());
+            let mut vec_idx = vec_idx.clone();
+            let snap_version = effective_vec_idx_snap_version(&vec_idx);
+            if vec_idx.get_snap_version() == 0 && snap_version != 0 {
+                vec_idx.set_snap_version(snap_version);
+            }
+            self.vector_indexes.push(vec_idx);
         }
     }
 
@@ -2719,6 +2744,81 @@ mod tests {
             assert_eq!(new_idx.index_id, 1);
             assert_eq!(new_idx.files.len(), 1);
             assert_eq!(new_idx.files[0].id, 6);
+        }
+    }
+
+    #[test]
+    fn test_merge_vector_index_snap_version() {
+        let make_vector_index_file = |id: u64, snap_version: u64| -> kvenginepb::VectorIndexFile {
+            let mut file = kvenginepb::VectorIndexFile::new();
+            file.set_id(id);
+            file.set_snap_version(snap_version);
+            file.set_smallest(b"key1".to_vec());
+            file.set_biggest(b"key2".to_vec());
+            file.set_meta_offset(100);
+            file
+        };
+
+        let make_vector_index = |table_id: i64,
+                                 index_id: i64,
+                                 col_id: i64,
+                                 snap_version: u64,
+                                 files: Vec<kvenginepb::VectorIndexFile>|
+         -> VectorIndex {
+            let mut vec_idx = VectorIndex::new();
+            vec_idx.set_table_id(table_id);
+            vec_idx.set_index_id(index_id);
+            vec_idx.set_col_id(col_id);
+            if snap_version != 0 {
+                vec_idx.set_snap_version(snap_version);
+            }
+            vec_idx.set_files(files.into());
+            vec_idx
+        };
+
+        // Case 1: snap_version is explicitly set and should be merged.
+        {
+            let mut meta = ShardMeta::default();
+            meta.merge_vector_index(&make_vector_index(1, 2, 3, 10, vec![]));
+            meta.merge_vector_index(&make_vector_index(1, 2, 3, 42, vec![]));
+            assert_eq!(meta.vector_indexes.len(), 1);
+            assert_eq!(meta.vector_indexes[0].get_snap_version(), 42);
+        }
+
+        // Case 2: snap_version is 0 (legacy), fallback to files' snap_version and merge
+        // by max.
+        {
+            let mut meta = ShardMeta::default();
+            meta.merge_vector_index(&make_vector_index(
+                1,
+                2,
+                3,
+                0,
+                vec![make_vector_index_file(1, 11)],
+            ));
+            meta.merge_vector_index(&make_vector_index(
+                1,
+                2,
+                3,
+                0,
+                vec![make_vector_index_file(2, 22)],
+            ));
+            assert_eq!(meta.vector_indexes.len(), 1);
+            assert_eq!(meta.vector_indexes[0].get_snap_version(), 22);
+        }
+
+        // Case 3: when inserting a new legacy index, record snap_version from files.
+        {
+            let mut meta = ShardMeta::default();
+            meta.merge_vector_index(&make_vector_index(
+                1,
+                2,
+                3,
+                0,
+                vec![make_vector_index_file(1, 11)],
+            ));
+            assert_eq!(meta.vector_indexes.len(), 1);
+            assert_eq!(meta.vector_indexes[0].get_snap_version(), 11);
         }
     }
 }

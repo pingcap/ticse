@@ -1375,10 +1375,24 @@ impl Shard {
     // To prevent L1 columnar compaction invalidate existing vector index, we
     // replace the L1 columnar compaction with update vector index.
     fn maybe_override_by_vector_index(data: &ShardData) -> Option<CompactionPriority> {
+        let schema_file = data.schema_file.as_ref()?;
         if !data.vector_indexes.is_empty() {
             let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
             let l2_snap_after_compaction = first_l1_columnar.get_snap_version().unwrap();
             for vec_idx in data.vector_indexes.get_all() {
+                if vec_idx.files.is_empty() {
+                    continue;
+                }
+                let Some(table_schema) = schema_file.get_table(vec_idx.table_id) else {
+                    continue;
+                };
+                if !table_schema
+                    .vector_indexes
+                    .iter()
+                    .any(|idx| idx.index_id == vec_idx.index_id && idx.col_id == vec_idx.col_id)
+                {
+                    continue;
+                }
                 if vec_idx.need_rebuild() {
                     return Some(CompactionPriority::UpdateVectorIndex {
                         score: 2.0,
@@ -1997,7 +2011,11 @@ impl Shard {
     }
 
     pub fn has_vector_index(&self) -> bool {
-        !self.get_data().vector_indexes.is_empty()
+        self.get_data()
+            .vector_indexes
+            .get_all()
+            .iter()
+            .any(|idx| !idx.files.is_empty())
     }
 
     pub fn get_vector_index(
