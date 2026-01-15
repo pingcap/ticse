@@ -487,6 +487,15 @@ impl MergedEngine {
                 continue;
             }
             tikv_util::set_current_region(region_id);
+            let Some(progress) = region_progresses.get(&region_id) else {
+                warn!(
+                    "{}:{} no region progress found, skip",
+                    merged_store_id, region_id
+                );
+                debug_assert!(false);
+                continue;
+            };
+            let synced_index = progress.synced_index;
             let Some(mut processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
@@ -498,7 +507,7 @@ impl MergedEngine {
                 continue;
             };
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            if let Err(err) = processor.recover_txn_file_locks(&mut recover_pre_ctx) {
+            if let Err(err) = processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index) {
                 error!(
                     "{} recover txn file locks failed: {:?}",
                     processor.tag(),
@@ -1292,17 +1301,18 @@ impl MergedEngine {
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
                     let origin_commit = raft_state.get_commit();
                     if progress.update_commit_index(origin_commit) {
-                        debug!(
+                        trace!(
                             "{} update_wal: advance commit index {}",
                             tag, progress.commit_index; "origin" => %origin_tag);
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        debug!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
+                        trace!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
                         progress.upsert_entry(tag, log_op.index, log_op.term, || log_op.clone().into());
                     }
                 });
+                debug!("{} update_wal: progress: {:?}", tag, progress; "origin" => %origin_tag);
                 self.updated_regions.insert(region_id);
             }
         }

@@ -314,32 +314,29 @@ impl EventBuilder {
         );
     }
 
-    fn add_txn_file_lock(
-        &mut self,
-        key: &[u8],
-        is_rollback: bool,
-        start_ts: Option<u64>,
-        lock_ts: Option<TimeStamp>,
-    ) {
+    fn track_txn_file_lock(&mut self, key: &[u8], lock_ts: TimeStamp) {
         if is_index_key(key) {
             return;
         }
-        if is_rollback {
-            self.tracked_locks.push((key.to_vec(), 0));
-            debug!("{} add_txn_file_lock (untrack)", self.tag();
-                "key" => LogValue::key(key),
-                "start_ts" => ?start_ts,
-                "log_index" => self.index,
-            );
-        } else {
-            self.tracked_locks
-                .push((key.to_vec(), lock_ts.unwrap().into_inner()));
-            debug!("{} add_txn_file_lock", self.tag();
-                "key" => LogValue::key(key),
-                "lock_ts" => ?lock_ts,
-                "log_index" => self.index,
-            );
+        self.tracked_locks
+            .push((key.to_vec(), lock_ts.into_inner()));
+        debug!("{} track_txn_file_lock", self.tag();
+            "key" => LogValue::key(key),
+            "lock_ts" => lock_ts,
+            "log_index" => self.index,
+        );
+    }
+
+    fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
+        if is_index_key(key) {
+            return;
         }
+        self.tracked_locks.push((key.to_vec(), 0));
+        debug!("{} untrack_txn_file_lock", self.tag();
+            "key" => LogValue::key(key),
+            "start_ts" => start_ts,
+            "log_index" => self.index,
+        );
     }
 
     async fn fetch_old_values(&mut self) {
@@ -445,16 +442,26 @@ impl CdcApplyObserver {
                     let key = iter.key();
                     let value = iter.value();
                     event_builder.add_txn_file_row(&key, value, start_ts);
+                    event_builder.untrack_txn_file_lock(&key, start_ts);
                     iter.next();
                 }
                 event_builder.fetch_old_values().await;
-            } else {
-                let lock_ts = lock_prefix.map(|l| l.ts);
+            } else if is_rollback {
+                let start_ts = start_ts.unwrap();
                 while iter.valid() {
                     let key = iter.key();
-                    event_builder.add_txn_file_lock(&key, is_rollback, start_ts, lock_ts);
+                    event_builder.untrack_txn_file_lock(&key, start_ts);
                     iter.next();
                 }
+            } else if is_locked {
+                let lock_ts = lock_prefix.unwrap().ts;
+                while iter.valid() {
+                    let key = iter.key();
+                    event_builder.track_txn_file_lock(&key, lock_ts);
+                    iter.next();
+                }
+            } else {
+                unreachable!()
             }
 
             event_builder

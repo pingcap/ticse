@@ -137,7 +137,11 @@ impl Preprocessor {
         self.pending_merge_state.as_ref()
     }
 
-    pub(crate) fn recover_txn_file_locks(&mut self, ctx: &mut PreprocessContext<'_>) -> Result<()> {
+    pub(crate) fn recover_txn_file_locks(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        synced_index: u64,
+    ) -> Result<()> {
         const FETCH_BATCH: u64 = 1024;
 
         let mut preprocessor_ref = self.as_ref();
@@ -146,8 +150,8 @@ impl Preprocessor {
         };
         let tag = shard_meta.tag();
         let peer_id = shard_meta.id;
-        let low_idx = shard_meta.data_sequence;
-        let high_idx = shard_meta.seq.saturating_add(1);
+        let low_idx = shard_meta.data_sequence.saturating_add(1);
+        let high_idx = synced_index.saturating_add(1); // exclusive
         if low_idx >= high_idx {
             return Ok(());
         }
@@ -156,6 +160,7 @@ impl Preprocessor {
         let mut entry_buf: Vec<Entry> =
             Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
         let mut fetch_low = low_idx;
+        let mut recover_log_idxes = Vec::new();
         while fetch_low < high_idx {
             let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
             entry_buf.clear();
@@ -184,17 +189,20 @@ impl Preprocessor {
                 if !rlog::is_txn_file_ref(custom_req.get_data()) {
                     continue;
                 }
-                debug!("{} recover_txn_file_locks", tag; "log_index" => entry.index);
                 if let Err(err) = preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req) {
                     warn!(
                         "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
                         "log_index" => entry.index,
                         "err" => ?err,
                     );
+                } else {
+                    recover_log_idxes.push(entry.index);
                 }
             }
             fetch_low = fetch_high;
         }
+        debug!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
+            "log_index" => ?recover_log_idxes);
         Ok(())
     }
 }

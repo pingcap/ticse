@@ -1465,7 +1465,7 @@ impl ShardMeta {
                 );
             }
         }
-        debug!("{} ShardMeta merge txn file ref", tag;
+        info!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
             "log_index" => log_index,
             "locks" => ?self.txn_file_locks);
