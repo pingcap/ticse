@@ -35,6 +35,7 @@ nix = "0.24"
 parking_lot = "0.12"
 pd_client = { workspace = true }
 prometheus = { version = "0.13", features = ["nightly"] }
+prometheus-static-metric = "0.5"
 protobuf = "2.8"
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }

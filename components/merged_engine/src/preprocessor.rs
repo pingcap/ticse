@@ -149,7 +149,7 @@ impl Preprocessor {
             return Ok(());
         };
         let tag = shard_meta.tag();
-        let peer_id = shard_meta.id;
+        let region_id = shard_meta.id;
         let low_idx = shard_meta.data_sequence.saturating_add(1);
         let high_idx = synced_index.saturating_add(1); // exclusive
         if low_idx >= high_idx {
@@ -159,15 +159,16 @@ impl Preprocessor {
         let raft = ctx.raft;
         let mut entry_buf: Vec<Entry> =
             Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
-        let mut fetch_low = low_idx;
         let mut recover_log_idxes = Vec::new();
+        let mut fetch_low = low_idx;
         while fetch_low < high_idx {
             let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
             entry_buf.clear();
-            raft.fetch_raft_entries_to(peer_id, fetch_low, fetch_high, None, &mut entry_buf)
+            raft.fetch_raft_entries_to(region_id, fetch_low, fetch_high, None, &mut entry_buf)
                 .map_err(|err| -> Error {
-                    let stats = raft.get_peer_stats(peer_id);
-                    let truncated_state = rfstore::store::load_raft_truncated_state(raft, peer_id);
+                    let stats = raft.get_peer_stats(region_id);
+                    let truncated_state =
+                        rfstore::store::load_raft_truncated_state(raft, region_id);
                     error!(
                         "{} recover_txn_file_locks: fetch raft entries failed", tag;
                         "low" => fetch_low,
@@ -192,7 +193,7 @@ impl Preprocessor {
                 if let Err(err) = preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req) {
                     warn!(
                         "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
-                        "log_index" => entry.index,
+                        "log_idx" => entry.index,
                         "err" => ?err,
                     );
                 } else {
@@ -201,8 +202,10 @@ impl Preprocessor {
             }
             fetch_low = fetch_high;
         }
-        debug!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
-            "log_index" => ?recover_log_idxes);
+        if !recover_log_idxes.is_empty() {
+            debug!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
+                "log_idx" => ?recover_log_idxes);
+        }
         Ok(())
     }
 }

@@ -23,7 +23,7 @@ use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
 use txn_types::{Lock, TimeStamp};
 
-use crate::CdcMsg;
+use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
 
 pub struct CdcApplyObserver {
     store_id: u64,
@@ -278,6 +278,7 @@ impl EventBuilder {
         let lock = Lock::parse(entry.value(buf)).unwrap();
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
+
         trace!("{} add_lock", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
@@ -288,9 +289,6 @@ impl EventBuilder {
     }
 
     fn add_txn_file_row(&mut self, key: &[u8], value: kvengine::table::Value, start_ts: u64) {
-        if is_index_key(key) {
-            return;
-        }
         let value_bytes = value.get_value();
 
         let mut event_row = cdcpb::EventRow::default();
@@ -314,12 +312,11 @@ impl EventBuilder {
         );
     }
 
+    #[inline]
     fn track_txn_file_lock(&mut self, key: &[u8], lock_ts: TimeStamp) {
-        if is_index_key(key) {
-            return;
-        }
         self.tracked_locks
             .push((key.to_vec(), lock_ts.into_inner()));
+
         debug!("{} track_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "lock_ts" => lock_ts,
@@ -327,11 +324,10 @@ impl EventBuilder {
         );
     }
 
+    #[inline]
     fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
-        if is_index_key(key) {
-            return;
-        }
         self.tracked_locks.push((key.to_vec(), 0));
+
         debug!("{} untrack_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "start_ts" => start_ts,
@@ -391,7 +387,7 @@ impl CdcApplyObserver {
             tag
         );
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
-        info!("{} on apply txn file {:?}", tag, txn_file_ref; "log_index" => log_index);
+        info!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
 
         let is_locked = txn_file_ref.is_locked();
         let lock_prefix = is_locked.then(|| {
@@ -428,38 +424,46 @@ impl CdcApplyObserver {
 
             let reverse = false;
             let txn_file_iter = TxnFileIterator::new(txn_file, reverse);
-            let skip_lock = is_commit;
             let mut iter = SkipOpTxnFileIterator::new(
                 txn_file_iter,
-                skip_lock,
+                true, // skip_lock, we need PUT/DELETE only.
                 true, // skip_check_not_exist
             );
             iter.rewind();
 
-            if is_commit {
+            if is_locked {
+                let lock_ts = lock_prefix.unwrap().ts;
+                while iter.valid() {
+                    let key = iter.key();
+                    if !is_index_key(&key) {
+                        event_builder.track_txn_file_lock(&key, lock_ts);
+                    }
+                    iter.next();
+                }
+                REP_TXN_FILE_COUNTER_VEC.lock.inc();
+            } else if is_commit {
                 let start_ts = start_ts.unwrap();
                 while iter.valid() {
                     let key = iter.key();
-                    let value = iter.value();
-                    event_builder.add_txn_file_row(&key, value, start_ts);
-                    event_builder.untrack_txn_file_lock(&key, start_ts);
+                    if !is_index_key(&key) {
+                        let value = iter.value();
+                        event_builder.add_txn_file_row(&key, value, start_ts);
+                        event_builder.untrack_txn_file_lock(&key, start_ts);
+                    }
                     iter.next();
                 }
                 event_builder.fetch_old_values().await;
+                REP_TXN_FILE_COUNTER_VEC.commit.inc();
             } else if is_rollback {
                 let start_ts = start_ts.unwrap();
                 while iter.valid() {
                     let key = iter.key();
-                    event_builder.untrack_txn_file_lock(&key, start_ts);
+                    if !is_index_key(&key) {
+                        event_builder.untrack_txn_file_lock(&key, start_ts);
+                    }
                     iter.next();
                 }
-            } else if is_locked {
-                let lock_ts = lock_prefix.unwrap().ts;
-                while iter.valid() {
-                    let key = iter.key();
-                    event_builder.track_txn_file_lock(&key, lock_ts);
-                    iter.next();
-                }
+                REP_TXN_FILE_COUNTER_VEC.rollback.inc();
             } else {
                 unreachable!()
             }

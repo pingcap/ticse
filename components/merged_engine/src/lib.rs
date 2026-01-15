@@ -487,15 +487,6 @@ impl MergedEngine {
                 continue;
             }
             tikv_util::set_current_region(region_id);
-            let Some(progress) = region_progresses.get(&region_id) else {
-                warn!(
-                    "{}:{} no region progress found, skip",
-                    merged_store_id, region_id
-                );
-                debug_assert!(false);
-                continue;
-            };
-            let synced_index = progress.synced_index;
             let Some(mut processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
@@ -506,18 +497,17 @@ impl MergedEngine {
                 debug_assert!(false);
                 continue;
             };
-            let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            if let Err(err) = processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index) {
-                error!(
-                    "{} recover txn file locks failed: {:?}",
-                    processor.tag(),
-                    err
-                );
-                return Err(box_err!(err));
-            };
             if let Some(merge_state) = processor.pending_merge_state() {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
+
+            let progress = region_progresses.get(&region_id).unwrap_or_else(|| {
+                panic!("{} no region progress", processor.tag());
+            });
+            let synced_index = progress.synced_index;
+            let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
+            box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
+
             preprocessors.insert(region_id, processor);
         }
         drop(recover_txn_file_locks_ctx);
