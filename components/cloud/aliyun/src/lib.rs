@@ -10,6 +10,7 @@ use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Re
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde_derive::{Deserialize, Serialize};
+use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
 
 pub const OIDC_PROVIDER_ARN: &str = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN";
 pub const ROLE_ARN: &str = "ALIBABA_CLOUD_ROLE_ARN";
@@ -391,6 +392,82 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
     }
     let auto_refreshing_provider = ActiveRefreshingProvider::new(Arc::new(chain_provider));
     Ok(auto_refreshing_provider)
+}
+
+// Aliyun KMS: GenerateDataKey
+const ALIYUN_KMS_VERSION: &str = "2016-01-20";
+const ALIYUN_KMS_DATA_KEY_SPEC: &str = "AES_256";
+
+pub async fn generate_data_key(
+    key_id: &str,
+    region: &str,
+) -> Result<DataKeyPair, CredentialsError> {
+    let credential_provider = new_credential_provider()?;
+    let cred = credential_provider.credentials().await?;
+    let resp = generate_data_key_with_credential(key_id, &cred, region).await?;
+
+    // Aliyun KMS returns base64-encoded plaintext/ciphertext strings.
+    let plaintext_key = base64::decode(resp.plaintext).map_err(|e| {
+        CredentialsError::new(format!("failed to decode plaintext base64: {e}"))
+    })?;
+    let ciphertext_key = base64::decode(resp.ciphertext_blob).map_err(|e| {
+        CredentialsError::new(format!("failed to decode ciphertext base64: {e}"))
+    })?;
+
+    Ok(DataKeyPair {
+        encrypted: EncryptedKey::new(ciphertext_key)
+            .map_err(|e| CredentialsError::new(format!("invalid ciphertext key: {e}")))?,
+        plaintext: PlainKey::new(plaintext_key)
+            .map_err(|e| CredentialsError::new(format!("invalid plaintext key: {e}")))?,
+    })
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct GenerateDataKeyResponse {
+    ciphertext_blob: String,
+    plaintext: String,
+}
+
+async fn generate_data_key_with_credential(
+    key_id: &str,
+    cred: &AwsCredentials,
+    region: &str,
+) -> Result<GenerateDataKeyResponse, CredentialsError> {
+    let params = vec![
+        ("Action", "GenerateDataKey"),
+        ("KeyId", key_id),
+        ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
+        ("Version", ALIYUN_KMS_VERSION),
+    ];
+
+    let signed_query = build_signed_query("GET", &params, cred);
+    let uri = format!("https://kms.{}.aliyuncs.com/?{}", region, signed_query);
+
+    let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
+    let request = hyper::Request::get(uri)
+        .body(hyper::Body::empty())
+        .map_err(|e| CredentialsError::new(format!("build GenerateDataKey request: {e}")))?;
+
+    let resp = client
+        .request(request)
+        .await
+        .map_err(|e| CredentialsError::new(format!("send GenerateDataKey request: {e}")))?;
+
+    let status = resp.status();
+    let body = hyper::body::to_bytes(resp.into_body())
+        .await
+        .map_err(|e| CredentialsError::new(format!("read GenerateDataKey response body: {e}")))?;
+
+    if !status.is_success() {
+        return Err(CredentialsError::new(format!(
+            "failed to GenerateDataKey: httpStatus={status}, body={}",
+            String::from_utf8_lossy(&body)
+        )));
+    }
+
+    serde_json::from_slice::<GenerateDataKeyResponse>(&body)
+        .map_err(|e| CredentialsError::new(format!("parse GenerateDataKey response: {e}")))
 }
 
 pub async fn decrypt_master_key(
