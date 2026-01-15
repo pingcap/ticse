@@ -267,10 +267,11 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             // Zone 1: No throttling below soft_limit
             f64::INFINITY
         } else if usage < hard_limit {
+            // Zone 2: Exponential throttling curve between soft_limit and hard_limit
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "smoothing"])
                 .inc();
-            // Zone 2: Exponential throttling curve between soft_limit and hard_limit
+
             let range = (hard_limit - soft_limit) as f64;
             let position = (usage - soft_limit) as f64;
             let normalized = position / range.max(1.0);
@@ -284,12 +285,12 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
                 + (max_speed_limit as f64 - min_speed_limit as f64) * exp_factor;
             throttle.max(min_speed_limit as f64)
         } else if usage < bursting_threshold && !forcely_throttling() {
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "bursting"])
-                .inc();
             // Zone 3: Bursting mechanism between hard_limit and hard_limit * 1.1
             // This provides a smoother transition from the exponential curve result
             // at hard_limit down to min_speed_limit at bursting_threshold
+            ENGINE_THROTTLE_ACTION_COUNTER
+                .with_label_values(&[Lv::TAG, "bursting"])
+                .inc();
 
             // Calculate the throttle value at hard_limit (from the exponential curve)
             let throttle_at_hard_limit = min_speed_limit as f64
@@ -312,10 +313,11 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
                 - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
             throttle.max(min_speed_limit as f64)
         } else {
+            // Zone 4: Hard cutoff at bursting_threshold, use minimum speed limit
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "hard_cutoff"])
                 .inc();
-            // Zone 4: Hard cutoff at bursting_threshold, use minimum speed limit
+
             min_speed_limit as f64
         }
     }
