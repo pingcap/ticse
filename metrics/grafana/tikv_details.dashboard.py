@@ -5296,7 +5296,7 @@ def KvEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_avg(
+                        expr=expr_max(
                             "kv_engine_mem_size_bytes",
                             label_selectors=['db="kv"'],  # only select `kv` db
                             by_labels=["type"],
