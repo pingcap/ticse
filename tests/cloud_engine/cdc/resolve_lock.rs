@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
     str::FromStr,
@@ -104,7 +104,7 @@ fn test_resolve_lock() {
     let worker_port = alloc_port();
     let grpc_port = alloc_port();
     let data_dir = tempfile::Builder::new()
-        .prefix("kv_scan_lock_worker_")
+        .prefix("rep_worker_")
         .tempdir()
         .unwrap();
 

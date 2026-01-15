@@ -1077,6 +1077,7 @@ pub(crate) struct Switches {
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
+    pub rep_resolve_locks_fp_ratio: f64,
 }
 
 impl Switches {
@@ -1111,6 +1112,8 @@ impl Switches {
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
+        let rep_resolve_locks_fp_ratio =
+            env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
 
         Self {
             remote_cop_min_block_size,
@@ -1137,6 +1140,7 @@ impl Switches {
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
             rep_log_level,
+            rep_resolve_locks_fp_ratio,
         }
     }
 }

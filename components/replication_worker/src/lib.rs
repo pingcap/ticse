@@ -218,19 +218,12 @@ pub struct KeyspaceStates {
 }
 
 impl KeyspaceStates {
+    #[cfg(feature = "testexport")]
     pub fn new_provisioned(pd_url: String, cdc_addr: String) -> Self {
         let mut states = Self::default();
         states.pd_url = pd_url;
         states.cdc_addr = cdc_addr;
         states
-    }
-
-    pub fn pd_url(&self) -> &str {
-        &self.pd_url
-    }
-
-    pub fn cdc_addr(&self) -> &str {
-        &self.cdc_addr
     }
 
     pub(crate) fn marshal(&self) -> Bytes {
@@ -482,8 +475,9 @@ impl ReplicationService {
         if locks.is_empty() {
             return Ok(ScanLockResponse::default());
         }
-        let total_locks = locks.len();
-        debug!("{} kv_scan_lock: resolving locks", tag; "total" => total_locks, "locks" => ?&locks[..locks.len().min(5)]);
+        let total_locks_count = locks.len();
+        debug!("{} kv_scan_lock: resolving locks", tag;
+            "count" => total_locks_count, "locks" => ?&locks[..locks.len().min(5)]);
 
         let timestamp = box_try!(txn_client.current_timestamp().await);
         let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
@@ -493,12 +487,12 @@ impl ReplicationService {
                 .await
         );
 
-        let resolved_locks = total_locks - live_locks.len();
-        REP_RESOLVED_LOCKS.inc_by(resolved_locks as u64);
+        let resolved_locks_count = total_locks_count.saturating_sub(live_locks.len());
+        REP_RESOLVED_LOCKS.inc_by(resolved_locks_count as u64);
 
         if !live_locks.is_empty() {
             warn!("{} kv_scan_lock: still has live locks", tag;
-                "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks);
+                "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks_count);
             debug!(
                 "{} kv_scan_lock: live locks {:?}",
                 tag,
@@ -506,7 +500,7 @@ impl ReplicationService {
             );
             REP_LIVE_LOCKS.inc_by(live_locks.len() as u64);
         } else {
-            info!("{} kv_scan_lock: locks resolved", tag; "resolved_locks" => resolved_locks);
+            info!("{} kv_scan_lock: locks resolved", tag; "resolved_locks" => resolved_locks_count);
         }
         Ok(ScanLockResponse::default())
     }
@@ -517,7 +511,7 @@ impl ReplicationService {
         outer_start_key: Bytes,
         outer_end_key: Bytes,
     ) -> Vec<kvproto::kvrpcpb::LockInfo> {
-        const SCAN_LOCK_MAX_BATCH_SIZE: usize = 1024;
+        const SCAN_LOCK_MAX_BATCH_SIZE: usize = 256;
 
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);

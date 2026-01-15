@@ -70,19 +70,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         );
 
         fail::fail_point!("txn::commit_process_write_lock_not_found", |_| {
-            let key = self
-                .keys
-                .first()
-                .cloned()
-                .unwrap_or_else(|| Key::from_raw(b""));
-            let key = key.into_raw().unwrap_or_default();
-            Err(Error::from_mvcc(
-                crate::storage::mvcc::ErrorInner::TxnLockNotFound {
-                    start_ts: self.lock_ts,
-                    commit_ts: self.commit_ts,
-                    key,
-                },
-            ))
+            // To generate a retryable error for testing purpose.
+            Err(self.txn_lock_not_found_error())
         });
 
         let rows = self.keys.len();
@@ -112,6 +101,22 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+        })
+    }
+}
+
+#[cfg(feature = "failpoints")]
+impl Commit {
+    fn txn_lock_not_found_error(&self) -> Error {
+        let key = self
+            .keys
+            .first()
+            .and_then(|k| k.to_raw().ok())
+            .unwrap_or_default();
+        Error::from_mvcc(crate::storage::mvcc::ErrorInner::TxnLockNotFound {
+            start_ts: self.lock_ts,
+            commit_ts: self.commit_ts,
+            key,
         })
     }
 }

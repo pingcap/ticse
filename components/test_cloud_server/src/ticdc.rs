@@ -135,8 +135,8 @@ pub struct KeyspaceTestService {
     pd_url: String,
     cdc_addr: String,
 
-    _pd: PdWrapper,
-    _cdc: TestTiCdc,
+    pd: Option<PdWrapper>,
+    cdc: Option<TestTiCdc>,
 
     states: KeyspaceStates,
     pd_client: Arc<TestPdClient>,
@@ -162,8 +162,8 @@ impl KeyspaceTestService {
             advertise_addr,
             pd_url,
             cdc_addr,
-            _pd: pd,
-            _cdc: cdc,
+            pd: Some(pd),
+            cdc: Some(cdc),
             states,
             pd_client,
         }
@@ -232,6 +232,8 @@ impl KeyspaceService for KeyspaceTestService {
     }
 
     async fn destroy(&mut self) -> replication_worker::Result<()> {
+        let _ = self.cdc.take();
+        let _ = self.pd.take();
         Ok(())
     }
 
