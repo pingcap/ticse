@@ -386,17 +386,22 @@ impl MasterKeyConfig {
 
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
                 let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                 Ok((master_key, master_key_ciphertext))
             }
             Ok(KmsVendor::Aliyun) => {
-                // TODO: support Aliyun master key generation.
-                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+                let key_pair = aliyun::generate_data_key(&self.key_id, &self.region)
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let master_key = MasterKey::new(key_pair.plaintext.as_slice());
+                let master_key_ciphertext =
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                Ok((master_key, master_key_ciphertext))
             }
             Ok(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
-                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone()).unwrap(); // no encryption
+                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
                 Ok((MasterKey::new(&master_key), master_key_ciphertext))
             }
             _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
