@@ -280,7 +280,7 @@ fn test_resolve_lock() {
     // Send scan-lock requests to replication worker and wait until it resolves them
     // upstream.
     let wait_start = Instant::now();
-    let _ = try_wait_result(
+    try_wait_result(
         || -> Result<(), String> {
             let locks = rt
                 .block_on(rep_txn_client.scan_locks(&current_ts, .., 1024))
