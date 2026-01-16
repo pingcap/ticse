@@ -48,7 +48,7 @@ use serde_json::{Map, Value, to_value};
 use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level},
-    sys::SysQuota,
+    sys::{SysQuota, register_memory_usage_throttling_level},
     time::duration_to_sec,
     yatp_pool,
 };
@@ -68,6 +68,9 @@ pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
 /// By default, TiKV will try to limit memory usage to 75% of system memory.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
+/// By default, TiKV will try to throttle to avoid memory usage reaching 90% of
+/// system memory.
+pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
 /// may not fit one shard
@@ -2889,16 +2892,18 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
+        let mut total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
-            let total = SysQuota::memory_limit_in_bytes();
-            if memory_usage_limit.0 > total {
+            if memory_usage_limit.0 > total_mem_quota {
                 // Explicitly exceeds system memory capacity is not allowed.
                 return Err(format!(
                     "memory_usage_limit is greater than system memory capacity {}",
-                    total
+                    total_mem_quota
                 )
                 .into());
             }
+            // Uses the manually set memory usage limit as the total memory quota.
+            total_mem_quota = memory_usage_limit.0;
         } else {
             // Adjust `memory_usage_limit` if necessary.
             if self.storage.block_cache.shared {
@@ -2917,6 +2922,10 @@ impl TikvConfig {
                 self.memory_usage_limit = Some(ReadableSize(limit));
             }
         }
+        // Registers the whole throttling level for global memory usage.
+        register_memory_usage_throttling_level(
+            (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
+        );
 
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());

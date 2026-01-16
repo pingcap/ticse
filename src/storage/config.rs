@@ -36,8 +36,11 @@ const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 512;
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 
-pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
-pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+/// Percentage of total system memory used to derive the default soft & hard
+/// limits for flow-control store memory usage when no explicit limit is
+/// provided.
+pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
