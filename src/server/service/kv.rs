@@ -2270,7 +2270,7 @@ mod tests {
         
         // Create measure with coarse instant, then sleep to ensure time passes
         let begin = Instant::now_coarse();
-        thread::sleep(StdDuration::from_millis(10));
+        thread::sleep(StdDuration::from_millis(1));
         
         measures.measures.push(GrpcRequestDuration::new(
             begin,
