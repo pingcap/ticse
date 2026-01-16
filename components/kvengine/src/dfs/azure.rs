@@ -38,6 +38,7 @@ use crate::dfs::{
 const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true";
 const TAG_DELETED_KEY: &str = "deleted";
 const MAX_DELAY_DURATION: Duration = Duration::from_secs(600);
+const AZURE_CLIENT_ID_ENV: &str = "AZURE_CLIENT_ID";
 
 #[derive(Clone)]
 pub struct AzureFs {
@@ -124,7 +125,7 @@ impl AzureFsCore {
         retry_options: &RetryOptions,
     ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
-        
+
         // Try connection string authentication first
         if !azure.connection_string.is_empty() {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
@@ -175,7 +176,7 @@ impl AzureFsCore {
         // Fallback to managed identity authentication if account_name is provided
         if !azure.account_name.is_empty() {
             info!("no credentials provided, attempting Azure Managed Identity authentication");
-            
+
             let cloud_location = if azure.endpoint.is_empty() {
                 CloudLocation::Public {
                     account: azure.account_name.clone(),
@@ -187,22 +188,26 @@ impl AzureFsCore {
                     uri: azure.endpoint.clone(),
                 }
             };
-            
+
             // Use DefaultAzureCredential which handles managed identity authentication
             // It automatically tries multiple authentication methods in order:
-            // 1. Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_CLIENT_SECRET)
+            // 1. Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID,
+            //    AZURE_CLIENT_SECRET)
             // 2. Managed Identity (uses AZURE_CLIENT_ID if set for user-assigned identity)
             // 3. Azure CLI credentials
-            let azure_client_id = std::env::var("AZURE_CLIENT_ID").ok();
+            let azure_client_id = std::env::var(AZURE_CLIENT_ID_ENV).ok();
             if let Some(ref client_id) = azure_client_id {
-                info!("AZURE_CLIENT_ID is set, will use user-assigned managed identity: {}", client_id);
+                info!(
+                    "AZURE_CLIENT_ID is set, will use user-assigned managed identity: {}",
+                    client_id
+                );
             } else {
                 info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
             }
-            
+
             let credential = DefaultAzureCredential::default();
             let credentials = StorageCredentials::token_credential(Arc::new(credential));
-            
+
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .retry(retry_options.clone())
                 .container_client(container);
