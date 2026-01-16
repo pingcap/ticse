@@ -332,25 +332,17 @@ fn test_build_vector_index() {
     // For `collect_columnar_index_stats_request` to collect the latest statistics,
     // it needs to wait for the vector index snap_version and the columnar file
     // snap_version to remain synchronized.
-    let vector_index_snap_version = kvengine
-        .get_shard(target_region)
-        .unwrap()
-        .get_vector_index(t1, 1, 2)
-        .unwrap()
-        .snap_version();
     must_wait(
         || {
             let shard = kvengine.get_shard(target_region).unwrap();
-            let new_vector_index_snap_version =
-                shard.get_vector_index(t1, 1, 2).unwrap().snap_version();
-            info!(
-                "vector_index_snap_version: {}, new_vector_index_snap_version: {}",
-                vector_index_snap_version, new_vector_index_snap_version
-            );
-            new_vector_index_snap_version >= vector_index_snap_version
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
         },
-        10,
-        || "failed to wait vector index snap version".to_string(),
+        20,
+        || "vector index snap_version not caught up".to_string(),
     );
 
     let rt = dfs.get_runtime();
@@ -897,25 +889,17 @@ fn test_read_distance_from_vector_index_and_table() {
     // For `collect_columnar_index_stats_request` to collect the latest statistics,
     // it needs to wait for the vector index snap_version and the columnar file
     // snap_version to remain synchronized.
-    let vector_index_snap_version = kvengine
-        .get_shard(target_region)
-        .unwrap()
-        .get_vector_index(t1, 1, 2)
-        .unwrap()
-        .snap_version();
     must_wait(
         || {
             let shard = kvengine.get_shard(target_region).unwrap();
-            let new_vector_index_snap_version =
-                shard.get_vector_index(t1, 1, 2).unwrap().snap_version();
-            info!(
-                "vector_index_snap_version: {}, new_vector_index_snap_version: {}",
-                vector_index_snap_version, new_vector_index_snap_version
-            );
-            new_vector_index_snap_version >= vector_index_snap_version
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
         },
-        10,
-        || "failed to wait vector index snap version".to_string(),
+        20,
+        || "vector index snap_version not caught up".to_string(),
     );
 
     let rt = dfs.get_runtime();
@@ -1147,25 +1131,17 @@ fn test_read_distance_from_vector_index() {
     // For `collect_columnar_index_stats_request` to collect the latest statistics,
     // it needs to wait for the vector index snap_version and the columnar file
     // snap_version to remain synchronized.
-    let vector_index_snap_version = kvengine
-        .get_shard(target_region)
-        .unwrap()
-        .get_vector_index(t1, 1, 2)
-        .unwrap()
-        .snap_version();
     must_wait(
         || {
             let shard = kvengine.get_shard(target_region).unwrap();
-            let new_vector_index_snap_version =
-                shard.get_vector_index(t1, 1, 2).unwrap().snap_version();
-            info!(
-                "vector_index_snap_version: {}, new_vector_index_snap_version: {}",
-                vector_index_snap_version, new_vector_index_snap_version
-            );
-            new_vector_index_snap_version >= vector_index_snap_version
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
         },
-        10,
-        || "failed to wait vector index snap version".to_string(),
+        20,
+        || "vector index snap_version not caught up".to_string(),
     );
 
     let rt = dfs.get_runtime();
