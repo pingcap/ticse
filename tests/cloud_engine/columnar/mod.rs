@@ -22,7 +22,7 @@ use kvengine::{
     ColumnarIndexStats, ColumnarStatusResp, Engine, STORAGE_CLASS_KEY, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs,
-    dfs::{FileType, S3Fs},
+    dfs::{FileType, new_dfs_from_config},
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
@@ -1203,10 +1203,10 @@ fn test_columnar_ia_file() {
         .segment_size(64)
         .build()
         .unwrap();
-    let s3fs = S3Fs::new_from_config(dfs_config);
+    let ia_dfs = new_dfs_from_config(dfs_config);
     let ia_mgr = IaManager::new(
         options,
-        Arc::new(s3fs.clone()),
+        ia_dfs.clone(),
         None,
         runtime.handle().clone().into(),
     )

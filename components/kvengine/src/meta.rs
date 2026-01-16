@@ -1270,9 +1270,16 @@ impl ShardMeta {
             self.fts_pending_l0_ids.clear();
             return;
         }
+        for tbl_idx_id in update.get_remove_tracked_indexes() {
+            self.fts_indexes
+                .remove(&(tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
         for tbl_idx_id in update.get_add_tracked_indexes() {
             self.fts_indexes
                 .insert((tbl_idx_id.table_id, tbl_idx_id.index_id));
+        }
+        if self.fts_indexes.is_empty() {
+            self.fts_pending_l0_ids.clear();
         }
         for fts_l0_file in update.get_l0_add_files() {
             self.fts_l0_files.push(fts_l0_file.clone());
@@ -1715,7 +1722,7 @@ impl ShardMeta {
         });
         let files_ref = &self.files;
         self.fts_pending_l0_ids.retain(|pending_id| {
-            files_ref.get(pending_id).map_or(false, |fm| {
+            files_ref.get(pending_id).is_some_and(|fm| {
                 let (min_table_id, max_table_id) = get_table_id_from_data_bound(fm.data_bound());
                 columnar_table_ids
                     .iter()
@@ -1816,7 +1823,7 @@ impl ShardMeta {
         });
         let files = &self.files;
         self.fts_pending_l0_ids.retain(|pending_id| {
-            files.get(pending_id).map_or(false, |fm| {
+            files.get(pending_id).is_some_and(|fm| {
                 let (min_table_id, max_table_id) = get_table_id_from_data_bound(fm.data_bound());
                 columnar_table_ids
                     .iter()
@@ -1943,7 +1950,7 @@ pub struct FileMeta {
     // Available ONLY for SST (level 1+) & Columnar & VectorIndex & Blob.
     pub table_meta_off: u32,
 
-    // Used for columnar file to track the snap version.
+    // Available ONLY for Columnar.
     pub snap_version: Option<SnapVersion>,
 }
 
@@ -2302,6 +2309,43 @@ mod tests {
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
+
+    #[test]
+    fn test_fts_update_remove_tracked_indexes() {
+        let mut meta = ShardMeta::default();
+        meta.fts_indexes.insert((10, 1));
+        meta.fts_indexes.insert((10, 2));
+        meta.fts_pending_l0_ids = vec![100, 200];
+
+        let mut update = pb::FtsUpdate::new();
+        let mut tbl_idx_id = TableIndexId::new();
+        tbl_idx_id.set_table_id(10);
+        tbl_idx_id.set_index_id(1);
+        update.mut_remove_tracked_indexes().push(tbl_idx_id);
+
+        meta.apply_fts_update(&update);
+
+        assert!(!meta.fts_indexes.contains(&(10, 1)));
+        assert!(meta.fts_indexes.contains(&(10, 2)));
+        assert_eq!(
+            meta.fts_pending_l0_ids,
+            vec![100, 200],
+            "pending ids should be kept if there are remaining tracked indexes"
+        );
+
+        let mut update = pb::FtsUpdate::new();
+        let mut tbl_idx_id = TableIndexId::new();
+        tbl_idx_id.set_table_id(10);
+        tbl_idx_id.set_index_id(2);
+        update.mut_remove_tracked_indexes().push(tbl_idx_id);
+
+        meta.apply_fts_update(&update);
+        assert!(meta.fts_indexes.is_empty());
+        assert!(
+            meta.fts_pending_l0_ids.is_empty(),
+            "pending ids should be cleared when no indexes are tracked"
+        );
+    }
 
     #[test]
     fn test_ingest_level() {

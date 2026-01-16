@@ -104,8 +104,7 @@ pub struct Config {
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table. Default is false.
     pub build_columnar: bool,
-    /// Enable building fts index. Default is true for testing.
-    /// TODO: change to false before release.
+    /// Enable building fts index. Default is false.
     pub build_fts_index: bool,
     /// Enable columnar table read. Default is false.
     pub read_columnar: bool,

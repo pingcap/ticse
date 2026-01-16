@@ -65,19 +65,11 @@ pub fn has_consistent_tracked_fts_indexes(
     source_indexes
         .iter()
         .filter(|(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
-        .all(|(table_id, source_indexes)| {
-            target_indexes
-                .get(table_id)
-                .map_or(false, |target_indexes| source_indexes == target_indexes)
-        })
+        .all(|(table_id, source_indexes)| target_indexes.get(table_id) == Some(source_indexes))
         && target_indexes
             .iter()
             .filter(|(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
-            .all(|(table_id, target_indexes)| {
-                source_indexes
-                    .get(table_id)
-                    .map_or(false, |source_indexes| source_indexes == target_indexes)
-            })
+            .all(|(table_id, target_indexes)| source_indexes.get(table_id) == Some(target_indexes))
 }
 
 /// Try to get the table id from the data bound.

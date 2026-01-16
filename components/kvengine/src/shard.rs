@@ -913,12 +913,6 @@ impl Shard {
         data.get_all_fts_files()
     }
 
-    #[cfg(feature = "testexport")]
-    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 3] {
-        let data = self.get_data();
-        data.fts_levels.get_all_file_ids()
-    }
-
     #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
         self.get_data().has_txn_file_locks()
@@ -1227,6 +1221,31 @@ impl Shard {
                         rebuild: true,
                     });
                 }
+            }
+        }
+
+        if !data.fts_levels.tracked_indexes_ref().is_empty() {
+            let active_fts_indexes: HashSet<(i64, i64)> = schema_file
+                .iter_tables()
+                .flat_map(|(&table_id, schema)| {
+                    schema
+                        .fulltext_indexes
+                        .iter()
+                        .map(move |idx| (table_id, idx.index_id))
+                })
+                .collect();
+            let mut dropped_indexes: Vec<(i64, i64)> = data
+                .fts_levels
+                .iter_tracked_indexes()
+                .flat_map(|(table_id, indexes)| {
+                    indexes.iter().map(move |index_id| (*table_id, *index_id))
+                })
+                .filter(|pair| !active_fts_indexes.contains(pair))
+                .collect();
+            dropped_indexes.sort_unstable();
+            dropped_indexes.dedup();
+            if !dropped_indexes.is_empty() {
+                return Some(CompactionPriority::FtsDropIndex { dropped_indexes });
             }
         }
 
@@ -1544,7 +1563,9 @@ impl Shard {
         let new_active_indexes = {
             let mut new_active_indexes = vec![];
             for (table_id, index_ids) in data.fts_levels.iter_tracked_indexes() {
-                let full_schema = schema_file.get_table(*table_id).unwrap();
+                let Some(full_schema) = schema_file.get_table(*table_id) else {
+                    continue;
+                };
                 for fts_index in &full_schema.fulltext_indexes {
                     if index_ids.contains(&fts_index.index_id) {
                         new_active_indexes.push((*table_id, fts_index.index_id));
@@ -1621,6 +1642,12 @@ impl Shard {
 
         if levels.l0().is_empty() {
             return None;
+        }
+
+        if levels.tracked_indexes_ref().is_empty() {
+            // No tracked indexes (e.g. all fulltext indexes are dropped). Compact anyway
+            // to make sure stale L0 data gets dropped.
+            return Some(CompactionPriority::FtsCompactL0);
         }
 
         let total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
@@ -2260,6 +2287,10 @@ impl ShardDataBuilder {
         for vec_idx in vector_indexes.get_mut_all() {
             vec_idx.update_extra_columnar_files(&col_levels);
         }
+        let fts_levels = self
+            .fts_levels
+            .take()
+            .unwrap_or_else(|| (*self.old.fts_levels).clone());
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
@@ -2291,9 +2322,7 @@ impl ShardDataBuilder {
             self.columnar_table_ids
                 .take()
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
-            self.fts_levels
-                .take()
-                .unwrap_or_else(|| (*self.old.fts_levels).clone()),
+            fts_levels,
             self.persisted_version
                 .take()
                 .unwrap_or(self.old.persisted_version),

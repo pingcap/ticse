@@ -198,7 +198,6 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l2_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
-
         let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
@@ -592,7 +591,6 @@ impl EngineCore {
         let mut new_fts_levels = data.fts_levels.deref().clone();
         let mut new_fts_l0_files = vec![];
         let mut new_fts_l1_files = vec![];
-
         for (id, tbl) in load_tables.into_iter() {
             match tbl.file_type {
                 FileType::Sst => {
@@ -639,7 +637,6 @@ impl EngineCore {
         if !new_fts_l1_files.is_empty() {
             new_fts_levels.mut_l1(move |l1| l1.extend(new_fts_l1_files));
         }
-
         new_l0s.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
