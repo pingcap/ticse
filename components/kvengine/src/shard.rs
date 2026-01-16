@@ -2011,11 +2011,7 @@ impl Shard {
     }
 
     pub fn has_vector_index(&self) -> bool {
-        self.get_data()
-            .vector_indexes
-            .get_all()
-            .iter()
-            .any(|idx| !idx.files.is_empty())
+        !self.get_data().vector_indexes.is_empty()
     }
 
     pub fn get_vector_index(

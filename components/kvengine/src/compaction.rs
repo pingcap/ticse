@@ -3042,7 +3042,7 @@ impl Engine {
         // `Shard::get_columnar_snap_version` may not monotonically increase after
         // split, so we need to use the max of the vector index snap version and
         // the columnar snap version to avoid vector snap version rollback.
-        let snap_version = std::cmp::max(
+        let mut snap_version = std::cmp::max(
             shard
                 .get_vector_index(table_id, index_id, col_id)
                 .map(|v| v.snap_version())
@@ -3077,6 +3077,12 @@ impl Engine {
                     remove_file_ids.push(file.file_id());
                 }
             }
+            // Use `snap_version == 0` as a deletion marker so the vector index entry can be
+            // physically removed from metadata when it becomes empty.
+            //
+            // Note: the index is already removed from schema, so we don't need the
+            // watermark.
+            snap_version = SnapVersion::zero();
         } else {
             let old_idx_snap_ver =
                 if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {

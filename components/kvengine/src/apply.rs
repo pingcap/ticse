@@ -1385,6 +1385,8 @@ impl EngineCore {
             return;
         }
         let update_vector_index = cs.get_update_vector_index();
+        let is_delete_marker =
+            update_vector_index.snap_version == 0 && update_vector_index.added.is_empty();
         let data = shard.get_data();
         let index_in_schema = data
             .schema_file
@@ -1407,7 +1409,13 @@ impl EngineCore {
             update_vector_index.col_id,
             &update_vector_index.removed,
         );
-        if index_in_schema {
+        if is_delete_marker {
+            vector_indexes.retain(|idx| {
+                idx.table_id != update_vector_index.table_id
+                    || idx.index_id != update_vector_index.index_id
+                    || idx.col_id != update_vector_index.col_id
+            });
+        } else if index_in_schema && update_vector_index.snap_version != 0 {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,
                 update_vector_index.index_id,
