@@ -2262,7 +2262,7 @@ mod tests {
         measures.batch_resp.mut_request_ids().push(1);
         
         // Create a Get response with exec_details_v2
-        let mut get_resp = GetResponse::default();
+        let get_resp = GetResponse::default();
         let resp = batch_commands_response::Response {
             cmd: Some(batch_commands_response::response::Cmd::Get(get_resp)),
             ..Default::default()
