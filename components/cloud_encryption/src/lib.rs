@@ -542,7 +542,7 @@ impl MasterKeyCore {
 
         if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
             let key_ver = exported.get_u32();
-            assert!(key_ver == 0);
+            assert_eq!(key_ver, 0);
         }
         let cipher_text = exported.to_vec();
         let plain_text =

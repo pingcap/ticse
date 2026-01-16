@@ -221,9 +221,10 @@ impl CloudHelper {
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
-        nextgen_encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> CloudSstReader {
-        let shard = Self::get_shard(&self, cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
+        let shard =
+            Self::get_shard(&self, cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
         CloudSstReader::new(shard, CF_WRITE_IDX, Arc::new(self.clone()))
     }
 
@@ -232,9 +233,10 @@ impl CloudHelper {
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
-        nextgen_encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> CloudSstReader {
-        let shard = Self::get_shard(&self, cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
+        let shard =
+            Self::get_shard(&self, cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
         CloudSstReader::new(shard, CF_LOCK_IDX, Arc::new(self.clone()))
     }
 
@@ -243,7 +245,7 @@ impl CloudHelper {
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
-        nextgen_encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Arc<Shard> {
         let id_ver = IdVer::from_change_set(&cs_pb);
         let meta_seq = cs_pb.sequence;
@@ -259,7 +261,7 @@ impl CloudHelper {
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::SstOnly,
                 read_columnar: false,
-                encryption_key_manager: nextgen_encryption_key_manager.unwrap(),
+                encryption_key_manager: nextgen_encryption_key_manager,
             };
             let shard = self
                 .runtime
@@ -369,7 +371,7 @@ impl CloudHelper {
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
-        nextgen_encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Result<CloudColumnarReader, Error> {
         let dfs = self.dfs.clone();
         let pd_client = self.pd_client.as_ref().unwrap().clone();
@@ -399,7 +401,7 @@ impl CloudHelper {
                 shard_ver,
                 start_ts,
                 &master_key_clone.unwrap(),
-                nextgen_encryption_key_manager.unwrap(),
+                nextgen_encryption_key_manager,
             )
             .await;
             tx.send(snap).unwrap();
