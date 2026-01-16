@@ -332,15 +332,18 @@ impl Engine {
         self.join_workers();
     }
 
-    /// Updates the memtables usages in bytes and returns the hard limit of the
-    /// memory usage of memtables.
-    pub fn update_memtables_usage(&self, size: u64) -> u64 {
+    /// Updates the memtables usages in bytes.
+    pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
         self.store_limiter.update_usage(
             &tag,
             size,
             tikv_util::sys::memory_usage_reaches_throttling_level,
         );
+    }
+
+    /// Returns the hard limit of the memory usage of memtables.
+    pub fn memtables_quota(&self) -> u64 {
         self.store_limiter.resource_max_limit()
     }
 }
