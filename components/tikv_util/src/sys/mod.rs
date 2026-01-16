@@ -169,7 +169,7 @@ pub fn memory_usage_reaches_high_water(usage: &mut u64) -> bool {
 }
 
 /// Register the throttling level so that
-/// `memory_usage_reaches_throttling_level` is
+/// `memory_usage_reaches_throttling_level` is available.
 pub fn register_memory_usage_throttling_level(mark: u64) {
     MEMORY_USAGE_THROTTLING_LEVEL.store(mark, Ordering::Release);
 }
