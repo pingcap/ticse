@@ -2255,7 +2255,6 @@ mod tests {
 
     #[test]
     fn test_handle_measures_with_coarse_begin() {
-        use std::thread;
         use std::time::Duration as StdDuration;
         
         let mut measures = MeasuredBatchResponse::default();
