@@ -2255,17 +2255,50 @@ mod tests {
 
     #[test]
     fn test_handle_measures_with_coarse_begin() {
+        use std::thread;
+        use std::time::Duration as StdDuration;
+        
         let mut measures = MeasuredBatchResponse::default();
         measures.batch_resp.mut_request_ids().push(1);
-        measures
-            .batch_resp
-            .mut_responses()
-            .push(batch_commands_response::Response::default());
+        
+        // Create a Get response with exec_details_v2
+        let mut get_resp = GetResponse::default();
+        let resp = batch_commands_response::Response {
+            cmd: Some(batch_commands_response::response::Cmd::Get(get_resp)),
+            ..Default::default()
+        };
+        measures.batch_resp.mut_responses().push(resp);
+        
+        // Create measure with coarse instant, then sleep to ensure time passes
+        let begin = Instant::now_coarse();
+        thread::sleep(StdDuration::from_millis(10));
+        
         measures.measures.push(GrpcRequestDuration::new(
-            Instant::now_coarse(),
+            begin,
             GrpcTypeKind::invalid,
             String::default(),
         ));
+        
         handle_measures_for_batch_commands(&mut measures);
+        
+        // Verify that time_detail fields are set
+        let response = &measures.batch_resp.get_responses()[0];
+        if let Some(batch_commands_response::response::Cmd::Get(ref get_resp)) = response.cmd {
+            let exec_details = get_resp.get_exec_details_v2();
+            let time_detail = exec_details.get_time_detail();
+            let time_detail_v2 = exec_details.get_time_detail_v2();
+            
+            // Verify total_rpc_wall_time_ns is set in both time_detail and time_detail_v2
+            assert!(time_detail.get_total_rpc_wall_time_ns() > 0, 
+                "time_detail.total_rpc_wall_time_ns should be set to a positive value");
+            assert!(time_detail_v2.get_total_rpc_wall_time_ns() > 0,
+                "time_detail_v2.total_rpc_wall_time_ns should be set to a positive value");
+            
+            // Verify kv_grpc_wait_time_ns is set in time_detail_v2
+            assert!(time_detail_v2.get_kv_grpc_wait_time_ns() >= 0,
+                "time_detail_v2.kv_grpc_wait_time_ns should be set");
+        } else {
+            panic!("Expected Get response in cmd");
+        }
     }
 }
