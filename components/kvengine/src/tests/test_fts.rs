@@ -3,15 +3,16 @@
 use std::{convert::TryInto, sync::Arc};
 
 use bytes::Bytes;
-use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
+use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
 use rstest::rstest;
-use tidb_query_datatype::{codec::table::encode_row_key, FieldTypeTp};
+use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
 use tikv_util::config::ReadableSize;
 use tipb::{Executor, KeyRange, TableScan};
 
 use crate::{
+    DEL_PREFIXES_KEY, DeletePrefixes, FilePrepareType, IdVer, PrepareOpts,
     compaction::CompactionPriority,
     context::IaCtx,
     dfs,
@@ -19,25 +20,24 @@ use crate::{
     read::{CloudColumnarReader, SnapAccess},
     shard::ShardDataBuilder,
     table::{
-        columnar::{filter::TableScanCtx, ColumnarFile, ColumnarLevels, ColumnarMetaCache},
+        SnapVersion,
+        columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
         file::{File, InMemFile},
         fts::{
-            lp_key,
-            test_util::{
-                new_block, new_columnar, new_ded, new_packed, new_write_batch, SchemaBuilder,
-                TestColumnarFileBuilder, TestDedicatedFileBuilder, TestPackedFileBuilder,
-            },
             EDedicatedFile, FtsCache, FtsDeltaCache, FtsDeltaKind, FtsLevels, IntPk,
-            OrderedPkIterator, PackedFile, PkReader, PkType,
+            OrderedPkIterator, PackedFile, PkReader, PkType, lp_key,
+            test_util::{
+                SchemaBuilder, TestColumnarFileBuilder, TestDedicatedFileBuilder,
+                TestPackedFileBuilder, new_block, new_columnar, new_ded, new_packed,
+                new_write_batch,
+            },
         },
-        schema_file::{build_schema_file, Schema, SchemaFile},
-        SnapVersion,
+        schema_file::{Schema, SchemaFile, build_schema_file},
     },
     tests::{
-        keyspace_prefix, new_test_engine_opt, new_test_engine_opt_with_custom_options,
-        prepare_table_region, try_wait, Splitter, TestEngine, DEF_BLOCK_SIZE, KEYSPACE_ID,
+        DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
+        new_test_engine_opt_with_custom_options, prepare_table_region, try_wait,
     },
-    DeletePrefixes, FilePrepareType, IdVer, PrepareOpts, DEL_PREFIXES_KEY,
 };
 
 #[test]

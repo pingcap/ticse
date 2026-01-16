@@ -2,7 +2,7 @@
 
 use std::{convert::TryInto, sync::Mutex, time::Duration};
 
-use clara_fts::test_util::{make_scored_query, make_unscored_query, PlainFtsQueryInfo};
+use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
 use futures::executor::block_on;
 use kvengine::{
     dfs,
@@ -10,19 +10,19 @@ use kvengine::{
     table::{
         columnar::Block,
         fts::{
-            test_util::{new_block, SchemaBuilder},
             IntPk, VIRTUAL_SCORE_COLUMN_ID,
+            test_util::{SchemaBuilder, new_block},
         },
         schema_file::build_schema_file,
     },
 };
 use kvenginepb::fts::FullTextIndexDef;
 use pd_client::PdClient;
-use test_cloud_server::{must_wait, oss::prepare_dfs, ServerCluster};
+use test_cloud_server::{ServerCluster, must_wait, oss::prepare_dfs};
 use tidb_query_datatype::{
+    FieldTypeTp,
     codec::row::v2::encoder_for_test::{Column, RowEncoder},
     expr::EvalContext,
-    FieldTypeTp,
 };
 use tikv_util::codec::bytes::encode_bytes;
 
