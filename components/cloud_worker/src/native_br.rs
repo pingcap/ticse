@@ -1525,7 +1525,7 @@ pub mod v1x {
     use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
     use native_br::{
         backup::{IncrementalBackupFile, backup_file_full_path},
-        common::get_all_incremental_backups,
+        common::{get_all_incremental_backups, send_request_to_store},
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
@@ -1533,7 +1533,7 @@ pub mod v1x {
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
-    use pd_client::pd_control::PdControl;
+    use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
@@ -1830,6 +1830,13 @@ pub mod v1x {
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
 
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct FlushResult {}
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct CreateLightweightBackupResponse {
+        pub backup_name: String,
+    }
     #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
     pub enum TaskState {
@@ -2527,6 +2534,22 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
+            [.., "cluster", "flush_wal"] => match method {
+                Method::POST => (
+                    handle_flush_wal(ctx).await.json_with_status(StatusCode::OK),
+                    "x_flush_wal",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "cluster", "lightweight_backup"] => match method {
+                Method::POST => (
+                    handle_create_lightweight_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_create_lightweight_backup",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
             _ => not_found(&ctx),
         };
 
@@ -2745,6 +2768,70 @@ pub mod v1x {
         })
     }
 
+    async fn flush_all_wal(pdc: &Arc<dyn PdClient>) -> Result<()> {
+        let mut stores = pdc.get_all_stores(true)?;
+        stores.retain(|store| {
+            let is_tiflash = store
+                .get_labels()
+                .iter()
+                .any(|label| label.get_key() == "engine" && label.get_value().contains("tiflash"));
+            !is_tiflash
+        });
+
+        let sec = pdc.get_security_mgr();
+        let mut store_requests = vec![];
+        for store in stores {
+            let sec = &sec;
+            store_requests.push(async move {
+                let req = {
+                    let uri = sec
+                        .build_uri(format!("{}/rfengine/flush_wal", &store.status_address))
+                        .unwrap();
+                    Request::post(uri).body(Body::empty())
+                }?;
+                let (status_code, _) = send_request_to_store(
+                    req,
+                    &store,
+                    sec,
+                    std::time::Duration::from_secs(600),
+                )
+                .await?;
+                if !status_code.is_success() {
+                    warn!("backup v1x: flush store failed."; "status_code" => %status_code, "store_id" => store.id);
+                    return Err(Error::Other(box_err!(
+                        "store {} failed to flush wal; perhaps its dfs worker isn't healthy",
+                        store.id
+                    )));
+                }
+                Ok(())
+            });
+        }
+        futures::future::try_join_all(store_requests).await?;
+        Ok(())
+    }
+
+    async fn handle_create_lightweight_backup(
+        cx: HttpRequestContext,
+    ) -> HttpResult<CreateLightweightBackupResponse> {
+        // "Instant backup" in native-br is a lightweight backup.
+        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
+        let bk = cx
+            .br
+            .context
+            .backup_worker
+            .instant_backup_with_retry(timeout)
+            .await?;
+        flush_all_wal(&cx.br.context.pd_client).await?;
+        Ok(CreateLightweightBackupResponse {
+            backup_name: bk.name().to_owned(),
+        })
+    }
+
+    async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
+        flush_all_wal(&cx.br.context.pd_client).await?;
+        Ok(FlushResult::default())
+    }
+
     async fn fetch_backup_details(dfs: &dyn Dfs, key: &str) -> Result<BackupDetails> {
         let backup_meta_bytes = dfs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
@@ -2792,6 +2879,7 @@ pub mod test_utils {
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
+        v1x::{CreateLightweightBackupResponse, FlushResult},
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -3084,6 +3172,26 @@ pub mod test_utils {
             self.inner
                 .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
                 .await
+        }
+
+        pub fn flush_wals(&self) -> HttpResult<FlushResult> {
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/flush_wal", &DummyRequest {})
+                        .await
+                ))
+            })
+        }
+
+        pub fn create_lightweight_backup(&self) -> HttpResult<CreateLightweightBackupResponse> {
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                        .await
+                ))
+            })
         }
     }
 }
