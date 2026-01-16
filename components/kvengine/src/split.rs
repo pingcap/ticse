@@ -597,9 +597,7 @@ impl Engine {
                     std::cmp::max(old_snap_version, source_vec_index.snap_version.into()),
                 );
             }
-
             let mut fts_levels = Self::merge_fts(&old_data, source);
-
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
@@ -697,12 +695,16 @@ impl Engine {
                 {
                     continue;
                 }
-                let file = source
-                    .fts_l0_files
-                    .get(&file_ref.get_id())
-                    .cloned()
-                    .expect("missing FTS L0 file in changeset");
-                new_files.push(file);
+                if let Some(file) = source.fts_l0_files.get(&file_ref.get_id()) {
+                    new_files.push(file.clone());
+                } else {
+                    warn!(
+                        "FTS L0 file {} missing in changeset {:?}",
+                        file_ref.get_id(),
+                        source_snap
+                    );
+                    debug_assert!(false, "missing FTS L0 file in changeset");
+                }
             }
             fts_levels.mut_l0(move |l0| l0.extend(new_files));
         }
@@ -716,27 +718,36 @@ impl Engine {
                 {
                     continue;
                 }
-                let file = source
-                    .fts_l1_files
-                    .get(&file_ref.get_id())
-                    .cloned()
-                    .expect("missing FTS L1 file in changeset");
-                new_files.push(file);
+                if let Some(file) = source.fts_l1_files.get(&file_ref.get_id()) {
+                    new_files.push(file.clone());
+                } else {
+                    warn!(
+                        "FTS L1 file {} missing in changeset {:?}",
+                        file_ref.get_id(),
+                        source_snap
+                    );
+                    debug_assert!(false, "missing FTS L1 file in changeset");
+                }
             }
             fts_levels.mut_l1(move |l1| l1.extend(new_files));
         }
         for file_ref in source_snap.get_fts_l2_files() {
-            let file = source
-                .fts_l2_files
-                .get(&file_ref.get_id())
-                .cloned()
-                .expect("missing FTS L2 file in changeset");
+            let Some(file) = source.fts_l2_files.get(&file_ref.get_id()) else {
+                warn!(
+                    "FTS L2 file {} missing in changeset {:?}",
+                    file_ref.get_id(),
+                    source_snap
+                );
+                debug_assert!(false, "missing FTS L2 file in changeset");
+                continue;
+            };
+
             if let Some(l2_files) = fts_levels.l2().get(file.props().get_lp_key()) {
                 if l2_files.iter().any(|f| f.id() == file_ref.get_id()) {
                     continue;
                 }
             }
-            fts_levels.insert_l2_file(file);
+            fts_levels.insert_l2_file(file.clone());
         }
         fts_levels.l0_snap_version = max(
             fts_levels.l0_snap_version,
@@ -832,9 +843,6 @@ fn split_fts_levels(
                 new_levels.track_index(*table_id, index_id);
             }
         }
-    }
-    if new_levels.is_empty() {
-        return new_levels;
     }
     new_levels.mut_l0(|l0| {
         l0.extend(
@@ -971,6 +979,10 @@ mod tests {
     use std::iter::Iterator;
 
     use super::*;
+    use crate::table::{
+        DataBound, InnerKey,
+        fts::test_util::{new_ded, new_packed},
+    };
 
     #[test]
     fn test_need_clear_region_data_on_merge() {
@@ -1006,5 +1018,46 @@ mod tests {
             let res = need_clear_region_data_on_merge(source_outer_start, target_outer_start);
             assert_eq!(res, expected, "case {}", idx);
         }
+    }
+
+    #[test]
+    fn test_split_fts_levels_keeps_files_when_untracked() {
+        let mut old_levels = FtsLevels::default();
+
+        old_levels.mut_l1(|l1| {
+            l1.push(
+                new_packed(1, 1)
+                    .lp(1, 1, |d| {
+                        d(1, 1, false, "doc1");
+                    })
+                    .finish_as_file(),
+            );
+        });
+        old_levels.insert_l2_file(
+            new_ded(2)
+                .lp(1, 1, |d| {
+                    d(1, 1, false, "doc1");
+                })
+                .finish_as_file(),
+        );
+
+        // Use a very broad bound so the test is insensitive to key encoding.
+        let shard_bound = DataBound::new(
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(b"\xff"),
+            true,
+        );
+
+        let new_levels = split_fts_levels(shard_bound, &[1], &[], &old_levels);
+        assert!(new_levels.is_empty(), "expected no tracked indexes");
+        assert_eq!(new_levels.l1().len(), 1);
+        assert_eq!(
+            new_levels
+                .l2()
+                .values()
+                .map(|files| files.len())
+                .sum::<usize>(),
+            1
+        );
     }
 }
