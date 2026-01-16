@@ -50,6 +50,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use trace_event::types::TraceContext;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
 use super::{write_engine_meta, CustomRaftLog, PeerStat, RequestInspector, SchemaTask};
@@ -222,10 +223,21 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
                 PeerMsg::RaftCommand(cmd) => {
+                    let propose_time = cmd.send_time.saturating_elapsed();
                     self.ctx
                         .raft_metrics
                         .propose_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
+                        .observe(propose_time.as_secs_f64());
+                    // Waterfall metrics: record when this read-only raft command finishes waiting
+                    // and is ready to be proposed.
+                    if self.ctx.raft_metrics.waterfall_metrics {
+                        cmd.callback.read_tracker().map(|tracker| {
+                            GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                                t.metrics.read_index_propose_wait_nanos =
+                                    propose_time.as_nanos() as u64;
+                            })
+                        });
+                    }
                     self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -399,7 +411,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(
             msg,
             TraceContext::default(),
-            Callback::Read(Box::new(move |resp| {
+            Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
                     cb.invoke_read(resp);
@@ -1173,6 +1185,17 @@ impl<'a> PeerMsgHandler<'a> {
                         }
                     }).unwrap_or_default()
             );
+        }
+
+        // Waterfall metrics: record when this raft command finishes waiting and is
+        // ready to be proposed.
+        if self.ctx.raft_metrics.waterfall_metrics {
+            let now = std::time::Instant::now();
+            for tracker in cb.write_trackers() {
+                tracker.observe(now, &self.ctx.raft_metrics.wf_batch_wait, |t| {
+                    &mut t.metrics.wf_batch_wait_nanos
+                });
+            }
         }
 
         match self.pre_propose_raft_command(&msg) {
@@ -2011,7 +2034,13 @@ impl<'a> PeerMsgHandler<'a> {
 
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.peer.pending_remove {
+            let pre_persist_index = self.peer.raft_group.raft.raft_log.persisted;
+            let pre_commit_index = self.peer.raft_group.raft.raft_log.committed;
             self.peer.raft_group.on_persist_ready(ready.ready_number);
+            self.peer
+                .report_persist_log_duration(pre_persist_index, &self.ctx.raft_metrics);
+            self.peer
+                .report_commit_log_duration(pre_commit_index, &self.ctx.raft_metrics);
         }
 
         let store = self.peer.mut_store();
