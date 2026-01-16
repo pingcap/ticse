@@ -1684,51 +1684,7 @@ impl ShardMeta {
         }
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
-        // Retain FTS indexes for tables that are still in columnar_table_ids
-        self.fts_indexes
-            .retain(|(table_id, _)| columnar_table_ids.contains(table_id));
-        self.fts_l0_files.retain(|fts_l0_file| {
-            let data_bound = DataBound::new(
-                InnerKey::from_inner_buf(&fts_l0_file.smallest),
-                InnerKey::from_inner_buf(&fts_l0_file.biggest),
-                true,
-            );
-            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-            columnar_table_ids
-                .iter()
-                .any(|&id| id >= min_table_id && id <= max_table_id)
-        });
-        self.fts_l1_files.retain(|fts_l1_file| {
-            let data_bound = DataBound::new(
-                InnerKey::from_inner_buf(&fts_l1_file.smallest),
-                InnerKey::from_inner_buf(&fts_l1_file.biggest),
-                true,
-            );
-            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-            columnar_table_ids
-                .iter()
-                .any(|&id| id >= min_table_id && id <= max_table_id)
-        });
-        self.fts_l2_files.retain(|fts_l2_file| {
-            let data_bound = DataBound::new(
-                InnerKey::from_inner_buf(&fts_l2_file.smallest),
-                InnerKey::from_inner_buf(&fts_l2_file.biggest),
-                true,
-            );
-            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-            columnar_table_ids
-                .iter()
-                .any(|&id| id >= min_table_id && id <= max_table_id)
-        });
-        let files_ref = &self.files;
-        self.fts_pending_l0_ids.retain(|pending_id| {
-            files_ref.get(pending_id).is_some_and(|fm| {
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(fm.data_bound());
-                columnar_table_ids
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-            })
-        });
+        self.retain_fts(&columnar_table_ids);
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
@@ -3105,6 +3061,13 @@ mod tests {
             "left shard should drop non-overlapping L1 file"
         );
         assert!(
+            !left
+                .fts_l1_files
+                .iter()
+                .any(|info| info.get_id() == other_l1_id),
+            "left shard should drop files from other tables"
+        );
+        assert!(
             right
                 .fts_l1_files
                 .iter()
@@ -3140,6 +3103,13 @@ mod tests {
             "left shard should drop non-overlapping L2 file"
         );
         assert!(
+            !left
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == other_l2_id),
+            "left shard should drop files from other tables"
+        );
+        assert!(
             right
                 .fts_l2_files
                 .iter()
@@ -3152,6 +3122,38 @@ mod tests {
                 .iter()
                 .any(|info| info.get_id() == left_l2_id),
             "right shard should drop non-overlapping L2 file"
+        );
+        assert!(
+            !right
+                .fts_l2_files
+                .iter()
+                .any(|info| info.get_id() == other_l2_id),
+            "right shard should drop files from other tables"
+        );
+
+        assert!(
+            left.fts_l0_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.biggest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
+            "left shard should only keep files from target table"
+        );
+        assert!(
+            right.fts_l0_files.iter().all(|info| {
+                let data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&info.smallest),
+                    InnerKey::from_inner_buf(&info.biggest),
+                    true,
+                );
+                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+                table_id >= min_table_id && table_id <= max_table_id
+            }),
+            "right shard should only keep files from target table"
         );
         assert!(
             left.fts_l2_files.iter().all(|info| {
