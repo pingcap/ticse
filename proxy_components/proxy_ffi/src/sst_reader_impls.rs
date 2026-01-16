@@ -257,10 +257,20 @@ pub unsafe extern "C" fn ffi_make_sst_reader(
     let nextgen_encryption_key_manager = proxy_ptr.as_ref().nextgen_encryption_key_manager.clone();
     let kv_engine = proxy_ptr.as_ref().kv_engine();
     let ptr = if view.type_ == ColumnFamilyType::Lock {
-        let lock_sst_reader = cloud_helper.make_lock_sst_reader(cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
+        let lock_sst_reader = cloud_helper.make_lock_sst_reader(
+            cs_pb,
+            kv_engine,
+            master_key,
+            nextgen_encryption_key_manager,
+        );
         Box::into_raw(Box::new(lock_sst_reader)) as RawVoidPtr
     } else {
-        let sst_reader = cloud_helper.make_sst_reader(cs_pb, kv_engine, master_key, nextgen_encryption_key_manager);
+        let sst_reader = cloud_helper.make_sst_reader(
+            cs_pb,
+            kv_engine,
+            master_key,
+            nextgen_encryption_key_manager,
+        );
         Box::into_raw(Box::new(sst_reader)) as RawVoidPtr
     };
     ptr.into()
