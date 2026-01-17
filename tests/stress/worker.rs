@@ -13,6 +13,7 @@ use test_cloud_server::{client::ClusterClient, util::Mutation};
 use crate::{
     cluster::StressCluster,
     config::StressConfig,
+    error_injection,
     pending::PendingTracker,
     refstore::RefStore,
     workload::{Operation, WorkloadGenerator},
@@ -55,6 +56,13 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 
     let mut client = cluster.new_client().expect("failed to create client");
 
+    // Initialize per-thread error injection for whitebox testing
+    if config.fault_mode.is_whitebox() {
+        let seed = config.seed.unwrap_or(1000);
+        error_injection::init_error_context(seed, config.failpoint_error_rate);
+        info!("Per-thread error injection initialized"; "seed" => seed, "rate" => config.failpoint_error_rate);
+    }
+
     // Create generators for all threads
     let mut generators: Vec<_> = (0..config.threads)
         .map(|tid| {
@@ -81,12 +89,27 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
             _ => {}
         }
 
-        match execute_op(&mut client, refstore, pending, config, op) {
+        // Maybe inject failpoint for whitebox testing
+        let maybe_fp = if config.fault_mode.is_whitebox() {
+            error_injection::maybe_inject()
+        } else {
+            None
+        };
+
+        if let Some(fp) = maybe_fp {
+            error_injection::enable_failpoint(fp);
+        }
+
+        match execute_op(cluster, &mut client, refstore, pending, config, op) {
             Ok(_) => ops_count += 1,
             Err(e) => {
                 errors += 1;
                 warn!("Workload error"; "error" => ?e);
             }
+        }
+
+        if let Some(fp) = maybe_fp {
+            error_injection::disable_failpoint(fp);
         }
 
         current_thread = (current_thread + 1) % generators.len();
@@ -113,7 +136,11 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 }
 
 /// Execute an operation with crash consistency tracking and batch support.
+///
+/// Per-thread failpoint injection is handled by fail::cfg_callback,
+/// no manual enable/disable needed here.
 fn execute_op(
+    cluster: &StressCluster,
     client: &mut ClusterClient,
     refstore: &RefStore,
     pending: &PendingTracker,
@@ -157,6 +184,7 @@ fn execute_op(
             // Update RefStore
             refstore.put_batch(&batch_kvs)?;
             pending.clear();
+            Ok(())
         }
         Operation::Delete { key } => {
             let batch_size = config.batch_size;
@@ -193,6 +221,7 @@ fn execute_op(
             // Update RefStore
             refstore.delete_batch(&batch_keys)?;
             pending.clear();
+            Ok(())
         }
         Operation::Get { key } => {
             let ts = client.get_ts().into_inner();
@@ -204,12 +233,70 @@ fn execute_op(
                 "runtime mismatch: key={:?}",
                 String::from_utf8_lossy(&key)
             );
+            Ok(())
         }
-        _ => {
-            // Skip unsupported operations for now
+        Operation::DeleteRange { start_key, end_key } => {
+            pending.set(&start_key);
+            pending.set(&end_key);
+            pending.flush();
+
+            crate::cluster::StressCluster::unsafe_destroy_range(
+                &cluster,
+                &start_key,
+                &end_key,
+            )?;
+
+            refstore.delete_range(&start_key, &end_key)?;
+            pending.clear();
+            Ok(())
+        }
+        Operation::Scan { start_key, limit } => {
+            let cluster_kvs = cluster.scan(&start_key, limit)?;
+            let refstore_kvs = refstore.scan(&start_key, limit)?;
+            assert_eq!(
+                cluster_kvs,
+                refstore_kvs,
+                "scan mismatch: start_key={:?}, limit={}",
+                String::from_utf8_lossy(&start_key),
+                limit
+            );
+            Ok(())
+        }
+        Operation::Ingest { keys, values } => {
+            for key in &keys {
+                pending.set(key);
+            }
+            pending.flush();
+
+            let sst_meta = cluster.write_sst(&keys, &values)?;
+            let target_key = &keys[0];
+            cluster.ingest_sst(&sst_meta, target_key)?;
+
+            let kvs: Vec<_> = keys.into_iter().zip(values).collect();
+            refstore.put_batch(&kvs)?;
+            pending.clear();
+            Ok(())
+        }
+        Operation::Flush => {
+            cluster.flush()?;
+            Ok(())
+        }
+        Operation::Compaction => {
+            cluster.compact()?;
+            Ok(())
+        }
+        Operation::Split { split_key } => {
+            cluster.split_region(&split_key)?;
+            Ok(())
+        }
+        Operation::Merge {
+            source_key,
+            target_key,
+        } => {
+            cluster.merge_regions(&source_key, &target_key)?;
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Entry point for worker subprocess.

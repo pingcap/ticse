@@ -139,6 +139,52 @@ impl RefStore {
     pub fn len(&self) -> usize {
         self.iter().count()
     }
+
+    /// Delete a range of keys [start_key, end_key).
+    ///
+    /// Similar to TiKV's unsafe_destroy_range, deletes all keys in the range.
+    /// This is a buffered write - call sync() to ensure durability.
+    pub fn delete_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+
+        let mut iter = self.db.iter();
+        let _ = iter.seek(SeekKey::Key(start_key));
+
+        while iter.valid().unwrap_or(false) {
+            let key = iter.key();
+            if key >= end_key {
+                break;
+            }
+            batch
+                .delete(key)
+                .map_err(|e| anyhow::anyhow!("batch delete failed: {}", e))?;
+            let _ = iter.next();
+        }
+
+        self.db
+            .write(&batch)
+            .map_err(|e| anyhow::anyhow!("refstore delete_range failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Scan keys starting from start_key, up to limit entries.
+    ///
+    /// Returns key-value pairs sorted by key.
+    pub fn scan(&self, start_key: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut result = Vec::with_capacity(limit);
+
+        let mut iter = self.db.iter();
+        let _ = iter.seek(SeekKey::Key(start_key));
+
+        while iter.valid().unwrap_or(false) && result.len() < limit {
+            let key = iter.key().to_vec();
+            let value = iter.value().to_vec();
+            result.push((key, value));
+            let _ = iter.next();
+        }
+
+        Ok(result)
+    }
 }
 
 /// Iterator over RefStore key-value pairs.

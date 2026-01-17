@@ -9,7 +9,10 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use crate::{cluster::StressCluster, pending::load_pending_keys, refstore::RefStore};
+use crate::{
+    cluster::StressCluster, log_validator, pending::load_pending_keys, refstore::RefStore,
+    state_validator,
+};
 
 /// Result of data verification.
 pub struct ValidationResult {
@@ -99,4 +102,49 @@ pub fn verify_data(
         skipped,
         mismatches,
     })
+}
+
+/// Run all 3 kinds of validation after crash recovery.
+///
+/// 1. Test Oracle Verification - verify RefStore vs TiKV consistency
+/// 2. State Validation - check internal state consistency (currently: LSM tree
+///    invariants)
+/// 3. Log Validation - scan ERROR/WARN logs with allowlist filtering
+pub fn validate_all(
+    refstore: &RefStore,
+    cluster: &StressCluster,
+    pending_dir: &Path,
+    log_allowlist_path: Option<&Path>,
+) -> Result<()> {
+    // Kind 1: Test Oracle Verification
+    info!("Running Test Oracle verification...");
+    let oracle_result = verify_data(refstore, cluster, pending_dir)?;
+    info!(
+        "Test Oracle verification passed";
+        "checked" => oracle_result.checked,
+        "skipped" => oracle_result.skipped
+    );
+
+    // Kind 2: State Validation
+    info!("Running State validation (LSM structure)...");
+    let lsm_result = state_validator::validate_lsm_structure(cluster)?;
+    info!(
+        "State validation passed";
+        "lsm_checks" => lsm_result.checks_passed
+    );
+
+    // Kind 3: Log Validation
+    if log_allowlist_path.is_some() {
+        info!("Running Log validation...");
+        let log_result = log_validator::validate_logs(cluster, log_allowlist_path)?;
+        info!(
+            "Log validation passed";
+            "total_lines" => log_result.total_lines,
+            "errors_found" => log_result.errors_found,
+            "warnings_found" => log_result.warnings_found,
+            "allowlisted" => log_result.allowlisted
+        );
+    }
+
+    Ok(())
 }
