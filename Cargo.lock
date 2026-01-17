@@ -4162,6 +4162,7 @@ dependencies = [
  "async-trait",
  "aws",
  "azure_core",
+ "azure_identity",
  "azure_storage",
  "azure_storage_blobs",
  "backtrace",

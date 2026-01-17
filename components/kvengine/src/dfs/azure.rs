@@ -16,6 +16,7 @@ use azure_core::{
     error::ErrorKind,
     prelude::{Delimiter, MaxResults, NextMarker, Prefix, Range},
 };
+use azure_identity::DefaultAzureCredential;
 use azure_storage::{CloudLocation, ConnectionString, EndpointProtocol, StorageCredentials};
 use azure_storage_blobs::prelude::{AccessTier, BlobClient, ClientBuilder, ContainerClient, Tags};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -37,6 +38,7 @@ use crate::dfs::{
 const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true";
 const TAG_DELETED_KEY: &str = "deleted";
 const MAX_DELAY_DURATION: Duration = Duration::from_secs(600);
+const AZURE_CLIENT_ID_ENV: &str = "AZURE_CLIENT_ID";
 
 #[derive(Clone)]
 pub struct AzureFs {
@@ -123,6 +125,8 @@ impl AzureFsCore {
         retry_options: &RetryOptions,
     ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
+
+        // Try connection string authentication first
         if !azure.connection_string.is_empty() {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
@@ -147,6 +151,7 @@ impl AzureFsCore {
             return Ok(Arc::new(container_client));
         }
 
+        // Try account name/key authentication
         if !azure.account_name.is_empty() && !azure.account_key.is_empty() {
             let credentials = StorageCredentials::access_key(
                 azure.account_name.clone(),
@@ -168,8 +173,49 @@ impl AzureFsCore {
             return Ok(Arc::new(container_client));
         }
 
+        // Fallback to managed identity authentication if account_name is provided
+        if !azure.account_name.is_empty() {
+            info!("no credentials provided, attempting Azure Managed Identity authentication");
+
+            let cloud_location = if azure.endpoint.is_empty() {
+                CloudLocation::Public {
+                    account: azure.account_name.clone(),
+                }
+            } else {
+                info!("using custom endpoint: {}", azure.endpoint);
+                CloudLocation::Custom {
+                    account: azure.account_name.clone(),
+                    uri: azure.endpoint.clone(),
+                }
+            };
+
+            // Use DefaultAzureCredential which handles managed identity authentication
+            // It automatically tries multiple authentication methods in order:
+            // 1. Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID,
+            //    AZURE_CLIENT_SECRET)
+            // 2. Managed Identity (uses AZURE_CLIENT_ID if set for user-assigned identity)
+            // 3. Azure CLI credentials
+            let azure_client_id = std::env::var(AZURE_CLIENT_ID_ENV).ok();
+            if let Some(ref client_id) = azure_client_id {
+                info!(
+                    "AZURE_CLIENT_ID is set, will use user-assigned managed identity: {}",
+                    client_id
+                );
+            } else {
+                info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
+            }
+
+            let credential = DefaultAzureCredential::default();
+            let credentials = StorageCredentials::token_credential(Arc::new(credential));
+
+            let container_client = ClientBuilder::with_location(cloud_location, credentials)
+                .retry(retry_options.clone())
+                .container_client(container);
+            return Ok(Arc::new(container_client));
+        }
+
         Err(Error::Other(
-            "azure dfs backend requires connection string or account name/key".to_string(),
+            "azure dfs backend requires one of: connection string, account name/key, or account name (for managed identity)".to_string(),
         ))
     }
 
