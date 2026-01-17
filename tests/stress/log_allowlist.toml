@@ -1,0 +1,18 @@
+# Default log allowlist for stress test
+# Patterns are exact substring matches
+
+[[errors]]
+# Temporary errors during cluster startup/recovery
+patterns = [
+    "region not found during recovery",
+    "snapshot is unavailable",
+    "peer is not leader",
+]
+
+[[warnings]]
+# Expected warnings during stress test
+patterns = [
+    "slow transaction",
+    "pending files not cleared",
+    "region is splitting",
+]
