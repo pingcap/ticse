@@ -37,8 +37,53 @@ const COLUMNAR_TABLE_NAME: &str = "columnar_table";
 const EMBEDDED_DOC_TABLE_NAME: &str = "embedded_documents";
 const DYNAMIC_TABLE_NAME: &str = "dynamic_columns_test";
 const PARTITION_TABLE_NAME: &str = "partition_test_table";
+const FULLTEXT_TABLE_NAME: &str = "fulltext_documents";
+const FULLTEXT_INSERT_BATCH_SIZE: usize = 5;
+const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
+    "\u{30a4}\u{30e4}\u{30db}\u{30f3} bluetooth \u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3} ",
+    "\u{5b8c}\u{5168}\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3}/\u{30a6}\u{30eb}\u{30c8}\u{30e9}\u{30ce}\u{30a4}\u{30ba}\u{30ad}\u{30e3}\u{30f3}\u{30bb}\u{30ea}\u{30f3}\u{30b0} 2.0 ",
+    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9} \u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} Bluetooth 5.3 65\u{6642}\u{9593}\u{518d}\u{751f} \u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} 40mm HD ",
+    "\u{697d}\u{5668}\u{7528} \u{30aa}\u{30f3}\u{30a4}\u{30e4}\u{30fc}\u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} \u{5bc6}\u{9589}\u{578b}\u{3010}\u{56fd}\u{5185}\u{6b63}\u{898f}\u{54c1}\u{3011}",
+    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3} \u{30cf}\u{30a4}\u{30d6}\u{30ea}\u{30c3}\u{30c9}ANC\u{642d}\u{8f09} 40dB\u{307e}\u{3067}\u{30a2}\u{30af}\u{30c6}\u{30a3}\u{30d6}\u{30ce}\u{30a4}\u{30ba}\u{30ad}\u{30e3}\u{30f3}\u{30bb}\u{30eb}",
+    "Lightweight Bluetooth Earbuds with 48 Hours Playtime",
+    "True Wireless Noise Cancelling Earbuds - Compatible with Apple & Android, Built-in Microphone",
+    "In-Ear Earbud Headphones with Mic, Black",
+    "Wired Headphones, HD Bass Driven Audio, Lightweight Aluminum Wired in Ear Earbud Headphones",
+    "LED Light Bar, Music Sync RGB Light Bar, USB Ambient Lamp",
+    "\u{65e0}\u{7ebf}\u{6d88}\u{566a}\u{8033}\u{673a}-\u{9ed1}\u{8272} \u{624b}\u{52bf}\u{89e6}\u{63a7}\u{84dd}\u{7259}\u{964d}\u{566a} \u{4e3b}\u{52a8}\u{964d}\u{566a}\u{5934}\u{6234}\u{5f0f}\u{8033}\u{673a}\u{ff08}\u{667a}\u{80fd}\u{964d}\u{566a} \u{957f}\u{4e45}\u{7eed}\u{822a}\u{ff09}",
+    "\u{4e13}\u{4e1a}\u{7248}USB7.1\u{58f0}\u{9053}\u{6e38}\u{620f}\u{8033}\u{673a}\u{7535}\u{7ade}\u{8033}\u{9ea6}\u{5934}\u{6234}\u{5f0f}\u{7535}\u{8111}\u{7f51}\u{8bfe}\u{529e}\u{516c}\u{9ea6}\u{514b}\u{98ce}\u{5e26}\u{7ebf}\u{63a7}",
+    "\u{6295}\u{5f71}\u{4eea}\u{5bb6}\u{7528}\u{667a}\u{80fd}\u{6295}\u{5f71}\u{673a}\u{4fbf}\u{643a}\u{5367}\u{5ba4}\u{624b}\u{673a}\u{6295}\u{5f71}",
+    "\u{65e0}\u{7ebf}\u{84dd}\u{7259}\u{8033}\u{673a}\u{8d85}\u{957f}\u{7eed}\u{822a}42\u{5c0f}\u{65f6}\u{5feb}\u{901f}\u{5145}\u{7535} \u{6d41}\u{5149}\u{91d1}\u{5c5e}\u{8033}\u{673a}",
+    "\u{768e}\u{6708}\u{94f6} \u{56fd}\u{5bb6}\u{8865}\u{8d34} \u{5fc3}\u{7387}\u{8840}\u{6c27}\u{76d1}\u{6d4b} \u{84dd}\u{7259}\u{901a}\u{8bdd} \u{667a}\u{80fd}\u{624b}\u{8868} \u{7537}\u{5973}\u{8868}",
+];
+const FULLTEXT_QUERY_KEYWORDS: &[&str] = &[
+    "bluetooth",
+    "\u{84dd}\u{7259}\u{8033}\u{673a}",
+    "Noise Cancelling",
+    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3}",
+    "\u{8033}\u{673a}",
+    "wireless earbuds",
+];
+const FULLTEXT_TAGS: &[&str] = &[
+    "earbuds",
+    "headphones",
+    "gaming",
+    "speaker",
+    "wearable",
+    "travel",
+];
+const FULLTEXT_LANG_CODES: &[&str] = &["ja", "zh", "en"];
+const FULLTEXT_EXTRA_WORDS: &[&str] = &[
+    "premium",
+    "wireless",
+    "\u{964d}\u{566a}",
+    "\u{957f}\u{7eed}\u{822a}",
+    "audio",
+    "smart",
+];
 
 // Generate a random vector dimension between 1 and 64.
 lazy_static::lazy_static! {
@@ -50,6 +95,7 @@ pub(crate) async fn prepare_columnar(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     vector_common_handle: bool,
+    enable_fulltext_workload: bool,
 ) {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
@@ -81,7 +127,7 @@ pub(crate) async fn prepare_columnar(
     };
     let dimension = *VECTOR_DIMENSION;
 
-    let sqls = vec![
+    let mut sqls = vec![
         format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
         format!("create database `{COLUMNAR_DB_NAME}`"),
         format!(
@@ -131,6 +177,23 @@ pub(crate) async fn prepare_columnar(
         ),
     ];
 
+    if enable_fulltext_workload {
+        sqls.push(format!(
+            "create table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT,
+            tags VARCHAR(128),
+            lang VARCHAR(8),
+            created_at DATETIME,
+            FULLTEXT INDEX idx_fulltext (description) WITH PARSER MULTILINGUAL
+            )"
+        ));
+        sqls.push(format!(
+            "alter table `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` set tiflash replica 1"
+        ));
+    }
+
     for sql in sqls {
         info!("{} prepare columnar table: executing sql", tag; "sql" => &sql);
         sqlx::query(&sql).execute(&pool).await.unwrap();
@@ -153,6 +216,17 @@ pub(crate) async fn prepare_columnar(
         COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
     )
     .await;
+
+    if enable_fulltext_workload {
+        wait_tiflash_or_columnar_replicas_available(
+            &tag,
+            &pool,
+            COLUMNAR_DB_NAME,
+            FULLTEXT_TABLE_NAME,
+            COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+        )
+        .await;
+    }
 }
 
 async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
@@ -248,6 +322,17 @@ pub(crate) async fn run_columnar_workload(
         }));
     }
 
+    if switches.enable_columnar_fulltext_workload {
+        info!("run_columnar_workload, run fulltext search workload");
+        let pool_copy = pool.clone();
+        let running_copy = running.clone();
+        handles.push(tokio::spawn(async move {
+            let fulltext_workload =
+                FulltextSearchWorkload::new(pool_copy, running_copy, keyspace_id);
+            fulltext_workload.run_workload().await;
+        }));
+    }
+
     join_all(handles).await;
 }
 
@@ -256,6 +341,10 @@ fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
     (1..=real_len)
         .map(|_| rng.sample(rand::distributions::Alphanumeric) as char)
         .collect()
+}
+
+fn escape_sql_string(input: &str) -> String {
+    input.replace('\'', "''")
 }
 
 fn generate_insert_sqls(max_count: usize) -> Vec<String> {
@@ -1786,6 +1875,302 @@ impl DynamicColumnWorkload {
         }
 
         info!("{} query workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+}
+
+struct FulltextDocument {
+    title: String,
+    description: String,
+    tags: String,
+    lang: String,
+    created_at: NaiveDateTime,
+}
+
+impl FulltextDocument {
+    fn random(rng: &mut ThreadRng) -> Self {
+        let base_title = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
+        let snippet = FULLTEXT_SAMPLE_TITLES.choose(rng).unwrap();
+        let keyword = FULLTEXT_QUERY_KEYWORDS.choose(rng).unwrap();
+        let extra_word = FULLTEXT_EXTRA_WORDS.choose(rng).unwrap();
+        let title = format!("{} {} {}", base_title, keyword, extra_word);
+        let description = format!(
+            "{snippet} {keyword} {extra_word} {}",
+            random_str(rng, 8, true)
+        );
+        let tags = format!(
+            "{}|{}|{}",
+            FULLTEXT_TAGS.choose(rng).unwrap(),
+            FULLTEXT_TAGS.choose(rng).unwrap(),
+            keyword
+        );
+        let lang = FULLTEXT_LANG_CODES.choose(rng).unwrap().to_string();
+        let created_at =
+            NaiveDateTime::from_timestamp_opt(rng.gen_range(1_577_836_800..1_893_456_000), 0)
+                .unwrap_or(NaiveDateTime::MIN);
+        Self {
+            title,
+            description,
+            tags,
+            lang,
+            created_at,
+        }
+    }
+}
+
+struct FulltextSearchWorkload {
+    pool: Pool<MySql>,
+    running: Running,
+    keyspace_id: u32,
+    max_id: Arc<AtomicU64>,
+}
+
+impl FulltextSearchWorkload {
+    fn new(pool: Pool<MySql>, running: Running, keyspace_id: u32) -> Self {
+        Self {
+            pool,
+            running,
+            keyspace_id,
+            max_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            max_id: self.max_id.clone(),
+        }
+    }
+
+    async fn run_workload(&self) {
+        let tag = format!("fulltext-workload-{}", self.keyspace_id);
+        info!("{} starting fulltext workload", tag);
+        let mut handles = Vec::new();
+
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_insert_delete_loop().await;
+        }));
+
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_search_loop().await;
+        }));
+
+        join_all(handles).await;
+        info!("{} workload completed", tag);
+    }
+
+    async fn run_insert_delete_loop(&self) {
+        let tag = format!("fulltext-insert-delete-{}", self.keyspace_id);
+        while self.running.get() {
+            let mut sqls = vec!["begin pessimistic".to_string()];
+            {
+                let mut rng = rand::thread_rng();
+                sqls.extend(self.generate_insert_sqls(&mut rng));
+            }
+            sqls.extend(self.generate_delete_sqls());
+            match insert_delete_random_records(&tag, &self.pool, &sqls).await {
+                Ok(true) => {
+                    self.max_id
+                        .fetch_add(FULLTEXT_INSERT_BATCH_SIZE as u64, Relaxed);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    error!("{} insert/delete error: {}", tag, err);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        info!("{} insert/delete loop exit", tag);
+    }
+
+    fn generate_insert_sqls(&self, rng: &mut ThreadRng) -> Vec<String> {
+        (0..FULLTEXT_INSERT_BATCH_SIZE)
+            .map(|_| {
+                let document = FulltextDocument::random(rng);
+                let created_at = document.created_at.format("%Y-%m-%d %H:%M:%S");
+                format!(
+                    "INSERT INTO `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+                    (title, description, tags, lang, created_at) \
+                    VALUES ('{}', '{}', '{}', '{}', '{}');",
+                    escape_sql_string(&document.title),
+                    escape_sql_string(&document.description),
+                    escape_sql_string(&document.tags),
+                    escape_sql_string(&document.lang),
+                    created_at
+                )
+            })
+            .collect()
+    }
+
+    fn generate_delete_sqls(&self) -> Vec<String> {
+        let mut rng = rand::thread_rng();
+        let mut sqls = Vec::new();
+        let max_id = self.max_id.load(Relaxed);
+        if max_id == 0 || FULLTEXT_DELETE_BATCH_SIZE == 0 {
+            return sqls;
+        }
+        for _ in 0..FULLTEXT_DELETE_BATCH_SIZE {
+            let id = rng.gen_range(1..=max_id);
+            sqls.push(format!(
+                "DELETE FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE id = {id};"
+            ));
+        }
+        sqls
+    }
+
+    #[allow(unused)]
+    async fn run_search_loop(&self) {
+        let tag = format!("fulltext-search-{}", self.keyspace_id);
+        while self.running.get() {
+            if let Err(err) = self.run_single_search_round(&tag).await {
+                error!("{} search round error: {}", tag, err);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        info!("{} search loop exit", tag);
+    }
+
+    async fn run_single_search_round(&self, tag: &str) -> Result<()> {
+        let keyword = {
+            let mut rng = rand::thread_rng();
+            FULLTEXT_QUERY_KEYWORDS
+                .choose(&mut rng)
+                .unwrap()
+                .to_string()
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("fulltext search begin tx")?;
+        let fts_sql = self.build_search_sql(&keyword, "description");
+
+        let fts_rows = sqlx::query(&fts_sql)
+            .fetch_all(&mut tx)
+            .await
+            .with_context(|| format!("column search keyword {}", keyword))?;
+
+        let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, "description"))
+            .fetch_one(&mut tx)
+            .await
+            .with_context(|| format!("column count keyword {}", keyword))?
+            .get("cnt");
+        if fts_count != fts_rows.len() as i64 {
+            error!(
+                "{} fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                tag,
+                keyword,
+                fts_count,
+                fts_rows.len()
+            );
+            // Retry the query to check if the result is correct.
+            let new_fts_rows = sqlx::query(&fts_sql)
+                .fetch_all(&mut tx)
+                .await
+                .with_context(|| format!("column search keyword {}", keyword))?;
+            // Dump the inconsistent rows.
+            if fts_rows.len() != new_fts_rows.len() {
+                info!(
+                    "{} fts search keyword {} result count mismatch, fts rows count: {}, new fts rows count: {}",
+                    tag,
+                    keyword,
+                    fts_rows.len(),
+                    new_fts_rows.len()
+                );
+                for row in &fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [OLD] id={}, description={}", id, description);
+                }
+                for row in &new_fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [NEW] id={}, description={}", id, description);
+                }
+            }
+            assert_eq!(
+                new_fts_rows.len(),
+                fts_count as usize,
+                "fts search keyword {} result count mismatch, fts count: {}, fts rows count: {}",
+                keyword,
+                fts_count,
+                new_fts_rows.len()
+            );
+        }
+
+        info!(
+            "{} fts search keyword {} result count: {}",
+            tag, keyword, fts_count
+        );
+
+        // For keyword "bluetooth", we query use `like` to check the result.
+        if keyword == "bluetooth" {
+            let like_sql = format!(
+                "SELECT id, description FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE description LIKE '%{}%' COLLATE utf8mb4_general_ci ORDER BY id ASC",
+                keyword
+            );
+            let like_rows: Vec<_> = sqlx::query(&like_sql)
+                .fetch_all(&mut tx)
+                .await
+                .with_context(|| format!("like search keyword {}", keyword))?;
+            let like_count = like_rows.len() as i64;
+
+            info!(
+                "{} like search keyword {} result count: {}, fts count: {}",
+                tag, keyword, like_count, fts_count
+            );
+
+            if like_count != fts_count {
+                info!("{} like search results for '{}':", tag, keyword);
+                for row in &like_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [LIKE] id={}, description={}", id, description);
+                }
+                info!("{} fts search results for '{}':", tag, keyword);
+                for row in &fts_rows {
+                    let id: i64 = row.get("id");
+                    let description: String = row.get("description");
+                    info!("  [FTS] id={}, description={}", id, description);
+                }
+            }
+
+            assert_eq!(
+                like_count, fts_count,
+                "like search keyword {} result count mismatch, fts count: {}, like count: {}",
+                keyword, fts_count, like_count
+            );
+        }
+
+        tx.commit().await.context("fulltext search commit")?;
+        Ok(())
+    }
+
+    fn build_search_sql(&self, keyword: &str, column: &str) -> String {
+        let escaped_keyword = escape_sql_string(keyword);
+        format!(
+            "SELECT id, description, fts_match_word('{keyword}', {column}) AS score \
+            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            WHERE fts_match_word('{keyword}', {column}) \
+            ORDER BY id ASC",
+            keyword = escaped_keyword,
+            column = column
+        )
+    }
+
+    fn build_count_sql(&self, keyword: &str, column: &str) -> String {
+        let escaped_keyword = escape_sql_string(keyword);
+        format!(
+            "SELECT COUNT(*) as cnt \
+            FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` \
+            WHERE fts_match_word('{keyword}', {column})",
+            keyword = escaped_keyword,
+            column = column
+        )
     }
 }
 
