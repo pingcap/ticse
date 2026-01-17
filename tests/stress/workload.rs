@@ -18,6 +18,9 @@ pub enum Operation {
     Get {
         key: Vec<u8>,
     },
+    BatchGet {
+        keys: Vec<Vec<u8>>,
+    },
     Delete {
         key: Vec<u8>,
     },
@@ -37,6 +40,9 @@ pub enum Operation {
     Compaction,
     Split {
         split_key: Vec<u8>,
+    },
+    BatchSplit {
+        split_keys: Vec<Vec<u8>>,
     },
     Merge {
         source_key: Vec<u8>,
@@ -64,6 +70,10 @@ pub struct WorkloadGenerator {
     delete_range_width: u64,
     scan_one_in: u64,
     scan_max_limit: usize,
+    batch_get_one_in: u64,
+    batch_get_size: usize,
+    batch_split_one_in: u64,
+    batch_split_size: usize,
 }
 
 impl WorkloadGenerator {
@@ -86,6 +96,10 @@ impl WorkloadGenerator {
             delete_range_width: config.delete_range_width,
             scan_one_in: config.scan_one_in,
             scan_max_limit: config.scan_max_limit,
+            batch_get_one_in: config.batch_get_one_in,
+            batch_get_size: config.batch_get_size,
+            batch_split_one_in: config.batch_split_one_in,
+            batch_split_size: config.batch_split_size,
         }
     }
 
@@ -124,12 +138,20 @@ impl WorkloadGenerator {
             return self.generate_merge_op();
         }
 
+        if self.one_in(self.batch_split_one_in) {
+            return self.generate_batch_split_op();
+        }
+
         if self.one_in(self.delete_range_one_in) {
             return self.generate_delete_range_op();
         }
 
         if self.one_in(self.scan_one_in) {
             return self.generate_scan_op();
+        }
+
+        if self.one_in(self.batch_get_one_in) {
+            return self.generate_batch_get_op();
         }
 
         // Normal operations
@@ -213,6 +235,25 @@ impl WorkloadGenerator {
         Operation::Split { split_key }
     }
 
+    /// Generate a batch split operation with multiple split keys.
+    fn generate_batch_split_op(&mut self) -> Operation {
+        let mut split_keys = Vec::with_capacity(self.batch_split_size.max(2));
+
+        while split_keys.len() < self.batch_split_size.max(2) {
+            split_keys.push(self.generate_key());
+        }
+
+        split_keys.sort();
+        split_keys.dedup();
+        if split_keys.len() < 2 {
+            split_keys.push(self.generate_key());
+            split_keys.sort();
+            split_keys.dedup();
+        }
+
+        Operation::BatchSplit { split_keys }
+    }
+
     /// Generate a merge operation between two adjacent regions.
     ///
     /// Selects two random keys from this thread's range. These keys
@@ -282,6 +323,18 @@ impl WorkloadGenerator {
         let start_key = format!("xstress_{:016}", start_key_num).into_bytes();
 
         Operation::Scan { start_key, limit }
+    }
+
+    /// Generate a batch get operation with multiple keys.
+    fn generate_batch_get_op(&mut self) -> Operation {
+        let mut keys = Vec::with_capacity(self.batch_get_size.max(2));
+        let target = self.batch_get_size.max(2);
+
+        while keys.len() < target {
+            keys.push(self.generate_key());
+        }
+
+        Operation::BatchGet { keys }
     }
 
     /// Select a region from available regions using seed-based RNG.

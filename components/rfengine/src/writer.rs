@@ -437,6 +437,9 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
+        fail::fail_point!("rfengine_wal_write_io_error", |_| {
+            return Err(Error::Other("injected wal write error".to_string()));
+        });
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);

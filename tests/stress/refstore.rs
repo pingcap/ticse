@@ -185,6 +185,50 @@ impl RefStore {
 
         Ok(result)
     }
+
+    /// Scan keys in range [start_key, end_key), up to limit entries.
+    pub fn scan_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut result = Vec::with_capacity(limit.min(1024));
+
+        let mut iter = self.db.iter();
+        let _ = iter.seek(SeekKey::Key(start_key));
+
+        while iter.valid().unwrap_or(false) && result.len() < limit {
+            let key = iter.key();
+            if key >= end_key {
+                break;
+            }
+            let value = iter.value();
+            result.push((key.to_vec(), value.to_vec()));
+            let _ = iter.next();
+        }
+
+        Ok(result)
+    }
+
+    /// Collect keys in range [start_key, end_key) for pending tracking.
+    pub fn scan_range_keys(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut result = Vec::new();
+
+        let mut iter = self.db.iter();
+        let _ = iter.seek(SeekKey::Key(start_key));
+
+        while iter.valid().unwrap_or(false) {
+            let key = iter.key();
+            if key >= end_key {
+                break;
+            }
+            result.push(key.to_vec());
+            let _ = iter.next();
+        }
+
+        Ok(result)
+    }
 }
 
 /// Iterator over RefStore key-value pairs.

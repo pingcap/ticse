@@ -6,14 +6,8 @@
 //! to a file before operation, and removes it after completion. Keys found in
 //! pending files after crash are skipped during verification.
 //!
-//! Current: Simple mode - one key per file, clear after each operation.
-//! Sync count: 2 per op (pending + refstore).
-//!
-//! Future optimization: Batch mode
-//! - Change file format to append mode (multiple keys, newline separated)
-//! - RefStore batches N writes before sync
-//! - Pending keys cleared only after RefStore sync
-//! - Sync count: 1 + 1/N per op
+//! Current: Batched mode - append keys per op, clear after RefStore sync.
+//! Sync count: 1 + 1/N per op (pending + refstore).
 
 use std::{
     cell::RefCell,

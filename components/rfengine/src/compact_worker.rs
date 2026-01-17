@@ -436,6 +436,9 @@ impl CompactWorker {
             self.buf.put_u32_le(checksum);
         }
         let mut file = fs::File::create(filename)?;
+        fail::fail_point!("rfengine_rlog_write_error", |_| {
+            return Err(Error::Other("injected rlog write error".to_string()));
+        });
         let synced_size = file_system::write_all_with_rate_limiter(
             &mut file,
             &self.buf,

@@ -5,7 +5,7 @@
 //! This module is run as a subprocess by the control process. It starts the
 //! cluster, RefStore, and runs workload operations until killed by SIGKILL.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use kvproto::kvrpcpb::Op;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
@@ -18,6 +18,74 @@ use crate::{
     refstore::RefStore,
     workload::{Operation, WorkloadGenerator},
 };
+
+#[derive(Default)]
+struct OpCounters {
+    put: u64,
+    delete: u64,
+    get: u64,
+    delete_range: u64,
+    scan: u64,
+    ingest: u64,
+    flush: u64,
+    compaction: u64,
+    split: u64,
+    merge: u64,
+    batch_get: u64,
+    batch_split: u64,
+}
+
+impl OpCounters {
+    fn record(&mut self, op: &Operation) -> Option<&'static str> {
+        match op {
+            Operation::Put { .. } => Self::bump(&mut self.put, "Put"),
+            Operation::Delete { .. } => Self::bump(&mut self.delete, "Delete"),
+            Operation::Get { .. } => Self::bump(&mut self.get, "Get"),
+            Operation::DeleteRange { .. } => Self::bump(&mut self.delete_range, "DeleteRange"),
+            Operation::Scan { .. } => Self::bump(&mut self.scan, "Scan"),
+            Operation::Ingest { .. } => Self::bump(&mut self.ingest, "Ingest"),
+            Operation::Flush => Self::bump(&mut self.flush, "Flush"),
+            Operation::Compaction => Self::bump(&mut self.compaction, "Compaction"),
+            Operation::Split { .. } => Self::bump(&mut self.split, "Split"),
+            Operation::BatchSplit { .. } => Self::bump(&mut self.batch_split, "BatchSplit"),
+            Operation::Merge { .. } => Self::bump(&mut self.merge, "Merge"),
+            Operation::BatchGet { .. } => Self::bump(&mut self.batch_get, "BatchGet"),
+        }
+    }
+
+    fn bump(counter: &mut u64, name: &'static str) -> Option<&'static str> {
+        let first = *counter == 0;
+        *counter += 1;
+        if first {
+            Some(name)
+        } else {
+            None
+        }
+    }
+}
+
+fn op_updates_refstore(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Put { .. }
+            | Operation::Delete { .. }
+            | Operation::DeleteRange { .. }
+            | Operation::Ingest { .. }
+    )
+}
+
+fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
+    let start_str = String::from_utf8_lossy(start_key);
+    let end_num = start_str
+        .strip_prefix("xstress_")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|start_num| start_num.saturating_add(limit as u64));
+
+    match end_num {
+        Some(end) => format!("xstress_{:016}", end).into_bytes(),
+        None => vec![0xFFu8; 32],
+    }
+}
 
 /// Run the worker subprocess.
 pub fn run_worker() -> Result<()> {
@@ -49,9 +117,8 @@ pub fn run_worker() -> Result<()> {
 fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
     let mut ops_count: u64 = 0;
     let mut errors: u64 = 0;
-    let mut put_count: u64 = 0;
-    let mut delete_count: u64 = 0;
-    let mut get_count: u64 = 0;
+    let mut counters = OpCounters::default();
+    let mut ops_since_sync: u64 = 0;
     let start_time = std::time::Instant::now();
 
     let mut client = cluster.new_client().expect("failed to create client");
@@ -82,11 +149,8 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         let (ref mut generator, ref pending) = generators[current_thread];
         let op = generator.next_op();
 
-        match &op {
-            Operation::Put { .. } => put_count += 1,
-            Operation::Delete { .. } => delete_count += 1,
-            Operation::Get { .. } => get_count += 1,
-            _ => {}
+        if let Some(op_name) = counters.record(&op) {
+            info!("Operation triggered"; "op" => op_name);
         }
 
         // Maybe inject failpoint for whitebox testing
@@ -100,8 +164,28 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
             error_injection::enable_failpoint(fp);
         }
 
+        let is_write_op = op_updates_refstore(&op);
         match execute_op(cluster, &mut client, refstore, pending, config, op) {
-            Ok(_) => ops_count += 1,
+            Ok(_) => {
+                ops_count += 1;
+                if is_write_op {
+                    ops_since_sync += 1;
+                    if ops_since_sync >= config.ops_per_refstore_sync {
+                        match refstore.sync() {
+                            Ok(()) => {
+                                for (_, pending) in &generators {
+                                    pending.clear();
+                                }
+                                ops_since_sync = 0;
+                            }
+                            Err(e) => {
+                                errors += 1;
+                                warn!("RefStore sync failed"; "error" => ?e);
+                            }
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 errors += 1;
                 warn!("Workload error"; "error" => ?e);
@@ -117,16 +201,25 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         // Report progress every 100 ops
         if ops_count % 100 == 0 {
             let elapsed = start_time.elapsed().as_secs_f64();
-            let total_keys = put_count * config.batch_size as u64
-                           + delete_count * config.batch_size as u64;
+            let total_keys = counters.put * config.batch_size as u64
+                + counters.delete * config.batch_size as u64;
             let keys_per_sec = total_keys as f64 / elapsed;
 
             info!(
                 "Progress";
                 "total_ops" => ops_count,
-                "put_ops" => put_count,
-                "delete_ops" => delete_count,
-                "get_ops" => get_count,
+                "put_ops" => counters.put,
+                "delete_ops" => counters.delete,
+                "get_ops" => counters.get,
+                "delete_range_ops" => counters.delete_range,
+                "scan_ops" => counters.scan,
+                "ingest_ops" => counters.ingest,
+                "flush_ops" => counters.flush,
+                "compaction_ops" => counters.compaction,
+                "split_ops" => counters.split,
+                "batch_split_ops" => counters.batch_split,
+                "merge_ops" => counters.merge,
+                "batch_get_ops" => counters.batch_get,
                 "errors" => errors,
                 "keys_per_sec" => format!("{:.0}", keys_per_sec),
                 "elapsed_s" => format!("{:.1}", elapsed)
@@ -137,8 +230,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 
 /// Execute an operation with crash consistency tracking and batch support.
 ///
-/// Per-thread failpoint injection is handled by fail::cfg_callback,
-/// no manual enable/disable needed here.
+/// Failpoint injection is handled in the caller to keep op logic focused.
 fn execute_op(
     cluster: &StressCluster,
     client: &mut ClusterClient,
@@ -183,7 +275,6 @@ fn execute_op(
 
             // Update RefStore
             refstore.put_batch(&batch_kvs)?;
-            pending.clear();
             Ok(())
         }
         Operation::Delete { key } => {
@@ -220,24 +311,40 @@ fn execute_op(
 
             // Update RefStore
             refstore.delete_batch(&batch_keys)?;
-            pending.clear();
             Ok(())
         }
         Operation::Get { key } => {
             let ts = client.get_ts().into_inner();
-            let cluster_val = client.kv_get(&key, ts).ok().flatten();
-            let refstore_val = refstore.get(&key).ok().flatten();
-            assert_eq!(
-                cluster_val,
-                refstore_val,
-                "runtime mismatch: key={:?}",
-                String::from_utf8_lossy(&key)
-            );
+            let cluster_val = client.kv_get(&key, ts)?;
+            let refstore_val = refstore.get(&key)?;
+            if cluster_val != refstore_val {
+                bail!(
+                    "runtime mismatch: key={:?}",
+                    String::from_utf8_lossy(&key)
+                );
+            }
+            Ok(())
+        }
+        Operation::BatchGet { keys } => {
+            let ts = client.get_ts().into_inner();
+            let cluster_vals = client.kv_batch_get(&keys, ts)?;
+
+            for (key, cluster_val) in keys.iter().zip(cluster_vals.iter()) {
+                let refstore_val = refstore.get(key)?;
+                if cluster_val != &refstore_val {
+                    bail!(
+                        "batch-get mismatch: key={:?}",
+                        String::from_utf8_lossy(key)
+                    );
+                }
+            }
             Ok(())
         }
         Operation::DeleteRange { start_key, end_key } => {
-            pending.set(&start_key);
-            pending.set(&end_key);
+            let pending_keys = refstore.scan_range_keys(&start_key, &end_key)?;
+            for key in &pending_keys {
+                pending.set(key);
+            }
             pending.flush();
 
             crate::cluster::StressCluster::unsafe_destroy_range(
@@ -247,19 +354,19 @@ fn execute_op(
             )?;
 
             refstore.delete_range(&start_key, &end_key)?;
-            pending.clear();
             Ok(())
         }
         Operation::Scan { start_key, limit } => {
-            let cluster_kvs = cluster.scan(&start_key, limit)?;
-            let refstore_kvs = refstore.scan(&start_key, limit)?;
-            assert_eq!(
-                cluster_kvs,
-                refstore_kvs,
-                "scan mismatch: start_key={:?}, limit={}",
-                String::from_utf8_lossy(&start_key),
-                limit
-            );
+            let end_key = scan_end_key(&start_key, limit);
+            let cluster_kvs = cluster.scan(&start_key, &end_key, limit)?;
+            let refstore_kvs = refstore.scan_range(&start_key, &end_key, limit)?;
+            if cluster_kvs != refstore_kvs {
+                bail!(
+                    "scan mismatch: start_key={:?}, limit={}",
+                    String::from_utf8_lossy(&start_key),
+                    limit
+                );
+            }
             Ok(())
         }
         Operation::Ingest { keys, values } => {
@@ -274,7 +381,6 @@ fn execute_op(
 
             let kvs: Vec<_> = keys.into_iter().zip(values).collect();
             refstore.put_batch(&kvs)?;
-            pending.clear();
             Ok(())
         }
         Operation::Flush => {
@@ -287,6 +393,10 @@ fn execute_op(
         }
         Operation::Split { split_key } => {
             cluster.split_region(&split_key)?;
+            Ok(())
+        }
+        Operation::BatchSplit { split_keys } => {
+            cluster.batch_split_regions(&split_keys)?;
             Ok(())
         }
         Operation::Merge {
