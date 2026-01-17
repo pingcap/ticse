@@ -43,28 +43,28 @@ const FULLTEXT_DELETE_BATCH_SIZE: usize = 2;
 const WORKLOAD_CONCURRENCY: usize = 1;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FULLTEXT_SAMPLE_TITLES: &[&str] = &[
-    "\u{30a4}\u{30e4}\u{30db}\u{30f3} bluetooth \u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3} ",
-    "\u{5b8c}\u{5168}\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3}/\u{30a6}\u{30eb}\u{30c8}\u{30e9}\u{30ce}\u{30a4}\u{30ba}\u{30ad}\u{30e3}\u{30f3}\u{30bb}\u{30ea}\u{30f3}\u{30b0} 2.0 ",
-    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9} \u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} Bluetooth 5.3 65\u{6642}\u{9593}\u{518d}\u{751f} \u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} 40mm HD ",
-    "\u{697d}\u{5668}\u{7528} \u{30aa}\u{30f3}\u{30a4}\u{30e4}\u{30fc}\u{30d8}\u{30c3}\u{30c9}\u{30db}\u{30f3} \u{5bc6}\u{9589}\u{578b}\u{3010}\u{56fd}\u{5185}\u{6b63}\u{898f}\u{54c1}\u{3011}",
-    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3} \u{30cf}\u{30a4}\u{30d6}\u{30ea}\u{30c3}\u{30c9}ANC\u{642d}\u{8f09} 40dB\u{307e}\u{3067}\u{30a2}\u{30af}\u{30c6}\u{30a3}\u{30d6}\u{30ce}\u{30a4}\u{30ba}\u{30ad}\u{30e3}\u{30f3}\u{30bb}\u{30eb}",
+    "イヤホン bluetooth ワイヤレスイヤホン ",
+    "完全ワイヤレスイヤホン/ウルトラノイズキャンセリング 2.0 ",
+    "ワイヤレス ヘッドホン Bluetooth 5.3 65時間再生 ヘッドホン 40mm HD ",
+    "楽器用 オンイヤーヘッドホン 密閉型【国内正規品】",
+    "ワイヤレスイヤホン ハイブリッドANC搭載 40dBまでアクティブノイズキャンセル",
     "Lightweight Bluetooth Earbuds with 48 Hours Playtime",
     "True Wireless Noise Cancelling Earbuds - Compatible with Apple & Android, Built-in Microphone",
     "In-Ear Earbud Headphones with Mic, Black",
     "Wired Headphones, HD Bass Driven Audio, Lightweight Aluminum Wired in Ear Earbud Headphones",
     "LED Light Bar, Music Sync RGB Light Bar, USB Ambient Lamp",
-    "\u{65e0}\u{7ebf}\u{6d88}\u{566a}\u{8033}\u{673a}-\u{9ed1}\u{8272} \u{624b}\u{52bf}\u{89e6}\u{63a7}\u{84dd}\u{7259}\u{964d}\u{566a} \u{4e3b}\u{52a8}\u{964d}\u{566a}\u{5934}\u{6234}\u{5f0f}\u{8033}\u{673a}\u{ff08}\u{667a}\u{80fd}\u{964d}\u{566a} \u{957f}\u{4e45}\u{7eed}\u{822a}\u{ff09}",
-    "\u{4e13}\u{4e1a}\u{7248}USB7.1\u{58f0}\u{9053}\u{6e38}\u{620f}\u{8033}\u{673a}\u{7535}\u{7ade}\u{8033}\u{9ea6}\u{5934}\u{6234}\u{5f0f}\u{7535}\u{8111}\u{7f51}\u{8bfe}\u{529e}\u{516c}\u{9ea6}\u{514b}\u{98ce}\u{5e26}\u{7ebf}\u{63a7}",
-    "\u{6295}\u{5f71}\u{4eea}\u{5bb6}\u{7528}\u{667a}\u{80fd}\u{6295}\u{5f71}\u{673a}\u{4fbf}\u{643a}\u{5367}\u{5ba4}\u{624b}\u{673a}\u{6295}\u{5f71}",
-    "\u{65e0}\u{7ebf}\u{84dd}\u{7259}\u{8033}\u{673a}\u{8d85}\u{957f}\u{7eed}\u{822a}42\u{5c0f}\u{65f6}\u{5feb}\u{901f}\u{5145}\u{7535} \u{6d41}\u{5149}\u{91d1}\u{5c5e}\u{8033}\u{673a}",
-    "\u{768e}\u{6708}\u{94f6} \u{56fd}\u{5bb6}\u{8865}\u{8d34} \u{5fc3}\u{7387}\u{8840}\u{6c27}\u{76d1}\u{6d4b} \u{84dd}\u{7259}\u{901a}\u{8bdd} \u{667a}\u{80fd}\u{624b}\u{8868} \u{7537}\u{5973}\u{8868}",
+    "无线消噪耳机-黑色 手势触控蓝牙降噪 主动降噪头戴式耳机（智能降噪 长久续航）",
+    "专业版USB7.1声道游戏耳机电竞耳麦头戴式电脑网课办公麦克风带线控",
+    "投影仪家用智能投影机便携卧室手机投影",
+    "无线蓝牙耳机超长续航42小时快速充电 流光金属耳机",
+    "皎月银 国家补贴 心率血氧监测 蓝牙通话 智能手表 男女表",
 ];
 const FULLTEXT_QUERY_KEYWORDS: &[&str] = &[
     "bluetooth",
-    "\u{84dd}\u{7259}\u{8033}\u{673a}",
+    "蓝牙耳机",
     "Noise Cancelling",
-    "\u{30ef}\u{30a4}\u{30e4}\u{30ec}\u{30b9}\u{30a4}\u{30e4}\u{30db}\u{30f3}",
-    "\u{8033}\u{673a}",
+    "ワイヤレスイヤホン",
+    "耳机",
     "wireless earbuds",
 ];
 const FULLTEXT_TAGS: &[&str] = &[
@@ -76,14 +76,7 @@ const FULLTEXT_TAGS: &[&str] = &[
     "travel",
 ];
 const FULLTEXT_LANG_CODES: &[&str] = &["ja", "zh", "en"];
-const FULLTEXT_EXTRA_WORDS: &[&str] = &[
-    "premium",
-    "wireless",
-    "\u{964d}\u{566a}",
-    "\u{957f}\u{7eed}\u{822a}",
-    "audio",
-    "smart",
-];
+const FULLTEXT_EXTRA_WORDS: &[&str] = &["premium", "wireless", "降噪", "长续航", "audio", "smart"];
 
 // Generate a random vector dimension between 1 and 64.
 lazy_static::lazy_static! {
