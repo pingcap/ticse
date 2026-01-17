@@ -670,6 +670,13 @@ impl S3FsCore {
     pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
+        if file_type == "sst" {
+            let file_name = file_name.clone();
+            fail_point!("kvengine_sst_read_io_error", |_| {
+                error!("injected sst read error"; "file" => file_name.as_str());
+                return Err(Error::Io("injected sst read error".to_string()));
+            });
+        }
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
@@ -950,6 +957,13 @@ impl S3FsCore {
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
         let file_type = self.get_file_type_from_key(&key);
+        if file_type == "sst" {
+            let file_name = file_name.clone();
+            fail_point!("kvengine_sst_write_io_error", |_| {
+                error!("injected sst write error"; "file" => file_name.as_str());
+                return Err(Error::Io("injected sst write error".to_string()));
+            });
+        }
         loop {
             let start_time = Instant::now();
             let mut req = self.new_request("PUT", &key);
@@ -984,6 +998,13 @@ impl S3FsCore {
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             let result = self.dispatch(req, PutObjectError::from_response).await;
             if result.is_ok() {
+                if file_type == "sst" {
+                    let file_name = file_name.clone();
+                    fail_point!("kvengine_sst_sync_io_error", |_| {
+                        error!("injected sst sync error"; "file" => file_name.as_str());
+                        return Err(Error::Io("injected sst sync error".to_string()));
+                    });
+                }
                 info!(
                     "create file {}, size {}, takes {:?}, retry {}",
                     &file_name,
@@ -1040,6 +1061,13 @@ impl S3FsCore {
     pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
+        if file_type == "sst" {
+            let file_name = file_name.clone();
+            fail_point!("kvengine_file_delete_error", |_| {
+                error!("injected file delete error"; "file" => file_name.as_str());
+                return Err(Error::Io("injected file delete error".to_string()));
+            });
+        }
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();

@@ -125,6 +125,18 @@ pub struct StressConfig {
     /// Maximum number of keys to scan in each scan operation.
     pub scan_max_limit: usize,
 
+    /// Number of operations between BatchGet operations (0 = disabled).
+    pub batch_get_one_in: u64,
+
+    /// Number of keys per BatchGet operation.
+    pub batch_get_size: usize,
+
+    /// Number of operations between BatchSplit operations (0 = disabled).
+    pub batch_split_one_in: u64,
+
+    /// Number of split keys per BatchSplit operation.
+    pub batch_split_size: usize,
+
     /// Fault injection mode.
     pub fault_mode: FaultMode,
 
@@ -162,6 +174,10 @@ impl Default for StressConfig {
             delete_range_width: 10,     // Similar to RocksDB FLAGS_range_deletion_width
             scan_one_in: 5000,          // Lower frequency to focus on write ops
             scan_max_limit: 100,       // Scan up to 100 keys per operation
+            batch_get_one_in: 1000,    // BatchGet coverage without dominating workload
+            batch_get_size: 16,        // Moderate batch size for snapshot reads
+            batch_split_one_in: 1000,  // BatchSplit coverage without over-fragmenting
+            batch_split_size: 3,       // 3 split keys -> 4 regions
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05, // 5% injection rate for visibility in short tests
@@ -298,6 +314,9 @@ impl StressConfig {
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
     /// - `value_size=<n>`: Value size in bytes (default: 256)
+    /// - `data_dir=<path>`: Cluster data directory
+    /// - `refstore_path=<path>`: RefStore directory
+    /// - `pending_dir=<path>`: Pending directory
     /// - `ops_per_refstore_sync=<n>`: Ops before refstore sync (default: 100)
     /// - `ingest_one_in=<n>`: Trigger ingest every N ops (default: 200,
     ///   0=disabled)
@@ -305,6 +324,12 @@ impl StressConfig {
     ///   0=disabled)
     /// - `compaction_one_in=<n>`: Trigger compaction every N ops (default: 500,
     ///   0=disabled)
+    /// - `batch_get_one_in=<n>`: Trigger batch-get every N ops (default: 1000,
+    ///   0=disabled)
+    /// - `batch_get_size=<n>`: Number of keys per batch-get (default: 16)
+    /// - `batch_split_one_in=<n>`: Trigger batch-split every N ops (default: 1000,
+    ///   0=disabled)
+    /// - `batch_split_size=<n>`: Number of split keys per batch-split (default: 3)
     ///
     /// Example:
     /// ```sh
@@ -321,6 +346,15 @@ impl StressConfig {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.duration = Duration::from_secs(secs);
                         }
+                    }
+                    "data_dir" => {
+                        config.data_dir = PathBuf::from(value);
+                    }
+                    "refstore_path" => {
+                        config.refstore_path = PathBuf::from(value);
+                    }
+                    "pending_dir" => {
+                        config.pending_dir = PathBuf::from(value);
                     }
                     "crash_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
@@ -346,6 +380,26 @@ impl StressConfig {
                     "batch_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.batch_size = n;
+                        }
+                    }
+                    "batch_get_one_in" => {
+                        if let Ok(n) = value.parse::<u64>() {
+                            config.batch_get_one_in = n;
+                        }
+                    }
+                    "batch_get_size" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.batch_get_size = n;
+                        }
+                    }
+                    "batch_split_one_in" => {
+                        if let Ok(n) = value.parse::<u64>() {
+                            config.batch_split_one_in = n;
+                        }
+                    }
+                    "batch_split_size" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.batch_split_size = n;
                         }
                     }
                     "ops_per_refstore_sync" => {
@@ -482,6 +536,10 @@ struct TomlOperationsConfig {
     delete_range_width: u64,
     scan_one_in: u64,
     scan_max_limit: usize,
+    batch_get_one_in: u64,
+    batch_get_size: usize,
+    batch_split_one_in: u64,
+    batch_split_size: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -522,6 +580,10 @@ impl From<TomlStressConfig> for StressConfig {
             delete_range_width: toml.operations.delete_range_width,
             scan_one_in: toml.operations.scan_one_in,
             scan_max_limit: toml.operations.scan_max_limit,
+            batch_get_one_in: toml.operations.batch_get_one_in,
+            batch_get_size: toml.operations.batch_get_size,
+            batch_split_one_in: toml.operations.batch_split_one_in,
+            batch_split_size: toml.operations.batch_split_size,
             data_dir: PathBuf::from(toml.paths.data_dir),
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
@@ -566,6 +628,10 @@ impl From<StressConfig> for TomlStressConfig {
                 delete_range_width: config.delete_range_width,
                 scan_one_in: config.scan_one_in,
                 scan_max_limit: config.scan_max_limit,
+                batch_get_one_in: config.batch_get_one_in,
+                batch_get_size: config.batch_get_size,
+                batch_split_one_in: config.batch_split_one_in,
+                batch_split_size: config.batch_split_size,
             },
             paths: TomlPathsConfig {
                 data_dir: config.data_dir.to_string_lossy().to_string(),

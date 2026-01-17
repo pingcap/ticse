@@ -53,6 +53,8 @@ mypush
 .claude/
 .env
 .cursorignore
+.codex/
+codex.toml
 mypush/
 
 # Local directory (symlink to ~/dev/cloud-storage-engine-local)

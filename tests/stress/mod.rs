@@ -280,6 +280,7 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
         .arg(format!("threads={}", config.threads))
         .arg(format!("key_range={}", config.key_range))
         .arg(format!("value_size={}", config.value_size))
+        .arg(format!("batch_size={}", config.batch_size))
         .arg(format!("data_dir={}", config.data_dir.to_string_lossy()))
         .arg(format!("refstore_path={}", config.refstore_path.to_string_lossy()))
         .arg(format!("pending_dir={}", config.pending_dir.to_string_lossy()))
@@ -289,6 +290,14 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
         .arg(format!("compaction_one_in={}", config.compaction_one_in))
         .arg(format!("split_one_in={}", config.split_one_in))
         .arg(format!("merge_one_in={}", config.merge_one_in))
+        .arg(format!("delete_range_one_in={}", config.delete_range_one_in))
+        .arg(format!("delete_range_width={}", config.delete_range_width))
+        .arg(format!("scan_one_in={}", config.scan_one_in))
+        .arg(format!("scan_max_limit={}", config.scan_max_limit))
+        .arg(format!("batch_get_one_in={}", config.batch_get_one_in))
+        .arg(format!("batch_get_size={}", config.batch_get_size))
+        .arg(format!("batch_split_one_in={}", config.batch_split_one_in))
+        .arg(format!("batch_split_size={}", config.batch_split_size))
         .arg(format!("fault_mode={}", fault_mode_str))
         .arg(format!("failpoint_rate={}", config.failpoint_error_rate))
         // Inherit stdout/stderr for debugging
@@ -297,6 +306,14 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
 
     if let Some(seed) = config.seed {
         cmd.arg(format!("seed={}", seed));
+    }
+
+    if let Some(ref path) = config.log_allowlist_path {
+        cmd.arg(format!("log_allowlist={}", path.to_string_lossy()));
+    }
+
+    if config.fault_mode.is_whitebox() {
+        cmd.env("FAIL_POINT", "1");
     }
 
     let child = cmd.spawn().context("failed to spawn worker subprocess")?;

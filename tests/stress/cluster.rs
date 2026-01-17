@@ -13,6 +13,7 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
+use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{config::StressConfig, ingest_helper};
 
@@ -228,23 +229,13 @@ impl StressCluster {
     }
 
     /// Scan a range of keys.
-    pub fn scan(&self, start_key: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn scan(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use std::time::Duration;
-
-        // Calculate end_key for scan range
-        let end_key = if let Ok(start_str) = String::from_utf8(start_key.to_vec()) {
-            if let Some(start_num) = start_str
-                .strip_prefix("xstress_")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                let end_num = start_num + limit as u64;
-                format!("xstress_{:016}", end_num).into_bytes()
-            } else {
-                vec![0xFFu8; 32]
-            }
-        } else {
-            vec![0xFFu8; 32]
-        };
 
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|e| anyhow::anyhow!("failed to create runtime: {}", e))?;
@@ -253,7 +244,7 @@ impl StressCluster {
             let txn_client = self.new_txn_client().await?;
             let kvs_iter = txn_client
                 .kv_scan(
-                    Some((start_key, &end_key)),
+                    Some((start_key, end_key)),
                     limit,
                     Duration::from_secs(30),
                 )
@@ -350,6 +341,30 @@ impl StressCluster {
             .map_err(|e| anyhow::anyhow!("split failed: {:?}", e))?;
 
         info!("Split completed"; "split_key" => ?String::from_utf8_lossy(split_key));
+        Ok(())
+    }
+
+    /// Batch split regions using multiple split keys.
+    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
+        if split_keys.is_empty() {
+            return Ok(());
+        }
+
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        let pd_client = cluster_ext.get_pd_client();
+
+        let mut keys: Vec<Vec<u8>> = split_keys.iter().map(|k| encode_bytes(k)).collect();
+        keys.sort();
+        keys.dedup();
+
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|e| anyhow::anyhow!("failed to create runtime: {}", e))?;
+
+        runtime
+            .block_on(pd_client.split_regions_with_retry(keys, std::time::Duration::from_secs(60)))
+            .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))?;
+
         Ok(())
     }
 

@@ -25,6 +25,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use fail::fail_point;
 pub use config::Config as DFSConfig;
 use file_system;
 use metrics::*;
@@ -441,6 +442,11 @@ impl Dfs for LocalFs {
     }
 
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        if opts.file_type == FileType::Sst {
+            fail_point!("kvengine_sst_read_io_error", |_| {
+                return Err(Error::Io("injected sst read error".to_string()));
+            });
+        }
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
         let buf = if let Some(end_off) = opts.end_off {
@@ -467,6 +473,11 @@ impl Dfs for LocalFs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
+        if opts.file_type == FileType::Sst {
+            fail_point!("kvengine_sst_write_io_error", |_| {
+                return Err(Error::Io("injected sst write error".to_string()));
+            });
+        }
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let tmp_file_name = self.tmp_file_path(file_id);
         let mut file = std::fs::File::create(&tmp_file_name)?;
@@ -475,8 +486,18 @@ impl Dfs for LocalFs {
         while start_off < data.len() {
             let end_off = std::cmp::min(start_off + write_batch_size, data.len());
             file.write_all(&data[start_off..end_off])?;
+            if opts.file_type == FileType::Sst {
+                fail_point!("kvengine_sst_sync_io_error", |_| {
+                    return Err(Error::Io("injected sst sync error".to_string()));
+                });
+            }
             file.sync_data()?;
             start_off = end_off;
+        }
+        if opts.file_type == FileType::Sst {
+            fail_point!("kvengine_file_rename_error", |_| {
+                return Err(Error::Io("injected file rename error".to_string()));
+            });
         }
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
@@ -489,6 +510,12 @@ impl Dfs for LocalFs {
     }
 
     async fn remove(&self, file_id: u64, _file_len: Option<u64>, opts: Options) {
+        if opts.file_type == FileType::Sst {
+            fail_point!("kvengine_file_delete_error", |_| {
+                error!("injected file delete error"; "file_id" => file_id);
+                return;
+            });
+        }
         let local_file_path = self.local_file_path(file_id, opts.file_type);
         if let Err(err) = std::fs::remove_file(local_file_path) {
             error!("failed to remove local file {:?}", err);

@@ -466,6 +466,9 @@ impl ObjectStorageWorker {
             if let Some(async_wal_file) = &self.async_wal_file {
                 // sync data before write to S3, to avoid S3 file ahead of async local file
                 // after restart.
+                fail::fail_point!("rfengine_wal_sync_io_error", |_| {
+                    return Err(Error::Other("injected wal sync error".to_string()));
+                });
                 async_wal_file.sync_data()?;
             }
             info!(
