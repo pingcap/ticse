@@ -70,6 +70,44 @@ impl RefStore {
         Ok(())
     }
 
+    /// Record multiple put operations in a single WriteBatch (buffered write,
+    /// no sync).
+    ///
+    /// More efficient than calling put() in a loop.
+    /// The writes are buffered in RocksDB WAL. Call sync() to ensure
+    /// durability.
+    pub fn put_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        for (key, value) in kvs {
+            batch
+                .put(key, value)
+                .map_err(|e| anyhow::anyhow!("batch put failed: {}", e))?;
+        }
+        self.db
+            .write(&batch)
+            .map_err(|e| anyhow::anyhow!("refstore write_batch failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Record multiple delete operations in a single WriteBatch (buffered
+    /// write, no sync).
+    ///
+    /// More efficient than calling delete() in a loop.
+    /// The writes are buffered in RocksDB WAL. Call sync() to ensure
+    /// durability.
+    pub fn delete_batch(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        for key in keys {
+            batch
+                .delete(key)
+                .map_err(|e| anyhow::anyhow!("batch delete failed: {}", e))?;
+        }
+        self.db
+            .write(&batch)
+            .map_err(|e| anyhow::anyhow!("refstore delete_batch failed: {}", e))?;
+        Ok(())
+    }
+
     /// Sync RocksDB WAL to disk.
     ///
     /// Call this after a batch of put/delete operations to ensure durability.

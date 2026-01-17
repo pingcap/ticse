@@ -55,17 +55,23 @@ impl PendingTracker {
         }
     }
 
-    /// Mark a key as pending (append + fdatasync).
+    /// Mark a key as pending (append only, no sync).
     ///
-    /// Appends key + newline to the pending file and syncs.
+    /// Appends key + newline to the pending file buffer.
+    /// Call flush() to sync all pending keys to disk.
     pub fn set(&self, key: &[u8]) {
         let mut file = self.file.borrow_mut();
 
-        // Append key + newline
+        // Append key + newline (buffered, no sync)
         file.write_all(key).expect("failed to write pending key");
         file.write_all(b"\n").expect("failed to write newline");
+    }
 
-        // Sync data to ensure key is durable (fdatasync)
+    /// Flush pending keys to disk.
+    ///
+    /// Syncs all buffered pending keys. Call this after a batch of set() operations.
+    pub fn flush(&self) {
+        let mut file = self.file.borrow_mut();
         file.sync_data().expect("failed to sync pending file");
     }
 

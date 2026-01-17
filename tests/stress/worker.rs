@@ -6,6 +6,9 @@
 //! cluster, RefStore, and runs workload operations until killed by SIGKILL.
 
 use anyhow::Result;
+use bytes::Bytes;
+use kvproto::kvrpcpb::Op;
+use test_cloud_server::{client::ClusterClient, util::Mutation};
 
 use crate::{
     cluster::StressCluster,
@@ -16,239 +19,184 @@ use crate::{
 };
 
 /// Run the worker subprocess.
-///
-/// This function:
-/// 1. Reads config from environment variables
-/// 2. Starts the cluster (detects if restart needed)
-/// 3. Opens/reopens RefStore
-/// 4. Runs workload operations on the main thread
-/// 5. Runs until killed by SIGKILL
 pub fn run_worker() -> Result<()> {
-    let config = StressConfig::from_env();
+    let config = StressConfig::from_args();
 
-    // Check if we have existing data (restart scenario)
     let has_existing_data = config.data_dir.join("db").exists();
 
-    // Start cluster - use appropriate mode based on existing data
     let mut cluster = StressCluster::new(&config)?;
     if has_existing_data {
-        // Restart mode: PD marked as bootstrapped, TiKV recovers regions
         cluster.start_for_restart()?;
     } else {
-        // Fresh start: normal bootstrap
         cluster.start()?;
     }
 
-    // Open RefStore (reopen if exists from previous crash)
     let refstore = RefStore::new_or_reopen(&config.refstore_path)?;
 
     info!(
         "Worker started";
         "threads" => config.threads,
-        "key_range" => config.key_range,
-        "value_size" => config.value_size
+        "batch_size" => config.batch_size
     );
 
-    info!("Worker: starting workload loop");
-
-    // Single-threaded workload loop for MVP
-    // Multiple threads cause issues because ServerCluster is not Send
     run_workload_loop(&cluster, &refstore, &config);
-
-    info!("Worker: workload loop ended");
 
     Ok(())
 }
 
 /// Run workload operations in a loop until process is killed.
 fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
-    let mut state = WorkloadState::new(config.ops_per_refstore_sync);
-    let mut generators = create_generators(config);
+    let mut ops_count: u64 = 0;
+    let mut errors: u64 = 0;
+    let mut put_count: u64 = 0;
+    let mut delete_count: u64 = 0;
+    let mut get_count: u64 = 0;
+    let start_time = std::time::Instant::now();
 
-    info!("Worker: generators created, starting ops");
+    let mut client = cluster.new_client().expect("failed to create client");
 
-    loop {
-        let (ref mut generator, ref pending) = generators[state.current_thread];
-        let op = generator.next_op();
-
-        state.count_operation(&op);
-
-        if state.ops_count < 3 {
-            debug!("Worker: executing op"; "op_count" => state.ops_count, "op" => ?op);
-        }
-
-        match execute_op(cluster, refstore, pending, op) {
-            Ok(_) => state.record_success(),
-            Err(e) => state.record_error(e),
-        }
-
-        if state.should_sync() {
-            perform_batch_sync(refstore, &generators, state.batch_ops_count);
-            state.reset_batch();
-        }
-
-        state.current_thread = (state.current_thread + 1) % generators.len();
-
-        if state.should_report() {
-            state.report_progress();
-        }
-    }
-}
-
-/// Workload execution state tracking.
-struct WorkloadState {
-    ops_count: u64,
-    errors: u64,
-    put_count: u64,
-    delete_count: u64,
-    get_count: u64,
-    batch_ops_count: u64,
-    ops_per_refstore_sync: u64,
-    current_thread: usize,
-    start_time: std::time::Instant,
-    last_report_time: std::time::Instant,
-    last_report_ops: u64,
-}
-
-impl WorkloadState {
-    fn new(ops_per_refstore_sync: u64) -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            ops_count: 0,
-            errors: 0,
-            put_count: 0,
-            delete_count: 0,
-            get_count: 0,
-            batch_ops_count: 0,
-            ops_per_refstore_sync,
-            current_thread: 0,
-            start_time: now,
-            last_report_time: now,
-            last_report_ops: 0,
-        }
-    }
-
-    fn count_operation(&mut self, op: &Operation) {
-        match op {
-            Operation::Put { .. } => self.put_count += 1,
-            Operation::Delete { .. } => self.delete_count += 1,
-            Operation::Get { .. } => self.get_count += 1,
-        }
-    }
-
-    fn record_success(&mut self) {
-        self.ops_count += 1;
-        self.batch_ops_count += 1;
-    }
-
-    fn record_error(&mut self, e: anyhow::Error) {
-        self.errors += 1;
-        warn!("Workload error"; "error" => ?e);
-    }
-
-    fn should_sync(&self) -> bool {
-        self.batch_ops_count >= self.ops_per_refstore_sync
-    }
-
-    fn reset_batch(&mut self) {
-        self.batch_ops_count = 0;
-    }
-
-    fn should_report(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let interval_ops = self.ops_count - self.last_report_ops;
-        interval_ops >= 5000 || now.duration_since(self.last_report_time).as_secs() >= 60
-    }
-
-    fn report_progress(&mut self) {
-        let now = std::time::Instant::now();
-        let interval_ops = self.ops_count - self.last_report_ops;
-        let elapsed = now.duration_since(self.start_time).as_secs_f64();
-        let interval_secs = now.duration_since(self.last_report_time).as_secs_f64();
-        let current_ops = interval_ops as f64 / interval_secs;
-        let avg_ops = self.ops_count as f64 / elapsed;
-
-        info!(
-            "Progress";
-            "total_ops" => self.ops_count,
-            "put" => self.put_count,
-            "delete" => self.delete_count,
-            "get" => self.get_count,
-            "errors" => self.errors,
-            "current_ops" => format!("{:.1}", current_ops),
-            "avg_ops" => format!("{:.1}", avg_ops),
-            "elapsed_s" => format!("{:.1}", elapsed)
-        );
-
-        self.last_report_time = now;
-        self.last_report_ops = self.ops_count;
-    }
-}
-
-fn create_generators(config: &StressConfig) -> Vec<(WorkloadGenerator, PendingTracker)> {
-    (0..config.threads)
+    // Create generators for all threads
+    let mut generators: Vec<_> = (0..config.threads)
         .map(|tid| {
+            let seed = config.seed.unwrap_or(1000);
             (
-                WorkloadGenerator::new(tid, config),
+                WorkloadGenerator::new(tid, config, seed),
                 PendingTracker::new(&config.pending_dir, tid),
             )
         })
-        .collect()
+        .collect();
+
+    info!("Worker: generators created, starting ops");
+
+    let mut current_thread = 0;
+
+    loop {
+        let (ref mut generator, ref pending) = generators[current_thread];
+        let op = generator.next_op();
+
+        match &op {
+            Operation::Put { .. } => put_count += 1,
+            Operation::Delete { .. } => delete_count += 1,
+            Operation::Get { .. } => get_count += 1,
+            _ => {}
+        }
+
+        match execute_op(&mut client, refstore, pending, config, op) {
+            Ok(_) => ops_count += 1,
+            Err(e) => {
+                errors += 1;
+                warn!("Workload error"; "error" => ?e);
+            }
+        }
+
+        current_thread = (current_thread + 1) % generators.len();
+
+        // Report progress every 100 ops
+        if ops_count % 100 == 0 {
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let total_keys = put_count * config.batch_size as u64
+                           + delete_count * config.batch_size as u64;
+            let keys_per_sec = total_keys as f64 / elapsed;
+
+            info!(
+                "Progress";
+                "total_ops" => ops_count,
+                "put_ops" => put_count,
+                "delete_ops" => delete_count,
+                "get_ops" => get_count,
+                "errors" => errors,
+                "keys_per_sec" => format!("{:.0}", keys_per_sec),
+                "elapsed_s" => format!("{:.1}", elapsed)
+            );
+        }
+    }
 }
 
-fn perform_batch_sync(
-    refstore: &RefStore,
-    generators: &[(WorkloadGenerator, PendingTracker)],
-    batch_ops: u64,
-) {
-    if let Err(e) = refstore.sync() {
-        warn!("Failed to sync refstore"; "error" => ?e);
-        return;
-    }
-
-    for (_, pending) in generators {
-        pending.clear();
-    }
-
-    debug!("Periodic sync completed"; "batch_ops" => batch_ops);
-}
-
-/// Execute an operation with crash consistency tracking.
+/// Execute an operation with crash consistency tracking and batch support.
 fn execute_op(
-    cluster: &StressCluster,
+    client: &mut ClusterClient,
     refstore: &RefStore,
     pending: &PendingTracker,
+    config: &StressConfig,
     op: Operation,
 ) -> Result<()> {
     match op {
         Operation::Put { key, value } => {
-            // Mark key as pending before write
-            pending.set(&key);
+            let batch_size = config.batch_size;
 
-            debug!("PUT START"; "key" => ?String::from_utf8_lossy(&key), "value_len" => value.len());
-            if cluster.put(&key, &value).is_ok() {
-                let _ = refstore.put(&key, &value);
-                debug!("PUT SUCCESS"; "key" => ?String::from_utf8_lossy(&key));
+            // Parse base key number
+            let base_key_str = String::from_utf8_lossy(&key);
+            let base_num = if let Some(num_str) = base_key_str.strip_prefix("xstress_") {
+                num_str.parse::<u64>().unwrap_or(0)
             } else {
-                warn!("PUT FAILED"; "key" => ?String::from_utf8_lossy(&key));
+                0
+            };
+
+            // Generate batch of mutations
+            let mut mutations = Vec::with_capacity(batch_size);
+            let mut batch_kvs = Vec::with_capacity(batch_size);
+
+            for i in 0..batch_size {
+                let batch_key = format!("xstress_{:016}", base_num + i as u64).into_bytes();
+                pending.set(&batch_key);
+
+                let mut mutation = Mutation::default();
+                mutation.op = Op::Put;
+                mutation.key = Bytes::from(batch_key.clone());
+                mutation.value = Bytes::from(value.clone());
+                mutations.push(mutation);
+
+                batch_kvs.push((batch_key, value.clone()));
             }
-            // Pending cleared in batch after refstore sync
+
+            pending.flush();
+
+            // Execute batch
+            client.kv_mutate(mutations)?;
+
+            // Update RefStore
+            refstore.put_batch(&batch_kvs)?;
+            pending.clear();
         }
         Operation::Delete { key } => {
-            // Mark key as pending before delete
-            pending.set(&key);
+            let batch_size = config.batch_size;
 
-            debug!("DELETE START"; "key" => ?String::from_utf8_lossy(&key));
-            if cluster.delete(&key).is_ok() {
-                let _ = refstore.delete(&key);
-                debug!("DELETE SUCCESS"; "key" => ?String::from_utf8_lossy(&key));
+            // Parse base key number
+            let base_key_str = String::from_utf8_lossy(&key);
+            let base_num = if let Some(num_str) = base_key_str.strip_prefix("xstress_") {
+                num_str.parse::<u64>().unwrap_or(0)
             } else {
-                warn!("DELETE FAILED"; "key" => ?String::from_utf8_lossy(&key));
+                0
+            };
+
+            // Generate batch of delete mutations
+            let mut mutations = Vec::with_capacity(batch_size);
+            let mut batch_keys = Vec::with_capacity(batch_size);
+
+            for i in 0..batch_size {
+                let batch_key = format!("xstress_{:016}", base_num + i as u64).into_bytes();
+                pending.set(&batch_key);
+
+                let mut mutation = Mutation::default();
+                mutation.op = Op::Del;
+                mutation.key = Bytes::from(batch_key.clone());
+                mutations.push(mutation);
+
+                batch_keys.push(batch_key);
             }
-            // Pending cleared in batch after refstore sync
+
+            pending.flush();
+
+            // Execute batch
+            client.kv_mutate(mutations)?;
+
+            // Update RefStore
+            refstore.delete_batch(&batch_keys)?;
+            pending.clear();
         }
         Operation::Get { key } => {
-            let cluster_val = cluster.get(&key).ok().flatten();
+            let ts = client.get_ts().into_inner();
+            let cluster_val = client.kv_get(&key, ts).ok().flatten();
             let refstore_val = refstore.get(&key).ok().flatten();
             assert_eq!(
                 cluster_val,
@@ -257,15 +205,15 @@ fn execute_op(
                 String::from_utf8_lossy(&key)
             );
         }
+        _ => {
+            // Skip unsupported operations for now
+        }
     }
     Ok(())
 }
 
 /// Entry point for worker subprocess.
-///
-/// Called when the binary is run with STRESS_WORKER=1 environment variable.
 pub fn worker_main() {
-    // Initialize logger for worker subprocess
     test_util::init_log_for_test();
 
     if let Err(e) = run_worker() {
