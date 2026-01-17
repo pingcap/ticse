@@ -133,6 +133,7 @@ macro_rules! handle_request {
             let task = async move {
                 let resp = resp.await?;
                 sink.success(resp).await?;
+                GRPC_MSG_COUNTER.$fn_name.inc();
                 GRPC_MSG_HISTOGRAM_STATIC
                     .$fn_name
                     .observe(duration_to_sec(begin_instant.saturating_elapsed()));

@@ -595,6 +595,7 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
+                KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["head"]).inc();
                 return Ok(resp.headers.clone());
             }
             let err = result.unwrap_err();
@@ -753,6 +754,8 @@ impl S3FsCore {
                             retry_cnt
                         );
 
+                        KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["read"]).inc();
+
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
                             .inc_by(object_len);
@@ -874,6 +877,7 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
+                KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["write"]).inc();
                 KVENGINE_DFS_THROUGHPUT_VEC
                     .with_label_values(&["write"])
                     .inc_by(data_len as u64);
@@ -924,6 +928,7 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
+                KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["delete"]).inc();
                 KVENGINE_DFS_LATENCY_VEC
                     .with_label_values(&["delete"])
                     .observe(start_time.saturating_elapsed().as_millis() as f64);
