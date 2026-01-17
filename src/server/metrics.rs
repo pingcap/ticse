@@ -127,6 +127,10 @@ make_auto_flush_static_metric! {
         "type" => GrpcTypeKind,
     }
 
+    pub struct GrpcMsgCounterVec: LocalIntCounter {
+        "type" => GrpcTypeKind,
+    }
+
     pub struct GrpcProxyMsgCounterVec: LocalIntCounter {
         "type" => GrpcTypeKind,
         "success" => WhetherSuccess,
@@ -209,6 +213,12 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref GRPC_MSG_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_msg_total",
+        "Total number of handled grpc messages",
+        &["type"]
+    )
+    .unwrap();
     pub static ref GRPC_PROXY_MSG_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_grpc_proxy_msg_total",
         "Total number of handle grpc proxy message",
@@ -284,6 +294,8 @@ lazy_static! {
         auto_flush_from!(RESOLVE_STORE_COUNTER, ResolveStoreCounterVec);
     pub static ref GRPC_MSG_FAIL_COUNTER: GrpcMsgFailCounterVec =
         auto_flush_from!(GRPC_MSG_FAIL_COUNTER_VEC, GrpcMsgFailCounterVec);
+    pub static ref GRPC_MSG_COUNTER: GrpcMsgCounterVec =
+        auto_flush_from!(GRPC_MSG_COUNTER_VEC, GrpcMsgCounterVec);
     pub static ref GRPC_PROXY_MSG_COUNTER: GrpcProxyMsgCounterVec =
         auto_flush_from!(GRPC_PROXY_MSG_COUNTER_VEC, GrpcProxyMsgCounterVec);
     pub static ref GC_KEYS_COUNTER_STATIC: GcKeysCounterVec =

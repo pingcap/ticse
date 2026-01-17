@@ -25,6 +25,10 @@ use crate::{
     store::{
         Callback, Peer, PeerMsg, RaftCommand, ReadResponse, RegionSnapshot, RequestInspector,
         RequestPolicy, cf_name_to_num, cmd_resp, util,
+        metrics::{
+            RFSTORE_LOCAL_READER_EXECUTED_CMD_COUNTER_VEC, RFSTORE_LOCAL_READER_EXECUTED_REQUESTS,
+            RFSTORE_LOCAL_READER_REDIRECT_REQUESTS,
+        },
     },
 };
 
@@ -351,8 +355,22 @@ impl LocalReader {
                         };
                         if !delegate.is_in_leader_lease(snapshot_ts) {
                             // Forward to raftstore.
+                            RFSTORE_LOCAL_READER_REDIRECT_REQUESTS.inc();
                             self.redirect(RaftCommand::new(req, cb));
                             return;
+                        }
+
+                        RFSTORE_LOCAL_READER_EXECUTED_REQUESTS.inc();
+                        for r in req.get_requests() {
+                            let cmd = match r.get_cmd_type() {
+                                CmdType::Get => "get",
+                                CmdType::Snap => "snap",
+                                CmdType::ReadIndex => "read_index",
+                                _ => "other",
+                            };
+                            RFSTORE_LOCAL_READER_EXECUTED_CMD_COUNTER_VEC
+                                .with_label_values(&[cmd])
+                                .inc();
                         }
                         self.execute(&req, &delegate.region, None, read_id)
                     }
@@ -366,7 +384,10 @@ impl LocalReader {
                 cb.invoke_read(response);
             }
             // Forward to raftstore.
-            Ok(None) => self.redirect(RaftCommand::new(req, cb)),
+            Ok(None) => {
+                RFSTORE_LOCAL_READER_REDIRECT_REQUESTS.inc();
+                self.redirect(RaftCommand::new(req, cb))
+            }
             Err(e) => {
                 let mut response = cmd_resp::new_error(e);
                 if let Some(delegate) = self.get_delegate(req.get_header().get_region_id()) {

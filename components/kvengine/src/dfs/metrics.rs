@@ -121,6 +121,12 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_OP_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_dfs_op_total",
+        "Total number of kvengine dfs operations",
+        &["type"]
+    )
+    .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",

@@ -21,6 +21,12 @@ pub fn ensure_columns_decoded(
     input_physical_columns: &mut LazyBatchColumnVec,
     input_logical_rows: &[usize],
 ) -> Result<()> {
+    if !exprs.is_empty() && !input_logical_rows.is_empty() {
+        let rows = input_logical_rows.len() as u64;
+        let exprs_len = exprs.len() as u64;
+        tidb_query_common::metrics::COPR_RPN_ROW_EXPR_WORK
+            .inc_by(rows.saturating_mul(exprs_len));
+    }
     for expr in exprs {
         expr.ensure_columns_decoded(ctx, schema, input_physical_columns, input_logical_rows)?;
     }
@@ -41,6 +47,12 @@ pub unsafe fn eval_exprs_decoded_no_lifetime(
         &*(v as *const T)
     }
 
+    if !exprs.is_empty() && !input_logical_rows.is_empty() {
+        let rows = input_logical_rows.len() as u64;
+        let exprs_len = exprs.len() as u64;
+        tidb_query_common::metrics::COPR_RPN_ROW_EXPR_WORK
+            .inc_by(rows.saturating_mul(exprs_len));
+    }
     for expr in exprs {
         output.push(erase_lifetime(expr).eval_decoded(
             ctx,

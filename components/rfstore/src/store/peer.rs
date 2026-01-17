@@ -72,6 +72,7 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
+use super::metrics::RFSTORE_PROPOSE_LOG_SIZE_HISTOGRAM;
 use crate::{RaftRouter, errors::*};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
@@ -3729,6 +3730,8 @@ impl Peer {
             req.write_to_bytes()?
         };
 
+        RFSTORE_PROPOSE_LOG_SIZE_HISTOGRAM.observe(data.len() as f64);
+
         if data.len() as u64 > raft_ctx.cfg.raft_entry_max_size.0 {
             error!(
                 "entry is too large";
@@ -3869,6 +3872,7 @@ impl Peer {
         }
 
         let data = req.write_to_bytes()?;
+        RFSTORE_PROPOSE_LOG_SIZE_HISTOGRAM.observe(data.len() as f64);
         let admin = req.get_admin_request();
         let res = if admin.has_change_peer() {
             self.propose_conf_change_internal(ctx, admin.get_change_peer(), data)

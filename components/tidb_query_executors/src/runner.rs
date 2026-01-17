@@ -78,6 +78,11 @@ pub struct BatchExecutorsRunner<SS> {
 
     exec_stats: ExecuteStats,
 
+    /// Executor type per execution summary slot index.
+    ///
+    /// Used to export ExecSummary (rows/iterations) as Prometheus counters.
+    executor_types: Vec<tidb_query_common::metrics::ExecutorName>,
+
     /// Maximum rows to return in batch stream mode.
     stream_row_limit: usize,
 
@@ -263,12 +268,18 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
-) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
+) -> Result<(
+    Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
+    Vec<tidb_query_common::metrics::ExecutorName>,
+)> {
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
         .next()
         .ok_or_else(|| other_err!("No executors"))?;
+
+    let mut executor_types: Vec<tidb_query_common::metrics::ExecutorName> =
+        Vec::with_capacity(executors_len);
 
     let mut summary_slot_index = 0;
     // Limit executor use this flag to check if its src is table/index scan.
@@ -279,6 +290,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     {
         ExecType::TypeTableScan => {
             EXECUTOR_COUNT_METRICS.batch_table_scan.inc();
+            executor_types.push(tidb_query_common::metrics::ExecutorName::batch_table_scan);
 
             let table_scan = first_ed.take_tbl_scan();
 
@@ -296,6 +308,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         }
         ExecType::TypeIndexScan => {
             EXECUTOR_COUNT_METRICS.batch_index_scan.inc();
+            executor_types.push(tidb_query_common::metrics::ExecutorName::batch_index_scan);
 
             let mut descriptor = first_ed.take_idx_scan();
             let columns_info = descriptor.take_columns().into();
@@ -348,6 +361,26 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             if children.is_empty() {
                 children.reserve(next_parent_index - summary_slot_index);
             }
+
+            // This executor descriptor is not built into the main pipeline at this point,
+            // but it still has a dedicated execution summary slot.
+            let child_tp = item.1.get_tp();
+            let tp = match child_tp {
+                ExecType::TypeTableScan => tidb_query_common::metrics::ExecutorName::batch_table_scan,
+                ExecType::TypeIndexScan => tidb_query_common::metrics::ExecutorName::batch_index_scan,
+                ExecType::TypeSelection => tidb_query_common::metrics::ExecutorName::batch_selection,
+                ExecType::TypeProjection => tidb_query_common::metrics::ExecutorName::batch_projection,
+                ExecType::TypeLimit => tidb_query_common::metrics::ExecutorName::batch_limit,
+                ExecType::TypeTopN => tidb_query_common::metrics::ExecutorName::batch_top_n,
+                ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
+                    // Will be refined when actually built if needed.
+                    tidb_query_common::metrics::ExecutorName::batch_simple_aggr
+                }
+                ExecType::TypeIndexLookUp => tidb_query_common::metrics::ExecutorName::batch_index_lookup,
+                _ => tidb_query_common::metrics::ExecutorName::batch_table_scan,
+            };
+            executor_types.push(tp);
+
             children.push(item);
             continue;
         }
@@ -357,6 +390,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_selection);
 
                 Box::new(
                     BatchSelectionExecutor::new(
@@ -369,6 +403,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_projection);
 
                 Box::new(
                     BatchProjectionExecutor::new(
@@ -383,6 +418,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 if ed.get_aggregation().get_group_by().is_empty() =>
             {
                 EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_simple_aggr);
 
                 Box::new(
                     BatchSimpleAggregationExecutor::new(
@@ -396,6 +432,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeAggregation => {
                 if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation()).is_ok() {
                     EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
+                    executor_types
+                        .push(tidb_query_common::metrics::ExecutorName::batch_fast_hash_aggr);
 
                     Box::new(
                         BatchFastHashAggregationExecutor::new(
@@ -408,6 +446,8 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     )
                 } else {
                     EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+                    executor_types
+                        .push(tidb_query_common::metrics::ExecutorName::batch_slow_hash_aggr);
 
                     Box::new(
                         BatchSlowHashAggregationExecutor::new(
@@ -422,6 +462,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeStreamAgg => {
                 EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_stream_aggr);
 
                 Box::new(
                     BatchStreamAggregationExecutor::new(
@@ -435,6 +476,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_limit);
 
                 let mut d = ed.take_limit();
 
@@ -472,6 +514,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_top_n);
 
                 let mut d = ed.take_top_n();
                 let order_bys = d.get_order_by().len();
@@ -514,6 +557,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeIndexLookUp => {
                 EXECUTOR_COUNT_METRICS.batch_index_lookup.inc();
+                executor_types.push(tidb_query_common::metrics::ExecutorName::batch_index_lookup);
                 if children.len() != 1 {
                     return Err(other_err!(
                         "IndexLookUp should have one child executor, but got {}",
@@ -527,6 +571,14 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                         "IndexLookup's child should be TableScan, but got {:?}",
                         child.get_tp()
                     ));
+                }
+
+                // IndexLookup's TableScan is executed inside the IndexLookup executor, but its
+                // ExecSummary slot is still represented in the DAG executor list.
+                // Make the exported label match the existing executor counter.
+                if summary_slot_index >= 1 {
+                    executor_types[summary_slot_index - 1] =
+                        tidb_query_common::metrics::ExecutorName::batch_index_lookup_table_scan;
                 }
 
                 let channel_ids = intermediate_output_descriptors
@@ -602,7 +654,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         is_src_scan_executor = false;
     }
 
-    Ok(executor)
+    Ok((executor, executor_types))
 }
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
@@ -625,7 +677,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.paging_size = paging_size;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
-        let out_most_executor = build_executors::<_, F>(
+        let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
@@ -699,6 +751,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             config,
             collect_exec_summary,
             exec_stats,
+            executor_types,
             stream_row_limit,
             encode_type,
             paging_size,
@@ -707,6 +760,18 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             intermediate_channels,
             reserved_intermediate_results: None,
         })
+    }
+
+    #[inline]
+    fn report_exec_summary_metrics(&self) {
+        use tidb_query_common::metrics::{record_executor_iterations, record_executor_output_rows};
+
+        for (idx, summary) in self.exec_stats.summary_per_executor.iter().enumerate() {
+            if let Some(tp) = self.executor_types.get(idx).copied() {
+                record_executor_output_rows(tp, summary.num_produced_rows as u64);
+                record_executor_iterations(tp, summary.num_iterations as u64);
+            }
+        }
     }
 
     fn batch_initial_size() -> usize {
@@ -798,6 +863,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             if drained.stop() || self.paging_size.is_some_and(|p| record_all >= p as usize) {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
+
+                // Export per-executor compute volume counters.
+                self.report_exec_summary_metrics();
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
                 } else {
@@ -1020,6 +1088,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<StreamResponse> {
         self.out_most_executor
             .collect_exec_stats(&mut self.exec_stats);
+
+        // Export per-executor compute volume counters.
+        self.report_exec_summary_metrics();
 
         let mut s_resp = StreamResponse::default();
         s_resp.set_data(box_try!(chunk.write_to_bytes()));
@@ -1403,6 +1474,7 @@ mod tests {
                 Arc::new(cfg.clone()),
                 None,
             )
+            .map(|(executor, _executor_types)| executor)
         }
 
         let mut executor =

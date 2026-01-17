@@ -307,6 +307,9 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
             )?;
         }
 
+        let mut new_groups: u64 = 0;
+        let mut group_key_bytes: u64 = 0;
+
         for logical_row_idx in 0..logical_rows_len {
             let offset_begin = self.group_key_buffer.len();
 
@@ -348,6 +351,8 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
 
             // End of the sortkey columns
             let group_key_ref_end = self.group_key_buffer.len();
+            group_key_bytes = group_key_bytes
+                .saturating_add(group_key_ref_end.saturating_sub(offset_begin) as u64);
 
             // Encode bytes column in original form to extra group by columns, which is to
             // be returned as group by results
@@ -403,6 +408,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
                 HashMapEntry::Vacant(entry) => {
                     // if it's a new group, the group index is the current group count
                     entry.insert(group_len);
+                    new_groups += 1;
                     for aggr_fn in &entities.each_aggr_fn {
                         self.states.push(aggr_fn.create_state());
                     }
@@ -421,6 +427,36 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
             };
             self.states_offset_each_logical_row
                 .push(group_index * aggr_fn_len);
+        }
+
+        // HashAgg compute-volume counters (counter-only, no durations).
+        let input_rows_u64 = input_logical_rows.len() as u64;
+        let aggr_fn_len_u64 = entities.each_aggr_fn.len() as u64;
+        if input_rows_u64 > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_slow_hash_aggr,
+                input_rows_u64,
+            );
+            tidb_query_common::metrics::record_executor_work(
+                tidb_query_common::metrics::ExecutorName::batch_slow_hash_aggr,
+                input_rows_u64,
+            );
+        }
+        tidb_query_common::metrics::COPR_HASH_AGGR_PROBE_OPS
+            .with_label_values(&["slow"])
+            .inc_by(input_rows_u64);
+        if group_key_bytes > 0 {
+            tidb_query_common::metrics::COPR_HASH_AGGR_GROUP_KEY_BYTES
+                .with_label_values(&["slow"])
+                .inc_by(group_key_bytes);
+        }
+        let aggr_fn_ops_u64 = input_rows_u64
+            .saturating_mul(aggr_fn_len_u64)
+            .saturating_add(new_groups.saturating_mul(aggr_fn_len_u64));
+        if aggr_fn_ops_u64 > 0 {
+            tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_FN_OPS
+                .with_label_values(&["slow"])
+                .inc_by(aggr_fn_ops_u64);
         }
 
         // 2. Update states according to the group.

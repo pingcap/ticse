@@ -179,8 +179,34 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
             ..
         } = src_result;
         let logical_len = logical_rows.len();
+
+        let input_rows = logical_len as u64;
+        if input_rows > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_projection,
+                input_rows,
+            );
+        }
+
         let extra_common_keys = src_result.physical_columns.take_extra_common_handle_keys();
         let mut new_extra_common_keys = None;
+
+        // Projection compute-volume proxy:
+        // - fast path (no expr eval): rows * selected_columns
+        // - expr path: rows * exprs
+        if is_drained.is_ok() && logical_len != 0 {
+            let ops = if self.no_dup_column_ref_only {
+                (logical_len as u64).saturating_mul(self.column_offsets.len() as u64)
+            } else {
+                (logical_len as u64).saturating_mul(self.exprs.len() as u64)
+            };
+            if ops > 0 {
+                tidb_query_common::metrics::record_executor_work(
+                    tidb_query_common::metrics::ExecutorName::batch_projection,
+                    ops,
+                );
+            }
+        }
 
         if is_drained.is_ok() && logical_len != 0 {
             if self.no_dup_column_ref_only {

@@ -209,6 +209,25 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             (src_result.physical_columns, src_result.logical_rows);
 
         if !logical_rows.is_empty() {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_top_n,
+                logical_rows.len() as u64,
+            );
+            let rows = logical_rows.len() as u64;
+            let order_by_len = self.order_exprs.len() as u64;
+            let n = self.n.max(1) as u64;
+            let log2n = 64 - (n.max(2).leading_zeros() as u64) - 1;
+            let compare_ops = rows
+                .saturating_mul(order_by_len)
+                .saturating_mul(log2n.max(1));
+            tidb_query_common::metrics::COPR_TOPN_INPUT_ROWS.inc_by(rows);
+            if compare_ops > 0 {
+                tidb_query_common::metrics::record_executor_work(
+                    tidb_query_common::metrics::ExecutorName::batch_top_n,
+                    compare_ops,
+                );
+            }
+
             ensure_columns_decoded(
                 &mut self.context,
                 &self.order_exprs,

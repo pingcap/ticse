@@ -74,6 +74,7 @@ use std::{
 use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
+use engine_rocks::PerfContext;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
 use futures::prelude::*;
 use hex;
@@ -603,6 +604,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let stage_snap_recv_ts = begin_instant;
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();
+                let block_decompress_time_before = PerfContext::get().block_decompress_time();
                 let result = {
                     let snap_store = CloudStore::new(
                         snapshot,
@@ -625,7 +627,30 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
                     })
                 };
+                let block_decompress_time_delta = PerfContext::get()
+                    .block_decompress_time()
+                    .saturating_sub(block_decompress_time_before);
                 metrics::tls_collect_scan_details(CMD, &statistics);
+                
+                // Collect aggregated workload metrics for CPU billing
+                metrics::KV_COMMAND_PROCESSED_VERSIONS
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.write.processed_keys as u64);
+                metrics::KV_COMMAND_BLOCK_DECOMPRESS_TIME_NANOS
+                    .with_label_values(&["get"])
+                    .inc_by(block_decompress_time_delta);
+                if result.is_ok() {
+                    metrics::KV_COMMAND_PROCESSED_KEYS
+                        .with_label_values(&["get"])
+                        .inc_by(1); // 1 key per get request
+                }
+                metrics::KV_COMMAND_PROCESSED_BYTES
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.processed_size as u64);
+                metrics::KV_COMMAND_LOCK_CHECKS
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.lock.processed_keys as u64);
+                
                 metrics::tls_collect_read_flow(
                     ctx.get_region_id(),
                     Some(key.as_encoded()),
@@ -958,6 +983,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let stage_snap_recv_ts = begin_instant;
                     let mut statistics = Vec::with_capacity(keys.len());
                     let buckets = snapshot.ext().get_buckets();
+                    let requested_keys = keys.len() as u64;
+                    let block_decompress_time_before = PerfContext::get().block_decompress_time();
                     let (result, stats) = {
                         let snap_store = CloudStore::new(
                             snapshot,
@@ -1007,7 +1034,28 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         });
                         (result, stats)
                     };
+                    let block_decompress_time_delta = PerfContext::get()
+                        .block_decompress_time()
+                        .saturating_sub(block_decompress_time_before);
                     metrics::tls_collect_scan_details(CMD, &stats);
+                    
+                    // Collect aggregated workload metrics for CPU billing
+                    metrics::KV_COMMAND_PROCESSED_VERSIONS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.write.processed_keys as u64);
+                    metrics::KV_COMMAND_BLOCK_DECOMPRESS_TIME_NANOS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(block_decompress_time_delta);
+                    metrics::KV_COMMAND_PROCESSED_KEYS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(requested_keys);
+                    metrics::KV_COMMAND_PROCESSED_BYTES
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.processed_size as u64);
+                    metrics::KV_COMMAND_LOCK_CHECKS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.lock.processed_keys as u64);
+                    
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                         .get(CMD)

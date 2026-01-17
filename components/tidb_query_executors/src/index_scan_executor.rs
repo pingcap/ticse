@@ -151,6 +151,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         };
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
+                executor_name: tidb_query_common::metrics::ExecutorName::batch_index_scan,
                 imp,
                 storage,
                 key_ranges,
