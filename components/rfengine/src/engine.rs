@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread::JoinHandle,
@@ -194,6 +194,8 @@ pub struct RfEngineCore {
     pub(crate) dfs_statistics: Arc<DfsMeter>,
 
     pub(crate) dfs_worker_healthy: Healthy,
+    // Stop accepting writes after async WAL failure to avoid losing recovery data.
+    pub(crate) async_wal_healthy: Arc<AtomicBool>,
 
     /// unix mill of last rotate.
     pub(crate) last_rotate_time: Arc<AtomicI64>,
@@ -268,6 +270,7 @@ impl RfEngineCore {
             )?)
         };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
+        let async_wal_healthy = Arc::new(AtomicBool::new(true));
         let peer_rlog_files = Arc::new(ArcSwap::from_pointee(manifest.peer_rlog_files()));
         let mut en = Self {
             dir: dir.to_owned(),
@@ -286,6 +289,7 @@ impl RfEngineCore {
             _lock: lock,
             dfs_statistics: Arc::default(),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
+            async_wal_healthy: async_wal_healthy.clone(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
         };
@@ -338,6 +342,7 @@ impl RfEngineCore {
                 dir.to_owned(),
                 epoch_id,
                 async_wal_writer,
+                async_wal_healthy.clone(),
                 service_rx,
                 manifest,
                 compacted_epoch.clone(),
@@ -426,6 +431,9 @@ impl RfEngineCore {
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now_coarse();
         let wb = Arc::new(wb.into_vector());
+        if self.is_async_wal_enabled() && !self.async_wal_healthy.load(Ordering::SeqCst) {
+            return Err(Error::Other("async wal writer is unhealthy".to_owned()));
+        }
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
 

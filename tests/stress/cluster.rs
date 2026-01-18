@@ -1,8 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use cloud_server::status_server::SstMeta;
 use pd_client::PdClient;
 use security::SecurityConfig;
@@ -12,10 +16,12 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::config::ReadableSize;
-use tikv_util::codec::bytes::encode_bytes;
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 
 use crate::{config::StressConfig, ingest_helper};
+
+/// Default timeout for async operations.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NODE_ID: u16 = 1;
 
@@ -68,8 +74,7 @@ impl StressCluster {
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
         let data_dir = self.config.data_dir.clone();
-        let cluster_ext =
-            ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
+        let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 // Configure for stress testing - use consistent paths across restarts
                 conf.storage.data_dir = data_dir_str.clone();
@@ -99,12 +104,11 @@ impl StressCluster {
     }
 
     /// Graceful stop.
-    #[allow(dead_code)]
     pub fn stop(&mut self) {
         let mut guard = self.inner.lock().unwrap();
-        // Note: stop_node() requires &mut which Arc doesn't provide
-        // Since this is dead code, we just clear the cluster reference
-        *guard = None;
+        if let Some(mut cluster_ext) = guard.take() {
+            cluster_ext.stop();
+        }
     }
 
     /// Start cluster for restart with existing data.
@@ -122,8 +126,7 @@ impl StressCluster {
         }
 
         let data_dir = self.config.data_dir.clone();
-        let cluster_ext =
-            ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
+        let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 conf.storage.data_dir = data_dir_str.clone();
                 conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
@@ -214,15 +217,13 @@ impl StressCluster {
 
     /// Delete a range of keys using unsafe_destroy_range.
     pub fn unsafe_destroy_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<()> {
-        use std::time::Duration;
-
-        let runtime = tokio::runtime::Runtime::new()
-            .map_err(|e| anyhow::anyhow!("failed to create runtime: {}", e))?;
+        let runtime =
+            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
 
         runtime.block_on(async {
             let txn_client = self.new_txn_client().await?;
             txn_client
-                .kv_unsafe_destroy_range(start_key, end_key, Duration::from_secs(30))
+                .kv_unsafe_destroy_range(start_key, end_key, DEFAULT_TIMEOUT)
                 .await
                 .map_err(|e| anyhow::anyhow!("unsafe_destroy_range failed: {:?}", e))
         })
@@ -235,26 +236,29 @@ impl StressCluster {
         end_key: &[u8],
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        use std::time::Duration;
-
-        let runtime = tokio::runtime::Runtime::new()
-            .map_err(|e| anyhow::anyhow!("failed to create runtime: {}", e))?;
+        let runtime =
+            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
 
         runtime.block_on(async {
             let txn_client = self.new_txn_client().await?;
             let kvs_iter = txn_client
-                .kv_scan(
-                    Some((start_key, end_key)),
-                    limit,
-                    Duration::from_secs(30),
-                )
+                .kv_scan(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
                 .await
                 .map_err(|e| anyhow::anyhow!("scan failed: {:?}", e))?;
 
-            let kvs: Vec<(Vec<u8>, Vec<u8>)> =
-                kvs_iter.map(|kv| (kv.0.into(), kv.1)).collect();
+            // Normalize keys by adding keyspace prefix if missing
+            let mut kvs = Vec::new();
+            for kv in kvs_iter {
+                let mut key: Vec<u8> = kv.0.into();
+                if ApiV2::get_keyspace_prefix(&key).is_none() {
+                    let mut prefixed = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
+                    prefixed.extend_from_slice(&key);
+                    key = prefixed;
+                }
+                kvs.push((key, kv.1));
+            }
 
-            Ok::<Vec<(Vec<u8>, Vec<u8>)>, anyhow::Error>(kvs)
+            Ok(kvs)
         })
     }
 
@@ -272,29 +276,42 @@ impl StressCluster {
         ingest_helper::ingest_sst(cluster_ext, sst_meta, target_key)
     }
 
+    fn select_region_id(cluster_ext: &ServerClusterExt) -> Result<u64> {
+        let pd_client = cluster_ext.get_pd_client();
+        let start_key = Vec::new();
+        let region = pd_client
+            .get_region(&start_key)
+            .map_err(|e| anyhow::anyhow!("get_region failed: {:?}", e))?;
+        let region_id = region.get_id();
+        if region_id == 0 {
+            anyhow::bail!("no region found");
+        }
+        Ok(region_id)
+    }
+
     /// Flush memtable for region.
     pub fn flush(&self) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        // Use region 1 (default region for single-region stress test)
+        // Use a valid region ID from PD to avoid compaction/flush targeting stale
+        // regions.
+        let region_id = Self::select_region_id(cluster_ext)?;
         cluster_ext
-            .flush_memtable(1)
+            .flush_memtable(region_id)
             .map_err(|e| anyhow::anyhow!("flush failed: {:?}", e))
     }
 
     /// Trigger major compaction for region.
     pub fn compact(&self) -> Result<()> {
-        use std::time::Duration;
-
         use test_cloud_server::MajorCompactionTarget;
 
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        // Trigger major compaction for region 1
+        let region_id = Self::select_region_id(cluster_ext)?;
         cluster_ext.request_major_compaction(
-            MajorCompactionTarget::Region(1),
+            MajorCompactionTarget::Region(region_id),
             false,
-            Duration::from_secs(30),
+            DEFAULT_TIMEOUT,
         );
         Ok(())
     }
@@ -354,18 +371,18 @@ impl StressCluster {
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         let pd_client = cluster_ext.get_pd_client();
 
+        // Encode, sort and deduplicate split keys
         let mut keys: Vec<Vec<u8>> = split_keys.iter().map(|k| encode_bytes(k)).collect();
         keys.sort();
         keys.dedup();
 
-        let runtime = tokio::runtime::Runtime::new()
-            .map_err(|e| anyhow::anyhow!("failed to create runtime: {}", e))?;
+        let runtime =
+            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
 
         runtime
-            .block_on(pd_client.split_regions_with_retry(keys, std::time::Duration::from_secs(60)))
-            .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))?;
-
-        Ok(())
+            .block_on(pd_client.split_regions_with_retry(keys, Duration::from_secs(60)))
+            .map(|_| ()) // Discard the returned region IDs
+            .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))
     }
 
     /// Merge two regions identified by their keys.

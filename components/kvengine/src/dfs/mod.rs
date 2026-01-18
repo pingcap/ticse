@@ -25,8 +25,8 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use fail::fail_point;
 pub use config::Config as DFSConfig;
+use fail::fail_point;
 use file_system;
 use metrics::*;
 use moka::future::ConcurrentCacheExt;

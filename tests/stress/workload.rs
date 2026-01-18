@@ -2,8 +2,17 @@
 
 //! Workload generator for stress testing.
 //!
-//! Generates random put/get/delete operations for crash consistency testing.
+//! Generates random operations for crash consistency testing. Operations
+//! include:
+//! - Basic CRUD: Put, Get, Delete
+//! - Range operations: Scan, DeleteRange, BatchGet
+//! - Storage operations: Ingest, Flush, Compaction
+//! - Region operations: Split, Merge, BatchSplit
+//!
+//! Each thread owns a separate key range to avoid conflicts:
+//! `Thread N owns keys [N * key_range, (N+1) * key_range)`
 
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::config::StressConfig;
@@ -48,6 +57,22 @@ pub enum Operation {
         source_key: Vec<u8>,
         target_key: Vec<u8>,
     },
+}
+
+pub const USER_KEY_PREFIX: &str = "stress_";
+
+pub fn make_user_key(key_num: u64) -> Vec<u8> {
+    let mut key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
+    key.extend_from_slice(format!("{}{:016}", USER_KEY_PREFIX, key_num).as_bytes());
+    key
+}
+
+pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
+    let prefix = ApiV2::get_keyspace_prefix(key)?;
+    let user_key = &key[prefix.len()..];
+    let user_str = std::str::from_utf8(user_key).ok()?;
+    let num_str = user_str.strip_prefix(USER_KEY_PREFIX)?;
+    num_str.parse().ok()
 }
 
 /// Generator for random workload operations.
@@ -103,70 +128,76 @@ impl WorkloadGenerator {
         }
     }
 
+    fn make_key(&self, key_num: u64) -> Vec<u8> {
+        make_user_key(key_num)
+    }
+
     /// Generate the next operation.
     ///
-    /// Normal operations (Put/Get/Delete) are distributed as:
-    /// - 35% Put
-    /// - 20% Get
-    /// - 45% Delete
+    /// ## Operation Distribution
     ///
-    /// Background operations (Ingest/Flush/Compaction) are triggered
-    /// probabilistically using one_in parameters (RocksDB-style).
-    /// For example, ingest_one_in=100 means on average one ingest
-    /// operation per 100 operations.
+    /// **Background operations** (checked first, probabilistic):
+    /// - `ingest_one_in`: Build SST file and ingest into kvengine
+    /// - `flush_one_in`: Flush memtable to L0
+    /// - `compaction_one_in`: Trigger manual compaction
+    /// - `split_one_in`: Split region at random key
+    /// - `merge_one_in`: Merge two adjacent regions
+    /// - `batch_split_one_in`: Split region at multiple keys
+    /// - `delete_range_one_in`: Delete range of keys
+    /// - `scan_one_in`: Scan range and verify against RefStore
+    /// - `batch_get_one_in`: Batch get and verify against RefStore
+    ///
+    /// **Normal operations** (when no background op triggered):
+    /// - 35% Put: Write key-value pairs
+    /// - 20% Get: Read and verify single key
+    /// - 45% Delete: Delete key-value pairs
+    ///
+    /// The heavy delete ratio helps stress compaction and tombstone handling.
     pub fn next_op(&mut self) -> Operation {
         self.ops_count += 1;
 
-        // Check background operations first (probabilistic)
+        // Background operations (probabilistic triggers, checked in priority order)
         if self.one_in(self.ingest_one_in) {
             return self.generate_ingest_op();
         }
-
         if self.one_in(self.flush_one_in) {
             return Operation::Flush;
         }
-
         if self.one_in(self.compaction_one_in) {
             return Operation::Compaction;
         }
-
         if self.one_in(self.split_one_in) {
             return self.generate_split_op();
         }
-
         if self.one_in(self.merge_one_in) {
             return self.generate_merge_op();
         }
-
         if self.one_in(self.batch_split_one_in) {
             return self.generate_batch_split_op();
         }
-
         if self.one_in(self.delete_range_one_in) {
             return self.generate_delete_range_op();
         }
-
         if self.one_in(self.scan_one_in) {
             return self.generate_scan_op();
         }
-
         if self.one_in(self.batch_get_one_in) {
             return self.generate_batch_get_op();
         }
 
-        // Normal operations
+        // Normal operations (random distribution)
         let op_type = self.rng.gen_range(0..100);
-
-        if op_type < 35 {
-            let key = self.generate_key();
-            let value = self.generate_value();
-            Operation::Put { key, value }
-        } else if op_type < 55 {
-            let key = self.generate_key();
-            Operation::Get { key }
-        } else {
-            let key = self.generate_key();
-            Operation::Delete { key }
+        match op_type {
+            0..=34 => Operation::Put {
+                key: self.generate_key(),
+                value: self.generate_value(),
+            },
+            35..=54 => Operation::Get {
+                key: self.generate_key(),
+            },
+            _ => Operation::Delete {
+                key: self.generate_key(),
+            },
         }
     }
 
@@ -184,8 +215,8 @@ impl WorkloadGenerator {
         let offset = self.rng.gen_range(0..self.key_range);
         let key_num = base + offset;
 
-        // Keys must start with 'x' for API V2 (TXN_KEY_PREFIX = 0x78 = 'x')
-        format!("xstress_{:016}", key_num).into_bytes()
+        // Include the API V2 keyspace prefix (x + 3 bytes) for transactional keys.
+        self.make_key(key_num)
     }
 
     /// Generate a random value of the configured size.
@@ -292,8 +323,8 @@ impl WorkloadGenerator {
         let start_key_num = base + start_offset;
         let end_key_num = start_key_num + self.delete_range_width;
 
-        let start_key = format!("xstress_{:016}", start_key_num).into_bytes();
-        let end_key = format!("xstress_{:016}", end_key_num).into_bytes();
+        let start_key = self.make_key(start_key_num);
+        let end_key = self.make_key(end_key_num);
 
         Operation::DeleteRange { start_key, end_key }
     }
@@ -320,7 +351,7 @@ impl WorkloadGenerator {
         };
 
         let start_key_num = base + start_offset;
-        let start_key = format!("xstress_{:016}", start_key_num).into_bytes();
+        let start_key = self.make_key(start_key_num);
 
         Operation::Scan { start_key, limit }
     }

@@ -780,7 +780,9 @@ impl IoWorker {
                         }
                     }
 
-                    self.handle_tasks(tasks);
+                    if !self.handle_tasks(tasks) {
+                        return;
+                    }
                 }
                 IoWorkerTask::UpdateConfig {
                     max_batch_size,
@@ -806,8 +808,10 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
-        fail_point!("rfstore_before_save_on_store_1", self.store_id == 1, |_| {});
+    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) -> bool {
+        fail_point!("rfstore_before_save_on_store_1", self.store_id == 1, |_| {
+            true
+        });
 
         let now = StdInstant::now();
         for task in &mut tasks {
@@ -832,7 +836,20 @@ impl IoWorker {
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
-            let write_size = self.engine.persist(wb).unwrap();
+            let write_size = match self.engine.persist(wb) {
+                Ok(size) => size,
+                Err(e) => {
+                    // RocksDB treats WAL write failures as fatal; stop to avoid
+                    // acknowledging unpersisted entries.
+                    error!(
+                        "rfengine persist failed, stopping store";
+                        "store_id" => self.store_id,
+                        "error" => ?e,
+                    );
+                    self.router.send_store(StoreMsg::Stop);
+                    return false;
+                }
+            };
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {
@@ -894,6 +911,7 @@ impl IoWorker {
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
         self.metrics.flush();
+        true
     }
 }
 

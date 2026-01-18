@@ -168,11 +168,11 @@ impl Default for StressConfig {
             ingest_one_in: 1000,
             flush_one_in: 1000,
             compaction_one_in: 1000,
-            split_one_in: 100,          // More frequent for stress testing
-            merge_one_in: 200,          // More frequent for stress testing
-            delete_range_one_in: 1000,  // Similar to RocksDB db_stress default
-            delete_range_width: 10,     // Similar to RocksDB FLAGS_range_deletion_width
-            scan_one_in: 5000,          // Lower frequency to focus on write ops
+            split_one_in: 100,         // More frequent for stress testing
+            merge_one_in: 200,         // More frequent for stress testing
+            delete_range_one_in: 1000, // Similar to RocksDB db_stress default
+            delete_range_width: 10,    // Similar to RocksDB FLAGS_range_deletion_width
+            scan_one_in: 5000,         // Lower frequency to focus on write ops
             scan_max_limit: 100,       // Scan up to 100 keys per operation
             batch_get_one_in: 1000,    // BatchGet coverage without dominating workload
             batch_get_size: 16,        // Moderate batch size for snapshot reads
@@ -187,122 +187,6 @@ impl Default for StressConfig {
 }
 
 impl StressConfig {
-    /// Parse config from environment variables (DEPRECATED: use from_args
-    /// instead).
-    #[deprecated(
-        note = "Use from_args() instead. All config should be passed via command line arguments."
-    )]
-    pub fn from_env() -> Self {
-        let mut config = Self::default();
-
-        if let Ok(val) = std::env::var("STRESS_DURATION") {
-            if let Ok(secs) = val.parse::<u64>() {
-                config.duration = Duration::from_secs(secs);
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_THREADS") {
-            if let Ok(threads) = val.parse::<u32>() {
-                config.threads = threads;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_KEY_RANGE") {
-            if let Ok(range) = val.parse::<u64>() {
-                config.key_range = range;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_VALUE_SIZE") {
-            if let Ok(size) = val.parse::<usize>() {
-                config.value_size = size;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_MIN_CRASH_INTERVAL") {
-            if let Ok(secs) = val.parse::<u64>() {
-                config.min_crash_interval = Duration::from_secs(secs);
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_MAX_CRASH_INTERVAL") {
-            if let Ok(secs) = val.parse::<u64>() {
-                config.max_crash_interval = Duration::from_secs(secs);
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_DATA_DIR") {
-            config.data_dir = PathBuf::from(val);
-        }
-
-        if let Ok(val) = std::env::var("STRESS_REFSTORE_PATH") {
-            config.refstore_path = PathBuf::from(val);
-        }
-
-        if let Ok(val) = std::env::var("STRESS_PENDING_DIR") {
-            config.pending_dir = PathBuf::from(val);
-        }
-
-        if let Ok(val) = std::env::var("STRESS_OPS_PER_REFSTORE_SYNC") {
-            if let Ok(ops) = val.parse::<u64>() {
-                config.ops_per_refstore_sync = ops;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_INGEST_ONE_IN") {
-            if let Ok(n) = val.parse::<u64>() {
-                config.ingest_one_in = n;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_FLUSH_ONE_IN") {
-            if let Ok(n) = val.parse::<u64>() {
-                config.flush_one_in = n;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_COMPACTION_ONE_IN") {
-            if let Ok(n) = val.parse::<u64>() {
-                config.compaction_one_in = n;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_SPLIT_ONE_IN") {
-            if let Ok(n) = val.parse::<u64>() {
-                config.split_one_in = n;
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_MERGE_ONE_IN") {
-            if let Ok(n) = val.parse::<u64>() {
-                config.merge_one_in = n;
-            }
-        }
-
-        // Fault mode (passed as two booleans)
-        let blackbox = std::env::var("STRESS_BLACKBOX")
-            .map(|v| v == "1")
-            .unwrap_or(true);
-        let whitebox = std::env::var("STRESS_WHITEBOX")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        config.fault_mode = FaultMode { blackbox, whitebox };
-
-        if let Ok(val) = std::env::var("STRESS_SEED") {
-            if let Ok(s) = val.parse::<u64>() {
-                config.seed = Some(s);
-            }
-        }
-
-        if let Ok(val) = std::env::var("STRESS_FAILPOINT_RATE") {
-            if let Ok(rate) = val.parse::<f64>() {
-                config.failpoint_error_rate = rate;
-            }
-        }
-
-        config
-    }
-
     /// Parse config from command line arguments.
     ///
     /// Uses `key=value` format to avoid conflicts with libtest's argument
@@ -327,9 +211,10 @@ impl StressConfig {
     /// - `batch_get_one_in=<n>`: Trigger batch-get every N ops (default: 1000,
     ///   0=disabled)
     /// - `batch_get_size=<n>`: Number of keys per batch-get (default: 16)
-    /// - `batch_split_one_in=<n>`: Trigger batch-split every N ops (default: 1000,
-    ///   0=disabled)
-    /// - `batch_split_size=<n>`: Number of split keys per batch-split (default: 3)
+    /// - `batch_split_one_in=<n>`: Trigger batch-split every N ops (default:
+    ///   1000, 0=disabled)
+    /// - `batch_split_size=<n>`: Number of split keys per batch-split (default:
+    ///   3)
     ///
     /// Example:
     /// ```sh
