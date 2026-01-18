@@ -98,17 +98,15 @@
 //!
 //! 4. **Why Replay Is NOT Deterministic**:
 //!    - Test thread execution IS deterministic (seeded RNG, round-robin)
-//!    - But server background threads (Flush/Compaction) are triggered by:
-//!      a. Memtable size thresholds (deterministic given same writes)
-//!      b. Thread scheduling by OS (NON-deterministic)
-//!      c. Auto-compaction triggers (partially non-deterministic)
+//!    - But server background threads (Flush/Compaction) are triggered by: a.
+//!      Memtable size thresholds (deterministic given same writes) b. Thread
+//!      scheduling by OS (NON-deterministic) c. Auto-compaction triggers
+//!      (partially non-deterministic)
 //!    - Failpoint is enabled globally BEFORE client.kv_mutate()
 //!    - But background thread may hit it at different times across runs
-//!    - Example race:
-//!      ```
-//!      Run 1: fail::cfg("flush_error") → client.put() → [background flush hits error]
-//!      Run 2: fail::cfg("flush_error") → [background flush hits error EARLY] → client.put()
-//!      ```
+//!    - Example race: ``` Run 1: fail::cfg("flush_error") → client.put() →
+//!      [background flush hits error] Run 2: fail::cfg("flush_error") →
+//!      [background flush hits error EARLY] → client.put() ```
 //!
 //! 5. **Compared to RocksDB db_stress**:
 //!    - RocksDB: Similar architecture (test thread + engine threads)
@@ -129,9 +127,19 @@
 //! - Race conditions between test thread and server threads
 //! - Auto-compaction/auto-flush triggers (LSM-dependent)
 //!
-//! Architecture:
-//! - Control process: spawns worker, sends SIGKILL, verifies data
-//! - Worker subprocess: runs cluster + workload until killed
+//! ## Module Overview
+//!
+//! | Module | Purpose |
+//! |--------|---------|
+//! | `cluster` | TiKV cluster wrapper for start/stop/restart |
+//! | `config` | Test configuration parsing and serialization |
+//! | `workload` | Random operation generator (seeded RNG) |
+//! | `worker` | Worker subprocess entry point and main loop |
+//! | `refstore` | Test oracle (RocksDB-backed expected state) |
+//! | `pending` | In-flight operation tracking for crash safety |
+//! | `validator` | Post-crash verification (oracle + state + logs) |
+//! | `error_injection` | Failpoint injection with seeded RNG |
+//! | `ingest_helper` | SST write/ingest HTTP client helpers |
 
 #[macro_use]
 extern crate slog_global;
@@ -139,7 +147,6 @@ extern crate slog_global;
 mod cluster;
 mod config;
 mod error_injection;
-mod failpoint;
 mod ingest_helper;
 mod log_validator;
 mod pending;
@@ -238,6 +245,11 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
         // Query region count after validation to track region splits
         let region_count = cluster.get_region_ids()?.len();
 
+        // Stop the verification cluster before the next iteration to avoid port reuse
+        // conflicts.
+        cluster.stop();
+        std::thread::sleep(Duration::from_millis(200));
+
         crash_count += 1;
         info!(
             "Crash verification completed";
@@ -254,71 +266,82 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
     Ok(())
 }
 
+/// Build config arguments for worker subprocess.
+fn build_config_args(config: &StressConfig) -> Vec<String> {
+    let fault_mode_str = match (config.fault_mode.blackbox, config.fault_mode.whitebox) {
+        (true, true) => "combined",
+        (false, true) => "whitebox",
+        _ => "blackbox",
+    };
+
+    let mut args = vec![
+        // Test settings
+        format!("duration={}", config.duration.as_secs()),
+        format!("threads={}", config.threads),
+        format!("key_range={}", config.key_range),
+        format!("value_size={}", config.value_size),
+        format!("batch_size={}", config.batch_size),
+        format!("ops_per_refstore_sync={}", config.ops_per_refstore_sync),
+        // Paths
+        format!("data_dir={}", config.data_dir.to_string_lossy()),
+        format!("refstore_path={}", config.refstore_path.to_string_lossy()),
+        format!("pending_dir={}", config.pending_dir.to_string_lossy()),
+        // Background operation frequencies
+        format!("ingest_one_in={}", config.ingest_one_in),
+        format!("flush_one_in={}", config.flush_one_in),
+        format!("compaction_one_in={}", config.compaction_one_in),
+        format!("split_one_in={}", config.split_one_in),
+        format!("merge_one_in={}", config.merge_one_in),
+        format!("delete_range_one_in={}", config.delete_range_one_in),
+        format!("delete_range_width={}", config.delete_range_width),
+        format!("scan_one_in={}", config.scan_one_in),
+        format!("scan_max_limit={}", config.scan_max_limit),
+        format!("batch_get_one_in={}", config.batch_get_one_in),
+        format!("batch_get_size={}", config.batch_get_size),
+        format!("batch_split_one_in={}", config.batch_split_one_in),
+        format!("batch_split_size={}", config.batch_split_size),
+        // Fault injection
+        format!("fault_mode={}", fault_mode_str),
+        format!("failpoint_rate={}", config.failpoint_error_rate),
+    ];
+
+    if let Some(seed) = config.seed {
+        args.push(format!("seed={}", seed));
+    }
+    if let Some(ref path) = config.log_allowlist_path {
+        args.push(format!("log_allowlist={}", path.to_string_lossy()));
+    }
+
+    args
+}
+
 /// Spawn worker subprocess with config passed via command line arguments.
 fn spawn_worker(config: &StressConfig) -> Result<Child> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
 
     debug!("Spawning worker"; "exe" => ?current_exe);
 
-    let fault_mode_str = if config.fault_mode.blackbox && config.fault_mode.whitebox {
-        "combined"
-    } else if config.fault_mode.whitebox {
-        "whitebox"
-    } else {
-        "blackbox"
-    };
-
     let mut cmd = Command::new(&current_exe);
-    cmd.env(WORKER_ENV_VAR, "1")
-        // For nextest: run exact test name
-        .arg("--exact")
-        .arg("test_stress")
-        .arg("--nocapture")
-        .arg("--")
-        // Pass all config as command line arguments
-        .arg(format!("duration={}", config.duration.as_secs()))
-        .arg(format!("threads={}", config.threads))
-        .arg(format!("key_range={}", config.key_range))
-        .arg(format!("value_size={}", config.value_size))
-        .arg(format!("batch_size={}", config.batch_size))
-        .arg(format!("data_dir={}", config.data_dir.to_string_lossy()))
-        .arg(format!("refstore_path={}", config.refstore_path.to_string_lossy()))
-        .arg(format!("pending_dir={}", config.pending_dir.to_string_lossy()))
-        .arg(format!("ops_per_refstore_sync={}", config.ops_per_refstore_sync))
-        .arg(format!("ingest_one_in={}", config.ingest_one_in))
-        .arg(format!("flush_one_in={}", config.flush_one_in))
-        .arg(format!("compaction_one_in={}", config.compaction_one_in))
-        .arg(format!("split_one_in={}", config.split_one_in))
-        .arg(format!("merge_one_in={}", config.merge_one_in))
-        .arg(format!("delete_range_one_in={}", config.delete_range_one_in))
-        .arg(format!("delete_range_width={}", config.delete_range_width))
-        .arg(format!("scan_one_in={}", config.scan_one_in))
-        .arg(format!("scan_max_limit={}", config.scan_max_limit))
-        .arg(format!("batch_get_one_in={}", config.batch_get_one_in))
-        .arg(format!("batch_get_size={}", config.batch_get_size))
-        .arg(format!("batch_split_one_in={}", config.batch_split_one_in))
-        .arg(format!("batch_split_size={}", config.batch_split_size))
-        .arg(format!("fault_mode={}", fault_mode_str))
-        .arg(format!("failpoint_rate={}", config.failpoint_error_rate))
-        // Inherit stdout/stderr for debugging
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
 
-    if let Some(seed) = config.seed {
-        cmd.arg(format!("seed={}", seed));
-    }
-
-    if let Some(ref path) = config.log_allowlist_path {
-        cmd.arg(format!("log_allowlist={}", path.to_string_lossy()));
-    }
-
+    // Set worker process environment
+    cmd.env(WORKER_ENV_VAR, "1");
     if config.fault_mode.is_whitebox() {
         cmd.env("FAIL_POINT", "1");
     }
 
+    // Test harness arguments
+    cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
+
+    // Config arguments (passed after --)
+    cmd.args(build_config_args(config));
+
+    // Inherit stdout/stderr for debugging
+    cmd.stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
     let child = cmd.spawn().context("failed to spawn worker subprocess")?;
 
-    // Give worker time to initialize
+    // Give worker time to initialize cluster
     std::thread::sleep(Duration::from_millis(1000));
 
     Ok(child)

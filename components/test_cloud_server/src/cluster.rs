@@ -34,6 +34,7 @@ use kvproto::{
     metapb::{Peer, PeerRole, Store},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
+use lazy_static::lazy_static;
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
@@ -44,6 +45,7 @@ use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use test_raftstore::find_peer;
+use test_util::alloc_port;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
@@ -1450,8 +1452,23 @@ fn node_status_addr(node_id: u16) -> String {
     format!("127.0.0.1:{}", process_offset() + node_id + 25000)
 }
 
+lazy_static! {
+    static ref TIKV_WORKER_PORTS: Mutex<HashMap<u16, u16>> = Mutex::new(HashMap::new());
+}
+
+fn tikv_worker_port(idx: u16) -> u16 {
+    let mut ports = TIKV_WORKER_PORTS.lock().unwrap();
+    if let Some(port) = ports.get(&idx) {
+        return *port;
+    }
+    // Allocate a free port to avoid reuse conflicts across cluster restarts.
+    let port = alloc_port();
+    ports.insert(idx, port);
+    port
+}
+
 fn tikv_worker_addr(idx: u16) -> String {
-    format!("127.0.0.1:{}", process_offset() + 15000 + idx)
+    format!("127.0.0.1:{}", tikv_worker_port(idx))
 }
 
 pub fn tikv_worker_cop_url(idx: u16) -> String {

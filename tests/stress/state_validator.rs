@@ -52,8 +52,8 @@ pub fn validate_lsm_structure(_cluster: &StressCluster) -> Result<LsmValidationR
     //             for i in 0..(tables.len()-1) {
     //                 if tables[i].largest_key() >= tables[i+1].smallest_key() {
     //                     result.errors.push(format!("Overlap in shard={} cf={}
-    // level={} between table={} and table={}",                         
-    // shard.id, cf.name, level.num, tables[i].id, tables[i+1].id));            
+    // level={} between table={} and table={}",
+    // shard.id, cf.name, level.num, tables[i].id, tables[i+1].id));
     // }             }
     //             result.checks_passed += 1;
     //         }

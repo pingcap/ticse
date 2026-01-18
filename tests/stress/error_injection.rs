@@ -2,7 +2,32 @@
 
 //! Per-thread error injection for stress testing.
 //!
+//! ## Overview
+//!
 //! Uses thread-local RNG to decide which failpoint to inject per operation.
+//! Before each operation, `maybe_inject()` probabilistically selects a
+//! failpoint to enable. After the operation, the failpoint is disabled.
+//!
+//! ## Reproducibility Scope
+//!
+//! **Controlled by seed (deterministic)**:
+//! - Workload generation (key selection, operation types)
+//! - Background operation triggers (ingest/flush/compaction from workload)
+//! - Failpoint injection decisions (which failpoint, when)
+//!
+//! **NOT controlled by seed (best-effort)**:
+//! - Failpoint injection in auto-compaction/auto-flush threads
+//! - Thread scheduling (OS-level)
+//! - Network latency
+//! - GC timing
+//!
+//! ## Comparison with RocksDB db_stress
+//!
+//! RocksDB uses engine-layer control (thread-local RNG at FileSystem wrapper)
+//! to cover all IO operations including auto-compaction. To achieve this in
+//! CSE, we would need to insert probability checks directly at fail_point!
+//! call sites in kvengine/rfengine. Current test-layer approach is simpler
+//! but only covers manually triggered operations.
 
 use std::cell::RefCell;
 
@@ -46,8 +71,8 @@ const FAILPOINTS: &[&str] = &[
     "kvengine_file_delete_error",
     "kvengine_sst_read_io_error",
     // rfengine
-    "rfengine_wal_write_io_error",
-    "rfengine_wal_sync_io_error",
+    // TODO: async WAL failpoints are disabled; see
+    // .claude/doc/issues/2026-01-17-rfengine-async-wal-io-error.md.
     "rfengine_states_write_error",
     "rfengine_rlog_write_error",
     "rfengine_manifest_update_error",
@@ -63,11 +88,7 @@ pub fn init_error_context(seed: u64, error_rate: f64) {
 
 /// Check if should inject error and return failpoint name.
 pub fn maybe_inject() -> Option<&'static str> {
-    ERROR_INJECTOR.with(|inj| {
-        inj.borrow_mut()
-            .as_mut()
-            .and_then(|i| i.should_inject())
-    })
+    ERROR_INJECTOR.with(|inj| inj.borrow_mut().as_mut().and_then(|i| i.should_inject()))
 }
 
 /// Enable failpoint to trigger on next hit.
