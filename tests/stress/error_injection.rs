@@ -32,6 +32,7 @@
 use std::cell::RefCell;
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use slog_global::info;
 
 thread_local! {
     static ERROR_INJECTOR: RefCell<Option<ErrorInjector>> = RefCell::new(None);
@@ -71,8 +72,6 @@ const FAILPOINTS: &[&str] = &[
     "kvengine_file_delete_error",
     "kvengine_sst_read_io_error",
     // rfengine
-    // TODO: async WAL failpoints are disabled; see
-    // .claude/doc/issues/2026-01-17-rfengine-async-wal-io-error.md.
     "rfengine_states_write_error",
     "rfengine_rlog_write_error",
     "rfengine_manifest_update_error",
@@ -93,12 +92,34 @@ pub fn maybe_inject() -> Option<&'static str> {
 
 /// Enable failpoint to trigger on next hit.
 pub fn enable_failpoint(name: &str) {
+    info!("Enabling failpoint"; "name" => name);
     let _ = fail::cfg(name, "return");
 }
 
 /// Disable failpoint.
 pub fn disable_failpoint(name: &str) {
     fail::remove(name);
+}
+
+/// Configure all failpoints with probability-based triggering.
+///
+/// This is suitable for async code paths where the failpoint trigger and
+/// actual execution happen at different times (e.g., background
+/// flush/compaction). Instead of enabling/disabling per-operation, we configure
+/// all failpoints at test start with a probability of triggering.
+pub fn configure_probabilistic_failpoints(error_rate: f64) {
+    // Convert rate to percentage (e.g., 0.05 -> "5%")
+    let pct = (error_rate * 100.0).round() as u32;
+    if pct == 0 {
+        return;
+    }
+    let action = format!("{}%return", pct);
+    info!("Configuring probabilistic failpoints"; "rate" => %error_rate, "action" => &action);
+
+    for &fp_name in FAILPOINTS {
+        let _ = fail::cfg(fp_name, &action);
+        info!("Configured failpoint"; "name" => fp_name, "action" => &action);
+    }
 }
 
 /// Clean up all failpoint configurations.

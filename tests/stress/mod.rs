@@ -329,15 +329,22 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
         cmd.env("FAIL_POINT", "1");
     }
 
+    // Worker process logs to tikv.log (TiKV runtime logs for validation)
+    // Note: TiKV's internal logging is configured via conf.log.file.filename in cluster.rs
+    let tikv_log = config.data_dir.join("tikv.log");
+    cmd.env("LOG_FILE", &tikv_log);
+    cmd.env("LOG_APPEND", "1");
+
     // Test harness arguments
     cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
 
     // Config arguments (passed after --)
     cmd.args(build_config_args(config));
 
-    // Inherit stdout/stderr for debugging
-    cmd.stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+    // Suppress worker stdout/stderr - logs go to tikv.log file
+    // Control process stdout remains clean for framework logs
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
 
     let child = cmd.spawn().context("failed to spawn worker subprocess")?;
 
@@ -412,16 +419,22 @@ fn test_stress() {
         return;
     }
 
-    // Initialize logger for debugging
-    test_util::init_log_for_test();
-
-    // Parse config from command line arguments
+    // Parse config first to get data_dir for log file path
     let config = StressConfig::from_args();
 
     // Clean up previous test data
     let _ = std::fs::remove_dir_all(&config.data_dir);
     let _ = std::fs::remove_dir_all(&config.refstore_path);
     clear_pending_dir(&config.pending_dir);
+
+    // Create data_dir so TiKV log file can be written by worker
+    std::fs::create_dir_all(&config.data_dir).expect("failed to create data_dir");
+
+    // Control process logs to stdout (default behavior)
+    // Worker process logs to tikv.log (configured in spawn_worker)
+    test_util::init_log_for_test();
+
+    info!("Stress test starting"; "tikv_log" => ?config.data_dir.join("tikv.log"));
 
     stress_test_main(config).expect("stress test failed");
 }

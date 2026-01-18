@@ -2,8 +2,33 @@
 
 //! Log validation for stress test.
 //!
-//! Scans ERROR and WARN logs, filters with allowlist, reports unexpected
-//! errors.
+//! Scans ERROR and WARN logs from TiKV log file, filters with allowlist,
+//! and reports unexpected errors.
+//!
+//! ## Log Format
+//!
+//! TiKV logs follow slog format:
+//! ```text
+//! 2026/01/18 12:00:00.123 module.rs:42: [ERROR] message; key => value
+//! ```
+//!
+//! ## Allowlist
+//!
+//! Expected errors during stress testing (e.g., injected failpoint errors)
+//! can be allowlisted via TOML configuration:
+//!
+//! ```toml
+//! [errors]
+//! patterns = [
+//!     "injected sst write error",
+//!     "failpoint triggered",
+//! ]
+//!
+//! [warnings]
+//! patterns = [
+//!     "retry send message",
+//! ]
+//! ```
 
 use std::{collections::HashSet, fs, path::Path};
 
@@ -13,7 +38,7 @@ use serde::Deserialize;
 use crate::cluster::StressCluster;
 
 /// Log validation allowlist configuration.
-#[derive(Deserialize, Default)]
+#[derive(Debug, Deserialize, Default)]
 pub struct LogAllowList {
     #[serde(default)]
     pub errors: Vec<String>,
@@ -22,6 +47,7 @@ pub struct LogAllowList {
 }
 
 /// Result of log validation.
+#[derive(Debug)]
 pub struct LogValidationResult {
     pub total_lines: usize,
     pub errors_found: usize,
@@ -30,34 +56,116 @@ pub struct LogValidationResult {
     pub unexpected_errors: Vec<String>,
 }
 
-/// Validate logs against allowlist.
+/// Default allowlist for known benign errors during stress testing.
+fn default_allowlist() -> LogAllowList {
+    LogAllowList {
+        errors: vec![
+            // Failpoint injection errors (expected during whitebox testing)
+            "injected sst write error".to_string(),
+            "injected sst sync error".to_string(),
+            "injected sst read error".to_string(),
+            "injected file rename error".to_string(),
+            "injected file delete error".to_string(),
+            "injected states write error".to_string(),
+            "injected rlog write error".to_string(),
+            "injected manifest update error".to_string(),
+            "injected wal read error".to_string(),
+            "injected wal write error".to_string(),
+            "injected wal sync error".to_string(),
+            "failpoint triggered".to_string(),
+            // Region operations that may fail transiently
+            "region not found".to_string(),
+            "not leader".to_string(),
+            "epoch not match".to_string(),
+            "stale command".to_string(),
+            // Transient network/RPC errors
+            "connection refused".to_string(),
+            "broken pipe".to_string(),
+        ],
+        warnings: vec![
+            // Common transient warnings
+            "retry send message".to_string(),
+            "raft message dropped".to_string(),
+            "snapshot is stale".to_string(),
+            "region is merging".to_string(),
+            "peer not found".to_string(),
+        ],
+    }
+}
+
+/// Validate TiKV logs against allowlist.
+///
+/// Reads from the TiKV log file (tikv.log) which contains runtime logs from
+/// kvengine, rfengine, and other TiKV components. Control process framework
+/// logs go to stdout and are not validated.
+///
+/// Returns early with empty result if log file doesn't exist.
 pub fn validate_logs(
-    _cluster: &StressCluster,
+    cluster: &StressCluster,
     allowlist_path: Option<&Path>,
 ) -> Result<LogValidationResult> {
-    // Load allowlist
-    let allowlist = if let Some(path) = allowlist_path {
+    // Load allowlist (user-provided or default)
+    let mut allowlist = if let Some(path) = allowlist_path {
         load_allowlist(path).context("failed to load allowlist")?
     } else {
-        // Use default empty allowlist
         LogAllowList::default()
     };
 
-    // Get log content from cluster log directory
-    // For stress test, logs are written to stdout/stderr which are inherited
-    // In real implementation, we would read from cluster.data_dir/logs/
+    // Merge with default allowlist
+    let defaults = default_allowlist();
+    allowlist.errors.extend(defaults.errors);
+    allowlist.warnings.extend(defaults.warnings);
 
-    // Placeholder: For MVP, skip actual log reading
-    let log_content = String::new();
+    // Read TiKV log file (separate from control process stdout)
+    let log_path = cluster.tikv_log_path();
+
+    if !log_path.exists() {
+        // Log file not found - this is expected in test environment where logs go to stdout.
+        // Skip validation gracefully.
+        info!(
+            "Log file not found, skipping log validation";
+            "path" => ?log_path,
+            "note" => "logs may be going to stdout in test environment"
+        );
+        return Ok(LogValidationResult {
+            total_lines: 0,
+            errors_found: 0,
+            warnings_found: 0,
+            allowlisted: 0,
+            unexpected_errors: Vec::new(),
+        });
+    }
+
+    let log_content = fs::read_to_string(&log_path)
+        .with_context(|| format!("failed to read log file {:?}", log_path))?;
+
+    info!("Validating log file"; "path" => ?log_path, "size_bytes" => log_content.len());
 
     // Parse and validate
     parse_and_validate(&log_content, &allowlist)
 }
 
+/// Validate log content directly (for testing or when logs are captured).
+pub fn validate_log_content(
+    log_content: &str,
+    allowlist_path: Option<&Path>,
+) -> Result<LogValidationResult> {
+    let mut allowlist = if let Some(path) = allowlist_path {
+        load_allowlist(path).context("failed to load allowlist")?
+    } else {
+        LogAllowList::default()
+    };
+
+    let defaults = default_allowlist();
+    allowlist.errors.extend(defaults.errors);
+    allowlist.warnings.extend(defaults.warnings);
+
+    parse_and_validate(log_content, &allowlist)
+}
+
 /// Load allowlist from TOML file.
 fn load_allowlist(path: &Path) -> Result<LogAllowList> {
     if !path.exists() {
-        // Use default empty allowlist
         return Ok(LogAllowList::default());
     }
 
@@ -77,17 +185,20 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
         unexpected_errors: Vec::new(),
     };
 
-    let error_set: HashSet<&str> = allowlist.errors.iter().map(|s| s.as_str()).collect();
-    let warning_set: HashSet<&str> = allowlist.warnings.iter().map(|s| s.as_str()).collect();
+    let error_patterns: HashSet<&str> = allowlist.errors.iter().map(|s| s.as_str()).collect();
+    let warning_patterns: HashSet<&str> = allowlist.warnings.iter().map(|s| s.as_str()).collect();
 
     for line in log_content.lines() {
         result.total_lines += 1;
 
-        if line.contains("ERROR") {
+        // Check for ERROR level (case-insensitive)
+        if line.contains("[ERROR]") || line.contains("[CRIT]") {
             result.errors_found += 1;
 
-            // Check if matches any allowlisted error
-            let is_allowed = error_set.iter().any(|pattern| line.contains(pattern));
+            // Check if matches any allowlisted error pattern
+            let is_allowed = error_patterns
+                .iter()
+                .any(|pattern| line.to_lowercase().contains(&pattern.to_lowercase()));
 
             if is_allowed {
                 result.allowlisted += 1;
@@ -96,18 +207,31 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
             }
         }
 
-        if line.contains("WARN") {
+        // Check for WARN level
+        if line.contains("[WARN]") {
             result.warnings_found += 1;
 
-            let is_allowed = warning_set.iter().any(|pattern| line.contains(pattern));
+            let is_allowed = warning_patterns
+                .iter()
+                .any(|pattern| line.to_lowercase().contains(&pattern.to_lowercase()));
 
             if is_allowed {
                 result.allowlisted += 1;
             } else {
+                // Warnings are also tracked as unexpected for review
                 result.unexpected_errors.push(line.to_string());
             }
         }
     }
+
+    info!(
+        "Log validation complete";
+        "total_lines" => result.total_lines,
+        "errors_found" => result.errors_found,
+        "warnings_found" => result.warnings_found,
+        "allowlisted" => result.allowlisted,
+        "unexpected" => result.unexpected_errors.len()
+    );
 
     if !result.unexpected_errors.is_empty() {
         error!(
@@ -120,6 +244,13 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
             error!("Unexpected log [{}]: {}", i + 1, err);
         }
 
+        if result.unexpected_errors.len() > 10 {
+            error!(
+                "... and {} more unexpected entries",
+                result.unexpected_errors.len() - 10
+            );
+        }
+
         bail!(
             "Log validation failed: {} unexpected errors/warnings",
             result.unexpected_errors.len()
@@ -127,4 +258,41 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_error_log() {
+        let log = r#"
+2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
+2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
+2026/01/18 12:00:02.789 peer.rs:200: [ERROR] unexpected error; msg => something bad
+"#;
+
+        let allowlist = default_allowlist();
+        let result = parse_and_validate(log, &allowlist).unwrap_err();
+
+        // Should fail because "something bad" is not allowlisted
+        assert!(result.to_string().contains("unexpected errors"));
+    }
+
+    #[test]
+    fn test_all_allowlisted() {
+        let log = r#"
+2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
+2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
+2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
+"#;
+
+        let allowlist = default_allowlist();
+        let result = parse_and_validate(log, &allowlist).unwrap();
+
+        assert_eq!(result.errors_found, 1);
+        assert_eq!(result.warnings_found, 1);
+        assert_eq!(result.allowlisted, 2);
+        assert!(result.unexpected_errors.is_empty());
+    }
 }

@@ -130,6 +130,7 @@ pub fn validate_all(
     let lsm_result = state_validator::validate_lsm_structure(cluster)?;
     info!(
         "State validation passed";
+        "shards_checked" => lsm_result.shards_checked,
         "lsm_checks" => lsm_result.checks_passed
     );
 
