@@ -24,7 +24,7 @@ pub fn ensure_columns_decoded(
     if !exprs.is_empty() && !input_logical_rows.is_empty() {
         let rows = input_logical_rows.len() as u64;
         let exprs_len = exprs.len() as u64;
-        tidb_query_common::metrics::COPR_RPN_DECODE_ROWS
+        tidb_query_common::metrics::COPR_RPN_ROW_EXPR_WORK
             .inc_by(rows.saturating_mul(exprs_len));
     }
     for expr in exprs {
@@ -50,7 +50,7 @@ pub unsafe fn eval_exprs_decoded_no_lifetime(
     if !exprs.is_empty() && !input_logical_rows.is_empty() {
         let rows = input_logical_rows.len() as u64;
         let exprs_len = exprs.len() as u64;
-        tidb_query_common::metrics::COPR_RPN_EVAL_ROWS
+        tidb_query_common::metrics::COPR_RPN_ROW_EXPR_WORK
             .inc_by(rows.saturating_mul(exprs_len));
     }
     for expr in exprs {

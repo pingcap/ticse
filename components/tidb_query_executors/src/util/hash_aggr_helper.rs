@@ -29,13 +29,6 @@ impl HashAggregationHelper {
         let logical_rows_len = input_logical_rows.len();
         let src_schema = entities.src.schema();
 
-        if logical_rows_len > 0 && !entities.each_aggr_fn.is_empty() {
-            let rows = logical_rows_len as u64;
-            let aggr_fn_len = entities.each_aggr_fn.len() as u64;
-            tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_ARG_EVAL_ROWS
-                .inc_by(rows.saturating_mul(aggr_fn_len));
-        }
-
         for idx in 0..entities.each_aggr_fn.len() {
             let aggr_expr = &entities.each_aggr_exprs[idx];
             let aggr_expr_result = aggr_expr.eval(

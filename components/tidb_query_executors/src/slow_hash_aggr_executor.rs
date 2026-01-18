@@ -438,21 +438,18 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for SlowHashAggregationImp
         tidb_query_common::metrics::COPR_HASH_AGGR_PROBE_OPS
             .with_label_values(&["slow"])
             .inc_by(input_rows_u64);
-        tidb_query_common::metrics::COPR_HASH_AGGR_UPDATE_OPS
-            .with_label_values(&["slow"])
-            .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));
         if group_key_bytes > 0 {
             tidb_query_common::metrics::COPR_HASH_AGGR_GROUP_KEY_BYTES
                 .with_label_values(&["slow"])
                 .inc_by(group_key_bytes);
         }
-        if new_groups > 0 {
-            tidb_query_common::metrics::COPR_HASH_AGGR_NEW_GROUPS
+        let aggr_fn_ops_u64 = input_rows_u64
+            .saturating_mul(aggr_fn_len_u64)
+            .saturating_add(new_groups.saturating_mul(aggr_fn_len_u64));
+        if aggr_fn_ops_u64 > 0 {
+            tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_FN_OPS
                 .with_label_values(&["slow"])
-                .inc_by(new_groups);
-            tidb_query_common::metrics::COPR_HASH_AGGR_STATE_CREATE_OPS
-                .with_label_values(&["slow"])
-                .inc_by(new_groups.saturating_mul(aggr_fn_len_u64));
+                .inc_by(aggr_fn_ops_u64);
         }
 
         // 2. Update states according to the group.

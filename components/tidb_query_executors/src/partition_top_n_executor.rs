@@ -214,7 +214,6 @@ impl<Src: BatchExecutor> BatchPartitionTopNExecutor<Src> {
             let n = self.n.max(1) as u64;
             let log2n = 64 - (n.max(2).leading_zeros() as u64) - 1;
             tidb_query_common::metrics::COPR_TOPN_INPUT_ROWS.inc_by(rows);
-            tidb_query_common::metrics::COPR_TOPN_ADD_ROW.inc_by(rows);
             tidb_query_common::metrics::COPR_TOPN_SORT_KEY_COMPARE_OPS
                 .inc_by(rows.saturating_mul(order_by_len).saturating_mul(log2n.max(1)));
 

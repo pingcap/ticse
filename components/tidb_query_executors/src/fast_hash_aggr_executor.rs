@@ -362,10 +362,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
         tidb_query_common::metrics::COPR_HASH_AGGR_INPUT_ROWS
             .with_label_values(&["fast"])
             .inc_by(input_rows_u64);
-        tidb_query_common::metrics::COPR_HASH_AGGR_PROBE_OPS
-            .with_label_values(&["fast"])
-            .inc_by(input_rows_u64);
-        tidb_query_common::metrics::COPR_HASH_AGGR_UPDATE_OPS
+        tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_FN_OPS
             .with_label_values(&["fast"])
             .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));
 
@@ -471,10 +468,7 @@ where
     }
     if new_groups > 0 {
         let aggr_fn_len_u64 = aggr_fns.len() as u64;
-        tidb_query_common::metrics::COPR_HASH_AGGR_NEW_GROUPS
-            .with_label_values(&["fast"])
-            .inc_by(new_groups);
-        tidb_query_common::metrics::COPR_HASH_AGGR_STATE_CREATE_OPS
+        tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_FN_OPS
             .with_label_values(&["fast"])
             .inc_by(new_groups.saturating_mul(aggr_fn_len_u64));
     }

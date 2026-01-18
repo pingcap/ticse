@@ -252,16 +252,10 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         let aggr_fn_len_u64 = aggr_fn_len as u64;
         let aggr_expr_len_u64 = entities.each_aggr_exprs.len() as u64;
         tidb_query_common::metrics::COPR_STREAM_AGGR_INPUT_ROWS.inc_by(input_rows_u64);
-        // For StreamAgg, each input row participates in group-key comparison and aggregation.
-        // Treat them as approximate operation counts for CPU fitting.
-        tidb_query_common::metrics::COPR_STREAM_AGGR_KEY_COMPARE_OPS
-            .inc_by(input_rows_u64.saturating_mul(group_by_len_u64));
-        tidb_query_common::metrics::COPR_STREAM_AGGR_UPDATE_OPS
-            .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));
-        tidb_query_common::metrics::COPR_STREAM_AGGR_GROUP_BY_EVAL_ROWS
-            .inc_by(input_rows_u64.saturating_mul(group_by_len_u64));
-        tidb_query_common::metrics::COPR_STREAM_AGGR_AGGR_ARG_EVAL_ROWS
-            .inc_by(input_rows_u64.saturating_mul(aggr_expr_len_u64));
+        tidb_query_common::metrics::COPR_STREAM_AGGR_EXPR_EVAL_ROWS.inc_by(
+            input_rows_u64.saturating_mul(group_by_len_u64.saturating_add(aggr_expr_len_u64)),
+        );
+        let mut aggr_fn_ops_u64 = input_rows_u64.saturating_mul(aggr_fn_len_u64);
 
         // Decode columns with mutable input first, so subsequent access to input can be
         // immutable (and the borrow checker will be happy)
@@ -369,9 +363,11 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         self.aggr_expr_results_unsafe.clear();
 
         if new_groups > 0 {
-            tidb_query_common::metrics::COPR_STREAM_AGGR_NEW_GROUPS.inc_by(new_groups);
-            tidb_query_common::metrics::COPR_STREAM_AGGR_STATE_CREATE_OPS
-                .inc_by(new_groups.saturating_mul(aggr_fn_len_u64));
+            aggr_fn_ops_u64 = aggr_fn_ops_u64
+                .saturating_add(new_groups.saturating_mul(aggr_fn_len_u64));
+        }
+        if aggr_fn_ops_u64 > 0 {
+            tidb_query_common::metrics::COPR_STREAM_AGGR_AGGR_FN_OPS.inc_by(aggr_fn_ops_u64);
         }
 
         Ok(())
