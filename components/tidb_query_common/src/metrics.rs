@@ -74,6 +74,12 @@ lazy_static::lazy_static! {
 }
 
 lazy_static::lazy_static! {
+    pub static ref COPR_SELECTION_ROW_EXPR_WORK: IntCounter = register_int_counter!(
+        "tikv_coprocessor_selection_row_expr_total",
+        "Total row*expression-node work in selection (approx, rows * rpn_nodes_len summed over conditions)"
+    )
+    .unwrap();
+
     pub static ref COPR_STREAM_AGGR_INPUT_ROWS: IntCounter = register_int_counter!(
         "tikv_coprocessor_stream_aggr_input_rows_total",
         "Total input rows processed by batch stream aggregation"

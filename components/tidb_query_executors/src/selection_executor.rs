@@ -84,6 +84,15 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
             src_logical_rows_copy.clear();
             src_logical_rows_copy.extend_from_slice(&src_result.logical_rows);
 
+            // Selection predicate evaluation cost is dominated by expression evaluation.
+            // Approximate work as rows * number_of_rpn_nodes, once per evaluated condition.
+            let rows_u64 = src_logical_rows_copy.len() as u64;
+            let rpn_nodes_u64 = self.conditions[condition_index].len() as u64;
+            if rows_u64 > 0 && rpn_nodes_u64 > 0 {
+                tidb_query_common::metrics::COPR_SELECTION_ROW_EXPR_WORK
+                    .inc_by(rows_u64.saturating_mul(rpn_nodes_u64));
+            }
+
             match self.conditions[condition_index].eval(
                 &mut self.context,
                 self.src.schema(),
