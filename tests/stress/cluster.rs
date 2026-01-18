@@ -74,6 +74,7 @@ impl StressCluster {
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
         let data_dir = self.config.data_dir.clone();
+        let tikv_log = data_dir.join("tikv.log");
         let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 // Configure for stress testing - use consistent paths across restarts
@@ -83,6 +84,8 @@ impl StressCluster {
                 // Use larger values for higher throughput
                 conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(128);
                 conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(64);
+                // Configure TiKV to write logs to tikv.log for Log Validation
+                conf.log.file.filename = tikv_log.to_string_lossy().to_string();
             })
             .pd(pd_wrapper)
             .tikv_worker_cnt(8)  // Increased from 1 to support higher throughput
@@ -126,6 +129,7 @@ impl StressCluster {
         }
 
         let data_dir = self.config.data_dir.clone();
+        let tikv_log = data_dir.join("tikv.log");
         let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 conf.storage.data_dir = data_dir_str.clone();
@@ -133,6 +137,8 @@ impl StressCluster {
                 conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
                 conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(64);
                 conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(64);
+                // Configure TiKV to write logs to tikv.log for Log Validation
+                conf.log.file.filename = tikv_log.to_string_lossy().to_string();
             })
             .pd(pd_wrapper)
             .tikv_worker_cnt(8)  // Increased from 1 to support higher throughput
@@ -169,6 +175,23 @@ impl StressCluster {
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         // ServerClusterExt::new_txn_client() is async
         Ok(cluster_ext.new_txn_client().await)
+    }
+
+    /// Get the path to the TiKV log file.
+    ///
+    /// This file contains TiKV runtime logs from the worker process.
+    /// Used by Log Validation to check for unexpected errors.
+    pub fn tikv_log_path(&self) -> std::path::PathBuf {
+        self.config.data_dir.join("tikv.log")
+    }
+
+    /// Get the kvengine for state validation.
+    ///
+    /// Used by state_validator to inspect LSM structure.
+    pub fn get_kvengine(&self) -> Result<kvengine::Engine> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        Ok(cluster_ext.get_kvengine(NODE_ID))
     }
 
     /// Put a key-value pair using transactions.

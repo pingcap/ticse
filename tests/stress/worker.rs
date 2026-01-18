@@ -227,11 +227,15 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     let mut executor = OpExecutor::new(cluster, &mut client, refstore, config.batch_size);
     let mut stats = WorkloadStats::new();
 
-    // Initialize per-thread error injection for whitebox testing
+    // Initialize error injection for whitebox testing.
+    //
+    // We use probabilistic failpoints instead of per-operation enable/disable
+    // because many code paths are async (e.g., flush/compaction happen in
+    // background threads). Per-operation failpoints would be disabled before
+    // the async code executes.
     if config.fault_mode.is_whitebox() {
-        let seed = config.seed.unwrap_or(1000);
-        error_injection::init_error_context(seed, config.failpoint_error_rate);
-        info!("Error injection initialized"; "seed" => seed, "rate" => config.failpoint_error_rate);
+        error_injection::configure_probabilistic_failpoints(config.failpoint_error_rate);
+        info!("Probabilistic failpoints configured"; "rate" => config.failpoint_error_rate);
     }
 
     // Create per-thread contexts (round-robin execution)
@@ -253,18 +257,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
             info!("First occurrence"; "op" => op_name);
         }
 
-        // Maybe inject failpoint for whitebox testing
-        let maybe_fp = config
-            .fault_mode
-            .is_whitebox()
-            .then(error_injection::maybe_inject)
-            .flatten();
-
-        if let Some(fp) = maybe_fp {
-            error_injection::enable_failpoint(fp);
-        }
-
-        // Execute operation
+        // Execute operation (failpoints are configured globally with probability)
         let is_write_op = op_updates_refstore(&op);
         let result = executor.execute(&ctx.pending, op);
 
@@ -286,11 +279,6 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
                     stats.reset_sync_counter();
                 }
             }
-        }
-
-        // Disable failpoint after operation
-        if let Some(fp) = maybe_fp {
-            error_injection::disable_failpoint(fp);
         }
 
         // Round-robin to next thread's context
