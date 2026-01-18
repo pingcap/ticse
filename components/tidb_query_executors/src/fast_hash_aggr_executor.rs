@@ -357,6 +357,18 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
         };
 
         // 2. Update states according to the group.
+        let input_rows_u64 = input_logical_rows.len() as u64;
+        let aggr_fn_len_u64 = entities.each_aggr_fn.len() as u64;
+        tidb_query_common::metrics::COPR_HASH_AGGR_INPUT_ROWS
+            .with_label_values(&["fast"])
+            .inc_by(input_rows_u64);
+        tidb_query_common::metrics::COPR_HASH_AGGR_PROBE_OPS
+            .with_label_values(&["fast"])
+            .inc_by(input_rows_u64);
+        tidb_query_common::metrics::COPR_HASH_AGGR_UPDATE_OPS
+            .with_label_values(&["fast"])
+            .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));
+
         HashAggregationHelper::update_each_row_states_by_offset(
             entities,
             &mut input_physical_columns,
@@ -427,7 +439,10 @@ where
     S: Hash + Eq + Clone,
     F: Fn(Option<TT>) -> Result<Option<S>>,
 {
+    let mut total_rows: u64 = 0;
+    let mut new_groups: u64 = 0;
     for physical_idx in logical_rows {
+        total_rows += 1;
         let val = map_to_sort_key(physical_column.get_option_ref(physical_idx))?;
 
         // Not using the entry API so that when entry exists there is no clone.
@@ -438,6 +453,7 @@ where
             }
             None => {
                 // Group does not exist, prepare groups.
+                new_groups += 1;
                 let offset = states.len();
                 states_offset_each_logical_row.push(offset);
                 group.insert(val, offset);
@@ -446,6 +462,21 @@ where
                 }
             }
         }
+    }
+
+    if total_rows > 0 {
+        tidb_query_common::metrics::COPR_HASH_AGGR_PROBE_OPS
+            .with_label_values(&["fast"])
+            .inc_by(total_rows);
+    }
+    if new_groups > 0 {
+        let aggr_fn_len_u64 = aggr_fns.len() as u64;
+        tidb_query_common::metrics::COPR_HASH_AGGR_NEW_GROUPS
+            .with_label_values(&["fast"])
+            .inc_by(new_groups);
+        tidb_query_common::metrics::COPR_HASH_AGGR_STATE_CREATE_OPS
+            .with_label_values(&["fast"])
+            .inc_by(new_groups.saturating_mul(aggr_fn_len_u64));
     }
 
     Ok(())

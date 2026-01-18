@@ -206,6 +206,20 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
         mut physical_columns: LazyBatchColumnVec,
         logical_rows: Vec<usize>,
     ) -> Result<()> {
+        if !logical_rows.is_empty() {
+            let rows = logical_rows.len() as u64;
+            let order_by_len = self.order_exprs.len() as u64;
+            let n = self.n.max(1) as u64;
+
+            // Approx compare volume: O(rows * log2(n) * order_by_len).
+            let log2n = 64 - (n.max(2).leading_zeros() as u64) - 1;
+
+            tidb_query_common::metrics::COPR_TOPN_INPUT_ROWS.inc_by(rows);
+            tidb_query_common::metrics::COPR_TOPN_ADD_ROW.inc_by(rows);
+            tidb_query_common::metrics::COPR_TOPN_SORT_KEY_COMPARE_OPS
+                .inc_by(rows.saturating_mul(order_by_len).saturating_mul(log2n.max(1)));
+        }
+
         ensure_columns_decoded(
             &mut self.context,
             &self.order_exprs,

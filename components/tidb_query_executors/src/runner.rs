@@ -1466,6 +1466,7 @@ mod tests {
                 Arc::new(cfg.clone()),
                 None,
             )
+            .map(|(executor, _executor_types)| executor)
         }
 
         let mut executor =

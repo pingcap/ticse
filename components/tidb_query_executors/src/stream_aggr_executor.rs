@@ -244,6 +244,25 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         let group_by_len = self.group_by_exps.len();
         let aggr_fn_len = entities.each_aggr_fn.len();
 
+        // Compute-volume counters for correlating CPU usage.
+        // These are intentionally counter-based (not duration-based) and are updated once per
+        // batch to keep overhead low.
+        let input_rows_u64 = logical_rows_len as u64;
+        let group_by_len_u64 = group_by_len as u64;
+        let aggr_fn_len_u64 = aggr_fn_len as u64;
+        let aggr_expr_len_u64 = entities.each_aggr_exprs.len() as u64;
+        tidb_query_common::metrics::COPR_STREAM_AGGR_INPUT_ROWS.inc_by(input_rows_u64);
+        // For StreamAgg, each input row participates in group-key comparison and aggregation.
+        // Treat them as approximate operation counts for CPU fitting.
+        tidb_query_common::metrics::COPR_STREAM_AGGR_KEY_COMPARE_OPS
+            .inc_by(input_rows_u64.saturating_mul(group_by_len_u64));
+        tidb_query_common::metrics::COPR_STREAM_AGGR_UPDATE_OPS
+            .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));
+        tidb_query_common::metrics::COPR_STREAM_AGGR_GROUP_BY_EVAL_ROWS
+            .inc_by(input_rows_u64.saturating_mul(group_by_len_u64));
+        tidb_query_common::metrics::COPR_STREAM_AGGR_AGGR_ARG_EVAL_ROWS
+            .inc_by(input_rows_u64.saturating_mul(aggr_expr_len_u64));
+
         // Decode columns with mutable input first, so subsequent access to input can be
         // immutable (and the borrow checker will be happy)
         ensure_columns_decoded(
@@ -284,6 +303,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         // Stores input references, clone them when needed
         let mut group_key_ref = Vec::with_capacity(group_by_len);
         let mut group_start_logical_row = 0;
+        let mut new_groups: u64 = 0;
         for logical_row_idx in 0..logical_rows_len {
             for group_by_result in &self.group_by_results_unsafe {
                 group_key_ref.push(group_by_result.get_logical_scalar_ref(logical_row_idx));
@@ -324,6 +344,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
                 }
 
                 // create a new group
+                new_groups += 1;
                 group_start_logical_row = logical_row_idx;
                 self.keys
                     .extend(group_key_ref.drain(..).map(ScalarValueRef::to_owned));
@@ -346,6 +367,12 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         // in the next batch.
         self.group_by_results_unsafe.clear();
         self.aggr_expr_results_unsafe.clear();
+
+        if new_groups > 0 {
+            tidb_query_common::metrics::COPR_STREAM_AGGR_NEW_GROUPS.inc_by(new_groups);
+            tidb_query_common::metrics::COPR_STREAM_AGGR_STATE_CREATE_OPS
+                .inc_by(new_groups.saturating_mul(aggr_fn_len_u64));
+        }
 
         Ok(())
     }
