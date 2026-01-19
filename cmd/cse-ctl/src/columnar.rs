@@ -14,7 +14,7 @@ use kvengine::{
 use log_wrappers::hex_encode_upper;
 use tokio::runtime::Builder;
 
-use crate::stats::format_size;
+use crate::{common::get_file_data_from_dfs, stats::format_size};
 
 #[derive(Args)]
 pub struct ShowColumnarArgs {
@@ -71,7 +71,7 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
 
     let data = match args.local.as_ref() {
         Some(local) => crate::sst::get_file_data_from_local(local),
-        None => get_file_data_from_dfs(args.id, config.clone()),
+        None => get_file_data_from_dfs(args.id, FileType::Columnar, &config.dfs),
     };
     let file: Arc<dyn File> = Arc::new(InMemFile::new(args.id, data));
 
@@ -119,14 +119,6 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
         let head = args.head;
         runtime.block_on(dump_table_handles(&columnar, schema, head));
     }
-}
-
-fn get_file_data_from_dfs(id: u64, config: ShowColumnarConfig) -> bytes::Bytes {
-    let s3fs = S3Fs::new_from_config(config.dfs);
-    let runtime = s3fs.get_runtime();
-    runtime
-        .block_on(s3fs.read_file(id, Options::default().with_type(FileType::Columnar)))
-        .expect("failed to read file from dfs")
 }
 
 fn load_schema_file_if_any(

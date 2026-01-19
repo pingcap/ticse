@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use bytes::Bytes;
 use clap::{ArgEnum, Args};
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
+    dfs::{DFSConfig, FileType},
     table::{
         file::{File, InMemFile},
         fts::{
@@ -17,7 +17,7 @@ use kvengine::{
 use log_wrappers::hex_encode_upper;
 use tokio::runtime::{Builder, Runtime};
 
-use crate::stats::format_size;
+use crate::{common::get_file_data_from_dfs, stats::format_size};
 
 #[derive(Args)]
 pub struct ShowFtsArgs {
@@ -64,7 +64,7 @@ pub fn execute_show_fts(args: ShowFtsArgs) {
 
     let data = match args.local {
         Some(local) => crate::sst::get_file_data_from_local(&local),
-        None => get_file_data_from_dfs(args.id, args.file_type, config),
+        None => get_file_data_from_dfs(args.id, file_type(args.file_type), &config.dfs),
     };
     let file: Arc<dyn File> = Arc::new(InMemFile::new(args.id, data));
 
@@ -77,15 +77,6 @@ pub fn execute_show_fts(args: ShowFtsArgs) {
         FtsFileKind::Packed => show_packed_file(file, &runtime, args.dump_handles),
         FtsFileKind::Dedicated => show_dedicated_file(file, &runtime, args.dump_handles),
     }
-}
-
-fn get_file_data_from_dfs(id: u64, kind: FtsFileKind, config: ShowFtsConfig) -> bytes::Bytes {
-    let s3fs = S3Fs::new_from_config(config.dfs);
-    let runtime = s3fs.get_runtime();
-    let opts = Options::default().with_type(file_type(kind));
-    runtime
-        .block_on(s3fs.read_file(id, opts))
-        .expect("failed to read file from dfs")
 }
 
 fn show_packed_file(file: Arc<dyn File>, runtime: &Runtime, dump_handles: bool) {
