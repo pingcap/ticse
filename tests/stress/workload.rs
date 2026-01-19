@@ -23,6 +23,7 @@ pub enum Operation {
     Put {
         key: Vec<u8>,
         value: Vec<u8>,
+        batch_size: usize,
     },
     Get {
         key: Vec<u8>,
@@ -32,6 +33,7 @@ pub enum Operation {
     },
     Delete {
         key: Vec<u8>,
+        batch_size: usize,
     },
     DeleteRange {
         start_key: Vec<u8>,
@@ -99,6 +101,9 @@ pub struct WorkloadGenerator {
     batch_get_size: usize,
     batch_split_one_in: u64,
     batch_split_size: usize,
+    write_batch_min: usize,
+    write_batch_max: usize,
+    write_only: bool,
 }
 
 impl WorkloadGenerator {
@@ -125,6 +130,9 @@ impl WorkloadGenerator {
             batch_get_size: config.batch_get_size,
             batch_split_one_in: config.batch_split_one_in,
             batch_split_size: config.batch_split_size,
+            write_batch_min: config.write_batch_min,
+            write_batch_max: config.write_batch_max,
+            write_only: config.write_only,
         }
     }
 
@@ -153,8 +161,26 @@ impl WorkloadGenerator {
     /// - 45% Delete: Delete key-value pairs
     ///
     /// The heavy delete ratio helps stress compaction and tombstone handling.
+    /// If write_only is set, only Put/Delete are generated.
     pub fn next_op(&mut self) -> Operation {
         self.ops_count += 1;
+
+        if self.write_only {
+            let batch_size = self.write_batch_size();
+            let op_type = self.rng.gen_range(0..100);
+            return if op_type < 44 {
+                Operation::Put {
+                    key: self.generate_key(),
+                    value: self.generate_value(),
+                    batch_size,
+                }
+            } else {
+                Operation::Delete {
+                    key: self.generate_key(),
+                    batch_size,
+                }
+            };
+        }
 
         // Background operations (probabilistic triggers, checked in priority order)
         if self.one_in(self.ingest_one_in) {
@@ -188,16 +214,24 @@ impl WorkloadGenerator {
         // Normal operations (random distribution)
         let op_type = self.rng.gen_range(0..100);
         match op_type {
-            0..=34 => Operation::Put {
-                key: self.generate_key(),
-                value: self.generate_value(),
-            },
+            0..=34 => {
+                let batch_size = self.write_batch_size();
+                Operation::Put {
+                    key: self.generate_key(),
+                    value: self.generate_value(),
+                    batch_size,
+                }
+            }
             35..=54 => Operation::Get {
                 key: self.generate_key(),
             },
-            _ => Operation::Delete {
-                key: self.generate_key(),
-            },
+            _ => {
+                let batch_size = self.write_batch_size();
+                Operation::Delete {
+                    key: self.generate_key(),
+                    batch_size,
+                }
+            }
         }
     }
 
@@ -231,6 +265,14 @@ impl WorkloadGenerator {
     /// If n > 0, returns true with probability 1/n on average.
     fn one_in(&mut self, n: u64) -> bool {
         n > 0 && self.rng.gen_range(0..n) == 0
+    }
+
+    fn write_batch_size(&mut self) -> usize {
+        if self.write_batch_min == self.write_batch_max {
+            return self.write_batch_min;
+        }
+        self.rng
+            .gen_range(self.write_batch_min..=self.write_batch_max)
     }
 
     /// Generate an ingest operation with a batch of sorted keys.

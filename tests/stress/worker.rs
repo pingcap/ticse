@@ -8,6 +8,7 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Result};
@@ -49,6 +50,11 @@ struct SyncCoordinator {
     gate: Mutex<()>,
 }
 
+struct SyncMetrics {
+    refstore_sync: Duration,
+    pending_clear: Duration,
+}
+
 impl SyncCoordinator {
     fn new() -> Self {
         Self {
@@ -56,10 +62,12 @@ impl SyncCoordinator {
         }
     }
 
-    fn sync_refstore(&self, refstore: &RefStore, pending: &PendingTracker) -> bool {
+    fn sync_refstore(&self, refstore: &RefStore, pending: &PendingTracker) -> Option<SyncMetrics> {
         let _guard = self.gate.lock().unwrap();
+        let sync_start = Instant::now();
         match refstore.sync() {
             Ok(()) => {
+                let refstore_sync = sync_start.elapsed();
                 // Only clear the calling thread's pending file.
                 //
                 // Why not clear all threads' pending files?
@@ -78,12 +86,17 @@ impl SyncCoordinator {
                 // synced by this thread but belong to other threads.
                 // This is acceptable because we prioritize avoiding false
                 // positives over minimizing blind spot.
+                let clear_start = Instant::now();
                 pending.clear();
-                true
+                let pending_clear = clear_start.elapsed();
+                Some(SyncMetrics {
+                    refstore_sync,
+                    pending_clear,
+                })
             }
             Err(e) => {
                 warn!("RefStore sync failed"; "error" => ?e);
-                false
+                None
             }
         }
     }
@@ -91,7 +104,7 @@ impl SyncCoordinator {
 
 
 /// Tracks operation counts for progress reporting.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct OpCounters {
     put: u64,
     delete: u64,
@@ -132,8 +145,27 @@ impl OpCounters {
         first.then_some(name)
     }
 
-    fn total_keys(&self, batch_size: u64) -> u64 {
-        self.put * batch_size + self.delete * batch_size
+    fn write_ops(&self) -> u64 {
+        self.put + self.delete + self.delete_range + self.ingest
+    }
+
+    fn read_ops(&self) -> u64 {
+        self.get + self.scan + self.batch_get
+    }
+
+    fn merge(&mut self, other: &OpCounters) {
+        self.put += other.put;
+        self.delete += other.delete;
+        self.get += other.get;
+        self.delete_range += other.delete_range;
+        self.scan += other.scan;
+        self.ingest += other.ingest;
+        self.flush += other.flush;
+        self.compaction += other.compaction;
+        self.split += other.split;
+        self.merge += other.merge;
+        self.batch_get += other.batch_get;
+        self.batch_split += other.batch_split;
     }
 
     /// Log progress report.
@@ -143,9 +175,8 @@ impl OpCounters {
         total_ops: u64,
         errors: u64,
         elapsed: f64,
-        batch_size: u64,
+        total_keys: u64,
     ) {
-        let total_keys = self.total_keys(batch_size);
         let keys_per_sec = total_keys as f64 / elapsed;
 
         info!(
@@ -171,12 +202,57 @@ impl OpCounters {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WriteKeyKind {
+    Put,
+    Delete,
+    DeleteRange,
+    Ingest,
+}
+
+#[derive(Default, Clone, Copy)]
+struct WriteKeyCounters {
+    put: u64,
+    delete: u64,
+    delete_range: u64,
+    ingest: u64,
+}
+
+impl WriteKeyCounters {
+    fn add(&mut self, kind: WriteKeyKind, keys: u64) {
+        match kind {
+            WriteKeyKind::Put => self.put += keys,
+            WriteKeyKind::Delete => self.delete += keys,
+            WriteKeyKind::DeleteRange => self.delete_range += keys,
+            WriteKeyKind::Ingest => self.ingest += keys,
+        }
+    }
+
+    fn merge(&mut self, other: &WriteKeyCounters) {
+        self.put += other.put;
+        self.delete += other.delete;
+        self.delete_range += other.delete_range;
+        self.ingest += other.ingest;
+    }
+}
+
 /// Runtime statistics for the workload loop.
 struct WorkloadStats {
     ops_count: u64,
     errors: u64,
     ops_since_sync: u64,
     counters: OpCounters,
+    write_keys: u64,
+    write_key_counters: WriteKeyCounters,
+    op_time: Duration,
+    write_op_time: Duration,
+    read_op_time: Duration,
+    other_op_time: Duration,
+    pending_flush_time: Duration,
+    kv_write_time: Duration,
+    refstore_write_time: Duration,
+    refstore_sync_time: Duration,
+    pending_clear_time: Duration,
     start_time: std::time::Instant,
 }
 
@@ -187,6 +263,17 @@ impl WorkloadStats {
             errors: 0,
             ops_since_sync: 0,
             counters: OpCounters::default(),
+            write_keys: 0,
+            write_key_counters: WriteKeyCounters::default(),
+            op_time: Duration::ZERO,
+            write_op_time: Duration::ZERO,
+            read_op_time: Duration::ZERO,
+            other_op_time: Duration::ZERO,
+            pending_flush_time: Duration::ZERO,
+            kv_write_time: Duration::ZERO,
+            refstore_write_time: Duration::ZERO,
+            refstore_sync_time: Duration::ZERO,
+            pending_clear_time: Duration::ZERO,
             start_time: std::time::Instant::now(),
         }
     }
@@ -202,6 +289,40 @@ impl WorkloadStats {
         self.errors += 1;
     }
 
+    fn record_op_latency(&mut self, category: OpCategory, success: bool, elapsed: Duration) {
+        if !success {
+            return;
+        }
+        self.op_time += elapsed;
+        match category {
+            OpCategory::Write => self.write_op_time += elapsed,
+            OpCategory::Read => self.read_op_time += elapsed,
+            OpCategory::Other => self.other_op_time += elapsed,
+        }
+    }
+
+    fn add_write_keys(&mut self, kind: WriteKeyKind, keys: u64) {
+        self.write_keys += keys;
+        self.write_key_counters.add(kind, keys);
+    }
+
+    fn add_pending_flush_time(&mut self, elapsed: Duration) {
+        self.pending_flush_time += elapsed;
+    }
+
+    fn add_kv_write_time(&mut self, elapsed: Duration) {
+        self.kv_write_time += elapsed;
+    }
+
+    fn add_refstore_write_time(&mut self, elapsed: Duration) {
+        self.refstore_write_time += elapsed;
+    }
+
+    fn record_sync_time(&mut self, metrics: SyncMetrics) {
+        self.refstore_sync_time += metrics.refstore_sync;
+        self.pending_clear_time += metrics.pending_clear;
+    }
+
     fn reset_sync_counter(&mut self) {
         self.ops_since_sync = 0;
     }
@@ -214,21 +335,288 @@ impl WorkloadStats {
         self.ops_count % 100 == 0
     }
 
-    fn log_progress(&self, thread_id: u32, batch_size: u64) {
+    fn log_progress(&self, thread_id: u32) {
         let elapsed = self.start_time.elapsed().as_secs_f64();
-        self.counters
-            .log_progress(thread_id, self.ops_count, self.errors, elapsed, batch_size);
+        self.counters.log_progress(
+            thread_id,
+            self.ops_count,
+            self.errors,
+            elapsed,
+            self.write_keys,
+        );
+    }
+
+    fn into_report(self) -> ThreadReport {
+        ThreadReport {
+            elapsed: self.start_time.elapsed(),
+            ops: self.ops_count,
+            errors: self.errors,
+            counters: self.counters,
+            write_keys: self.write_keys,
+            write_key_counters: self.write_key_counters,
+            op_time: self.op_time,
+            write_op_time: self.write_op_time,
+            read_op_time: self.read_op_time,
+            other_op_time: self.other_op_time,
+            pending_flush_time: self.pending_flush_time,
+            kv_write_time: self.kv_write_time,
+            refstore_write_time: self.refstore_write_time,
+            refstore_sync_time: self.refstore_sync_time,
+            pending_clear_time: self.pending_clear_time,
+        }
     }
 }
 
-fn op_updates_refstore(op: &Operation) -> bool {
-    matches!(
-        op,
+#[derive(Clone, Copy)]
+enum OpCategory {
+    Write,
+    Read,
+    Other,
+}
+
+fn op_category(op: &Operation) -> OpCategory {
+    match op {
         Operation::Put { .. }
-            | Operation::Delete { .. }
-            | Operation::DeleteRange { .. }
-            | Operation::Ingest { .. }
-    )
+        | Operation::Delete { .. }
+        | Operation::DeleteRange { .. }
+        | Operation::Ingest { .. } => OpCategory::Write,
+        Operation::Get { .. } | Operation::BatchGet { .. } | Operation::Scan { .. } => {
+            OpCategory::Read
+        }
+        Operation::Flush
+        | Operation::Compaction
+        | Operation::Split { .. }
+        | Operation::BatchSplit { .. }
+        | Operation::Merge { .. } => OpCategory::Other,
+    }
+}
+
+struct ThreadReport {
+    elapsed: Duration,
+    ops: u64,
+    errors: u64,
+    counters: OpCounters,
+    write_keys: u64,
+    write_key_counters: WriteKeyCounters,
+    op_time: Duration,
+    write_op_time: Duration,
+    read_op_time: Duration,
+    other_op_time: Duration,
+    pending_flush_time: Duration,
+    kv_write_time: Duration,
+    refstore_write_time: Duration,
+    refstore_sync_time: Duration,
+    pending_clear_time: Duration,
+}
+
+struct PerfTotals {
+    elapsed: Duration,
+    ops: u64,
+    errors: u64,
+    counters: OpCounters,
+    write_keys: u64,
+    write_key_counters: WriteKeyCounters,
+    op_time: Duration,
+    write_op_time: Duration,
+    read_op_time: Duration,
+    other_op_time: Duration,
+    pending_flush_time: Duration,
+    kv_write_time: Duration,
+    refstore_write_time: Duration,
+    refstore_sync_time: Duration,
+    pending_clear_time: Duration,
+}
+
+impl PerfTotals {
+    fn from_reports(reports: &[ThreadReport]) -> Self {
+        let mut totals = PerfTotals {
+            elapsed: Duration::ZERO,
+            ops: 0,
+            errors: 0,
+            counters: OpCounters::default(),
+            write_keys: 0,
+            write_key_counters: WriteKeyCounters::default(),
+            op_time: Duration::ZERO,
+            write_op_time: Duration::ZERO,
+            read_op_time: Duration::ZERO,
+            other_op_time: Duration::ZERO,
+            pending_flush_time: Duration::ZERO,
+            kv_write_time: Duration::ZERO,
+            refstore_write_time: Duration::ZERO,
+            refstore_sync_time: Duration::ZERO,
+            pending_clear_time: Duration::ZERO,
+        };
+
+        for report in reports {
+            if report.elapsed > totals.elapsed {
+                totals.elapsed = report.elapsed;
+            }
+            totals.ops += report.ops;
+            totals.errors += report.errors;
+            totals.counters.merge(&report.counters);
+            totals.write_keys += report.write_keys;
+            totals.write_key_counters.merge(&report.write_key_counters);
+            totals.op_time += report.op_time;
+            totals.write_op_time += report.write_op_time;
+            totals.read_op_time += report.read_op_time;
+            totals.other_op_time += report.other_op_time;
+            totals.pending_flush_time += report.pending_flush_time;
+            totals.kv_write_time += report.kv_write_time;
+            totals.refstore_write_time += report.refstore_write_time;
+            totals.refstore_sync_time += report.refstore_sync_time;
+            totals.pending_clear_time += report.pending_clear_time;
+        }
+
+        totals
+    }
+}
+
+fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String {
+    let totals = PerfTotals::from_reports(reports);
+    let elapsed_s = totals.elapsed.as_secs_f64().max(0.000_001);
+    let write_ops = totals.counters.write_ops();
+    let read_ops = totals.counters.read_ops();
+    let other_ops = totals.ops.saturating_sub(write_ops + read_ops);
+    let ops_per_sec = |count: u64| count as f64 / elapsed_s;
+    let keys_per_sec = |keys: u64| keys as f64 / elapsed_s;
+    let keys_per_op = |keys: u64, ops: u64| {
+        if ops == 0 {
+            0.0
+        } else {
+            keys as f64 / ops as f64
+        }
+    };
+
+    let avg_op_ms = avg_ms(totals.op_time, totals.ops);
+    let avg_write_op_ms = avg_ms(totals.write_op_time, write_ops);
+    let avg_read_op_ms = avg_ms(totals.read_op_time, read_ops);
+
+    let pending_flush_ms = duration_ms(totals.pending_flush_time);
+    let kv_write_ms = duration_ms(totals.kv_write_time);
+    let refstore_write_ms = duration_ms(totals.refstore_write_time);
+    let refstore_sync_ms = duration_ms(totals.refstore_sync_time);
+    let pending_clear_ms = duration_ms(totals.pending_clear_time);
+
+    let mut lines = Vec::new();
+    lines.push("stress_performance_report".to_string());
+    lines.push("summary:".to_string());
+    lines.push(format!("  - duration_s: {:.1}", elapsed_s));
+    lines.push(format!("  - threads: {}", config.threads));
+    lines.push(format!(
+        "  - total_ops: {} ({:.1} ops/s, wall_clock)",
+        totals.ops,
+        ops_per_sec(totals.ops)
+    ));
+    lines.push(format!(
+        "  - write_keys: {} ({:.1} keys/s, wall_clock)",
+        totals.write_keys,
+        keys_per_sec(totals.write_keys)
+    ));
+    lines.push(format!("  - errors: {}", totals.errors));
+    lines.push("throughput (wall_clock):".to_string());
+    lines.push(format!(
+        "  - write_ops: {} ({:.1} ops/s)",
+        write_ops,
+        ops_per_sec(write_ops)
+    ));
+    lines.push(format!(
+        "  - read_ops: {} ({:.1} ops/s)",
+        read_ops,
+        ops_per_sec(read_ops)
+    ));
+    lines.push(format!(
+        "  - other_ops: {} ({:.1} ops/s)",
+        other_ops,
+        ops_per_sec(other_ops)
+    ));
+    lines.push("write_keys_by_op (wall_clock):".to_string());
+    for (name, ops, keys) in [
+        ("put", totals.counters.put, totals.write_key_counters.put),
+        ("delete", totals.counters.delete, totals.write_key_counters.delete),
+        (
+            "delete_range",
+            totals.counters.delete_range,
+            totals.write_key_counters.delete_range,
+        ),
+        ("ingest", totals.counters.ingest, totals.write_key_counters.ingest),
+    ] {
+        lines.push(format!(
+            "  - {}: ops={}, keys={}, keys/s={:.1}, keys/op={:.1}",
+            name,
+            ops,
+            keys,
+            keys_per_sec(keys),
+            keys_per_op(keys, ops)
+        ));
+    }
+    lines.push("latency_ms (avg per successful op):".to_string());
+    lines.push(format!("  - overall: {:.3}", avg_op_ms));
+    lines.push(format!("  - write: {:.3}", avg_write_op_ms));
+    lines.push(format!("  - read: {:.3}", avg_read_op_ms));
+    lines.push("write_path_ms (sum of write-op latency):".to_string());
+    for (name, ms, duration) in [
+        ("pending_flush", pending_flush_ms, totals.pending_flush_time),
+        ("kv_write", kv_write_ms, totals.kv_write_time),
+        ("refstore_write", refstore_write_ms, totals.refstore_write_time),
+        ("refstore_sync", refstore_sync_ms, totals.refstore_sync_time),
+        ("pending_clear", pending_clear_ms, totals.pending_clear_time),
+    ] {
+        lines.push(format!(
+            "  - {}: {:.1} ms ({:.1}%)",
+            name,
+            ms,
+            percent(duration, totals.write_op_time)
+        ));
+    }
+    lines.push("ops_breakdown:".to_string());
+    for (name, count) in [
+        ("put", totals.counters.put),
+        ("delete", totals.counters.delete),
+        ("get", totals.counters.get),
+        ("delete_range", totals.counters.delete_range),
+        ("scan", totals.counters.scan),
+        ("ingest", totals.counters.ingest),
+        ("flush", totals.counters.flush),
+        ("compaction", totals.counters.compaction),
+        ("split", totals.counters.split),
+        ("merge", totals.counters.merge),
+        ("batch_get", totals.counters.batch_get),
+        ("batch_split", totals.counters.batch_split),
+    ] {
+        lines.push(format!("  - {}: {}", name, count));
+    }
+    lines.push("run_config:".to_string());
+    lines.push(format!("  - write_batch_min: {}", config.write_batch_min));
+    lines.push(format!("  - write_batch_max: {}", config.write_batch_max));
+    lines.push(format!(
+        "  - ops_per_refstore_sync: {}",
+        config.ops_per_refstore_sync
+    ));
+    lines.push(format!("  - write_only: {}", config.write_only));
+    lines.join("\n")
+}
+
+fn avg_ms(total: Duration, count: u64) -> f64 {
+    if count == 0 {
+        return 0.0;
+    }
+    duration_ms(total) / count as f64
+}
+
+fn duration_ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+fn percent(part: Duration, total: Duration) -> f64 {
+    if total.as_nanos() == 0 {
+        return 0.0;
+    }
+    (part.as_secs_f64() / total.as_secs_f64()) * 100.0
+}
+
+fn write_perf_report(data_dir: &std::path::Path, report: &str) -> std::io::Result<()> {
+    let path = data_dir.join("perf_report.txt");
+    std::fs::write(path, report.as_bytes())
 }
 
 fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
@@ -240,6 +628,7 @@ fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
 /// Run the worker subprocess.
 pub fn run_worker() -> Result<()> {
     let config = StressConfig::from_args();
+    config.validate()?;
 
     let has_existing_data = config.data_dir.join("db").exists();
 
@@ -255,10 +644,14 @@ pub fn run_worker() -> Result<()> {
     info!(
         "Worker started";
         "threads" => config.threads,
-        "batch_size" => config.batch_size
+        "write_batch_min" => config.write_batch_min,
+        "write_batch_max" => config.write_batch_max
     );
 
     run_workload_loop(&cluster, &refstore, &config);
+    if config.fault_mode.is_none() {
+        cluster.stop();
+    }
 
     Ok(())
 }
@@ -285,7 +678,15 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     }
 
     let sync_coordinator = Arc::new(SyncCoordinator::new());
+    let stop_at = if config.fault_mode.is_none() {
+        Some(Instant::now() + config.duration)
+    } else {
+        None
+    };
+    let use_stats = stop_at.is_some();
+    let (stats_tx, stats_rx) = mpsc::channel();
     let (panic_tx, panic_rx) = mpsc::channel();
+    let mut handles = Vec::new();
 
     for thread_id in 0..config.threads {
         let thread_cluster = cluster.clone();
@@ -294,9 +695,15 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         let thread_config = config.clone();
         let thread_sync = sync_coordinator.clone();
         let panic_tx = panic_tx.clone();
+        let thread_stop_at = stop_at;
+        let thread_stats_tx = if use_stats {
+            Some(stats_tx.clone())
+        } else {
+            None
+        };
         let thread_name = format!("stress-worker-{}", thread_id);
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -307,6 +714,8 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
                         thread_refstore,
                         thread_config,
                         thread_sync,
+                        thread_stop_at,
+                        thread_stats_tx,
                     );
                 }));
 
@@ -315,9 +724,43 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
                 }
             })
             .expect("failed to spawn worker thread");
+        handles.push(handle);
     }
 
     drop(panic_tx);
+    if use_stats {
+        drop(stats_tx);
+        let mut reports = Vec::with_capacity(config.threads as usize);
+        while reports.len() < config.threads as usize {
+            if let Ok(thread_id) = panic_rx.try_recv() {
+                error!("Worker thread panicked"; "thread" => thread_id);
+                return;
+            }
+
+            match stats_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(report) => reports.push(report),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        for handle in handles {
+            let _ = handle.join();
+        }
+
+        if reports.is_empty() {
+            warn!("No performance report produced");
+            return;
+        }
+
+        let report = format_perf_report(config, &reports);
+        if let Err(err) = write_perf_report(&config.data_dir, &report) {
+            warn!("Failed to write performance report"; "error" => ?err);
+        } else {
+            info!("Performance report written"; "path" => ?config.data_dir.join("perf_report.txt"));
+        }
+        return;
+    }
 
     if let Ok(thread_id) = panic_rx.recv() {
         error!("Worker thread panicked"; "thread" => thread_id);
@@ -332,8 +775,10 @@ fn run_workload_thread(
     refstore: RefStore,
     config: StressConfig,
     sync_coordinator: Arc<SyncCoordinator>,
+    stop_at: Option<Instant>,
+    stats_tx: Option<mpsc::Sender<ThreadReport>>,
 ) {
-    let mut executor = OpExecutor::new(cluster, client, refstore.clone(), config.batch_size);
+    let mut executor = OpExecutor::new(cluster, client, refstore.clone());
     let seed = config.seed.unwrap_or(1000);
     let mut context = ThreadContext::new(thread_id, &config, seed);
     let mut stats = WorkloadStats::new();
@@ -341,14 +786,22 @@ fn run_workload_thread(
     info!("Worker thread started"; "thread" => thread_id);
 
     loop {
+        if let Some(deadline) = stop_at {
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         let op = context.generator.next_op();
 
         if let Some(op_name) = stats.counters.record(&op) {
             info!("First occurrence"; "thread" => thread_id, "op" => op_name);
         }
 
-        let is_write_op = op_updates_refstore(&op);
-        let result = executor.execute(&context.pending, op);
+        let category = op_category(&op);
+        let is_write_op = matches!(category, OpCategory::Write);
+        let op_start = Instant::now();
+        let result = executor.execute(&context.pending, &mut stats, op);
+        let success = result.is_ok();
 
         handle_op_result(
             result,
@@ -359,10 +812,15 @@ fn run_workload_thread(
             &sync_coordinator,
             config.ops_per_refstore_sync,
         );
+        stats.record_op_latency(category, success, op_start.elapsed());
 
         if stats.should_log_progress() {
-            stats.log_progress(thread_id, config.batch_size as u64);
+            stats.log_progress(thread_id);
         }
+    }
+
+    if let Some(stats_tx) = stats_tx {
+        let _ = stats_tx.send(stats.into_report());
     }
 }
 
@@ -379,7 +837,8 @@ fn handle_op_result(
         Ok(()) => {
             stats.record_success(is_write_op);
             if is_write_op && stats.should_sync(sync_threshold) {
-                if sync_coordinator.sync_refstore(refstore, pending) {
+                if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
+                    stats.record_sync_time(metrics);
                     stats.reset_sync_counter();
                 }
             }
@@ -387,8 +846,11 @@ fn handle_op_result(
         Err(e) => {
             stats.record_error();
             warn!("Op failed"; "error" => ?e);
-            if is_write_op && sync_coordinator.sync_refstore(refstore, pending) {
-                stats.reset_sync_counter();
+            if is_write_op {
+                if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
+                    stats.record_sync_time(metrics);
+                    stats.reset_sync_counter();
+                }
             }
         }
     }
@@ -400,40 +862,42 @@ fn handle_op_result(
 
 /// Executes operations against the cluster with RefStore tracking.
 ///
-/// Groups together the cluster, client, refstore, and batch_size to reduce
-/// parameter passing in operation methods.
+/// Groups together the cluster, client, and refstore to reduce parameter
+/// passing in operation methods.
 struct OpExecutor {
     cluster: StressCluster,
     client: ClusterClient,
     refstore: RefStore,
-    batch_size: usize,
 }
 
 impl OpExecutor {
-    fn new(
-        cluster: StressCluster,
-        client: ClusterClient,
-        refstore: RefStore,
-        batch_size: usize,
-    ) -> Self {
+    fn new(cluster: StressCluster, client: ClusterClient, refstore: RefStore) -> Self {
         Self {
             cluster,
             client,
             refstore,
-            batch_size,
         }
     }
 
     /// Execute an operation with crash consistency tracking.
-    fn execute(&mut self, pending: &PendingTracker, op: Operation) -> Result<()> {
+    fn execute(
+        &mut self,
+        pending: &PendingTracker,
+        stats: &mut WorkloadStats,
+        op: Operation,
+    ) -> Result<()> {
         match op {
             // Write operations (update RefStore)
-            Operation::Put { key, value } => self.put(pending, key, value),
-            Operation::Delete { key } => self.delete(pending, key),
+            Operation::Put {
+                key,
+                value,
+                batch_size,
+            } => self.put(pending, stats, key, value, batch_size),
+            Operation::Delete { key, batch_size } => self.delete(pending, stats, key, batch_size),
             Operation::DeleteRange { start_key, end_key } => {
-                self.delete_range(pending, &start_key, &end_key)
+                self.delete_range(pending, stats, &start_key, &end_key)
             }
-            Operation::Ingest { keys, values } => self.ingest(pending, keys, values),
+            Operation::Ingest { keys, values } => self.ingest(pending, stats, keys, values),
 
             // Read operations (verify against RefStore)
             Operation::Get { key } => self.verify_get(&key),
@@ -458,13 +922,20 @@ impl OpExecutor {
     // Write Operations
     // -------------------------------------------------------------------------
 
-    fn put(&mut self, pending: &PendingTracker, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+    fn put(
+        &mut self,
+        pending: &PendingTracker,
+        stats: &mut WorkloadStats,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        batch_size: usize,
+    ) -> Result<()> {
         let base_num = parse_user_key_num(&key).unwrap_or(0);
 
-        let mut mutations = Vec::with_capacity(self.batch_size);
-        let mut batch_kvs = Vec::with_capacity(self.batch_size);
+        let mut mutations = Vec::with_capacity(batch_size);
+        let mut batch_kvs = Vec::with_capacity(batch_size);
 
-        for i in 0..self.batch_size {
+        for i in 0..batch_size {
             let batch_key = make_user_key(base_num + i as u64);
             pending.set(&batch_key);
 
@@ -476,18 +947,37 @@ impl OpExecutor {
             batch_kvs.push((batch_key, value.clone()));
         }
 
+        let flush_start = Instant::now();
         pending.flush();
-        self.client.kv_mutate(mutations)?;
-        self.refstore.put_batch(&batch_kvs)
+        stats.add_pending_flush_time(flush_start.elapsed());
+
+        let kv_start = Instant::now();
+        let kv_result = self.client.kv_mutate(mutations);
+        stats.add_kv_write_time(kv_start.elapsed());
+        kv_result?;
+
+        let refstore_start = Instant::now();
+        let ref_result = self.refstore.put_batch(&batch_kvs);
+        stats.add_refstore_write_time(refstore_start.elapsed());
+        ref_result?;
+
+        stats.add_write_keys(WriteKeyKind::Put, batch_kvs.len() as u64);
+        Ok(())
     }
 
-    fn delete(&mut self, pending: &PendingTracker, key: Vec<u8>) -> Result<()> {
+    fn delete(
+        &mut self,
+        pending: &PendingTracker,
+        stats: &mut WorkloadStats,
+        key: Vec<u8>,
+        batch_size: usize,
+    ) -> Result<()> {
         let base_num = parse_user_key_num(&key).unwrap_or(0);
 
-        let mut mutations = Vec::with_capacity(self.batch_size);
-        let mut batch_keys = Vec::with_capacity(self.batch_size);
+        let mut mutations = Vec::with_capacity(batch_size);
+        let mut batch_keys = Vec::with_capacity(batch_size);
 
-        for i in 0..self.batch_size {
+        for i in 0..batch_size {
             let batch_key = make_user_key(base_num + i as u64);
             pending.set(&batch_key);
 
@@ -498,14 +988,28 @@ impl OpExecutor {
             batch_keys.push(batch_key);
         }
 
+        let flush_start = Instant::now();
         pending.flush();
-        self.client.kv_mutate(mutations)?;
-        self.refstore.delete_batch(&batch_keys)
+        stats.add_pending_flush_time(flush_start.elapsed());
+
+        let kv_start = Instant::now();
+        let kv_result = self.client.kv_mutate(mutations);
+        stats.add_kv_write_time(kv_start.elapsed());
+        kv_result?;
+
+        let refstore_start = Instant::now();
+        let ref_result = self.refstore.delete_batch(&batch_keys);
+        stats.add_refstore_write_time(refstore_start.elapsed());
+        ref_result?;
+
+        stats.add_write_keys(WriteKeyKind::Delete, batch_keys.len() as u64);
+        Ok(())
     }
 
     fn delete_range(
         &mut self,
         pending: &PendingTracker,
+        stats: &mut WorkloadStats,
         start_key: &[u8],
         end_key: &[u8],
     ) -> Result<()> {
@@ -517,7 +1021,9 @@ impl OpExecutor {
         for key in &pending_keys {
             pending.set(key);
         }
+        let flush_start = Instant::now();
         pending.flush();
+        stats.add_pending_flush_time(flush_start.elapsed());
 
         let mutations: Vec<_> = pending_keys
             .iter()
@@ -529,26 +1035,47 @@ impl OpExecutor {
             })
             .collect();
 
-        self.client.kv_mutate(mutations)?;
-        self.refstore.delete_batch(&pending_keys)
+        let kv_start = Instant::now();
+        let kv_result = self.client.kv_mutate(mutations);
+        stats.add_kv_write_time(kv_start.elapsed());
+        kv_result?;
+
+        let refstore_start = Instant::now();
+        let ref_result = self.refstore.delete_batch(&pending_keys);
+        stats.add_refstore_write_time(refstore_start.elapsed());
+        ref_result?;
+
+        stats.add_write_keys(WriteKeyKind::DeleteRange, pending_keys.len() as u64);
+        Ok(())
     }
 
     fn ingest(
         &mut self,
         pending: &PendingTracker,
+        stats: &mut WorkloadStats,
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
         for key in &keys {
             pending.set(key);
         }
+        let flush_start = Instant::now();
         pending.flush();
+        stats.add_pending_flush_time(flush_start.elapsed());
 
+        let ingest_start = Instant::now();
         let sst_meta = self.cluster.write_sst(&keys, &values)?;
         self.cluster.ingest_sst(&sst_meta, &keys[0])?;
+        stats.add_kv_write_time(ingest_start.elapsed());
 
         let kvs: Vec<_> = keys.into_iter().zip(values).collect();
-        self.refstore.put_batch(&kvs)
+        let refstore_start = Instant::now();
+        let ref_result = self.refstore.put_batch(&kvs);
+        stats.add_refstore_write_time(refstore_start.elapsed());
+        ref_result?;
+
+        stats.add_write_keys(WriteKeyKind::Ingest, kvs.len() as u64);
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
