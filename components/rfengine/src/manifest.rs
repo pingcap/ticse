@@ -17,6 +17,7 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use engine_traits::error_injection;
+use fail::fail_point;
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
@@ -331,7 +332,7 @@ pub(crate) fn persist_change_set(
     if buf.is_empty() {
         return Ok(0);
     }
-    fail::fail_point!(
+    fail_point!(
         "rfengine_states_write_error",
         error_injection::should_inject("rfengine_states_write_error"),
         |_| {
@@ -349,7 +350,7 @@ pub(crate) fn persist_change_set(
     offset += 8;
     file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
-    fail::fail_point!(
+    fail_point!(
         "rfengine_manifest_update_error",
         error_injection::should_inject("rfengine_manifest_update_error"),
         |_| {

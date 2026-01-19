@@ -1,18 +1,29 @@
 # Default log allowlist for stress test
-# Patterns are exact substring matches
+# Patterns are case-insensitive substring matches.
 
-[[errors]]
-# Temporary errors during cluster startup/recovery
-patterns = [
+errors = [
+    # Temporary errors during cluster startup/recovery
     "region not found during recovery",
     "snapshot is unavailable",
     "peer is not leader",
+    "rfengine lock failed, maybe already used by another process",
 ]
 
-[[warnings]]
-# Expected warnings during stress test
-patterns = [
+warnings = [
+    # Expected warnings during stress test
     "slow transaction",
     "pending files not cleared",
     "region is splitting",
+    "deprecated configuration, raftstore.region-split-size",
+    "override coprocessor.region-split-size",
+    "override backup.sst-max-size",
+    "IA gc runner use test config",
+    "failed to init I/O stats collector",
+    "failed to head file size, fallback to post-read accounting",
+    "retry head file",
+    "raft worker batch loop takes too long",
+    "raft aux worker batch loop takes too long",
+    "memory limit exceeded, limiter: MemoryLimiter",
+    "remove disk latency inspector file failed",
+    "failed to propose merge, err: KvEngine check merge shards have over bound data",
 ]

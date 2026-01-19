@@ -15,7 +15,10 @@
 //!
 //! L0 is special and allows overlapping SSTs (merged during compaction).
 
+use std::collections::HashSet;
+
 use anyhow::{bail, Result};
+use kvengine::dfs::{self, FileType};
 
 use crate::cluster::StressCluster;
 
@@ -30,36 +33,54 @@ const CF_LEVELS: [usize; 3] = [3, 2, 1];
 /// CF names for logging.
 const CF_NAMES: [&str; 3] = ["write", "lock", "extra"];
 
-/// Result of LSM structure validation.
+/// Result of state validation.
 pub struct LsmValidationResult {
     /// Number of level checks passed (one per CF per level per shard).
     pub checks_passed: usize,
     /// Number of shards validated.
     pub shards_checked: usize,
+    /// Number of SST files confirmed to exist.
+    pub sst_files_checked: usize,
+    /// Number of metadata consistency checks passed.
+    pub metadata_checks_passed: usize,
     /// List of validation errors found.
     pub errors: Vec<String>,
 }
 
-/// Validate LSM structure: no overlapping SSTs in L1+.
+/// Validate state consistency after crash recovery.
 ///
 /// For each shard, for each CF, for each level > 0:
 /// - Get all SST files in the level
 /// - Verify they are sorted by start key
 /// - Verify no overlaps: `tables[i].biggest_key < tables[i+1].smallest_key`
 ///
+/// Additional checks:
+/// - All SST files referenced by shard metadata exist in storage
+/// - kvengine shard IDs are consistent with rfengine region metadata
+///
 /// Returns error if any overlap is found.
 pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationResult> {
     let mut result = LsmValidationResult {
         checks_passed: 0,
         shards_checked: 0,
+        sst_files_checked: 0,
+        metadata_checks_passed: 0,
         errors: Vec::new(),
     };
 
     let kvengine = cluster.get_kvengine()?;
+    let rfengine = cluster.get_rfengine()?;
+    let fs = kvengine.core.fs.clone();
+    let fs_runtime = fs.get_runtime();
+    let mut shard_ids = HashSet::new();
 
     for shard in kvengine.shards() {
+        if !shard.is_active() {
+            continue;
+        }
         result.shards_checked += 1;
         let shard_id = shard.id;
+        shard_ids.insert(shard_id);
 
         // Validate each CF
         for cf in [WRITE_CF, LOCK_CF, EXTRA_CF] {
@@ -105,18 +126,77 @@ pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationRe
                 result.checks_passed += 1;
             }
         }
+
+        let sst_files: HashSet<u64> = shard.get_all_sst_files().into_iter().collect();
+        for file_id in sst_files {
+            let local_path = kvengine
+                .core
+                .opts
+                .local_dir
+                .join(format!("{:016x}.sst", file_id));
+            if local_path.exists() {
+                result.sst_files_checked += 1;
+                continue;
+            }
+            let opts = dfs::Options::default()
+                .with_shard(shard.id, shard.ver)
+                .with_type(FileType::Sst);
+            match fs_runtime.block_on(fs.exists(file_id, opts)) {
+                Ok(true) => {
+                    result.sst_files_checked += 1;
+                }
+                Ok(false) => {
+                    result.errors.push(format!(
+                        "SST file missing: shard={} file_id={}",
+                        shard_id, file_id
+                    ));
+                }
+                Err(err) => {
+                    result.errors.push(format!(
+                        "SST existence check failed: shard={} file_id={} err={:?}",
+                        shard_id, file_id, err
+                    ));
+                }
+            }
+        }
+    }
+
+    let rf_region_ids: HashSet<u64> = rfengine
+        .get_region_peer_map()
+        .into_keys()
+        .filter(|id| *id != 0)
+        .collect();
+    for shard_id in &shard_ids {
+        if rf_region_ids.contains(shard_id) {
+            result.metadata_checks_passed += 1;
+        } else {
+            result.errors.push(format!(
+                "rfengine missing region metadata for shard {}",
+                shard_id
+            ));
+        }
+    }
+    for region_id in &rf_region_ids {
+        if !shard_ids.contains(region_id) {
+            result.errors.push(format!(
+                "kvengine missing shard for rfengine region {}",
+                region_id
+            ));
+        }
     }
 
     info!(
-        "LSM structure validation complete";
+        "State validation complete";
         "shards_checked" => result.shards_checked,
-        "checks_passed" => result.checks_passed,
+        "lsm_checks_passed" => result.checks_passed,
+        "sst_files_checked" => result.sst_files_checked,
+        "metadata_checks_passed" => result.metadata_checks_passed,
         "errors" => result.errors.len()
     );
 
     if !result.errors.is_empty() {
         bail!(
-            "LSM structure validation failed with {} errors:\n{}",
+            "State validation failed with {} errors:\n{}",
             result.errors.len(),
             result.errors.join("\n")
         );

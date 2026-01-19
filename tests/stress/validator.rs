@@ -131,21 +131,21 @@ pub fn validate_all(
     info!(
         "State validation passed";
         "shards_checked" => lsm_result.shards_checked,
-        "lsm_checks" => lsm_result.checks_passed
+        "lsm_checks" => lsm_result.checks_passed,
+        "sst_files_checked" => lsm_result.sst_files_checked,
+        "metadata_checks" => lsm_result.metadata_checks_passed
     );
 
     // Kind 3: Log Validation
-    if log_allowlist_path.is_some() {
-        info!("Running Log validation...");
-        let log_result = log_validator::validate_logs(cluster, log_allowlist_path)?;
-        info!(
-            "Log validation passed";
-            "total_lines" => log_result.total_lines,
-            "errors_found" => log_result.errors_found,
-            "warnings_found" => log_result.warnings_found,
-            "allowlisted" => log_result.allowlisted
-        );
-    }
+    info!("Running Log validation...");
+    let log_result = log_validator::validate_logs(cluster, log_allowlist_path)?;
+    info!(
+        "Log validation passed";
+        "total_lines" => log_result.total_lines,
+        "errors_found" => log_result.errors_found,
+        "warnings_found" => log_result.warnings_found,
+        "allowlisted" => log_result.allowlisted
+    );
 
     Ok(())
 }
