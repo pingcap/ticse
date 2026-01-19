@@ -1579,7 +1579,6 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
 
 fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
     use BatchCommandsResponse_Response_oneof_cmd::*;
-    let now = Instant::now();
     for (resp, measure) in measures
         .batch_resp
         .mut_responses()
@@ -1592,8 +1591,8 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             source,
             sent,
         } = measure;
-        let elapsed = now.saturating_duration_since(begin);
-        let wait = now.saturating_duration_since(sent);
+        let elapsed = begin.saturating_elapsed();
+        let wait = sent.saturating_elapsed();
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
