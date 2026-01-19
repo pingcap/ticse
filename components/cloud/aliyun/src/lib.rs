@@ -4,7 +4,6 @@ use std::{fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
-use cloud_encryption::MasterKeyConfig;
 use chrono::{DateTime, Utc};
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Request};

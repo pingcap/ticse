@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use encryption::DataKeyManager;
 use kvengine::{ia::util::IaConfig, txn_chunk_manager::TxnChunkManager};
 use pd_client::{PdClient, RpcClient};
@@ -29,6 +29,7 @@ pub struct RaftStoreProxy {
     raftstore_proxy_engine: RwLock<Option<Eng>>,
     pub cloud_helper: CloudHelper,
     pub master_key: Option<MasterKey>,
+    pub nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     proxy_config_str: String,
     pub pd_client: Option<Arc<RpcClient>>,
     keyspace_encryption_cache: Arc<Mutex<LruCache<u32, bool>>>,
@@ -42,6 +43,7 @@ impl RaftStoreProxy {
         raftstore_proxy_engine: Option<Eng>,
         dfs: Arc<dyn kvengine::dfs::Dfs>,
         master_key: Option<MasterKey>,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
         proxy_config_str: String,
         pd_client: Option<Arc<RpcClient>>,
         txn_chunk_mgr: TxnChunkManager,
@@ -61,6 +63,7 @@ impl RaftStoreProxy {
                 ia,
             ),
             master_key,
+            nextgen_encryption_key_manager,
             proxy_config_str,
             pd_client,
             keyspace_encryption_cache: Arc::new(Mutex::new(LruCache::with_capacity(128 * 1024))),

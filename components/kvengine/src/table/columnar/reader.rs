@@ -613,11 +613,13 @@ impl PackLoader {
                     .await?;
             }
             self.compressed_buf.clear();
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),
                 pack_offset,
-                self.encryption_ver,
                 &mut self.compressed_buf,
             );
         } else {
@@ -2117,7 +2119,11 @@ pub mod tests {
     }
 
     fn new_test_encryption_key() -> EncryptionKey {
-        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+        EncryptionKey::new(
+            b"cipher".to_vec(),
+            b"plain".to_vec(),
+            cloud_encryption::KEY_TYPE_AES_256_CTR_LEGACY,
+        )
     }
 
     pub fn build_table_with_encryption(

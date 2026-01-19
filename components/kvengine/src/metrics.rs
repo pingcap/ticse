@@ -27,6 +27,45 @@ make_static_metric! {
     }
 }
 
+make_auto_flush_static_metric! {
+    pub label_enum ChangeSetType {
+        columnar_compaction,
+        compaction,
+        destroy_range,
+        flush,
+        ingest_files,
+        initial_flush,
+        major_compaction,
+        restore_shard,
+        trim_over_bound,
+        truncate_ts,
+        update_schema_meta,
+        update_vector_index,
+        update_storage_class,
+    }
+    pub struct ChangeSetVec: LocalIntCounter {
+        "type" => ChangeSetType,
+    }
+
+    pub label_enum SeekType {
+        seek,
+        next,
+        prev,
+    }
+    pub struct SeekDurationVec: LocalHistogram {
+        "type" => SeekType,
+    }
+
+    pub label_enum SSTCryptType {
+        encrypt_data_blocks,
+        decrypt_data_block,
+    }
+
+    pub struct SSTCryptDurationVec: LocalHistogram {
+        "type" => SSTCryptType,
+    }
+}
+
 pub fn flush_engine_properties(_engine: &Engine, _name: &str) {}
 
 lazy_static! {
@@ -101,6 +140,16 @@ lazy_static! {
         "Counter of columnar has too many unconverted L0s",
     )
     .unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_sst_crypt_duration_seconds",
+        "Bucketed histogram of KV Engine SST encryption/decryption duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
+        auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

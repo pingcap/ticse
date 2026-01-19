@@ -14,7 +14,10 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    current_data_key_from_encryption_meta_bytes, EncryptionKey, EncryptionKeyManager, MasterKey,
+};
+use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
@@ -119,6 +122,7 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     local_dir: PathBuf,
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
@@ -133,6 +137,7 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         security_mgr: Arc<SecurityManager>,
         local_dir: PathBuf,
         for_restore: bool,
@@ -150,6 +155,7 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
+            encryption_key_manager,
             local_dir,
             for_restore,
         }
@@ -227,14 +233,22 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        let encryption_key = if req.exported_encryption_key.is_empty() {
-            None
-        } else {
+        let encryption_key = if !req.exported_encryption_meta.is_empty() {
+            Some(
+                current_data_key_from_encryption_meta_bytes(
+                    self.encryption_key_manager.clone(),
+                    &req.exported_encryption_meta,
+                )
+                .unwrap(),
+            )
+        } else if !req.exported_encryption_key.is_empty() {
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)
                     .unwrap(),
             )
+        } else {
+            None
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -366,6 +380,7 @@ pub struct CompactionRequest {
 
     pub safe_ts: u64,
     pub exported_encryption_key: Vec<u8>,
+    pub exported_encryption_meta: Vec<u8>,
 }
 
 impl CompactionRequest {
@@ -662,6 +677,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = shard
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
         self.new_compact_request(
             shard.engine_id,
@@ -670,6 +690,7 @@ impl Engine {
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -679,6 +700,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = meta
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         self.new_compact_request(
             meta.engine_id,
             meta.id,
@@ -686,6 +712,7 @@ impl Engine {
             meta.range.clone(),
             meta.inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -697,6 +724,7 @@ impl Engine {
         range: ShardRange,
         inner_key_off: usize,
         exported_encryption_key: Vec<u8>,
+        exported_encryption_meta: Vec<u8>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -710,6 +738,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             exported_encryption_key,
+            exported_encryption_meta,
         }
     }
 
@@ -2170,6 +2199,7 @@ fn load_table_files_from_local(
             FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
             FileType::VectorIndex => new_vector_index_filename(id),
             FileType::Blob => new_blob_filename(id),
+            FileType::EncryptionDict => new_encryption_dict_filename(id),
         };
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path.as_path(), false) {
@@ -2288,6 +2318,7 @@ pub async fn handle_remote_compaction(
     checksum_type: ChecksumType,
     id_allocator: Arc<dyn IdAllocator>,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
@@ -2311,14 +2342,22 @@ pub async fn handle_remote_compaction(
             .body(err_str.into())
             .unwrap());
     }
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        Some(
+            current_data_key_from_encryption_meta_bytes(
+                encryption_key_manager,
+                &comp_req.exported_encryption_meta,
+            )
+            .unwrap(),
+        )
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),
@@ -3624,7 +3663,7 @@ async fn compact_for_cf(
                     // If the encryption ver is changed, we should decrypt the blob value and
                     // encrypt with the new encryption ver.
                     let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
-                        blob_table.encryption_ver != encryption_key.current_ver
+                        blob_table.encryption_ver != encryption_key.encryption_header()
                     } else {
                         false
                     };

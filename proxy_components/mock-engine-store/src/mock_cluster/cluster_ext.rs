@@ -92,6 +92,7 @@ impl ClusterExt {
             engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(engines.kv.clone()),
             inmem_fs.clone(),
             Some(cloud_encryption::MasterKey::new(b"test")),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             "".to_string(),
             None,
             TxnChunkManager::new(
