@@ -5023,10 +5023,15 @@ async fn compact_for_cf(
                     if !need_recompress_blob
                         || blob_or_compressed_blob.len() >= bt_config.min_blob_size as usize
                     {
+                        let already_compressed = if need_recompress_blob {
+                            None
+                        } else {
+                            Some(blob_ref.original_len)
+                        };
                         let new_blob_ref = bt_builder.add_blob(
                             key,
                             blob_or_compressed_blob,
-                            Some(blob_ref.original_len),
+                            already_compressed,
                             need_re_encrypt,
                         );
                         sst_builder.add(key, &val, Some(new_blob_ref));
