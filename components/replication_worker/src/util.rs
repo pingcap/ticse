@@ -9,10 +9,11 @@ use std::{
 };
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use futures::StreamExt;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
-use kvengine::GLOBAL_SHARD_END_KEY;
+use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
 use kvproto::cdcpb::ChangeDataRequest;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
@@ -23,11 +24,39 @@ use crate::{Error, ticdc_util, ticdc_util::TiCdcError};
 
 pub(crate) const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) async fn send_request_to_store(
+async fn read_hyper_body_to_writer<W: ReservableWriter>(
+    mut body: Body,
+    timeout: Duration,
+    mut writer: W,
+    timeout_err: String,
+) -> crate::Result<(W, u64 /* read_len */)> {
+    let mut read_len: u64 = 0;
+    while let Some(res) = tokio::time::timeout(timeout, body.next())
+        .await
+        .map_err(|_| Error::StoreTimeout(timeout_err.clone()))?
+    {
+        let chunk = res?;
+        read_len += chunk.len() as u64;
+        writer
+            .write_all(&chunk)
+            .map_err(|e| -> Error { box_err!("write response body failed: {:?}", e) })?;
+    }
+    writer
+        .flush()
+        .map_err(|e| -> Error { box_err!("flush response body failed: {:?}", e) })?;
+    Ok((writer, read_len))
+}
+
+pub(crate) async fn send_request_to_store_with_writer<W, F>(
     req: Request<Body>,
     client: &HttpClient,
     timeout: Duration,
-) -> crate::Result<(StatusCode, Bytes)> {
+    build_writer: F,
+) -> crate::Result<(StatusCode, W, u64 /* read_len */)>
+where
+    W: ReservableWriter,
+    F: FnOnce() -> crate::Result<W>,
+{
     debug_assert!(!timeout.is_zero());
     let uri_str = format!("{}", req.uri());
     let resp_res = tokio::time::timeout(timeout, client.request(req))
@@ -35,10 +64,36 @@ pub(crate) async fn send_request_to_store(
         .map_err(|_| Error::StoreTimeout(format!("send request to {uri_str}")))?;
     let resp = resp_res?;
     let status = resp.status();
-    let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
-        .await
-        .map_err(|_| Error::StoreTimeout(format!("read response from {uri_str}")))??;
-    Ok((status, body))
+
+    let mut writer = build_writer()?;
+    if let Some(cap) = resp
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        writer.reserve_capacity(cap);
+    }
+
+    let (writer, read_len) = read_hyper_body_to_writer(
+        resp.into_body(),
+        timeout,
+        writer,
+        format!("read response from {uri_str}"),
+    )
+    .await?;
+    Ok((status, writer, read_len))
+}
+
+pub(crate) async fn send_request_to_store(
+    req: Request<Body>,
+    client: &HttpClient,
+    timeout: Duration,
+) -> crate::Result<(StatusCode, Bytes)> {
+    let (status, writer, _) =
+        send_request_to_store_with_writer(req, client, timeout, || Ok(BytesMut::new().writer()))
+            .await?;
+    Ok((status, writer.into_inner().freeze()))
 }
 
 async fn dispatch_http_post_with_retry(
@@ -269,5 +324,61 @@ impl ArcTimeStamp {
 impl From<TimeStamp> for ArcTimeStamp {
     fn from(ts: TimeStamp) -> Self {
         ArcTimeStamp(Arc::new(AtomicU64::new(ts.into_inner())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bytes::{BufMut, Bytes, BytesMut};
+    use futures::stream;
+    use hyper::Body;
+
+    use super::read_hyper_body_to_writer;
+    use crate::{Error, wal_spool::TempLocalObjectWriter};
+
+    #[tokio::test]
+    async fn test_read_hyper_body_to_writer() {
+        let body = Body::wrap_stream(stream::iter([
+            Ok::<Bytes, hyper::Error>(Bytes::from_static(b"abc")),
+            Ok::<Bytes, hyper::Error>(Bytes::from_static(b"def")),
+        ]));
+        let (writer, read_len) = read_hyper_body_to_writer(
+            body,
+            Duration::from_secs(5),
+            BytesMut::new().writer(),
+            "read response body".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_len, 6);
+        assert_eq!(writer.into_inner().freeze(), Bytes::from_static(b"abcdef"));
+
+        let dir = test_util::temp_dir(Some("read_hyper_body_to_writer_timeout"), false);
+        let path = dir.path().join("tmp.wal");
+        let writer = TempLocalObjectWriter::new(
+            native_br::common::TempLocalObject::create(path.clone()).unwrap(),
+        );
+        let body = Body::wrap_stream(stream::unfold(0, |state| async move {
+            match state {
+                0 => Some((Ok::<Bytes, hyper::Error>(Bytes::from_static(b"abc")), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Some((Ok::<Bytes, hyper::Error>(Bytes::from_static(b"def")), 2))
+                }
+                _ => None,
+            }
+        }));
+
+        let res = read_hyper_body_to_writer(
+            body,
+            Duration::from_millis(50),
+            writer,
+            "read response body".to_string(),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::StoreTimeout(_))));
+        assert!(!path.exists());
     }
 }

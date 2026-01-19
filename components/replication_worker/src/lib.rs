@@ -13,6 +13,7 @@ mod scheduler;
 mod ticdc_util;
 mod util;
 mod wal;
+mod wal_spool;
 mod worker;
 
 use std::{

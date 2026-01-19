@@ -13,7 +13,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
 use futures::executor::block_on;
@@ -80,11 +80,15 @@ use crate::{
     ticdc_util::TiCdcError,
     util::{
         ArcTimeStamp, DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc, send_request_to_store,
+        keyspace_prefix_len, post_to_ticdc, send_request_to_store_with_writer,
     },
     wal::{
         StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
         WalProgressFetcher, WalProgressTargets,
+    },
+    wal_spool::{
+        TempLocalObjectWriter, cleanup_stale_wal_spool_dirs,
+        create_temp_wal_spool_object, spool_dir_for_store,
     },
 };
 
@@ -182,6 +186,7 @@ impl ReplicationWorker {
         box_try!(fs::create_dir_all(&merged_engine_dir));
         let worker_dir = data_dir.join("rep_worker");
         box_try!(fs::create_dir_all(&worker_dir));
+        cleanup_stale_wal_spool_dirs(&worker_dir);
         let master_key = runtime.block_on(security.new_master_key());
         let force_stop = ForceStop::default();
         let ctx = MergedEngineContext {
@@ -1527,6 +1532,12 @@ impl ReplicationWorker {
 
     fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<UpdateWalResult> {
         let _enter = self.runtime.enter();
+        if targets.is_empty() {
+            return Ok(UpdateWalResult::Finished {
+                wal_size: 0,
+                errors: vec![],
+            });
+        }
         let stores = get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
         let wal_size_limit = self.update_stores_wal_size_limit / targets.len() as u64;
         let mut total_wal_size = 0;
@@ -1705,19 +1716,16 @@ impl ReplicationWorker {
             }
 
             let store = store.unwrap();
-            let uri = security_mgr
-                .build_uri(format!(
-                    "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-                    &store.status_address, epoch, start_off, end_off
-                ))
-                .unwrap();
-            let req = http::Request::get(uri.clone())
-                .body(hyper::Body::empty())
-                .unwrap();
-            let http_client = self.http_client.clone();
-            let (status, data) =
-                block_on(send_request_to_store(req, &http_client, FETCH_WAL_TIMEOUT))?;
+            let (status, mut spool_file) = self.fetch_store_wal_chunk_to_temp(
+                &security_mgr,
+                store,
+                store_id,
+                epoch,
+                start_off,
+                end_off,
+            )?;
             if status == StatusCode::GONE {
+                drop(spool_file);
                 let (rotated, wal_size) =
                     self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
                 total_wal_size += wal_size;
@@ -1725,13 +1733,21 @@ impl ReplicationWorker {
                 continue;
             }
             if !status.is_success() {
+                let data = box_try!(std::fs::read(spool_file.path.as_ref()));
                 let err_str = String::from_utf8_lossy(&data);
                 return Err(box_err!("{}", err_str));
             }
-            let end_off = start_off + data.len() as u64;
-            total_wal_size += data.len() as u64;
-            self.merged_engine
-                .update_wal(store_id, epoch, start_off, end_off, data.reader())?;
+            let end_off = start_off + spool_file.len;
+            total_wal_size += spool_file.len;
+            let apply_res = (|| -> Result<()> {
+                let file = box_try!(spool_file.file(true));
+                let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+                self.merged_engine
+                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                Ok(())
+            })();
+            drop(spool_file);
+            apply_res?;
             let rotate = if epoch < target.epoch {
                 debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
                 true
@@ -1748,6 +1764,39 @@ impl ReplicationWorker {
             wal_size: total_wal_size,
             errors: vec![],
         })
+    }
+
+    fn fetch_store_wal_chunk_to_temp(
+        &self,
+        security_mgr: &security::SecurityManager,
+        store: &metapb::Store,
+        store_id: u64,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<(StatusCode, native_br::common::TempLocalObject)> {
+        let uri = security_mgr
+            .build_uri(format!(
+                "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+                &store.status_address, epoch_id, start_off, end_off
+            ))
+            .unwrap();
+        let req = http::Request::get(uri).body(hyper::Body::empty()).unwrap();
+
+        let http_client = self.http_client.clone();
+        let spool_dir = spool_dir_for_store(&self.working_dir, store_id);
+        let (status, writer, _) = block_on(send_request_to_store_with_writer(
+            req,
+            &http_client,
+            FETCH_WAL_TIMEOUT,
+            || {
+                let obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
+                Ok(TempLocalObjectWriter::new(obj))
+            },
+        ))?;
+        let mut obj = writer.into_inner();
+        obj.close();
+        Ok((status, obj))
     }
 
     fn update_store_wal_from_s3(
