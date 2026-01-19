@@ -48,7 +48,8 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 //    "/pd/$cluster_id/tso/keyspace_groups/membership/"
 // 6. resource group information: "resource_group/" (Note: no leading slash)
 // 7. tidb worker keys: "/tidb/remote/worker/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
+// 8. pd config: "/pd/$cluster_id/config"
+const PD_KEY_SPACE_META_PATH: [(&str, bool); 8] = [
     ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
@@ -56,6 +57,7 @@ const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
     ("tso/keyspace_groups/membership/", true),
     ("resource_group/", false),
     ("/tidb/remote/worker/", false),
+    ("config", true),
 ];
 
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
