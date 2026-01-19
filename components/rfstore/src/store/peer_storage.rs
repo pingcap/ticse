@@ -899,6 +899,7 @@ pub fn load_engine_meta(
         info!("{} load_engine_meta diff", shard_meta.tag(); "diff_cs" => ?cs);
         shard_meta.apply_change_set(cs);
     }
+    shard_meta.rebuild_txn_file_locks_from_properties();
     Some(shard_meta)
 }
 
