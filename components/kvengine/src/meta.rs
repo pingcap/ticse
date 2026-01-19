@@ -1716,9 +1716,7 @@ impl ShardMeta {
             }
             let snap_version =
                 std::cmp::max(old_idx.get_snap_version(), vec_idx.get_snap_version());
-            if snap_version != 0 {
-                old_idx.set_snap_version(snap_version);
-            }
+            old_idx.set_snap_version(snap_version);
         } else {
             self.vector_indexes.push(vec_idx.clone());
         }
