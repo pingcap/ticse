@@ -9,7 +9,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use rocksdb::{DBOptions, SeekKey, Writable, DB};
+use rocksdb::{DBOptions, Direction, IteratorMode, SeekKey, Writable, DB};
 
 /// Reference store using RocksDB for persistence.
 ///
@@ -201,6 +201,35 @@ impl RefStore {
         while iter.valid().unwrap_or(false) && result.len() < limit {
             let key = iter.key();
             if key >= end_key {
+                break;
+            }
+            let value = iter.value();
+            result.push((key.to_vec(), value.to_vec()));
+            let _ = iter.next();
+        }
+
+        Ok(result)
+    }
+
+    /// Scan keys in range [start_key, end_key) in reverse order, up to limit entries.
+    pub fn scan_range_reverse(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut result = Vec::with_capacity(limit.min(1024));
+        let mut iter = self
+            .db
+            .iterator(IteratorMode::From(end_key, Direction::Reverse));
+
+        while iter.valid().unwrap_or(false) && result.len() < limit {
+            let key = iter.key();
+            if key >= end_key {
+                let _ = iter.next();
+                continue;
+            }
+            if key < start_key {
                 break;
             }
             let value = iter.value();

@@ -16,6 +16,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
+use engine_traits::error_injection;
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
@@ -330,13 +331,17 @@ pub(crate) fn persist_change_set(
     if buf.is_empty() {
         return Ok(0);
     }
-    fail::fail_point!("rfengine_states_write_error", |_| {
-        error!("failpoint triggered"; "name" => "rfengine_states_write_error");
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "injected states write error",
-        ));
-    });
+    fail::fail_point!(
+        "rfengine_states_write_error",
+        error_injection::should_inject("rfengine_states_write_error"),
+        |_| {
+            error!("failpoint triggered"; "name" => "rfengine_states_write_error");
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected states write error",
+            ));
+        }
+    );
     let mut header_buf = Vec::with_capacity(8);
     header_buf.put_u32_le(crc32c::crc32c(&buf));
     header_buf.put_u32_le(buf.len() as u32);
@@ -344,13 +349,17 @@ pub(crate) fn persist_change_set(
     offset += 8;
     file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
-    fail::fail_point!("rfengine_manifest_update_error", |_| {
-        error!("failpoint triggered"; "name" => "rfengine_manifest_update_error");
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "injected manifest update error",
-        ));
-    });
+    fail::fail_point!(
+        "rfengine_manifest_update_error",
+        error_injection::should_inject("rfengine_manifest_update_error"),
+        |_| {
+            error!("failpoint triggered"; "name" => "rfengine_manifest_update_error");
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected manifest update error",
+            ));
+        }
+    );
     file.sync_data()?;
     Ok(offset)
 }

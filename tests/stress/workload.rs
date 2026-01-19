@@ -9,13 +9,14 @@
 //! - Storage operations: Ingest, Flush, Compaction
 //! - Region operations: Split, Merge, BatchSplit
 //!
-//! Each thread owns a separate key range to avoid conflicts:
-//! `Thread N owns keys [N * key_range, (N+1) * key_range)`
+//! Threads can either own disjoint key ranges or share a keyspace,
+//! depending on the shared_keyspace setting.
 
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{distributions::Distribution, rngs::StdRng, Rng, SeedableRng};
+use zipf::ZipfDistribution;
 
-use crate::config::StressConfig;
+use crate::config::{KeyDistribution, StressConfig};
 
 /// Types of operations supported by the stress test.
 #[derive(Debug, Clone)]
@@ -42,6 +43,7 @@ pub enum Operation {
     Scan {
         start_key: Vec<u8>,
         limit: usize,
+        reverse: bool,
     },
     Ingest {
         keys: Vec<Vec<u8>>,
@@ -79,14 +81,20 @@ pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
 
 /// Generator for random workload operations.
 ///
-/// Keys are randomly chosen from a fixed key space [0, key_range) per thread.
+/// Keys are randomly chosen from either a shared keyspace [0, key_range) or a
+/// per-thread shard [thread_id * key_range, (thread_id + 1) * key_range).
 /// This allows data to accumulate across crashes (new keys) while also testing
 /// overwrites (repeated keys).
 pub struct WorkloadGenerator {
     rng: StdRng,
-    thread_id: u32,
-    key_range: u64,
-    value_size: usize,
+    key_base: u64,
+    key_span: u64,
+    key_distribution: KeyDistribution,
+    hot_key_percent: u32,
+    hot_op_percent: u32,
+    zipf: Option<ZipfDistribution>,
+    value_size_min: usize,
+    value_size_max: usize,
     ops_count: u64,
     ingest_one_in: u64,
     flush_one_in: u64,
@@ -101,6 +109,11 @@ pub struct WorkloadGenerator {
     batch_get_size: usize,
     batch_split_one_in: u64,
     batch_split_size: usize,
+    op_mix_put_pct: u32,
+    op_mix_get_pct: u32,
+    op_mix_delete_pct: u32,
+    op_mix_scan_pct: u32,
+    op_mix_batch_get_pct: u32,
     write_batch_min: usize,
     write_batch_max: usize,
     write_only: bool,
@@ -110,12 +123,31 @@ impl WorkloadGenerator {
     pub fn new(thread_id: u32, config: &StressConfig, seed: u64) -> Self {
         // Derive per-thread seed following RocksDB's formula
         let thread_seed = seed.wrapping_add(1000).wrapping_add(thread_id as u64);
+        let key_base = if config.shared_keyspace {
+            0
+        } else {
+            thread_id as u64 * config.key_range
+        };
+        let key_span = config.key_range;
+        let zipf = if config.key_distribution == KeyDistribution::Zipf {
+            Some(
+                ZipfDistribution::new(key_span as usize, config.zipf_exponent)
+                    .expect("zipf distribution"),
+            )
+        } else {
+            None
+        };
 
         Self {
             rng: StdRng::seed_from_u64(thread_seed),
-            thread_id,
-            key_range: config.key_range,
-            value_size: config.value_size,
+            key_base,
+            key_span,
+            key_distribution: config.key_distribution,
+            hot_key_percent: config.hot_key_percent,
+            hot_op_percent: config.hot_op_percent,
+            zipf,
+            value_size_min: config.value_size_min,
+            value_size_max: config.value_size_max,
             ops_count: 0,
             ingest_one_in: config.ingest_one_in,
             flush_one_in: config.flush_one_in,
@@ -130,6 +162,11 @@ impl WorkloadGenerator {
             batch_get_size: config.batch_get_size,
             batch_split_one_in: config.batch_split_one_in,
             batch_split_size: config.batch_split_size,
+            op_mix_put_pct: config.op_mix_put_pct,
+            op_mix_get_pct: config.op_mix_get_pct,
+            op_mix_delete_pct: config.op_mix_delete_pct,
+            op_mix_scan_pct: config.op_mix_scan_pct,
+            op_mix_batch_get_pct: config.op_mix_batch_get_pct,
             write_batch_min: config.write_batch_min,
             write_batch_max: config.write_batch_max,
             write_only: config.write_only,
@@ -156,9 +193,7 @@ impl WorkloadGenerator {
     /// - `batch_get_one_in`: Batch get and verify against RefStore
     ///
     /// **Normal operations** (when no background op triggered):
-    /// - 35% Put: Write key-value pairs
-    /// - 20% Get: Read and verify single key
-    /// - 45% Delete: Delete key-value pairs
+    /// - Put/Get/Delete/Scan/BatchGet based on op mix config
     ///
     /// The heavy delete ratio helps stress compaction and tombstone handling.
     /// If write_only is set, only Put/Delete are generated.
@@ -166,20 +201,7 @@ impl WorkloadGenerator {
         self.ops_count += 1;
 
         if self.write_only {
-            let batch_size = self.write_batch_size();
-            let op_type = self.rng.gen_range(0..100);
-            return if op_type < 44 {
-                Operation::Put {
-                    key: self.generate_key(),
-                    value: self.generate_value(),
-                    batch_size,
-                }
-            } else {
-                Operation::Delete {
-                    key: self.generate_key(),
-                    batch_size,
-                }
-            };
+            return self.next_write_op();
         }
 
         // Background operations (probabilistic triggers, checked in priority order)
@@ -211,50 +233,114 @@ impl WorkloadGenerator {
             return self.generate_batch_get_op();
         }
 
-        // Normal operations (random distribution)
-        let op_type = self.rng.gen_range(0..100);
-        match op_type {
-            0..=34 => {
-                let batch_size = self.write_batch_size();
-                Operation::Put {
-                    key: self.generate_key(),
-                    value: self.generate_value(),
-                    batch_size,
-                }
-            }
-            35..=54 => Operation::Get {
+        self.next_normal_op()
+    }
+
+    fn next_write_op(&mut self) -> Operation {
+        let write_total = self.op_mix_put_pct + self.op_mix_delete_pct;
+        let op_type = self.rng.gen_range(0..write_total);
+        let batch_size = self.write_batch_size();
+        if op_type < self.op_mix_put_pct {
+            Operation::Put {
                 key: self.generate_key(),
-            },
-            _ => {
-                let batch_size = self.write_batch_size();
-                Operation::Delete {
-                    key: self.generate_key(),
-                    batch_size,
-                }
+                value: self.generate_value(),
+                batch_size,
+            }
+        } else {
+            Operation::Delete {
+                key: self.generate_key(),
+                batch_size,
             }
         }
     }
 
-    /// Generate a key in this thread's key range.
-    ///
-    /// Keys are sharded by thread to avoid conflicts:
-    /// Thread N owns keys [N * key_range, (N+1) * key_range)
-    ///
-    /// TODO: Consider shared key space where all threads access [0, max_key).
-    /// If we do, add key-sharded locks so overlapping writes do not reorder
-    /// RefStore updates across threads.
+    fn next_normal_op(&mut self) -> Operation {
+        let op_type = self.rng.gen_range(0..100u32);
+        let mut cutoff = self.op_mix_put_pct;
+        if op_type < cutoff {
+            let batch_size = self.write_batch_size();
+            return Operation::Put {
+                key: self.generate_key(),
+                value: self.generate_value(),
+                batch_size,
+            };
+        }
+        cutoff += self.op_mix_get_pct;
+        if op_type < cutoff {
+            return Operation::Get {
+                key: self.generate_key(),
+            };
+        }
+        cutoff += self.op_mix_delete_pct;
+        if op_type < cutoff {
+            let batch_size = self.write_batch_size();
+            return Operation::Delete {
+                key: self.generate_key(),
+                batch_size,
+            };
+        }
+        cutoff += self.op_mix_scan_pct;
+        if op_type < cutoff {
+            return self.generate_scan_op();
+        }
+
+        self.generate_batch_get_op()
+    }
+
+    /// Generate a key within the configured keyspace and distribution.
     fn generate_key(&mut self) -> Vec<u8> {
-        let base = self.thread_id as u64 * self.key_range;
-        let offset = self.rng.gen_range(0..self.key_range);
-        let key_num = base + offset;
+        let offset = self.sample_key_offset(self.key_span);
+        let key_num = self.key_base + offset;
 
         // Include the API V2 keyspace prefix (x + 3 bytes) for transactional keys.
         self.make_key(key_num)
     }
 
+    fn sample_key_offset(&mut self, range: u64) -> u64 {
+        if range <= 1 {
+            return 0;
+        }
+
+        match self.key_distribution {
+            KeyDistribution::Uniform => self.rng.gen_range(0..range),
+            KeyDistribution::Hot => {
+                let hot_keys =
+                    ((range * self.hot_key_percent as u64) / 100).max(1);
+                let hot_roll = self.rng.gen_range(0..100u32);
+                if hot_roll < self.hot_op_percent {
+                    self.rng.gen_range(0..hot_keys)
+                } else if hot_keys >= range {
+                    self.rng.gen_range(0..range)
+                } else {
+                    let cold_span = range - hot_keys;
+                    hot_keys + self.rng.gen_range(0..cold_span)
+                }
+            }
+            KeyDistribution::Zipf => {
+                let zipf = self.zipf.as_ref().expect("zipf distribution");
+                loop {
+                    let sample = zipf.sample(&mut self.rng) as u64;
+                    if sample == 0 {
+                        continue;
+                    }
+                    let offset = sample - 1;
+                    if offset < range {
+                        return offset;
+                    }
+                }
+            }
+        }
+    }
+
     /// Generate a random value of the configured size.
     fn generate_value(&mut self) -> Vec<u8> {
-        let mut value = vec![0u8; self.value_size];
+        let size = if self.value_size_min == self.value_size_max {
+            self.value_size_min
+        } else {
+            self.rng
+                .gen_range(self.value_size_min..=self.value_size_max)
+        };
+        let mut value = vec![0u8; size];
         self.rng.fill(&mut value[..]);
         value
     }
@@ -292,6 +378,11 @@ impl WorkloadGenerator {
         // Sort keys (SST requires sorted keys)
         let mut kvs: Vec<_> = keys.into_iter().zip(values).collect();
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
+        kvs.dedup_by(|a, b| a.0 == b.0);
+
+        if kvs.is_empty() {
+            kvs.push((self.generate_key(), self.generate_value()));
+        }
 
         let (sorted_keys, sorted_values): (Vec<_>, Vec<_>) = kvs.into_iter().unzip();
 
@@ -343,26 +434,24 @@ impl WorkloadGenerator {
     /// Generate a delete range operation.
     ///
     /// Similar to RocksDB db_stress TestDeleteRange:
-    /// - Selects a random start_key from this thread's key range
+    /// - Selects a random start_key from the configured key range
     /// - If start_key is too close to the end, re-selects to ensure end_key
-    ///   doesn't exceed key_range
+    ///   doesn't exceed the key range
     /// - Calculates end_key = start_key + delete_range_width
     fn generate_delete_range_op(&mut self) -> Operation {
-        let base = self.thread_id as u64 * self.key_range;
-        let max_offset = self.key_range;
+        let max_offset = self.key_span;
 
-        // Ensure end_key doesn't exceed key range boundary
-        let start_offset = if max_offset <= self.delete_range_width {
-            0
-        } else if max_offset > self.delete_range_width {
-            let max_start = max_offset - self.delete_range_width;
-            self.rng.gen_range(0..=max_start)
+        // Ensure end_key doesn't exceed key range boundary.
+        let range_limit = if max_offset <= self.delete_range_width {
+            1
         } else {
-            self.rng.gen_range(0..max_offset)
+            max_offset - self.delete_range_width + 1
         };
+        let start_offset = self.sample_key_offset(range_limit);
+        let end_offset = (start_offset + self.delete_range_width).min(max_offset);
 
-        let start_key_num = base + start_offset;
-        let end_key_num = start_key_num + self.delete_range_width;
+        let start_key_num = self.key_base + start_offset;
+        let end_key_num = self.key_base + end_offset;
 
         let start_key = self.make_key(start_key_num);
         let end_key = self.make_key(end_key_num);
@@ -373,28 +462,35 @@ impl WorkloadGenerator {
     /// Generate a scan operation.
     ///
     /// Similar to RocksDB db_stress TestIterateAgainstExpected:
-    /// - Selects a random start_key from this thread's key range
+    /// - Selects a random start_key from the configured key range
     /// - Randomly determines scan limit (up to scan_max_limit)
+    /// - Randomly selects forward or reverse direction
     /// - Ensures scan doesn't exceed key range boundary
     fn generate_scan_op(&mut self) -> Operation {
-        let base = self.thread_id as u64 * self.key_range;
-        let max_offset = self.key_range;
+        let max_offset = self.key_span;
 
         // Randomly determine scan limit (1 to scan_max_limit)
-        let limit = self.rng.gen_range(1..=self.scan_max_limit);
+        let max_span = self.key_span.min(usize::MAX as u64) as usize;
+        let max_limit = self.scan_max_limit.max(1).min(max_span);
+        let limit = self.rng.gen_range(1..=max_limit);
 
         // Ensure scan doesn't exceed key range boundary
-        let start_offset = if max_offset <= limit as u64 {
-            0
+        let range_limit = if max_offset <= limit as u64 {
+            1
         } else {
-            let max_start = max_offset - limit as u64;
-            self.rng.gen_range(0..=max_start)
+            max_offset - limit as u64 + 1
         };
+        let start_offset = self.sample_key_offset(range_limit);
 
-        let start_key_num = base + start_offset;
+        let start_key_num = self.key_base + start_offset;
         let start_key = self.make_key(start_key_num);
+        let reverse = self.rng.gen_bool(0.5);
 
-        Operation::Scan { start_key, limit }
+        Operation::Scan {
+            start_key,
+            limit,
+            reverse,
+        }
     }
 
     /// Generate a batch get operation with multiple keys.

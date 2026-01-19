@@ -14,7 +14,9 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
+use engine_traits::{
+    error_injection, GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage,
+};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -672,10 +674,14 @@ impl S3FsCore {
         let file_type = self.get_file_type_from_key(&key);
         if file_type == "sst" {
             let file_name = file_name.clone();
-            fail_point!("kvengine_sst_read_io_error", |_| {
-                error!("injected sst read error"; "file" => file_name.as_str());
-                return Err(Error::Io("injected sst read error".to_string()));
-            });
+            fail_point!(
+                "kvengine_sst_read_io_error",
+                error_injection::should_inject("kvengine_sst_read_io_error"),
+                |_| {
+                    error!("injected sst read error"; "file" => file_name.as_str());
+                    return Err(Error::Io("injected sst read error".to_string()));
+                }
+            );
         }
         let start_time_with_retry = Instant::now();
         loop {
@@ -959,10 +965,14 @@ impl S3FsCore {
         let file_type = self.get_file_type_from_key(&key);
         if file_type == "sst" {
             let file_name = file_name.clone();
-            fail_point!("kvengine_sst_write_io_error", |_| {
-                error!("injected sst write error"; "file" => file_name.as_str());
-                return Err(Error::Io("injected sst write error".to_string()));
-            });
+            fail_point!(
+                "kvengine_sst_write_io_error",
+                error_injection::should_inject("kvengine_sst_write_io_error"),
+                |_| {
+                    error!("injected sst write error"; "file" => file_name.as_str());
+                    return Err(Error::Io("injected sst write error".to_string()));
+                }
+            );
         }
         loop {
             let start_time = Instant::now();
@@ -1000,10 +1010,14 @@ impl S3FsCore {
             if result.is_ok() {
                 if file_type == "sst" {
                     let file_name = file_name.clone();
-                    fail_point!("kvengine_sst_sync_io_error", |_| {
-                        error!("injected sst sync error"; "file" => file_name.as_str());
-                        return Err(Error::Io("injected sst sync error".to_string()));
-                    });
+                    fail_point!(
+                        "kvengine_sst_sync_io_error",
+                        error_injection::should_inject("kvengine_sst_sync_io_error"),
+                        |_| {
+                            error!("injected sst sync error"; "file" => file_name.as_str());
+                            return Err(Error::Io("injected sst sync error".to_string()));
+                        }
+                    );
                 }
                 info!(
                     "create file {}, size {}, takes {:?}, retry {}",
@@ -1063,10 +1077,14 @@ impl S3FsCore {
         let file_type = self.get_file_type_from_key(&key);
         if file_type == "sst" {
             let file_name = file_name.clone();
-            fail_point!("kvengine_file_delete_error", |_| {
-                error!("injected file delete error"; "file" => file_name.as_str());
-                return Err(Error::Io("injected file delete error".to_string()));
-            });
+            fail_point!(
+                "kvengine_file_delete_error",
+                error_injection::should_inject("kvengine_file_delete_error"),
+                |_| {
+                    error!("injected file delete error"; "file" => file_name.as_str());
+                    return Err(Error::Io("injected file delete error".to_string()));
+                }
+            );
         }
         let start_time_with_retry = Instant::now_coarse();
         loop {

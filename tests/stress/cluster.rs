@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use cloud_server::status_server::SstMeta;
+use futures::executor::block_on;
 use pd_client::PdClient;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -258,22 +259,30 @@ impl StressCluster {
         })
     }
 
-    /// Scan a range of keys.
+    /// Scan a range of keys (forward or reverse).
     pub fn scan(
         &self,
         start_key: &[u8],
         end_key: &[u8],
         limit: usize,
+        reverse: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let runtime =
             tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
 
         runtime.block_on(async {
             let txn_client = self.new_txn_client().await?;
-            let kvs_iter = txn_client
-                .kv_scan(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
-                .await
-                .map_err(|e| anyhow::anyhow!("scan failed: {:?}", e))?;
+            let kvs_iter = if reverse {
+                txn_client
+                    .kv_scan_reverse(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("scan_reverse failed: {:?}", e))?
+            } else {
+                txn_client
+                    .kv_scan(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("scan failed: {:?}", e))?
+            };
 
             // Normalize keys by adding keyspace prefix if missing
             let mut kvs = Vec::new();
@@ -447,19 +456,29 @@ impl StressCluster {
     /// Note: Current implementation is simplified for stress testing.
     /// In production, GC is triggered automatically by TiKV's GC worker.
     pub fn trigger_gc(&self) -> Result<()> {
-        // Simplified GC implementation for stress tests
-        // In production environment, TiKV has automatic GC worker that:
-        // 1. Periodically checks PD for GC safe point
-        // 2. Triggers MVCC GC to remove old versions
-        // 3. Triggers DFS GC to remove unreferenced files
-        //
-        // For stress tests, we rely on TiKV's automatic GC mechanism.
-        // If GC is not keeping up with writes, consider:
-        // - Reducing write rate
-        // - Increasing GC worker threads
-        // - Reducing GC interval in TiKV config
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        let pd_client = cluster_ext.get_pd_client();
+        let keyspace_id = DEFAULT_KEYSPACE_ID;
 
-        info!("GC trigger requested (relying on automatic GC worker)");
+        info!("GC trigger requested"; "keyspace_id" => keyspace_id);
+        let (txn_safe_point, gc_safe_point) = block_on(async {
+            let target = pd_client.get_tso().await?;
+            let (_, new_txn) = pd_client.advance_txn_safe_point(keyspace_id, target).await?;
+            let (_, new_gc) = pd_client.advance_gc_safe_point(keyspace_id, new_txn).await?;
+            cluster_ext
+                .update_gc_states_immediately()
+                .await
+                .map_err(|e| anyhow::anyhow!("update_gc_states_immediately failed: {:?}", e))?;
+            Ok::<_, anyhow::Error>((new_txn, new_gc))
+        })?;
+
+        info!(
+            "GC triggered";
+            "keyspace_id" => keyspace_id,
+            "txn_safe_point" => ?txn_safe_point,
+            "gc_safe_point" => ?gc_safe_point
+        );
         Ok(())
     }
 }

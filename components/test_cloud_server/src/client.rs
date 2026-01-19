@@ -2723,6 +2723,54 @@ impl ClusterTxnClient {
         Err(last_error.unwrap())
     }
 
+    pub async fn kv_scan_reverse(
+        &self,
+        range: Option<(&[u8], &[u8])>,
+        limit: usize,
+        timeout: Duration,
+    ) -> tikv_client::Result<impl Iterator<Item = tikv_client::KvPair>> {
+        let start_ts = self.inner.current_timestamp().await?;
+        let scan_range = if let Some(range) = range {
+            (range.0, range.1)
+        } else {
+            (MIN_TXN_KEY, MAX_TXN_KEY)
+        };
+        let tag = self.tag_from_key("kv_scan_reverse", scan_range.0);
+
+        let mut snapshot = self
+            .inner
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match tokio::time::timeout(
+                timeout,
+                snapshot.scan_reverse(scan_range.into_owned(), limit as u32),
+            )
+            .await
+            {
+                Ok(Ok(kvs)) => return Ok(kvs),
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err) => {
+                    self.log_kv_error(&tag, &err);
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    self.log_kv_error(&tag, &err);
+                    return Err(err);
+                }
+                Err(elapsed) => {
+                    let err_msg = format!("{} kv_scan_reverse timeout: {:?}", tag, elapsed);
+                    error!("{}", err_msg);
+                    return Err(tikv_client::Error::StringError(err_msg));
+                }
+            }
+        }
+        Err(last_error.unwrap())
+    }
+
     async fn kv_mutate_inner(
         &self,
         txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
