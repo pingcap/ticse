@@ -1429,22 +1429,23 @@ pub fn get_region_encryption_key<EK: KvEngine>(
     engine: &EK,
     region_id: u64,
 ) -> Option<EncryptionKey> {
-    let encryption_key_manager = engine.get_nextgen_encryption_key_manager().unwrap();
-    if let Ok(k) = encryption_key_manager.current_key_by_shard(region_id) {
-        return Some(k);
-    }
-
     let keyspace_id = get_keyspace_id(engine, region_id);
-    if let Some(meta) = engine
-        .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
-        .unwrap()
-    {
-        return Some(
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &meta).unwrap(),
-        );
+    if let Some(encryption_key_manager) = engine.get_nextgen_encryption_key_manager() {
+        if let Ok(k) = encryption_key_manager.current_key_by_shard(region_id) {
+            return Some(k.with_key_manager(encryption_key_manager));
+        }
+
+        if let Some(meta) = engine
+            .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
+            .unwrap()
+        {
+            return Some(
+                current_data_key_from_encryption_meta_bytes(encryption_key_manager, &meta).unwrap(),
+            );
+        }
     }
 
-    let master_key = engine.get_master_key()?;
+    let master_key = engine.get_master_key().unwrap();
     let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
     engine
         .get_value_cf(CF_RAFT, &keyspace_encryption_key)

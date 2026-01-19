@@ -324,9 +324,16 @@ impl EncryptionKeyCore {
         Cipher::aes_256_ctr().block_size()
     }
 
-    pub fn get_encryption_meta(&self) -> Vec<u8> {
-        let mgr = self.key_manager.as_ref().unwrap();
-        mgr.get_encryption_meta_bytes(self.keyspace_id.unwrap()).unwrap()
+    pub fn get_encryption_meta(&self) -> Option<Vec<u8>> {
+        if self.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+            return None;
+        }
+        let mgr = self
+            .key_manager
+            .as_ref()
+            .expect("encryption key manager should be set");
+        let keyspace_id = self.keyspace_id.expect("keyspace id should be set");
+        mgr.get_encryption_meta_bytes(keyspace_id)
     }
 }
 

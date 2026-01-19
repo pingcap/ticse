@@ -1237,8 +1237,16 @@ where
                 "encryption_key is not found for region: {}",
                 region_id
             ));
-            let key_ver = data.get_u32();
+            let encryption_header = data.get_u32();
             self.decryption_buf.truncate(0);
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(encryption_header)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to switch encryption key for region {} entry {} header {}: {:?}",
+                        region_id, entry.index, encryption_header, e
+                    )
+                });
             encryption_key.decrypt(
                 data,
                 region_id,
