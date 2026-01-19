@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use cloud_encryption::{MasterKey,EncryptionKeyManager};
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use tikv_util::error;
 
 use crate::*;
