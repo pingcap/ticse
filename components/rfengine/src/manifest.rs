@@ -331,6 +331,7 @@ pub(crate) fn persist_change_set(
         return Ok(0);
     }
     fail::fail_point!("rfengine_states_write_error", |_| {
+        error!("failpoint triggered"; "name" => "rfengine_states_write_error");
         return Err(io::Error::new(
             io::ErrorKind::Other,
             "injected states write error",
@@ -344,6 +345,7 @@ pub(crate) fn persist_change_set(
     file.write_all_at(&buf, offset)?;
     offset += buf.len() as u64;
     fail::fail_point!("rfengine_manifest_update_error", |_| {
+        error!("failpoint triggered"; "name" => "rfengine_manifest_update_error");
         return Err(io::Error::new(
             io::ErrorKind::Other,
             "injected manifest update error",

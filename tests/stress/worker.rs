@@ -5,6 +5,11 @@
 //! This module is run as a subprocess by the control process. It starts the
 //! cluster, RefStore, and runs workload operations until killed by SIGKILL.
 
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{mpsc, Arc, Mutex},
+};
+
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use kvproto::kvrpcpb::Op;
@@ -39,6 +44,33 @@ impl ThreadContext {
         }
     }
 }
+
+struct SyncCoordinator {
+    gate: Mutex<()>,
+}
+
+impl SyncCoordinator {
+    fn new() -> Self {
+        Self {
+            gate: Mutex::new(()),
+        }
+    }
+
+    fn sync_refstore(&self, refstore: &RefStore, pending: &PendingTracker) -> bool {
+        let _guard = self.gate.lock().unwrap();
+        match refstore.sync() {
+            Ok(()) => {
+                pending.clear();
+                true
+            }
+            Err(e) => {
+                warn!("RefStore sync failed"; "error" => ?e);
+                false
+            }
+        }
+    }
+}
+
 
 /// Tracks operation counts for progress reporting.
 #[derive(Default)]
@@ -87,12 +119,20 @@ impl OpCounters {
     }
 
     /// Log progress report.
-    fn log_progress(&self, total_ops: u64, errors: u64, elapsed: f64, batch_size: u64) {
+    fn log_progress(
+        &self,
+        thread_id: u32,
+        total_ops: u64,
+        errors: u64,
+        elapsed: f64,
+        batch_size: u64,
+    ) {
         let total_keys = self.total_keys(batch_size);
         let keys_per_sec = total_keys as f64 / elapsed;
 
         info!(
             "Progress";
+            "thread" => thread_id,
             "total_ops" => total_ops,
             "put_ops" => self.put,
             "delete_ops" => self.delete,
@@ -156,10 +196,10 @@ impl WorkloadStats {
         self.ops_count % 100 == 0
     }
 
-    fn log_progress(&self, batch_size: u64) {
+    fn log_progress(&self, thread_id: u32, batch_size: u64) {
         let elapsed = self.start_time.elapsed().as_secs_f64();
         self.counters
-            .log_progress(self.ops_count, self.errors, elapsed, batch_size);
+            .log_progress(thread_id, self.ops_count, self.errors, elapsed, batch_size);
     }
 }
 
@@ -205,27 +245,15 @@ pub fn run_worker() -> Result<()> {
     Ok(())
 }
 
-/// Sync RefStore and clear pending files for all thread contexts.
-fn sync_and_clear_pending(refstore: &RefStore, contexts: &[ThreadContext]) -> bool {
-    match refstore.sync() {
-        Ok(()) => {
-            for ctx in contexts {
-                ctx.pending.clear();
-            }
-            true
-        }
-        Err(e) => {
-            warn!("RefStore sync failed"; "error" => ?e);
-            false
-        }
-    }
-}
-
 /// Run workload operations in a loop until process is killed.
 fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
-    let mut client = cluster.new_client().expect("failed to create client");
-    let mut executor = OpExecutor::new(cluster, &mut client, refstore, config.batch_size);
-    let mut stats = WorkloadStats::new();
+    if config.threads == 0 {
+        error!(
+            "Worker thread count must be >= 1";
+            "threads" => config.threads
+        );
+        return;
+    }
 
     // Initialize error injection for whitebox testing.
     //
@@ -238,55 +266,112 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         info!("Probabilistic failpoints configured"; "rate" => config.failpoint_error_rate);
     }
 
-    // Create per-thread contexts (round-robin execution)
+    let sync_coordinator = Arc::new(SyncCoordinator::new());
+    let (panic_tx, panic_rx) = mpsc::channel();
+
+    for thread_id in 0..config.threads {
+        let thread_cluster = cluster.clone();
+        let client = cluster.new_client().expect("failed to create client");
+        let thread_refstore = refstore.clone();
+        let thread_config = config.clone();
+        let thread_sync = sync_coordinator.clone();
+        let panic_tx = panic_tx.clone();
+        let thread_name = format!("stress-worker-{}", thread_id);
+
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run_workload_thread(
+                        thread_id,
+                        thread_cluster,
+                        client,
+                        thread_refstore,
+                        thread_config,
+                        thread_sync,
+                    );
+                }));
+
+                if result.is_err() {
+                    let _ = panic_tx.send(thread_id);
+                }
+            })
+            .expect("failed to spawn worker thread");
+    }
+
+    drop(panic_tx);
+
+    if let Ok(thread_id) = panic_rx.recv() {
+        error!("Worker thread panicked"; "thread" => thread_id);
+        std::process::exit(1);
+    }
+}
+
+fn run_workload_thread(
+    thread_id: u32,
+    cluster: StressCluster,
+    client: ClusterClient,
+    refstore: RefStore,
+    config: StressConfig,
+    sync_coordinator: Arc<SyncCoordinator>,
+) {
+    let mut executor = OpExecutor::new(cluster, client, refstore.clone(), config.batch_size);
     let seed = config.seed.unwrap_or(1000);
-    let mut contexts: Vec<_> = (0..config.threads)
-        .map(|tid| ThreadContext::new(tid, config, seed))
-        .collect();
+    let mut context = ThreadContext::new(thread_id, &config, seed);
+    let mut stats = WorkloadStats::new();
 
-    info!("Worker started"; "thread_count" => contexts.len());
-
-    let mut current_thread = 0;
+    info!("Worker thread started"; "thread" => thread_id);
 
     loop {
-        let ctx = &mut contexts[current_thread];
-        let op = ctx.generator.next_op();
+        let op = context.generator.next_op();
 
-        // Log first occurrence of each operation type
         if let Some(op_name) = stats.counters.record(&op) {
-            info!("First occurrence"; "op" => op_name);
+            info!("First occurrence"; "thread" => thread_id, "op" => op_name);
         }
 
-        // Execute operation (failpoints are configured globally with probability)
         let is_write_op = op_updates_refstore(&op);
-        let result = executor.execute(&ctx.pending, op);
+        let result = executor.execute(&context.pending, op);
 
-        // Handle result and sync logic
-        match result {
-            Ok(_) => {
-                stats.record_success(is_write_op);
-                if is_write_op && stats.should_sync(config.ops_per_refstore_sync) {
-                    if sync_and_clear_pending(refstore, &contexts) {
-                        stats.reset_sync_counter();
-                    }
-                }
-            }
-            Err(e) => {
-                stats.record_error();
-                warn!("Op failed"; "error" => ?e);
-                // On error, force sync to ensure RefStore reflects durable state
-                if is_write_op && sync_and_clear_pending(refstore, &contexts) {
+        handle_op_result(
+            result,
+            is_write_op,
+            &mut stats,
+            &refstore,
+            &context.pending,
+            &sync_coordinator,
+            config.ops_per_refstore_sync,
+        );
+
+        if stats.should_log_progress() {
+            stats.log_progress(thread_id, config.batch_size as u64);
+        }
+    }
+}
+
+fn handle_op_result(
+    result: Result<()>,
+    is_write_op: bool,
+    stats: &mut WorkloadStats,
+    refstore: &RefStore,
+    pending: &PendingTracker,
+    sync_coordinator: &SyncCoordinator,
+    sync_threshold: u64,
+) {
+    match result {
+        Ok(()) => {
+            stats.record_success(is_write_op);
+            if is_write_op && stats.should_sync(sync_threshold) {
+                if sync_coordinator.sync_refstore(refstore, pending) {
                     stats.reset_sync_counter();
                 }
             }
         }
-
-        // Round-robin to next thread's context
-        current_thread = (current_thread + 1) % contexts.len();
-
-        // Report progress periodically
-        if stats.should_log_progress() {
-            stats.log_progress(config.batch_size as u64);
+        Err(e) => {
+            stats.record_error();
+            warn!("Op failed"; "error" => ?e);
+            if is_write_op && sync_coordinator.sync_refstore(refstore, pending) {
+                stats.reset_sync_counter();
+            }
         }
     }
 }
@@ -299,18 +384,18 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 ///
 /// Groups together the cluster, client, refstore, and batch_size to reduce
 /// parameter passing in operation methods.
-struct OpExecutor<'a> {
-    cluster: &'a StressCluster,
-    client: &'a mut ClusterClient,
-    refstore: &'a RefStore,
+struct OpExecutor {
+    cluster: StressCluster,
+    client: ClusterClient,
+    refstore: RefStore,
     batch_size: usize,
 }
 
-impl<'a> OpExecutor<'a> {
+impl OpExecutor {
     fn new(
-        cluster: &'a StressCluster,
-        client: &'a mut ClusterClient,
-        refstore: &'a RefStore,
+        cluster: StressCluster,
+        client: ClusterClient,
+        refstore: RefStore,
         batch_size: usize,
     ) -> Self {
         Self {

@@ -475,6 +475,7 @@ impl Dfs for LocalFs {
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
         if opts.file_type == FileType::Sst {
             fail_point!("kvengine_sst_write_io_error", |_| {
+                error!("failpoint triggered"; "name" => "kvengine_sst_write_io_error");
                 return Err(Error::Io("injected sst write error".to_string()));
             });
         }
@@ -488,6 +489,7 @@ impl Dfs for LocalFs {
             file.write_all(&data[start_off..end_off])?;
             if opts.file_type == FileType::Sst {
                 fail_point!("kvengine_sst_sync_io_error", |_| {
+                    error!("failpoint triggered"; "name" => "kvengine_sst_sync_io_error");
                     return Err(Error::Io("injected sst sync error".to_string()));
                 });
             }
@@ -496,6 +498,7 @@ impl Dfs for LocalFs {
         }
         if opts.file_type == FileType::Sst {
             fail_point!("kvengine_file_rename_error", |_| {
+                error!("failpoint triggered"; "name" => "kvengine_file_rename_error");
                 return Err(Error::Io("injected file rename error".to_string()));
             });
         }

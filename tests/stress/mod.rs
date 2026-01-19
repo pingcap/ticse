@@ -330,7 +330,8 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
     }
 
     // Worker process logs to tikv.log (TiKV runtime logs for validation)
-    // Note: TiKV's internal logging is configured via conf.log.file.filename in cluster.rs
+    // Note: TiKV's internal logging is configured via conf.log.file.filename in
+    // cluster.rs
     let tikv_log = config.data_dir.join("tikv.log");
     cmd.env("LOG_FILE", &tikv_log);
     cmd.env("LOG_APPEND", "1");

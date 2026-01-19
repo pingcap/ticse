@@ -437,6 +437,7 @@ impl CompactWorker {
         }
         let mut file = fs::File::create(filename)?;
         fail::fail_point!("rfengine_rlog_write_error", |_| {
+            error!("failpoint triggered"; "name" => "rfengine_rlog_write_error");
             return Err(Error::Other("injected rlog write error".to_string()));
         });
         let synced_size = file_system::write_all_with_rate_limiter(

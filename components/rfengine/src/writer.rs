@@ -438,6 +438,7 @@ impl WalWriter {
 
         let timer = Instant::now();
         fail::fail_point!("rfengine_wal_write_io_error", |_| {
+            error!("failpoint triggered"; "name" => "rfengine_wal_write_io_error");
             return Err(Error::Other("injected wal write error".to_string()));
         });
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;

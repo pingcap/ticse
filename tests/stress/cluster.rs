@@ -42,6 +42,12 @@ impl Clone for StressCluster {
     }
 }
 
+// Safety: All access to ServerClusterExt is serialized behind the inner Mutex.
+// This lets worker threads share a single test cluster handle without
+// introducing concurrent access to non-thread-safe components.
+unsafe impl Send for StressCluster {}
+unsafe impl Sync for StressCluster {}
+
 impl StressCluster {
     /// Create a new cluster, cleaning any existing data.
     /// Use this only for initial setup in control process.

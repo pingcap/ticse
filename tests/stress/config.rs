@@ -76,10 +76,10 @@ pub struct StressConfig {
 
     /// Number of operations before syncing RefStore and clearing pending files.
     ///
-    /// After this many operations, batch sync RefStore WAL and clear all
-    /// pending files. Set to 1 to sync after every operation (for
-    /// performance comparison). Note: Each operation already syncs to TiKV
-    /// and pending file individually.
+    /// After this many write operations per thread, batch sync the RefStore
+    /// WAL and clear that thread's pending file. Set to 1 to sync after every
+    /// operation (for performance comparison). Note: Each operation already
+    /// syncs to TiKV and pending file individually.
     pub ops_per_refstore_sync: u64,
 
     /// Number of KV pairs per batch write operation.
