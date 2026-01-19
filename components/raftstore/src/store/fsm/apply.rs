@@ -1237,6 +1237,7 @@ where
                 "encryption_key is not found for region: {}",
                 region_id
             ));
+            let timer = Instant::now_coarse();
             let encryption_header = data.get_u32();
             self.decryption_buf.truncate(0);
             let encryption_key = encryption_key
@@ -1253,6 +1254,11 @@ where
                 entry.index as u32,
                 &mut self.decryption_buf,
             );
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .decrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             util::parse_data_at(
                 &self.decryption_buf,
                 index,
