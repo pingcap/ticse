@@ -127,11 +127,19 @@ Rationale (ties to current code):
 Design:
 
 - Always stream `/rfengine/wal_chunk` HTTP bodies into a local temporary file under the existing per-store working dir (`components/replication_worker/src/worker.rs:2357`), e.g. `rep_worker/<store_id>/wal_spool/<epoch>_<start>_<end>_<seq>.wal`.
-- The fetch path returns metadata `{store_id, epoch, start_off, end_off, http_status, file_path, bytes_written}`.
+- The fetch path returns metadata `{store_id, epoch, start_off, end_off, http_status, file_path, bytes_written}`. Here `end_off = start_off + bytes_written` (i.e. derived from the actual bytes received/written, not from the request parameter).
 - The apply path opens the file and feeds a `std::io::Read` into `MergedEngine::update_wal`, then deletes the file.
 
 Implementation notes (performance + robustness):
 
+- Implement as a dedicated helper (new, specific to WAL): keep `send_request_to_store` unchanged for small JSON responses, but add a streaming variant (e.g. in `components/replication_worker/src/util.rs`) that:
+  - Enforces `FETCH_WAL_TIMEOUT` on both “wait for response” and “read body”.
+  - Streams `hyper::Body` to a file incrementally (avoid `hyper::body::to_bytes`).
+  - For non-success statuses, reads only a small bounded prefix (e.g. 8KiB) for logging/error strings to avoid accidental large allocations.
+- Use atomic file creation and cleanup:
+  - Create `wal_spool/` dir on demand under `store_working_dir(store_id)`.
+  - Write to a temp name (e.g. `*.tmp`) using `create_new(true)` (or `tempfile`), then `rename` to the final name only after the write finishes. This avoids leaving “valid-looking” partial files if the process is killed mid-write.
+  - Always delete the temp file on error paths; always delete the final spool file after a successful apply.
 - Use a fixed-size buffer for streaming (e.g. 64KiB–1MiB) to minimize allocations and keep memory constant.
 - Do not `fsync` per file; durability is provided by re-fetching on retry after crash.
 - On startup, remove stale `wal_spool/` directories (best-effort) to avoid disk leaks across process restarts.
@@ -178,11 +186,14 @@ Inputs:
   - `ReplicationWorker` does not communicate with `WalTargetFetcher` directly in the new design; `WalFetcher` is the only consumer of WAL targets.
 
 - Request / feedback (from replication worker thread, batch-level):
-  - `RequestFetch { phase, store_progresses }`
+  - `RequestFetch { phase, store_progresses, advanced_target_ts }`
     - `phase = Init`: first request on startup.
     - `phase = Applied`: sent after applying step 1 (update_wal + optional rotate_wal) and step 2 (force-advance progresses), before step 3 (`MergedEngine::sync_merged`).
-    - `phase = Synced`: sent only after `MergedEngine::sync_merged` succeeds (regardless of whether `advance_to` was `Some` or `None`; see retry behavior below).
+    - `phase = Synced`: sent only after `MergedEngine::sync_merged` succeeds. `advanced_target_ts` must be exactly the `advance_to` value that was passed into that successful `sync_merged` call.
     - `store_progresses`: the latest applied `(epoch, offset)` for all stores (read from `MergedEngine` / manifest).
+    - `advanced_target_ts: Option<TimeStamp>`:
+      - `None` when the active target is not being advanced (i.e. `sync_merged` was called with `advance_to=None`).
+      - `Some(target_ts)` only when the worker has advanced the target (i.e. `sync_merged` was called with `advance_to=Some(target_ts)`).
 
 Emission rule:
 
@@ -200,10 +211,11 @@ Outputs (to replication worker thread):
 Batching rule (matches current `update_stores_wal_size_limit` semantics):
 
 - `WalFetcher` enforces the batch byte budget using:
-  - `target_file_size = rfengine::Config::target_file_size`
-  - `effective_concurrency = max(1, max_bytes_per_batch / target_file_size)`
-  - `effective_concurrency = min(effective_concurrency, number_of_target_stores)`
-- Each batch contains at most `effective_concurrency` `Spool` entries, and because each store fetch does not cross epoch, each `Spool.size <= target_file_size`.
+  - `max_single_fetch_bytes`: a conservative upper bound for a single `/rfengine/wal_chunk` response size (defaults to the cluster’s `rfengine.target_file_size`, `512MB` by default, `components/rfengine/src/config.rs:24`). This must be configurable because tests (and production) may set much smaller/larger values.
+  - `effective_concurrency_by_budget = max(1, max_bytes_per_batch / max_single_fetch_bytes)` (integer division).
+  - `effective_concurrency = min(effective_concurrency_by_budget, number_of_target_stores)`.
+  - `effective_concurrency = min(effective_concurrency, max_fetch_concurrency)` where `max_fetch_concurrency` is a hard cap (config; default should be small) to avoid overloading upstream stores (note: the current store endpoint builds the entire response `Bytes` in memory; see `components/rfengine/src/service_worker.rs:457`).
+- Each batch contains at most `effective_concurrency` `Spool` entries, and because each store fetch does not cross epoch and each store appears at most once per batch, the total spooled bytes per batch is bounded by `max(max_bytes_per_batch, max_single_fetch_bytes)` (single-request overage is still possible when `max_bytes_per_batch < max_single_fetch_bytes`).
 - A batch may include multiple stores. This matches the preference that the replication worker applies a bounded batch, updates store progresses for that batch, and reports a single batched feedback to `WalFetcher`.
 
 Hot-path allocation guideline:
@@ -219,7 +231,7 @@ WalTargetFetcher (async)                   WalFetcher (async background; request
 ------------------------                   --------------------------------------------
 fetch targets (per store)  ---> targets --> queue (front target only)
          ^                                 |
-         | reads synced_target_ts           | updates synced_target_ts on RequestFetch{phase=Synced}
+         | reads synced_target_ts           | updates synced_target_ts only when RequestFetch{phase=Synced, advanced_target_ts=Some(..)}
          +---------------------------------+
                                               |
                                               |  on RequestFetch:
@@ -242,6 +254,16 @@ fetch targets (per store)  ---> targets --> queue (front target only)
                                                   send RequestFetch{phase=Synced} only on sync_merged success
 ```
 
+#### Worker-thread behavior (must not block on IO)
+
+To actually remove remote IO waits from the replication worker thread, `ReplicationWorker::maybe_update_merged_engine` must not block waiting for a batch to be fetched. Instead:
+
+- On each call, first try to receive a ready `FetchedWalsBatch` from `WalFetcher` (non-blocking).
+- If no batch is available yet, send/refresh a `RequestFetch { phase=Init|Synced, .. }` (if needed) and return `Ok(())` so the main loop can continue handling CDC messages and resolved-ts.
+- Only when a batch is available, apply it and then call `sync_merged`.
+
+This preserves the current single-threaded apply model, while moving the network/object-storage waits off the hot loop (`components/replication_worker/src/worker.rs:414` → `:466`).
+
 #### Why a separate `WalFetcher` object?
 
 - It removes remote IO waits from the worker thread hot loop (`components/replication_worker/src/worker.rs:414` → `:466`), while keeping the apply path single-threaded.
@@ -263,19 +285,18 @@ Proposed mechanisms:
 Disk usage is then bounded by:
 
 ```
-apply_batch_channel_capacity * max(target_file_size, max_bytes_per_batch)
+apply_batch_channel_capacity * max(max_single_fetch_bytes, max_bytes_per_batch)
 ```
 
-Where:
+Where `max_bytes_per_batch` is the configured `ReplicationWorker::update_stores_wal_size_limit` passed when initializing `WalFetcher`.
 
-- `max_bytes_per_batch` is the configured `ReplicationWorker::update_stores_wal_size_limit` passed when initializing `WalFetcher`.
-- `target_file_size` is `rfengine::Config::target_file_size` (default `512MB`, `components/rfengine/src/config.rs:24`), which bounds the worst-case response size when `end_off == 0`.
-
-Note: when `max_bytes_per_batch < target_file_size`, a single store fetch can still exceed the nominal batch budget. This is unavoidable without changing request ranges (non-goal). The design ensures concurrency does not multiply this overage.
+Note: when `max_bytes_per_batch < max_single_fetch_bytes`, a single store fetch can still exceed the nominal batch budget. This is unavoidable without changing request ranges (non-goal). The design ensures concurrency does not multiply this overage.
 
 Configuration:
 
-- Remove the explicit `update_stores_fetch_concurrency` knob. Derive effective concurrency from `max_bytes_per_batch / target_file_size` and clamp by number of target stores (as described above).
+- Add two explicit knobs to make the system safe across different rfengine WAL sizes and environments:
+  - `max_single_fetch_bytes` (ReadableSize): defaults to `512MB`, but must be set to match the cluster’s rfengine WAL file target size when it is customized.
+  - `max_fetch_concurrency` (usize): defaults to a small value (e.g. 2–8) to protect upstream stores and object storage.
 - Set `apply_batch_channel_capacity = 1`. With request-driven batching, at most one outstanding `FetchedWalsBatch` is needed; capacity 1 minimizes disk buffering while keeping the pipeline simple.
 
 #### Per-store ordering and progress handshake
@@ -289,7 +310,7 @@ Constraints (same as current code):
 
 - It only issues a fetch for a store after it has observed the latest applied progress for that store from `RequestFetch.store_progresses`.
 - It never has more than one in-flight fetch per store.
-- The worker thread applies a batch and then sends `RequestFetch { phase=Applied, .. }` (including per-store new `(epoch, offset)` after `update_wal`/`rotate_wal` and force-advance), so `WalFetcher` can compute the next `(epoch, start_off)` for those stores.
+- The worker thread applies a batch and then sends `RequestFetch { phase=Applied, advanced_target_ts: None, .. }` (including per-store new `(epoch, offset)` after `update_wal`/`rotate_wal` and force-advance), so `WalFetcher` can compute the next `(epoch, start_off)` for those stores.
 
 This design directly leverages `MergedEngine::update_wal`’s strict progress check (`components/merged_engine/src/lib.rs:1220` → `:1234`) as a correctness guardrail: any out-of-order application becomes a hard error in development/testing rather than silent corruption.
 
@@ -312,9 +333,11 @@ In the new design, `WalFetcher` implements the target-level state machine and er
 - `ReplicationWorker` applies:
   1) For each `Spool` entry: `MergedEngine::update_wal` and optional `rotate_wal`, then delete the spool file.
   2) For each `ForceAdvance` entry: `MergedEngine::update_store_progress`.
-  3) Send `RequestFetch { phase=Applied, store_progresses }` to `WalFetcher` (after step 1 and step 2, before `sync_merged`).
+  3) Send `RequestFetch { phase=Applied, store_progresses, advanced_target_ts: None }` to `WalFetcher` (after step 1 and step 2, before `sync_merged`).
   4) `MergedEngine::sync_merged(&mut apply_ctx, advance_to)` and advances `last_update_ts` iff `advance_to.is_some()` (mirrors `components/replication_worker/src/worker.rs:1386` → `:1395`).
-  5) If `sync_merged` succeeds, send `RequestFetch { phase=Synced, store_progresses }` to `WalFetcher`. `WalFetcher` then updates `synced_target_ts` (the value observed by `WalTargetFetcher`) and may advance to the next target.
+  5) If `sync_merged` succeeds, send `RequestFetch { phase=Synced, store_progresses, advanced_target_ts: advance_to }` to `WalFetcher`.
+     - If `advanced_target_ts=Some(target_ts)`, `WalFetcher` updates `synced_target_ts` (the value observed by `WalTargetFetcher`) and may advance to the next target.
+     - If `advanced_target_ts=None`, `WalFetcher` must not update `synced_target_ts` and must keep the current target active.
 
 Target drop/retry behavior:
 
@@ -352,9 +375,9 @@ To avoid out-of-order re-application (which would trigger `MergedEngine::update_
 Proposed behavior:
 
 - `ReplicationWorker` keeps the last received `FetchedWalsBatch` in memory until `MergedEngine::sync_merged(&mut apply_ctx, advance_to)` succeeds.
-- The worker applies step 1 (update_wal + optional rotate_wal) and step 2 (force advance) **exactly once** for that batch, then issues `RequestFetch { phase=Applied, .. }`.
+- The worker applies step 1 (update_wal + optional rotate_wal) and step 2 (force advance) **exactly once** for that batch, then issues `RequestFetch { phase=Applied, advanced_target_ts: None, .. }`.
 - If `sync_merged` fails, the worker does **not** request/receive another `FetchedWalsBatch`. In the next loop it retries `sync_merged` using the same `advance_to` (and does not re-run step 1/2).
-- When `sync_merged` succeeds, the worker drops the saved `FetchedWalsBatch` and issues `RequestFetch { phase=Synced, .. }` to allow `WalFetcher` to advance its target state.
+- When `sync_merged` succeeds, the worker drops the saved `FetchedWalsBatch` and issues `RequestFetch { phase=Synced, advanced_target_ts: advance_to, .. }` to allow `WalFetcher` to advance its target state.
 
 This keeps the apply path idempotent with respect to WAL ingestion and ensures errors in `sync_merged` do not cause duplicated WAL ingestion.
 
@@ -373,8 +396,14 @@ Keep the same semantics:
 
 `MergedEngine::update_wal` should avoid unnecessary buffering:
 
-- Remove the intermediate `origin_batches: Vec<WriteBatch>` (`components/merged_engine/src/lib.rs:1239`).
-- Iterate and apply each `WriteBatch` as it is decoded by `WalIterator`.
+- Remove the intermediate `origin_batches: Vec<WriteBatch>` (`components/merged_engine/src/lib.rs:1239`) and apply each decoded write-batch immediately.
+- Preserve correctness on decode errors by coupling “apply” with “progress advancement”:
+  - Today, buffering provides a strong property: if WAL decoding fails, nothing is applied (because the function returns before iterating `origin_batches`).
+  - If buffering is removed, a decode error can occur after some batches have been applied. If the store progress remains at `start_off`, retrying from `start_off` would re-apply already-applied data, which is unsafe because `RegionProgress` counters do not deduplicate by store (`RegionProgress::upsert_entry` increments a simple counter, `components/merged_engine/src/lib.rs:240` → `:267`; `RaftLogOpWithCounter`, `components/merged_engine/src/lib.rs:2099` → `:2132`).
+  - Therefore, when applying incrementally, advance the in-memory store progress monotonically to the last successfully decoded batch boundary (e.g. update to `wal_iterator.offset` after each successfully decoded batch). If a decode error occurs later, retry starts from the last-good offset and does not duplicate counters.
+- Detect truncated/partial spool files by validating offsets:
+  - At the end of `update_wal`, ensure the iterator’s final offset equals the expected `end_off`. If it is smaller, return an error (do not silently treat it as success).
+  - This is especially important because `WalIterator` treats `UnexpectedEof` as `Eof` (`components/rfengine/src/lib.rs:95` → `:102`), which can otherwise hide mid-batch truncation.
 
 This lowers peak memory and latency, and makes WAL ingestion more predictable under large chunks.
 
@@ -383,6 +412,8 @@ This lowers peak memory and latency, and makes WAL ingestion more predictable un
 - Store unhealthy targets (`None`) continue to be handled as today (`components/replication_worker/src/worker.rs:1539`).
 - `StatusCode::GONE` continues to trigger S3/DFS fallback (`components/replication_worker/src/worker.rs:1719`).
 - The apply stage remains single-threaded to avoid correctness risks in `MergedEngine`’s region map and `updated_regions` set.
+- Handle the “no target stores” edge explicitly: `targets.len()==0` is possible if all stores are filtered out (e.g. by `skip_store_addr_keywords`, `components/replication_worker/src/wal.rs:531` → `:547`). The new pipeline must treat such a target as immediately finished with `advance_to=Some(target_ts)` (so the system does not stall) rather than dividing by zero (current `update_stores` would panic at `components/replication_worker/src/worker.rs:1531`).
+- Optional hardening (store-side): `/rfengine/wal_chunk` currently reads the entire requested range into a `Vec<u8>` (`components/rfengine/src/service_worker.rs:457` → `:476`). If the request parameters are ever inconsistent, this can cause large allocations; adding stricter validation for `end_off == 0` requests (ensure `start_off <= effective_end_off` before subtraction) makes the endpoint more robust under concurrency.
 
 ## Observability and metrics
 
