@@ -413,6 +413,9 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.build_fts_index = true;
+        conf.kvengine.fts_build_options.l0_file_max_size = ReadableSize::kb(512);
+        conf.kvengine.fts_build_options.l1_file_max_size = ReadableSize::kb(512);
+        conf.kvengine.fts_build_options.min_l2_lp_size = ReadableSize::kb(256);
         conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
         conf.kvengine.dfs_load_concurrency_per_request = dfs_load_concurrency_per_request as usize;
         conf.kvengine.value_cache_capacity = if switches.enable_value_cache {
