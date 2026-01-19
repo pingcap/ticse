@@ -1096,9 +1096,6 @@ impl ShardMeta {
                         files.push(vec_file.clone());
                     }
                 }
-                if files.is_empty() && vec_idx.get_snap_version() == 0 {
-                    continue;
-                }
                 let mut new_vec_idx = vec_idx.clone();
                 new_vec_idx.set_files(files.into());
                 new_shard.vector_indexes.push(new_vec_idx);
@@ -1706,19 +1703,6 @@ impl ShardMeta {
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
-        fn effective_vec_idx_snap_version(vec_idx: &VectorIndex) -> u64 {
-            let snap_version = vec_idx.get_snap_version();
-            if snap_version != 0 {
-                return snap_version;
-            }
-            vec_idx
-                .get_files()
-                .iter()
-                .map(|f| f.get_snap_version())
-                .max()
-                .unwrap_or(0)
-        }
-
         if let Some(old_idx) = self
             .vector_indexes
             .iter_mut()
@@ -1730,16 +1714,14 @@ impl ShardMeta {
                     old_idx.files.push(file.clone());
                 }
             }
-            let snap_version = std::cmp::max(
-                effective_vec_idx_snap_version(old_idx),
-                effective_vec_idx_snap_version(vec_idx),
-            );
+            let snap_version =
+                std::cmp::max(old_idx.get_snap_version(), vec_idx.get_snap_version());
             if snap_version != 0 {
                 old_idx.set_snap_version(snap_version);
             }
         } else {
             let mut vec_idx = vec_idx.clone();
-            let snap_version = effective_vec_idx_snap_version(&vec_idx);
+            let snap_version = vec_idx.get_snap_version();
             if vec_idx.get_snap_version() == 0 && snap_version != 0 {
                 vec_idx.set_snap_version(snap_version);
             }

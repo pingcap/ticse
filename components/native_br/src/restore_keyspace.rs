@@ -2229,20 +2229,9 @@ impl BackupCluster {
                     }
                 }
                 for vec_idx in shard.meta.vector_indexes.iter() {
-                    let snap_version = if vec_idx.get_snap_version() != 0 {
-                        vec_idx.get_snap_version()
-                    } else {
-                        vec_idx
-                            .get_files()
-                            .iter()
-                            .map(|f| f.get_snap_version())
-                            .max()
-                            .unwrap_or(0)
-                    };
                     let entry = vector_indexes
                         .entry((vec_idx.table_id, vec_idx.col_id, vec_idx.index_id))
-                        .or_insert((HashMap::default(), 0));
-                    entry.1 = cmp::max(entry.1, snap_version);
+                        .or_insert((HashMap::default(), vec_idx.get_snap_version()));
                     for file in vec_idx.files.iter() {
                         entry.0.insert(file.get_id(), file.clone());
                     }
