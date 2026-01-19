@@ -120,8 +120,8 @@ pub fn validate_logs(
     let log_path = cluster.tikv_log_path();
 
     if !log_path.exists() {
-        // Log file not found - this is expected in test environment where logs go to stdout.
-        // Skip validation gracefully.
+        // Log file not found - this is expected in test environment where logs go to
+        // stdout. Skip validation gracefully.
         info!(
             "Log file not found, skipping log validation";
             "path" => ?log_path,

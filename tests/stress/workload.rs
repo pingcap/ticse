@@ -207,9 +207,8 @@ impl WorkloadGenerator {
     /// Thread N owns keys [N * key_range, (N+1) * key_range)
     ///
     /// TODO: Consider shared key space where all threads access [0, max_key).
-    /// This tests concurrent writes to the same key. Currently single-threaded
-    /// so no locking needed; if multi-threaded, RefStore's RocksDB handles
-    /// concurrency internally - just verify final state consistency.
+    /// If we do, add key-sharded locks so overlapping writes do not reorder
+    /// RefStore updates across threads.
     fn generate_key(&mut self) -> Vec<u8> {
         let base = self.thread_id as u64 * self.key_range;
         let offset = self.rng.gen_range(0..self.key_range);
