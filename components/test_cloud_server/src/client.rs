@@ -43,12 +43,8 @@ use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client;
 use tikv_client::{
-<<<<<<< HEAD
-    proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TimestampExt,
-    TransactionOptions,
-=======
-    CheckLevel, IntoOwnedRange, TransactionOptions, proto::kvrpcpb::Mutation as KvMutation,
->>>>>>> origin/cloud-engine
+    CheckLevel, IntoOwnedRange, TimestampExt, TransactionOptions,
+    proto::kvrpcpb::Mutation as KvMutation,
 };
 use tikv_util::{
     box_err,
