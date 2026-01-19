@@ -34,11 +34,15 @@ pub struct GrpcRequestDuration {
 }
 impl GrpcRequestDuration {
     pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
+        let sent = match begin {
+            Instant::Monotonic(_) => Instant::now(),
+            Instant::MonotonicCoarse(_) => Instant::now_coarse(),
+        };
         GrpcRequestDuration {
             begin,
             label,
             source,
-            sent: Instant::now(),
+            sent,
         }
     }
 }
