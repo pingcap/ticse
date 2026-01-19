@@ -14,6 +14,13 @@ pub struct FaultMode {
 }
 
 impl FaultMode {
+    pub fn none() -> Self {
+        Self {
+            blackbox: false,
+            whitebox: false,
+        }
+    }
+
     pub fn blackbox_only() -> Self {
         Self {
             blackbox: true,
@@ -41,6 +48,10 @@ impl FaultMode {
 
     pub fn is_whitebox(&self) -> bool {
         self.whitebox
+    }
+
+    pub fn is_none(&self) -> bool {
+        !self.blackbox && !self.whitebox
     }
 }
 
@@ -82,11 +93,21 @@ pub struct StressConfig {
     /// syncs to TiKV and pending file individually.
     pub ops_per_refstore_sync: u64,
 
-    /// Number of KV pairs per batch write operation.
+    /// Legacy write batch size setting.
     ///
-    /// Higher values improve throughput by amortizing transaction overhead.
-    /// Default: 50 (similar to test_random_all's batch size).
+    /// Kept for backward compatibility with older configs. Use
+    /// write_batch_min/max instead.
     pub batch_size: usize,
+
+    /// Minimum number of KV pairs per write batch.
+    ///
+    /// Defaults to 50 to match RocksDB-style stress settings.
+    pub write_batch_min: usize,
+
+    /// Maximum number of KV pairs per write batch.
+    ///
+    /// Defaults to 100 to vary write sizes while staying within bounds.
+    pub write_batch_max: usize,
 
     /// Number of operations between Ingest operations (0 = disabled).
     ///
@@ -137,6 +158,9 @@ pub struct StressConfig {
     /// Number of split keys per BatchSplit operation.
     pub batch_split_size: usize,
 
+    /// Generate only write operations (Put/Delete), skip reads and background ops.
+    pub write_only: bool,
+
     /// Fault injection mode.
     pub fault_mode: FaultMode,
 
@@ -164,6 +188,8 @@ impl Default for StressConfig {
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
             ops_per_refstore_sync: 1000, // Reduced sync frequency for higher throughput
             batch_size: 50,              // Batch 50 KVs per transaction for higher throughput
+            write_batch_min: 50,
+            write_batch_max: 100,
             // Background operation frequencies (lower = more frequent)
             ingest_one_in: 1000,
             flush_one_in: 1000,
@@ -178,6 +204,7 @@ impl Default for StressConfig {
             batch_get_size: 16,        // Moderate batch size for snapshot reads
             batch_split_one_in: 1000,  // BatchSplit coverage without over-fragmenting
             batch_split_size: 3,       // 3 split keys -> 4 regions
+            write_only: false,
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05, // 5% injection rate for visibility in short tests
@@ -187,6 +214,20 @@ impl Default for StressConfig {
 }
 
 impl StressConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.write_batch_min == 0 || self.write_batch_max == 0 {
+            anyhow::bail!("write_batch_min and write_batch_max must be >= 1");
+        }
+        if self.write_batch_min > self.write_batch_max {
+            anyhow::bail!(
+                "write_batch_min must be <= write_batch_max: min={}, max={}",
+                self.write_batch_min,
+                self.write_batch_max
+            );
+        }
+        Ok(())
+    }
+
     /// Parse config from command line arguments.
     ///
     /// Uses `key=value` format to avoid conflicts with libtest's argument
@@ -215,6 +256,9 @@ impl StressConfig {
     ///   1000, 0=disabled)
     /// - `batch_split_size=<n>`: Number of split keys per batch-split (default:
     ///   3)
+    /// - `write_batch_min=<n>`: Minimum write batch size (default: 50)
+    /// - `write_batch_max=<n>`: Maximum write batch size (default: 100)
+    /// - `write_only=<true|false>`: Only Put/Delete, skip reads/background ops
     ///
     /// Example:
     /// ```sh
@@ -265,6 +309,16 @@ impl StressConfig {
                     "batch_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.batch_size = n;
+                        }
+                    }
+                    "write_batch_min" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.write_batch_min = n;
+                        }
+                    }
+                    "write_batch_max" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.write_batch_max = n;
                         }
                     }
                     "batch_get_one_in" => {
@@ -337,11 +391,22 @@ impl StressConfig {
                             config.scan_max_limit = n;
                         }
                     }
+                    "write_only" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.write_only = flag;
+                        }
+                    }
                     "fault_mode" => {
                         config.fault_mode = match value {
                             "blackbox" => FaultMode::blackbox_only(),
                             "whitebox" => FaultMode::whitebox_only(),
                             "combined" => FaultMode::combined(),
+                            "none" => FaultMode::none(),
                             _ => config.fault_mode,
                         };
                     }
@@ -412,6 +477,12 @@ struct TomlFaultConfig {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TomlOperationsConfig {
+    #[serde(default)]
+    write_only: bool,
+    #[serde(default = "default_write_batch_min")]
+    write_batch_min: usize,
+    #[serde(default = "default_write_batch_max")]
+    write_batch_max: usize,
     ingest_one_in: u64,
     flush_one_in: u64,
     compaction_one_in: u64,
@@ -441,6 +512,7 @@ impl From<TomlStressConfig> for StressConfig {
             "blackbox" => FaultMode::blackbox_only(),
             "whitebox" => FaultMode::whitebox_only(),
             "combined" => FaultMode::combined(),
+            "none" => FaultMode::none(),
             _ => FaultMode::blackbox_only(),
         };
 
@@ -450,6 +522,8 @@ impl From<TomlStressConfig> for StressConfig {
             key_range: toml.test.key_range,
             value_size: toml.test.value_size,
             batch_size: toml.test.batch_size,
+            write_batch_min: toml.operations.write_batch_min,
+            write_batch_max: toml.operations.write_batch_max,
             ops_per_refstore_sync: toml.test.ops_per_refstore_sync,
             seed: toml.test.seed,
             min_crash_interval: Duration::from_secs(toml.fault.min_crash_interval_secs),
@@ -469,6 +543,7 @@ impl From<TomlStressConfig> for StressConfig {
             batch_get_size: toml.operations.batch_get_size,
             batch_split_one_in: toml.operations.batch_split_one_in,
             batch_split_size: toml.operations.batch_split_size,
+            write_only: toml.operations.write_only,
             data_dir: PathBuf::from(toml.paths.data_dir),
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
@@ -483,8 +558,10 @@ impl From<StressConfig> for TomlStressConfig {
             "combined"
         } else if config.fault_mode.whitebox {
             "whitebox"
-        } else {
+        } else if config.fault_mode.blackbox {
             "blackbox"
+        } else {
+            "none"
         };
 
         Self {
@@ -504,6 +581,9 @@ impl From<StressConfig> for TomlStressConfig {
                 failpoint_error_rate: config.failpoint_error_rate,
             },
             operations: TomlOperationsConfig {
+                write_only: config.write_only,
+                write_batch_min: config.write_batch_min,
+                write_batch_max: config.write_batch_max,
                 ingest_one_in: config.ingest_one_in,
                 flush_one_in: config.flush_one_in,
                 compaction_one_in: config.compaction_one_in,
@@ -528,4 +608,12 @@ impl From<StressConfig> for TomlStressConfig {
             },
         }
     }
+}
+
+fn default_write_batch_min() -> usize {
+    50
+}
+
+fn default_write_batch_max() -> usize {
+    100
 }

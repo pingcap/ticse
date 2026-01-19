@@ -157,6 +157,7 @@ mod worker;
 mod workload;
 
 use std::{
+    fs,
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -176,6 +177,11 @@ const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 /// Spawns worker subprocess, waits random interval, sends SIGKILL,
 /// then verifies data consistency. Repeats until duration expires.
 pub fn run_stress_test(config: StressConfig) -> Result<()> {
+    config.validate()?;
+    if config.fault_mode.is_none() {
+        return run_no_fault_test(config);
+    }
+
     let start = Instant::now();
     let mut crash_count = 0;
     let mut rng = rand::thread_rng();
@@ -266,12 +272,47 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
     Ok(())
 }
 
+fn run_no_fault_test(config: StressConfig) -> Result<()> {
+    config.validate()?;
+    info!(
+        "No-fault stress test started";
+        "duration" => ?config.duration,
+        "threads" => config.threads
+    );
+
+    let mut worker = spawn_worker(&config)?;
+    let status = worker.wait().context("failed to wait for worker")?;
+    if !status.success() {
+        anyhow::bail!("worker exited with non-zero status");
+    }
+
+    let mut cluster = StressCluster::new(&config)?;
+    cluster.start_for_restart()?;
+
+    let refstore = RefStore::reopen(&config.refstore_path)?;
+    validate_all(
+        &refstore,
+        &cluster,
+        &config.pending_dir,
+        config.log_allowlist_path.as_deref(),
+    )?;
+
+    if let Some(report) = read_perf_report(&config.data_dir) {
+        info!("Performance report"; "report" => report);
+    }
+
+    cluster.stop();
+    info!("No-fault stress test completed");
+    Ok(())
+}
+
 /// Build config arguments for worker subprocess.
 fn build_config_args(config: &StressConfig) -> Vec<String> {
     let fault_mode_str = match (config.fault_mode.blackbox, config.fault_mode.whitebox) {
         (true, true) => "combined",
         (false, true) => "whitebox",
-        _ => "blackbox",
+        (true, false) => "blackbox",
+        _ => "none",
     };
 
     let mut args = vec![
@@ -281,6 +322,8 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
         format!("key_range={}", config.key_range),
         format!("value_size={}", config.value_size),
         format!("batch_size={}", config.batch_size),
+        format!("write_batch_min={}", config.write_batch_min),
+        format!("write_batch_max={}", config.write_batch_max),
         format!("ops_per_refstore_sync={}", config.ops_per_refstore_sync),
         // Paths
         format!("data_dir={}", config.data_dir.to_string_lossy()),
@@ -300,6 +343,7 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
         format!("batch_get_size={}", config.batch_get_size),
         format!("batch_split_one_in={}", config.batch_split_one_in),
         format!("batch_split_size={}", config.batch_split_size),
+        format!("write_only={}", config.write_only),
         // Fault injection
         format!("fault_mode={}", fault_mode_str),
         format!("failpoint_rate={}", config.failpoint_error_rate),
@@ -313,6 +357,21 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
     }
 
     args
+}
+
+fn read_perf_report(data_dir: &std::path::Path) -> Option<String> {
+    let report_path = data_dir.join("perf_report.txt");
+    match fs::read_to_string(&report_path) {
+        Ok(contents) => Some(contents),
+        Err(err) => {
+            warn!(
+                "Failed to read performance report";
+                "path" => ?report_path,
+                "error" => ?err
+            );
+            None
+        }
+    }
 }
 
 /// Spawn worker subprocess with config passed via command line arguments.
