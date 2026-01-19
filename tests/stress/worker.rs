@@ -60,6 +60,24 @@ impl SyncCoordinator {
         let _guard = self.gate.lock().unwrap();
         match refstore.sync() {
             Ok(()) => {
+                // Only clear the calling thread's pending file.
+                //
+                // Why not clear all threads' pending files?
+                // - Avoids false positives in Delete/tombstone scenarios:
+                //   If Thread 1's pending is cleared by Thread 0's sync,
+                //   and Thread 1's delete creates a tombstone in kvengine
+                //   but hasn't deleted from RefStore yet, validation would
+                //   see RefStore has key but kvengine returns None (tombstone)
+                //   → false positive.
+                // - Preserves pending semantics: pending files indicate
+                //   in-flight operations that may be in inconsistent state.
+                //   Only the thread that completed its sync should clear
+                //   its own pending.
+                //
+                // Trade-off: Slightly larger blind spot for keys that were
+                // synced by this thread but belong to other threads.
+                // This is acceptable because we prioritize avoiding false
+                // positives over minimizing blind spot.
                 pending.clear();
                 true
             }
