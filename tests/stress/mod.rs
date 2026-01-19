@@ -185,14 +185,15 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
     let start = Instant::now();
     let mut crash_count = 0;
     let mut rng = rand::thread_rng();
-    let mut last_gc = Instant::now();
 
     info!(
         "Stress test started";
         "duration" => ?config.duration,
         "threads" => config.threads,
         "min_crash_interval" => ?config.min_crash_interval,
-        "max_crash_interval" => ?config.max_crash_interval
+        "max_crash_interval" => ?config.max_crash_interval,
+        "gc_interval" => ?config.gc_interval,
+        "dfs_gc_interval" => ?config.dfs_gc_interval
     );
 
     while start.elapsed() < config.duration {
@@ -236,17 +237,6 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
             &config.pending_dir,
             config.log_allowlist_path.as_deref(),
         )?;
-
-        // Trigger GC every 10 minutes for long-running tests
-        if last_gc.elapsed() > Duration::from_secs(600) {
-            info!("Triggering GC"; "elapsed_since_last_gc" => ?last_gc.elapsed());
-            if let Err(e) = cluster.trigger_gc() {
-                warn!("GC failed"; "error" => ?e);
-            } else {
-                last_gc = Instant::now();
-                info!("GC completed successfully");
-            }
-        }
 
         // Query region count after validation to track region splits
         let region_count = cluster.get_region_ids()?.len();
@@ -318,6 +308,8 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
     let mut args = vec![
         // Test settings
         format!("duration={}", config.duration.as_secs()),
+        format!("gc_interval_secs={}", config.gc_interval.as_secs()),
+        format!("dfs_gc_interval_secs={}", config.dfs_gc_interval.as_secs()),
         format!("threads={}", config.threads),
         format!("key_range={}", config.key_range),
         format!("shared_keyspace={}", config.shared_keyspace),
@@ -328,6 +320,7 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
         format!("hot_key_percent={}", config.hot_key_percent),
         format!("hot_op_percent={}", config.hot_op_percent),
         format!("zipf_exponent={}", config.zipf_exponent),
+        format!("enable_blob={}", config.enable_blob),
         format!("value_size_min={}", config.value_size_min),
         format!("value_size_max={}", config.value_size_max),
         format!("batch_size={}", config.batch_size),
@@ -344,8 +337,6 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
         format!("compaction_one_in={}", config.compaction_one_in),
         format!("split_one_in={}", config.split_one_in),
         format!("merge_one_in={}", config.merge_one_in),
-        format!("delete_range_one_in={}", config.delete_range_one_in),
-        format!("delete_range_width={}", config.delete_range_width),
         format!("scan_one_in={}", config.scan_one_in),
         format!("scan_max_limit={}", config.scan_max_limit),
         format!("batch_get_one_in={}", config.batch_get_one_in),
@@ -462,6 +453,17 @@ pub fn stress_test_main(mut config: StressConfig) -> Result<()> {
             info!("Generated seed from timestamp"; "seed" => seed);
         }
 
+        if !config.enable_blob_overridden {
+            let seed = config.seed.unwrap_or(0);
+            config.enable_blob = seed % 2 == 0;
+            config.enable_blob_overridden = true;
+            info!(
+                "Randomized blob table setting";
+                "enable_blob" => config.enable_blob,
+                "seed" => seed
+            );
+        }
+
         // Clean up from any previous runs BEFORE saving config
         let _ = std::fs::remove_dir_all(&config.refstore_path);
         clear_pending_dir(&config.pending_dir);
@@ -471,14 +473,21 @@ pub fn stress_test_main(mut config: StressConfig) -> Result<()> {
 
         // Save config to TOML file AFTER data_dir is created
         let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let config_path = config
+        let current_path = config.data_dir.join("stress-test.toml");
+        let archive_path = config
             .data_dir
             .join(format!("stress-test-{}.toml", timestamp));
 
-        if let Err(e) = config.save_toml(&config_path) {
-            warn!("Failed to save config to TOML"; "error" => ?e);
+        if let Err(e) = config.save_toml(&current_path) {
+            warn!("Failed to save config to TOML"; "error" => ?e, "path" => ?current_path);
         } else {
-            info!("Config saved"; "path" => ?config_path);
+            info!("Config saved"; "path" => ?current_path);
+        }
+
+        if let Err(e) = config.save_toml(&archive_path) {
+            warn!("Failed to save archived config"; "error" => ?e, "path" => ?archive_path);
+        } else {
+            info!("Archived config saved"; "path" => ?archive_path);
         }
 
         run_stress_test(config)

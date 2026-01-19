@@ -22,6 +22,7 @@ use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::{error_injection, ObjectStorage};
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
@@ -436,7 +437,7 @@ impl CompactWorker {
             self.buf.put_u32_le(checksum);
         }
         let mut file = fs::File::create(filename)?;
-        fail::fail_point!(
+        fail_point!(
             "rfengine_rlog_write_error",
             error_injection::should_inject("rfengine_rlog_write_error"),
             |_| {

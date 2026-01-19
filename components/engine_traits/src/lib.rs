@@ -324,7 +324,7 @@ mod engines;
 pub use engines::*;
 mod errors;
 pub use crate::errors::*;
-mod error_injection;
+pub mod error_injection;
 pub use crate::error_injection::*;
 mod options;
 pub use crate::options::*;

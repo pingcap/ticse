@@ -1,6 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    fs,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -9,11 +11,17 @@ use anyhow::{Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use cloud_server::status_server::SstMeta;
 use futures::executor::block_on;
-use pd_client::PdClient;
+use kvengine::{config::PerKeyspaceConfig, dfs::DFSConfig};
+use pd_client::{Config as PdConfig, PdClient};
+use rfengine::RfEngine;
+use serde::Serialize;
 use security::SecurityConfig;
 use test_cloud_server::{
+    alloc_node_id_vec,
     client::{ClusterClient, ClusterTxnClient},
-    ServerClusterBuilder, ServerClusterExt,
+    keyspace::CreateKeyspaceOptions,
+    oss::ObjectStorageService,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -25,12 +33,26 @@ use crate::{config::StressConfig, ingest_helper};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NODE_ID: u16 = 1;
+// Higher worker count to support stress throughput.
+const TIKV_WORKER_CNT: usize = 8;
+// Stable bucket/prefix so DFS data survives restarts.
+const DFS_PREFIX: &str = "t";
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct DfsGcConfigToml {
+    data_dir: String,
+    pd: PdConfig,
+    security: SecurityConfig,
+    dfs: kvengine::dfs::DFSConfig,
+}
 
 /// Wrapper around ServerCluster for stress testing.
 ///
 /// Provides simplified API for crash/restart operations.
 pub struct StressCluster {
-    inner: Arc<Mutex<Option<ServerClusterExt>>>,
+    inner: Arc<Mutex<Option<ServerCluster>>>,
+    oss: Arc<Mutex<Option<ObjectStorageService>>>,
     config: StressConfig,
 }
 
@@ -38,18 +60,60 @@ impl Clone for StressCluster {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            oss: self.oss.clone(),
             config: self.config.clone(),
         }
     }
 }
 
-// Safety: All access to ServerClusterExt is serialized behind the inner Mutex.
+// Safety: All access to ServerCluster is serialized behind the inner Mutex.
 // This lets worker threads share a single test cluster handle without
 // introducing concurrent access to non-thread-safe components.
 unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
 
 impl StressCluster {
+    fn ensure_default_keyspace(cluster: &ServerCluster) {
+        let keyspace_manager = cluster.keyspace_manager();
+        if keyspace_manager
+            .get_keyspace_meta(DEFAULT_KEYSPACE_ID)
+            .is_none()
+        {
+            keyspace_manager.create_keyspaces(
+                &[DEFAULT_KEYSPACE_ID],
+                vec!["default".to_string()],
+                &CreateKeyspaceOptions::default(),
+                None,
+            );
+            info!(
+                "Default keyspace created for stress test";
+                "keyspace_id" => DEFAULT_KEYSPACE_ID
+            );
+        }
+    }
+
+    /// Start a local object store with a stable on-disk backing directory.
+    fn start_object_store(&self) -> Result<(ObjectStorageService, DFSConfig)> {
+        let oss_dir = self.config.data_dir.join("oss");
+        fs::create_dir_all(&oss_dir).context("failed to create oss directory")?;
+
+        let mut oss = ObjectStorageService::new(oss_dir);
+        oss.start_server();
+
+        let dfs_config = DFSConfig {
+            prefix: DFS_PREFIX.to_string(),
+            s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
+            s3_key_id: "admin".to_string(),
+            s3_secret_key: "admin".to_string(),
+            s3_bucket: DFS_PREFIX.to_string(),
+            s3_region: "local".to_string(),
+            zstd_compression_level: "3".to_string(),
+            ..Default::default()
+        };
+
+        Ok((oss, dfs_config))
+    }
+
     /// Create a new cluster, cleaning any existing data.
     /// Use this only for initial setup in control process.
     pub fn new_clean(config: &StressConfig) -> Result<Self> {
@@ -60,6 +124,7 @@ impl StressCluster {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(None)),
+            oss: Arc::new(Mutex::new(None)),
             config: config.clone(),
         })
     }
@@ -71,6 +136,7 @@ impl StressCluster {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(None)),
+            oss: Arc::new(Mutex::new(None)),
             config: config.clone(),
         })
     }
@@ -80,9 +146,11 @@ impl StressCluster {
         // Use fixed cluster_id=1 to ensure consistency across restarts
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
+        let (oss, dfs_config) = self.start_object_store()?;
         let data_dir = self.config.data_dir.clone();
         let tikv_log = data_dir.join("tikv.log");
-        let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
+        let enable_blob = self.config.enable_blob;
+        let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 // Configure for stress testing - use consistent paths across restarts
                 conf.storage.data_dir = data_dir_str.clone();
@@ -91,33 +159,53 @@ impl StressCluster {
                 // Use larger values for higher throughput
                 conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(128);
                 conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(64);
+                conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
+                    keyspace: DEFAULT_KEYSPACE_ID,
+                    split_size_factor: 1.0,
+                    enable_blob,
+                }];
+                conf.dfs = dfs_config.clone();
+                // Disable region buckets to avoid PD report_buckets in test PD mock.
+                conf.coprocessor.enable_region_bucket = false;
                 // Configure TiKV to write logs to tikv.log for Log Validation
                 conf.log.file.filename = tikv_log.to_string_lossy().to_string();
             })
             .pd(pd_wrapper)
-            .tikv_worker_cnt(8)  // Increased from 1 to support higher throughput
-            .build_ext();
+            .build();
+
+        if TIKV_WORKER_CNT > 0 {
+            cluster.start_tikv_workers(
+                alloc_node_id_vec(TIKV_WORKER_CNT),
+                TikvWorkerOptions::default(),
+            );
+        }
 
         // Wait for cluster to be ready
-        cluster_ext.wait_pd_region_count(1);
+        cluster.wait_pd_region_count(1);
 
         // Additional wait for region leader to be fully ready
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         // Verify cluster is operational by doing a simple get_ts
-        let client = cluster_ext.new_client();
+        let client = cluster.new_client();
         let _ts = client.get_ts();
         info!("Cluster ready"; "ts_obtained" => true);
+        Self::ensure_default_keyspace(&cluster);
 
-        *self.inner.lock().unwrap() = Some(cluster_ext);
+        *self.oss.lock().unwrap() = Some(oss);
+        *self.inner.lock().unwrap() = Some(cluster);
         Ok(())
     }
 
     /// Graceful stop.
     pub fn stop(&mut self) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(mut cluster_ext) = guard.take() {
-            cluster_ext.stop();
+        if let Some(mut cluster) = guard.take() {
+            cluster.stop();
+        }
+        let mut oss_guard = self.oss.lock().unwrap();
+        if let Some(mut oss) = oss_guard.take() {
+            oss.shutdown();
         }
     }
 
@@ -135,34 +223,52 @@ impl StressCluster {
             test_client.set_bootstrap(true);
         }
 
+        let (oss, dfs_config) = self.start_object_store()?;
         let data_dir = self.config.data_dir.clone();
         let tikv_log = data_dir.join("tikv.log");
-        let cluster_ext = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
+        let enable_blob = self.config.enable_blob;
+        let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 conf.storage.data_dir = data_dir_str.clone();
                 conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
                 conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
                 conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(64);
                 conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(64);
+                conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
+                    keyspace: DEFAULT_KEYSPACE_ID,
+                    split_size_factor: 1.0,
+                    enable_blob,
+                }];
+                conf.dfs = dfs_config.clone();
+                // Disable region buckets to avoid PD report_buckets in test PD mock.
+                conf.coprocessor.enable_region_bucket = false;
                 // Configure TiKV to write logs to tikv.log for Log Validation
                 conf.log.file.filename = tikv_log.to_string_lossy().to_string();
             })
             .pd(pd_wrapper)
-            .tikv_worker_cnt(8)  // Increased from 1 to support higher throughput
-            .build_ext();
+            .build();
+
+        if TIKV_WORKER_CNT > 0 {
+            cluster.start_tikv_workers(
+                alloc_node_id_vec(TIKV_WORKER_CNT),
+                TikvWorkerOptions::default(),
+            );
+        }
 
         // Wait for TiKV to recover regions and report via heartbeat
         // Longer wait for restart scenarios with heavy DeleteRange operations
         std::thread::sleep(std::time::Duration::from_secs(2));
 
-        cluster_ext.wait_pd_region_min_count(1);
+        cluster.wait_pd_region_min_count(1);
 
         // Additional wait for region leader to be fully ready
         std::thread::sleep(std::time::Duration::from_millis(1000));
 
         info!("Cluster restarted"; "regions_recovered" => true);
+        Self::ensure_default_keyspace(&cluster);
 
-        *self.inner.lock().unwrap() = Some(cluster_ext);
+        *self.oss.lock().unwrap() = Some(oss);
+        *self.inner.lock().unwrap() = Some(cluster);
         Ok(())
     }
 
@@ -180,7 +286,7 @@ impl StressCluster {
     pub async fn new_txn_client(&self) -> Result<ClusterTxnClient> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        // ServerClusterExt::new_txn_client() is async
+        // ServerCluster::new_txn_client() is async
         Ok(cluster_ext.new_txn_client().await)
     }
 
@@ -199,6 +305,32 @@ impl StressCluster {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         Ok(cluster_ext.get_kvengine(NODE_ID))
+    }
+
+    /// Get the rfengine for state validation.
+    pub fn get_rfengine(&self) -> Result<RfEngine> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        Ok(cluster_ext.get_rfengine(NODE_ID))
+    }
+
+    /// Write dfsgc config for cse-ctl.
+    pub fn write_dfsgc_config(&self, path: &Path) -> Result<()> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        let tikv_config = cluster_ext.get_node_config(NODE_ID).clone();
+        let mut pd_config = PdConfig::default();
+        pd_config.endpoints = cluster_ext.pd_endpoints().to_vec();
+
+        let config = DfsGcConfigToml {
+            data_dir: self.config.data_dir.to_string_lossy().to_string(),
+            pd: pd_config,
+            security: tikv_config.security.clone(),
+            dfs: tikv_config.dfs.clone(),
+        };
+        let content = toml::to_string_pretty(&config)?;
+        fs::write(path, content)?;
+        Ok(())
     }
 
     /// Put a key-value pair using transactions.
@@ -245,20 +377,6 @@ impl StressCluster {
         Ok(())
     }
 
-    /// Delete a range of keys using unsafe_destroy_range.
-    pub fn unsafe_destroy_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<()> {
-        let runtime =
-            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
-
-        runtime.block_on(async {
-            let txn_client = self.new_txn_client().await?;
-            txn_client
-                .kv_unsafe_destroy_range(start_key, end_key, DEFAULT_TIMEOUT)
-                .await
-                .map_err(|e| anyhow::anyhow!("unsafe_destroy_range failed: {:?}", e))
-        })
-    }
-
     /// Scan a range of keys (forward or reverse).
     pub fn scan(
         &self,
@@ -272,31 +390,33 @@ impl StressCluster {
 
         runtime.block_on(async {
             let txn_client = self.new_txn_client().await?;
-            let kvs_iter = if reverse {
+            let kvs = if reverse {
                 txn_client
                     .kv_scan_reverse(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
                     .await
                     .map_err(|e| anyhow::anyhow!("scan_reverse failed: {:?}", e))?
+                    .collect::<Vec<_>>()
             } else {
                 txn_client
                     .kv_scan(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
                     .await
                     .map_err(|e| anyhow::anyhow!("scan failed: {:?}", e))?
+                    .collect::<Vec<_>>()
             };
 
             // Normalize keys by adding keyspace prefix if missing
-            let mut kvs = Vec::new();
-            for kv in kvs_iter {
+            let mut normalized = Vec::with_capacity(kvs.len());
+            for kv in kvs {
                 let mut key: Vec<u8> = kv.0.into();
                 if ApiV2::get_keyspace_prefix(&key).is_none() {
                     let mut prefixed = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
                     prefixed.extend_from_slice(&key);
                     key = prefixed;
                 }
-                kvs.push((key, kv.1));
+                normalized.push((key, kv.1));
             }
 
-            Ok(kvs)
+            Ok(normalized)
         })
     }
 
@@ -314,38 +434,21 @@ impl StressCluster {
         ingest_helper::ingest_sst(cluster_ext, sst_meta, target_key)
     }
 
-    fn select_region_id(cluster_ext: &ServerClusterExt) -> Result<u64> {
-        let pd_client = cluster_ext.get_pd_client();
-        let start_key = Vec::new();
-        let region = pd_client
-            .get_region(&start_key)
-            .map_err(|e| anyhow::anyhow!("get_region failed: {:?}", e))?;
-        let region_id = region.get_id();
-        if region_id == 0 {
-            anyhow::bail!("no region found");
-        }
-        Ok(region_id)
-    }
-
-    /// Flush memtable for region.
-    pub fn flush(&self) -> Result<()> {
+    /// Flush memtable for a specific region.
+    pub fn flush(&self, region_id: u64) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        // Use a valid region ID from PD to avoid compaction/flush targeting stale
-        // regions.
-        let region_id = Self::select_region_id(cluster_ext)?;
         cluster_ext
             .flush_memtable(region_id)
             .map_err(|e| anyhow::anyhow!("flush failed: {:?}", e))
     }
 
     /// Trigger major compaction for region.
-    pub fn compact(&self) -> Result<()> {
+    pub fn compact(&self, region_id: u64) -> Result<()> {
         use test_cloud_server::MajorCompactionTarget;
 
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        let region_id = Self::select_region_id(cluster_ext)?;
         cluster_ext.request_major_compaction(
             MajorCompactionTarget::Region(region_id),
             false,

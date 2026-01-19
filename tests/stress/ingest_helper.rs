@@ -6,14 +6,59 @@
 //! 1. write_sst - Build SST file via tikv_worker
 //! 2. ingest_sst - Ingest SST into kvengine via tikv-server
 
+use std::{thread, time::Duration};
+
 use anyhow::{Context, Result};
 use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
+use kvproto::errorpb;
 use pd_client::PdClient;
+use protobuf::Message;
 use serde_json::{json, Value as JsonValue};
 use test_cloud_server::ServerCluster;
+
+const INGEST_RETRY_LIMIT: usize = 3;
+const INGEST_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+fn parse_error_body(body: &[u8]) -> (Option<errorpb::Error>, String) {
+    if body.is_empty() {
+        return (None, "<empty>".to_string());
+    }
+    let mut errpb = errorpb::Error::default();
+    if errpb.merge_from_bytes(body).is_ok() {
+        let message = if errpb.get_message().is_empty() {
+            format!("{:?}", errpb)
+        } else {
+            errpb.get_message().to_string()
+        };
+        return (Some(errpb), message);
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        return (None, text.to_string());
+    }
+    (None, format!("{:?}", body))
+}
+
+fn ingest_should_retry(
+    status: StatusCode,
+    errpb: Option<&errorpb::Error>,
+    message: &str,
+) -> bool {
+    if status == StatusCode::NOT_FOUND {
+        return true;
+    }
+    if status != StatusCode::INTERNAL_SERVER_ERROR {
+        return false;
+    }
+    if let Some(err) = errpb {
+        return err.has_not_leader() || err.has_epoch_not_match() || err.has_region_not_found();
+    }
+    message.contains("not leader")
+        || message.contains("epoch not match")
+        || message.contains("region not found")
+}
 
 /// Write SST file via tikv_worker /write_sst endpoint.
 ///
@@ -100,45 +145,68 @@ pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]
     let dfs = cluster.get_dfs().context("DFS not available")?;
     let runtime = dfs.get_runtime();
     let cluster_id = pd_client.get_cluster_id().unwrap();
-
-    // Get region info
-    let region = pd_client.get_region(target_key)?;
-    let region_id = region.get_id();
-    let epoch = region.get_region_epoch().clone();
-
-    // Use NODE_ID (1) for single-node stress test
-    let node_id = 1u16;
-    let status_addr = cluster.status_addr(node_id);
-
-    // Send ingest_s3 request
-    let ingest_url = format!(
-        "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
-        status_addr,
-        cluster_id,
-        region_id,
-        epoch.get_version()
-    );
-
-    let req_body = json!(sst_meta).to_string();
     let http_client = Client::new();
+    let req_body = json!(sst_meta).to_string();
 
-    let ingest_req = Request::builder()
-        .method(Method::POST)
-        .uri(&ingest_url)
-        .header("Content-Type", "application/json")
-        .body(Body::from(req_body))
-        .context("failed to build ingest request")?;
+    for attempt in 1..=INGEST_RETRY_LIMIT {
+        let region = pd_client.get_region(target_key)?;
+        let region_id = region.get_id();
+        let epoch = region.get_region_epoch().clone();
 
-    let ingest_resp = runtime
-        .block_on(http_client.request(ingest_req))
-        .context("ingest_s3 request failed")?;
+        // Use NODE_ID (1) for single-node stress test
+        let node_id = 1u16;
+        let status_addr = cluster.status_addr(node_id);
 
-    if ingest_resp.status() != StatusCode::OK {
+        let ingest_url = format!(
+            "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
+            status_addr,
+            cluster_id,
+            region_id,
+            epoch.get_version()
+        );
+
+        let ingest_req = Request::builder()
+            .method(Method::POST)
+            .uri(&ingest_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(req_body.clone()))
+            .context("failed to build ingest request")?;
+
+        let ingest_resp = runtime
+            .block_on(http_client.request(ingest_req))
+            .context("ingest_s3 request failed")?;
+
+        if ingest_resp.status() == StatusCode::OK {
+            return Ok(());
+        }
+
+        let status = ingest_resp.status();
+        let body = runtime
+            .block_on(hyper::body::to_bytes(ingest_resp.into_body()))
+            .context("failed to read ingest_s3 response body")?;
+        let (errpb, message) = parse_error_body(&body);
+        warn!(
+            "ingest_s3 failed";
+            "status" => status.as_u16(),
+            "attempt" => attempt,
+            "region_id" => region_id,
+            "epoch_version" => epoch.get_version(),
+            "error" => message.as_str()
+        );
+
+        if attempt < INGEST_RETRY_LIMIT && ingest_should_retry(status, errpb.as_ref(), &message) {
+            thread::sleep(INGEST_RETRY_BACKOFF);
+            continue;
+        }
+
         return Err(anyhow::anyhow!(
-            "ingest_s3 failed: status {}",
-            ingest_resp.status()
+            "ingest_s3 failed: status {} error {}",
+            status,
+            message
         ));
     }
 
-    Ok(())
+    Err(anyhow::anyhow!(
+        "ingest_s3 failed: retry limit reached"
+    ))
 }

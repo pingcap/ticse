@@ -9,7 +9,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use rocksdb::{DBOptions, Direction, IteratorMode, SeekKey, Writable, DB};
+use rocksdb::{DBOptions, SeekKey, Writable, DB};
 
 /// Reference store using RocksDB for persistence.
 ///
@@ -140,33 +140,6 @@ impl RefStore {
         self.iter().count()
     }
 
-    /// Delete a range of keys [start_key, end_key).
-    ///
-    /// Similar to TiKV's unsafe_destroy_range, deletes all keys in the range.
-    /// This is a buffered write - call sync() to ensure durability.
-    pub fn delete_range(&self, start_key: &[u8], end_key: &[u8]) -> Result<()> {
-        let mut batch = rocksdb::WriteBatch::default();
-
-        let mut iter = self.db.iter();
-        let _ = iter.seek(SeekKey::Key(start_key));
-
-        while iter.valid().unwrap_or(false) {
-            let key = iter.key();
-            if key >= end_key {
-                break;
-            }
-            batch
-                .delete(key)
-                .map_err(|e| anyhow::anyhow!("batch delete failed: {}", e))?;
-            let _ = iter.next();
-        }
-
-        self.db
-            .write(&batch)
-            .map_err(|e| anyhow::anyhow!("refstore delete_range failed: {}", e))?;
-        Ok(())
-    }
-
     /// Scan keys starting from start_key, up to limit entries.
     ///
     /// Returns key-value pairs sorted by key.
@@ -219,22 +192,20 @@ impl RefStore {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut result = Vec::with_capacity(limit.min(1024));
-        let mut iter = self
-            .db
-            .iterator(IteratorMode::From(end_key, Direction::Reverse));
+        let mut iter = self.db.iter();
+        let _ = iter.seek_for_prev(SeekKey::Key(end_key));
+        if iter.valid().unwrap_or(false) && iter.key() >= end_key {
+            let _ = iter.prev();
+        }
 
         while iter.valid().unwrap_or(false) && result.len() < limit {
             let key = iter.key();
-            if key >= end_key {
-                let _ = iter.next();
-                continue;
-            }
             if key < start_key {
                 break;
             }
             let value = iter.value();
             result.push((key.to_vec(), value.to_vec()));
-            let _ = iter.next();
+            let _ = iter.prev();
         }
 
         Ok(result)

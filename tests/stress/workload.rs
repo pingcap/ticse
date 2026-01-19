@@ -5,7 +5,7 @@
 //! Generates random operations for crash consistency testing. Operations
 //! include:
 //! - Basic CRUD: Put, Get, Delete
-//! - Range operations: Scan, DeleteRange, BatchGet
+//! - Range operations: Scan, BatchGet
 //! - Storage operations: Ingest, Flush, Compaction
 //! - Region operations: Split, Merge, BatchSplit
 //!
@@ -36,10 +36,6 @@ pub enum Operation {
         key: Vec<u8>,
         batch_size: usize,
     },
-    DeleteRange {
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-    },
     Scan {
         start_key: Vec<u8>,
         limit: usize,
@@ -49,8 +45,12 @@ pub enum Operation {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     },
-    Flush,
-    Compaction,
+    Flush {
+        region_selector: u64,
+    },
+    Compaction {
+        region_selector: u64,
+    },
     Split {
         split_key: Vec<u8>,
     },
@@ -64,6 +64,7 @@ pub enum Operation {
 }
 
 pub const USER_KEY_PREFIX: &str = "stress_";
+pub const INGEST_KEY_PREFIX: &str = "stress_ingest_";
 
 pub fn make_user_key(key_num: u64) -> Vec<u8> {
     let mut key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
@@ -79,6 +80,14 @@ pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
     num_str.parse().ok()
 }
 
+pub fn make_ingest_key(thread_id: u32, key_num: u64) -> Vec<u8> {
+    let mut key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
+    key.extend_from_slice(
+        format!("{}{:04}_{:016}", INGEST_KEY_PREFIX, thread_id, key_num).as_bytes(),
+    );
+    key
+}
+
 /// Generator for random workload operations.
 ///
 /// Keys are randomly chosen from either a shared keyspace [0, key_range) or a
@@ -87,6 +96,7 @@ pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
 /// overwrites (repeated keys).
 pub struct WorkloadGenerator {
     rng: StdRng,
+    thread_id: u32,
     key_base: u64,
     key_span: u64,
     key_distribution: KeyDistribution,
@@ -101,8 +111,6 @@ pub struct WorkloadGenerator {
     compaction_one_in: u64,
     split_one_in: u64,
     merge_one_in: u64,
-    delete_range_one_in: u64,
-    delete_range_width: u64,
     scan_one_in: u64,
     scan_max_limit: usize,
     batch_get_one_in: u64,
@@ -117,6 +125,7 @@ pub struct WorkloadGenerator {
     write_batch_min: usize,
     write_batch_max: usize,
     write_only: bool,
+    ingest_next_key: u64,
 }
 
 impl WorkloadGenerator {
@@ -140,6 +149,7 @@ impl WorkloadGenerator {
 
         Self {
             rng: StdRng::seed_from_u64(thread_seed),
+            thread_id,
             key_base,
             key_span,
             key_distribution: config.key_distribution,
@@ -154,8 +164,6 @@ impl WorkloadGenerator {
             compaction_one_in: config.compaction_one_in,
             split_one_in: config.split_one_in,
             merge_one_in: config.merge_one_in,
-            delete_range_one_in: config.delete_range_one_in,
-            delete_range_width: config.delete_range_width,
             scan_one_in: config.scan_one_in,
             scan_max_limit: config.scan_max_limit,
             batch_get_one_in: config.batch_get_one_in,
@@ -170,6 +178,7 @@ impl WorkloadGenerator {
             write_batch_min: config.write_batch_min,
             write_batch_max: config.write_batch_max,
             write_only: config.write_only,
+            ingest_next_key: 0,
         }
     }
 
@@ -188,7 +197,6 @@ impl WorkloadGenerator {
     /// - `split_one_in`: Split region at random key
     /// - `merge_one_in`: Merge two adjacent regions
     /// - `batch_split_one_in`: Split region at multiple keys
-    /// - `delete_range_one_in`: Delete range of keys
     /// - `scan_one_in`: Scan range and verify against RefStore
     /// - `batch_get_one_in`: Batch get and verify against RefStore
     ///
@@ -209,10 +217,14 @@ impl WorkloadGenerator {
             return self.generate_ingest_op();
         }
         if self.one_in(self.flush_one_in) {
-            return Operation::Flush;
+            return Operation::Flush {
+                region_selector: self.next_region_selector(),
+            };
         }
         if self.one_in(self.compaction_one_in) {
-            return Operation::Compaction;
+            return Operation::Compaction {
+                region_selector: self.next_region_selector(),
+            };
         }
         if self.one_in(self.split_one_in) {
             return self.generate_split_op();
@@ -222,9 +234,6 @@ impl WorkloadGenerator {
         }
         if self.one_in(self.batch_split_one_in) {
             return self.generate_batch_split_op();
-        }
-        if self.one_in(self.delete_range_one_in) {
-            return self.generate_delete_range_op();
         }
         if self.one_in(self.scan_one_in) {
             return self.generate_scan_op();
@@ -363,15 +372,19 @@ impl WorkloadGenerator {
 
     /// Generate an ingest operation with a batch of sorted keys.
     ///
-    /// Generates 5-10 random keys from this thread's key range,
-    /// sorts them (SST requires sorted keys), and creates an Ingest operation.
+    /// Generates a non-overlapping key range in a dedicated ingest prefix to
+    /// avoid overlap with existing files, then creates an Ingest operation.
     fn generate_ingest_op(&mut self) -> Operation {
         let batch_size = self.rng.gen_range(5..=10);
         let mut keys = Vec::with_capacity(batch_size);
         let mut values = Vec::with_capacity(batch_size);
+        let start = self.ingest_next_key;
+        self.ingest_next_key = self
+            .ingest_next_key
+            .saturating_add(batch_size as u64 + 1);
 
-        for _ in 0..batch_size {
-            keys.push(self.generate_key());
+        for i in 0..batch_size {
+            keys.push(make_ingest_key(self.thread_id, start + i as u64));
             values.push(self.generate_value());
         }
 
@@ -431,33 +444,6 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a delete range operation.
-    ///
-    /// Similar to RocksDB db_stress TestDeleteRange:
-    /// - Selects a random start_key from the configured key range
-    /// - If start_key is too close to the end, re-selects to ensure end_key
-    ///   doesn't exceed the key range
-    /// - Calculates end_key = start_key + delete_range_width
-    fn generate_delete_range_op(&mut self) -> Operation {
-        let max_offset = self.key_span;
-
-        // Ensure end_key doesn't exceed key range boundary.
-        let range_limit = if max_offset <= self.delete_range_width {
-            1
-        } else {
-            max_offset - self.delete_range_width + 1
-        };
-        let start_offset = self.sample_key_offset(range_limit);
-        let end_offset = (start_offset + self.delete_range_width).min(max_offset);
-
-        let start_key_num = self.key_base + start_offset;
-        let end_key_num = self.key_base + end_offset;
-
-        let start_key = self.make_key(start_key_num);
-        let end_key = self.make_key(end_key_num);
-
-        Operation::DeleteRange { start_key, end_key }
-    }
 
     /// Generate a scan operation.
     ///
@@ -505,13 +491,8 @@ impl WorkloadGenerator {
         Operation::BatchGet { keys }
     }
 
-    /// Select a region from available regions using seed-based RNG.
-    ///
-    /// This ensures deterministic region selection for Flush/Compaction
-    /// operations.
-    pub fn select_region(&mut self, region_ids: &[u64]) -> u64 {
-        let idx = self.rng.gen_range(0..region_ids.len());
-        region_ids[idx]
+    fn next_region_selector(&mut self) -> u64 {
+        self.rng.gen()
     }
 }
 

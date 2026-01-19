@@ -6,12 +6,16 @@
 //! cluster, RefStore, and runs workload operations until killed by SIGKILL.
 
 use std::{
+    collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
+    path::PathBuf,
+    process::Command,
     sync::{mpsc, Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Error, Result};
 use bytes::Bytes;
 use engine_traits::error_injection as engine_error_injection;
 use kvproto::kvrpcpb::Op;
@@ -114,6 +118,132 @@ struct KeyLockGuard<'a> {
     _guards: Vec<std::sync::MutexGuard<'a, ()>>,
 }
 
+fn find_cse_ctl() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_cse-ctl") {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
+            let candidate = debug_dir.join("cse-ctl");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_dfs_gc(ctl_path: &PathBuf, config_path: &PathBuf) -> Result<()> {
+    let status = Command::new(ctl_path)
+        .arg("dfs-gc")
+        .arg("--config")
+        .arg(config_path)
+        .status();
+    match status {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => {
+            warn!(
+                "dfs-gc failed with dfs-gc subcommand";
+                "status" => ?status
+            );
+        }
+        Err(err) => {
+            warn!(
+                "dfs-gc failed to spawn dfs-gc subcommand";
+                "error" => ?err
+            );
+        }
+    }
+
+    let status = Command::new(ctl_path)
+        .arg("dfsgc")
+        .arg("--config")
+        .arg(config_path)
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => anyhow::bail!("dfsgc failed with status {:?}", status),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn spawn_gc_background(
+    cluster: StressCluster,
+    config: StressConfig,
+    stop_at: Option<Instant>,
+) -> Option<thread::JoinHandle<()>> {
+    if config.gc_interval == Duration::ZERO && config.dfs_gc_interval == Duration::ZERO {
+        return None;
+    }
+
+    let dfsgc_config_path = if config.dfs_gc_interval > Duration::ZERO {
+        let path = config.data_dir.join("dfsgc.toml");
+        match cluster.write_dfsgc_config(&path) {
+            Ok(()) => Some(path),
+            Err(err) => {
+                warn!("Failed to write dfsgc config"; "error" => ?err);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let cse_ctl = dfsgc_config_path
+        .as_ref()
+        .and_then(|_| find_cse_ctl());
+    if dfsgc_config_path.is_some() && cse_ctl.is_none() {
+        warn!("cse-ctl not found; dfs-gc disabled");
+    }
+
+    Some(thread::spawn(move || {
+        let mut last_gc = Instant::now();
+        let mut last_dfs_gc = Instant::now();
+        loop {
+            if let Some(deadline) = stop_at {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+
+            if config.gc_interval > Duration::ZERO && last_gc.elapsed() >= config.gc_interval {
+                info!("Triggering safepoint GC in background");
+                if let Err(err) = cluster.trigger_gc() {
+                    warn!("Background GC failed"; "error" => ?err);
+                } else {
+                    info!("Background GC completed");
+                    last_gc = Instant::now();
+                }
+            }
+
+            if let (Some(config_path), Some(ctl_path)) =
+                (dfsgc_config_path.as_ref(), cse_ctl.as_ref())
+            {
+                if config.dfs_gc_interval > Duration::ZERO
+                    && last_dfs_gc.elapsed() >= config.dfs_gc_interval
+                {
+                    info!("Triggering dfs-gc via cse-ctl");
+                    match run_dfs_gc(ctl_path, config_path) {
+                        Ok(()) => {
+                            info!("dfs-gc completed");
+                            last_dfs_gc = Instant::now();
+                        }
+                        Err(err) => {
+                            warn!("dfs-gc failed"; "error" => ?err);
+                        }
+                    }
+                }
+            }
+
+            thread::sleep(Duration::from_secs(1));
+        }
+        info!("gc background thread exit");
+    }))
+}
+
 impl KeyLock {
     fn new(shards: usize) -> Self {
         let shard_count = shards.max(1);
@@ -172,7 +302,6 @@ struct OpCounters {
     put: u64,
     delete: u64,
     get: u64,
-    delete_range: u64,
     scan: u64,
     ingest: u64,
     flush: u64,
@@ -190,11 +319,10 @@ impl OpCounters {
             Operation::Put { .. } => Self::bump(&mut self.put, "Put"),
             Operation::Delete { .. } => Self::bump(&mut self.delete, "Delete"),
             Operation::Get { .. } => Self::bump(&mut self.get, "Get"),
-            Operation::DeleteRange { .. } => Self::bump(&mut self.delete_range, "DeleteRange"),
             Operation::Scan { .. } => Self::bump(&mut self.scan, "Scan"),
             Operation::Ingest { .. } => Self::bump(&mut self.ingest, "Ingest"),
-            Operation::Flush => Self::bump(&mut self.flush, "Flush"),
-            Operation::Compaction => Self::bump(&mut self.compaction, "Compaction"),
+            Operation::Flush { .. } => Self::bump(&mut self.flush, "Flush"),
+            Operation::Compaction { .. } => Self::bump(&mut self.compaction, "Compaction"),
             Operation::Split { .. } => Self::bump(&mut self.split, "Split"),
             Operation::BatchSplit { .. } => Self::bump(&mut self.batch_split, "BatchSplit"),
             Operation::Merge { .. } => Self::bump(&mut self.merge, "Merge"),
@@ -209,7 +337,7 @@ impl OpCounters {
     }
 
     fn write_ops(&self) -> u64 {
-        self.put + self.delete + self.delete_range + self.ingest
+        self.put + self.delete + self.ingest
     }
 
     fn read_ops(&self) -> u64 {
@@ -220,7 +348,6 @@ impl OpCounters {
         self.put += other.put;
         self.delete += other.delete;
         self.get += other.get;
-        self.delete_range += other.delete_range;
         self.scan += other.scan;
         self.ingest += other.ingest;
         self.flush += other.flush;
@@ -249,7 +376,6 @@ impl OpCounters {
             "put_ops" => self.put,
             "delete_ops" => self.delete,
             "get_ops" => self.get,
-            "delete_range_ops" => self.delete_range,
             "scan_ops" => self.scan,
             "ingest_ops" => self.ingest,
             "flush_ops" => self.flush,
@@ -266,10 +392,166 @@ impl OpCounters {
 }
 
 #[derive(Clone, Copy)]
+enum OpKind {
+    Put,
+    Delete,
+    Get,
+    Scan,
+    Ingest,
+    Flush,
+    Compaction,
+    Split,
+    Merge,
+    BatchGet,
+    BatchSplit,
+}
+
+impl OpKind {
+    fn from_op(op: &Operation) -> Self {
+        match op {
+            Operation::Put { .. } => OpKind::Put,
+            Operation::Delete { .. } => OpKind::Delete,
+            Operation::Get { .. } => OpKind::Get,
+            Operation::Scan { .. } => OpKind::Scan,
+            Operation::Ingest { .. } => OpKind::Ingest,
+            Operation::Flush { .. } => OpKind::Flush,
+            Operation::Compaction { .. } => OpKind::Compaction,
+            Operation::Split { .. } => OpKind::Split,
+            Operation::Merge { .. } => OpKind::Merge,
+            Operation::BatchGet { .. } => OpKind::BatchGet,
+            Operation::BatchSplit { .. } => OpKind::BatchSplit,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            OpKind::Put => "put",
+            OpKind::Delete => "delete",
+            OpKind::Get => "get",
+            OpKind::Scan => "scan",
+            OpKind::Ingest => "ingest",
+            OpKind::Flush => "flush",
+            OpKind::Compaction => "compaction",
+            OpKind::Split => "split",
+            OpKind::Merge => "merge",
+            OpKind::BatchGet => "batch_get",
+            OpKind::BatchSplit => "batch_split",
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ErrorCounters {
+    put: u64,
+    delete: u64,
+    get: u64,
+    scan: u64,
+    ingest: u64,
+    flush: u64,
+    compaction: u64,
+    split: u64,
+    merge: u64,
+    batch_get: u64,
+    batch_split: u64,
+}
+
+impl ErrorCounters {
+    fn record(&mut self, op_kind: OpKind) {
+        match op_kind {
+            OpKind::Put => self.put += 1,
+            OpKind::Delete => self.delete += 1,
+            OpKind::Get => self.get += 1,
+            OpKind::Scan => self.scan += 1,
+            OpKind::Ingest => self.ingest += 1,
+            OpKind::Flush => self.flush += 1,
+            OpKind::Compaction => self.compaction += 1,
+            OpKind::Split => self.split += 1,
+            OpKind::Merge => self.merge += 1,
+            OpKind::BatchGet => self.batch_get += 1,
+            OpKind::BatchSplit => self.batch_split += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &ErrorCounters) {
+        self.put += other.put;
+        self.delete += other.delete;
+        self.get += other.get;
+        self.scan += other.scan;
+        self.ingest += other.ingest;
+        self.flush += other.flush;
+        self.compaction += other.compaction;
+        self.split += other.split;
+        self.merge += other.merge;
+        self.batch_get += other.batch_get;
+        self.batch_split += other.batch_split;
+    }
+
+    fn as_pairs(&self) -> [(&'static str, u64); 11] {
+        [
+            (OpKind::Put.as_str(), self.put),
+            (OpKind::Delete.as_str(), self.delete),
+            (OpKind::Get.as_str(), self.get),
+            (OpKind::Scan.as_str(), self.scan),
+            (OpKind::Ingest.as_str(), self.ingest),
+            (OpKind::Flush.as_str(), self.flush),
+            (OpKind::Compaction.as_str(), self.compaction),
+            (OpKind::Split.as_str(), self.split),
+            (OpKind::Merge.as_str(), self.merge),
+            (OpKind::BatchGet.as_str(), self.batch_get),
+            (OpKind::BatchSplit.as_str(), self.batch_split),
+        ]
+    }
+}
+
+const MAX_ERROR_SAMPLES: usize = 8;
+
+#[derive(Default, Clone)]
+struct ErrorSamples {
+    counts: BTreeMap<String, u64>,
+}
+
+impl ErrorSamples {
+    fn record(&mut self, error: &Error) {
+        let message = format!("{:?}", error);
+        if let Some(count) = self.counts.get_mut(&message) {
+            *count += 1;
+            return;
+        }
+        if self.counts.len() >= MAX_ERROR_SAMPLES {
+            return;
+        }
+        self.counts.insert(message, 1);
+    }
+
+    fn merge(&mut self, other: &ErrorSamples) {
+        for (message, count) in &other.counts {
+            if let Some(existing) = self.counts.get_mut(message) {
+                *existing += count;
+                continue;
+            }
+            if self.counts.len() >= MAX_ERROR_SAMPLES {
+                continue;
+            }
+            self.counts.insert(message.clone(), *count);
+        }
+    }
+
+    fn top_samples(&self, limit: usize) -> Vec<(String, u64)> {
+        let mut samples: Vec<(String, u64)> = self
+            .counts
+            .iter()
+            .map(|(message, count)| (message.clone(), *count))
+            .collect();
+        samples.sort_by(|a, b| b.1.cmp(&a.1));
+        samples.truncate(limit);
+        samples
+    }
+}
+
+#[derive(Clone, Copy)]
 enum WriteKeyKind {
     Put,
     Delete,
-    DeleteRange,
     Ingest,
 }
 
@@ -277,7 +559,6 @@ enum WriteKeyKind {
 struct WriteKeyCounters {
     put: u64,
     delete: u64,
-    delete_range: u64,
     ingest: u64,
 }
 
@@ -286,7 +567,6 @@ impl WriteKeyCounters {
         match kind {
             WriteKeyKind::Put => self.put += keys,
             WriteKeyKind::Delete => self.delete += keys,
-            WriteKeyKind::DeleteRange => self.delete_range += keys,
             WriteKeyKind::Ingest => self.ingest += keys,
         }
     }
@@ -294,7 +574,6 @@ impl WriteKeyCounters {
     fn merge(&mut self, other: &WriteKeyCounters) {
         self.put += other.put;
         self.delete += other.delete;
-        self.delete_range += other.delete_range;
         self.ingest += other.ingest;
     }
 }
@@ -303,6 +582,8 @@ impl WriteKeyCounters {
 struct WorkloadStats {
     ops_count: u64,
     errors: u64,
+    error_counters: ErrorCounters,
+    error_samples: ErrorSamples,
     ops_since_sync: u64,
     counters: OpCounters,
     write_keys: u64,
@@ -324,6 +605,8 @@ impl WorkloadStats {
         Self {
             ops_count: 0,
             errors: 0,
+            error_counters: ErrorCounters::default(),
+            error_samples: ErrorSamples::default(),
             ops_since_sync: 0,
             counters: OpCounters::default(),
             write_keys: 0,
@@ -348,8 +631,10 @@ impl WorkloadStats {
         }
     }
 
-    fn record_error(&mut self) {
+    fn record_error(&mut self, op_kind: OpKind, error: &Error) {
         self.errors += 1;
+        self.error_counters.record(op_kind);
+        self.error_samples.record(error);
     }
 
     fn record_op_latency(&mut self, category: OpCategory, success: bool, elapsed: Duration) {
@@ -414,6 +699,8 @@ impl WorkloadStats {
             elapsed: self.start_time.elapsed(),
             ops: self.ops_count,
             errors: self.errors,
+            error_counters: self.error_counters,
+            error_samples: self.error_samples,
             counters: self.counters,
             write_keys: self.write_keys,
             write_key_counters: self.write_key_counters,
@@ -441,13 +728,12 @@ fn op_category(op: &Operation) -> OpCategory {
     match op {
         Operation::Put { .. }
         | Operation::Delete { .. }
-        | Operation::DeleteRange { .. }
         | Operation::Ingest { .. } => OpCategory::Write,
         Operation::Get { .. } | Operation::BatchGet { .. } | Operation::Scan { .. } => {
             OpCategory::Read
         }
-        Operation::Flush
-        | Operation::Compaction
+        Operation::Flush { .. }
+        | Operation::Compaction { .. }
         | Operation::Split { .. }
         | Operation::BatchSplit { .. }
         | Operation::Merge { .. } => OpCategory::Other,
@@ -458,6 +744,8 @@ struct ThreadReport {
     elapsed: Duration,
     ops: u64,
     errors: u64,
+    error_counters: ErrorCounters,
+    error_samples: ErrorSamples,
     counters: OpCounters,
     write_keys: u64,
     write_key_counters: WriteKeyCounters,
@@ -476,6 +764,8 @@ struct PerfTotals {
     elapsed: Duration,
     ops: u64,
     errors: u64,
+    error_counters: ErrorCounters,
+    error_samples: ErrorSamples,
     counters: OpCounters,
     write_keys: u64,
     write_key_counters: WriteKeyCounters,
@@ -496,6 +786,8 @@ impl PerfTotals {
             elapsed: Duration::ZERO,
             ops: 0,
             errors: 0,
+            error_counters: ErrorCounters::default(),
+            error_samples: ErrorSamples::default(),
             counters: OpCounters::default(),
             write_keys: 0,
             write_key_counters: WriteKeyCounters::default(),
@@ -516,6 +808,8 @@ impl PerfTotals {
             }
             totals.ops += report.ops;
             totals.errors += report.errors;
+            totals.error_counters.merge(&report.error_counters);
+            totals.error_samples.merge(&report.error_samples);
             totals.counters.merge(&report.counters);
             totals.write_keys += report.write_keys;
             totals.write_key_counters.merge(&report.write_key_counters);
@@ -576,6 +870,21 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         keys_per_sec(totals.write_keys)
     ));
     lines.push(format!("  - errors: {}", totals.errors));
+    if totals.errors > 0 {
+        lines.push("errors_by_op:".to_string());
+        for (name, count) in totals.error_counters.as_pairs() {
+            if count > 0 {
+                lines.push(format!("  - {}: {}", name, count));
+            }
+        }
+        let samples = totals.error_samples.top_samples(5);
+        if !samples.is_empty() {
+            lines.push("error_samples:".to_string());
+            for (message, count) in samples {
+                lines.push(format!("  - count={} error={}", count, message));
+            }
+        }
+    }
     lines.push("throughput (wall_clock):".to_string());
     lines.push(format!(
         "  - write_ops: {} ({:.1} ops/s)",
@@ -596,11 +905,6 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     for (name, ops, keys) in [
         ("put", totals.counters.put, totals.write_key_counters.put),
         ("delete", totals.counters.delete, totals.write_key_counters.delete),
-        (
-            "delete_range",
-            totals.counters.delete_range,
-            totals.write_key_counters.delete_range,
-        ),
         ("ingest", totals.counters.ingest, totals.write_key_counters.ingest),
     ] {
         lines.push(format!(
@@ -636,7 +940,6 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         ("put", totals.counters.put),
         ("delete", totals.counters.delete),
         ("get", totals.counters.get),
-        ("delete_range", totals.counters.delete_range),
         ("scan", totals.counters.scan),
         ("ingest", totals.counters.ingest),
         ("flush", totals.counters.flush),
@@ -731,7 +1034,7 @@ pub fn run_worker() -> Result<()> {
     );
 
     run_workload_loop(&cluster, &refstore, &config);
-    if config.fault_mode.is_none() {
+    if !config.fault_mode.is_blackbox() {
         cluster.stop();
     }
 
@@ -769,12 +1072,13 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     } else {
         None
     };
-    let stop_at = if config.fault_mode.is_none() {
+    let stop_at = if config.fault_mode.is_none() || config.fault_mode.is_whitebox_only() {
         Some(Instant::now() + config.duration)
     } else {
         None
     };
     let use_stats = stop_at.is_some();
+    let _gc_thread = spawn_gc_background(cluster.clone(), config.clone(), stop_at);
     let (stats_tx, stats_rx) = mpsc::channel();
     let (panic_tx, panic_rx) = mpsc::channel();
     let mut handles = Vec::new();
@@ -897,6 +1201,7 @@ fn run_workload_thread(
             info!("First occurrence"; "thread" => thread_id, "op" => op_name);
         }
 
+        let op_kind = OpKind::from_op(&op);
         let category = op_category(&op);
         let is_write_op = matches!(category, OpCategory::Write);
         let op_start = Instant::now();
@@ -905,6 +1210,7 @@ fn run_workload_thread(
 
         handle_op_result(
             result,
+            op_kind,
             is_write_op,
             &mut stats,
             &refstore,
@@ -926,6 +1232,7 @@ fn run_workload_thread(
 
 fn handle_op_result(
     result: Result<()>,
+    op_kind: OpKind,
     is_write_op: bool,
     stats: &mut WorkloadStats,
     refstore: &RefStore,
@@ -944,8 +1251,8 @@ fn handle_op_result(
             }
         }
         Err(e) => {
-            stats.record_error();
-            warn!("Op failed"; "error" => ?e);
+            stats.record_error(op_kind, &e);
+            warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
                 if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
                     stats.record_sync_time(metrics);
@@ -1001,9 +1308,6 @@ impl OpExecutor {
                 batch_size,
             } => self.put(pending, stats, key, value, batch_size),
             Operation::Delete { key, batch_size } => self.delete(pending, stats, key, batch_size),
-            Operation::DeleteRange { start_key, end_key } => {
-                self.delete_range(pending, stats, &start_key, &end_key)
-            }
             Operation::Ingest { keys, values } => self.ingest(pending, stats, keys, values),
 
             // Read operations (verify against RefStore)
@@ -1016,8 +1320,8 @@ impl OpExecutor {
             } => self.verify_scan(&start_key, limit, reverse),
 
             // Storage operations
-            Operation::Flush => self.cluster.flush(),
-            Operation::Compaction => self.cluster.compact(),
+            Operation::Flush { region_selector } => self.flush(region_selector),
+            Operation::Compaction { region_selector } => self.compact(region_selector),
 
             // Region operations
             Operation::Split { split_key } => self.cluster.split_region(&split_key),
@@ -1029,16 +1333,42 @@ impl OpExecutor {
         }
     }
 
-    fn lock_key(&self, key: &[u8]) -> Option<KeyLockGuard<'_>> {
-        self.key_lock.as_ref().map(|lock| lock.lock_key(key))
+    fn select_region_id(&self, selector: u64) -> Result<u64> {
+        let mut region_ids = self.cluster.get_region_ids()?;
+        if region_ids.is_empty() {
+            bail!("no regions available for operation");
+        }
+        region_ids.sort_unstable();
+        let idx = (selector % region_ids.len() as u64) as usize;
+        Ok(region_ids[idx])
     }
 
-    fn lock_keys(&self, keys: &[Vec<u8>]) -> Option<KeyLockGuard<'_>> {
-        self.key_lock.as_ref().map(|lock| lock.lock_keys(keys))
+    fn flush(&self, selector: u64) -> Result<()> {
+        let region_id = self.select_region_id(selector)?;
+        self.cluster.flush(region_id)
     }
 
-    fn lock_all(&self) -> Option<KeyLockGuard<'_>> {
-        self.key_lock.as_ref().map(|lock| lock.lock_all())
+    fn compact(&self, selector: u64) -> Result<()> {
+        let region_id = self.select_region_id(selector)?;
+        self.cluster.compact(region_id)
+    }
+
+    fn lock_key<'a>(
+        key_lock: &'a Option<Arc<KeyLock>>,
+        key: &[u8],
+    ) -> Option<KeyLockGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.lock_key(key))
+    }
+
+    fn lock_keys<'a>(
+        key_lock: &'a Option<Arc<KeyLock>>,
+        keys: &[Vec<u8>],
+    ) -> Option<KeyLockGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.lock_keys(keys))
+    }
+
+    fn lock_all<'a>(key_lock: &'a Option<Arc<KeyLock>>) -> Option<KeyLockGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.lock_all())
     }
 
     // -------------------------------------------------------------------------
@@ -1059,7 +1389,8 @@ impl OpExecutor {
         for i in 0..batch_size {
             batch_keys.push(make_user_key(base_num + i as u64));
         }
-        let _guard = self.lock_keys(&batch_keys);
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_keys(&key_lock, &batch_keys);
 
         let mut mutations = Vec::with_capacity(batch_size);
         let mut batch_kvs = Vec::with_capacity(batch_size);
@@ -1106,7 +1437,8 @@ impl OpExecutor {
         for i in 0..batch_size {
             batch_keys.push(make_user_key(base_num + i as u64));
         }
-        let _guard = self.lock_keys(&batch_keys);
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_keys(&key_lock, &batch_keys);
 
         let mut mutations = Vec::with_capacity(batch_size);
         for batch_key in &batch_keys {
@@ -1136,49 +1468,6 @@ impl OpExecutor {
         Ok(())
     }
 
-    fn delete_range(
-        &mut self,
-        pending: &PendingTracker,
-        stats: &mut WorkloadStats,
-        start_key: &[u8],
-        end_key: &[u8],
-    ) -> Result<()> {
-        let pending_keys = self.refstore.scan_range_keys(start_key, end_key)?;
-        if pending_keys.is_empty() {
-            return Ok(());
-        }
-        let _guard = self.lock_keys(&pending_keys);
-
-        for key in &pending_keys {
-            pending.set(key);
-        }
-        let flush_start = Instant::now();
-        pending.flush();
-        stats.add_pending_flush_time(flush_start.elapsed());
-
-        let mutations: Vec<_> = pending_keys
-            .iter()
-            .map(|key| {
-                let mut m = Mutation::default();
-                m.op = Op::Del;
-                m.key = Bytes::from(key.clone());
-                m
-            })
-            .collect();
-
-        let kv_start = Instant::now();
-        let kv_result = self.client.kv_mutate(mutations);
-        stats.add_kv_write_time(kv_start.elapsed());
-        kv_result?;
-
-        let refstore_start = Instant::now();
-        let ref_result = self.refstore.delete_batch(&pending_keys);
-        stats.add_refstore_write_time(refstore_start.elapsed());
-        ref_result?;
-
-        stats.add_write_keys(WriteKeyKind::DeleteRange, pending_keys.len() as u64);
-        Ok(())
-    }
 
     fn ingest(
         &mut self,
@@ -1187,7 +1476,8 @@ impl OpExecutor {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
-        let _guard = self.lock_keys(&keys);
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_keys(&key_lock, &keys);
         for key in &keys {
             pending.set(key);
         }
@@ -1215,7 +1505,8 @@ impl OpExecutor {
     // -------------------------------------------------------------------------
 
     fn verify_get(&mut self, key: &[u8]) -> Result<()> {
-        let _guard = self.lock_key(key);
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_key(&key_lock, key);
         let ts = self.client.get_ts().into_inner();
         let cluster_val = self.client.kv_get(key, ts)?;
         let refstore_val = self.refstore.get(key)?;
@@ -1227,7 +1518,8 @@ impl OpExecutor {
     }
 
     fn verify_batch_get(&mut self, keys: &[Vec<u8>]) -> Result<()> {
-        let _guard = self.lock_keys(keys);
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_keys(&key_lock, keys);
         let ts = self.client.get_ts().into_inner();
         let cluster_vals = self.client.kv_batch_get(keys, ts)?;
 
@@ -1241,7 +1533,8 @@ impl OpExecutor {
     }
 
     fn verify_scan(&self, start_key: &[u8], limit: usize, reverse: bool) -> Result<()> {
-        let _guard = self.lock_all();
+        let key_lock = self.key_lock.clone();
+        let _guard = Self::lock_all(&key_lock);
         let end_key = scan_end_key(start_key, limit);
         let cluster_kvs = self.cluster.scan(start_key, &end_key, limit, reverse)?;
         let refstore_kvs = if reverse {

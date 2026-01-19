@@ -8,6 +8,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use engine_traits::error_injection;
+use fail::fail_point;
 use tikv_util::error;
 
 use crate::{
@@ -133,7 +134,7 @@ impl<R: Read> WalIterator<R> {
     }
 
     pub(crate) fn read_batch(&mut self) -> Result<Bytes> {
-        fail::fail_point!(
+        fail_point!(
             "rfengine_wal_read_io_error",
             error_injection::should_inject("rfengine_wal_read_io_error"),
             |_| {

@@ -50,6 +50,14 @@ impl FaultMode {
         self.whitebox
     }
 
+    pub fn is_whitebox_only(&self) -> bool {
+        self.whitebox && !self.blackbox
+    }
+
+    pub fn is_blackbox_only(&self) -> bool {
+        self.blackbox && !self.whitebox
+    }
+
     pub fn is_none(&self) -> bool {
         !self.blackbox && !self.whitebox
     }
@@ -117,6 +125,12 @@ pub struct StressConfig {
     /// Zipf exponent (zipf distribution only).
     pub zipf_exponent: f64,
 
+    /// Enable blob table (randomized by seed if not set explicitly).
+    pub enable_blob: bool,
+
+    /// True if enable_blob was explicitly configured.
+    pub enable_blob_overridden: bool,
+
     /// Value size in bytes (legacy).
     pub value_size: usize,
 
@@ -131,6 +145,12 @@ pub struct StressConfig {
 
     /// Maximum interval between crashes.
     pub max_crash_interval: Duration,
+
+    /// Interval between explicit GC triggers (0 = disabled).
+    pub gc_interval: Duration,
+
+    /// Interval between DFS GC triggers via cse-ctl (0 = disabled).
+    pub dfs_gc_interval: Duration,
 
     /// Directory for cluster data.
     pub data_dir: PathBuf,
@@ -186,16 +206,6 @@ pub struct StressConfig {
     /// Number of operations between Merge operations (0 = disabled).
     pub merge_one_in: u64,
 
-    /// Number of operations between DeleteRange operations (0 = disabled).
-    ///
-    /// Similar to RocksDB db_stress delrangepercent.
-    pub delete_range_one_in: u64,
-
-    /// Width of delete range intervals (number of keys to delete).
-    ///
-    /// Similar to RocksDB db_stress FLAGS_range_deletion_width.
-    pub delete_range_width: u64,
-
     /// Number of operations between Scan operations (0 = disabled).
     pub scan_one_in: u64,
 
@@ -248,11 +258,15 @@ impl Default for StressConfig {
             hot_key_percent: 10,
             hot_op_percent: 80,
             zipf_exponent: 1.2,
+            enable_blob: false,
+            enable_blob_overridden: false,
             value_size: 1024,
             value_size_min: 1024,
             value_size_max: 1024,
             min_crash_interval: Duration::from_secs(5),
             max_crash_interval: Duration::from_secs(15),
+            gc_interval: Duration::from_secs(600),
+            dfs_gc_interval: Duration::from_secs(600),
             data_dir: PathBuf::from("/tmp/stress_test_data"),
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
@@ -266,8 +280,6 @@ impl Default for StressConfig {
             compaction_one_in: 1000,
             split_one_in: 100,         // More frequent for stress testing
             merge_one_in: 200,         // More frequent for stress testing
-            delete_range_one_in: 1000, // Similar to RocksDB db_stress default
-            delete_range_width: 10,    // Similar to RocksDB FLAGS_range_deletion_width
             scan_one_in: 5000,         // Lower frequency to focus on write ops
             scan_max_limit: 100,       // Scan up to 100 keys per operation
             batch_get_one_in: 1000,    // BatchGet coverage without dominating workload
@@ -275,15 +287,17 @@ impl Default for StressConfig {
             batch_split_one_in: 1000,  // BatchSplit coverage without over-fragmenting
             batch_split_size: 3,       // 3 split keys -> 4 regions
             write_only: false,
-            op_mix_put_pct: 35,
+            op_mix_put_pct: 60,
             op_mix_get_pct: 20,
-            op_mix_delete_pct: 45,
+            op_mix_delete_pct: 20,
             op_mix_scan_pct: 0,
             op_mix_batch_get_pct: 0,
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05, // 5% injection rate for visibility in short tests
-            log_allowlist_path: None,
+            log_allowlist_path: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
+            ),
         }
     }
 }
@@ -361,12 +375,16 @@ impl StressConfig {
     /// parser.
     ///
     /// Supported arguments (after `--`):
+    /// - `config=<path>`: Load config from TOML file
     /// - `duration=<secs>`: Total test duration (default: 30)
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
+    /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 = disabled)
+    /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
     /// - `shared_keyspace=<true|false>`: Share keyspace across threads
     /// - `key_distribution=<uniform|hot|zipf>`: Key distribution mode
+    /// - `enable_blob=<true|false>`: Enable blob table for default keyspace
     /// - `hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
     /// - `hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
     /// - `zipf_exponent=<n>`: Zipf exponent (zipf mode)
@@ -404,12 +422,32 @@ impl StressConfig {
     /// cargo test -p tests --test stress test_stress -- duration=600 ingest_one_in=100
     /// ```
     pub fn from_args() -> Self {
-        // Start with Default values (includes optimized split/merge/failpoint settings)
+        let args: Vec<String> = std::env::args().collect();
         let mut config = Self::default();
+        let mut config_path = None;
 
-        for arg in std::env::args() {
+        for arg in &args {
+            if let Some((key, value)) = arg.split_once('=') {
+                if key == "config" {
+                    config_path = Some(PathBuf::from(value));
+                    break;
+                }
+            }
+        }
+
+        if let Some(path) = &config_path {
+            match Self::from_toml(path) {
+                Ok(loaded) => config = loaded,
+                Err(err) => {
+                    warn!("Failed to load config, using defaults"; "path" => ?path, "error" => ?err);
+                }
+            }
+        }
+
+        for arg in &args {
             if let Some((key, value)) = arg.split_once('=') {
                 match key {
+                    "config" => {}
                     "duration" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.duration = Duration::from_secs(secs);
@@ -428,6 +466,16 @@ impl StressConfig {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_crash_interval = Duration::from_secs(secs.saturating_sub(5));
                             config.max_crash_interval = Duration::from_secs(secs.saturating_add(5));
+                        }
+                    }
+                    "gc_interval_secs" | "gc_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.gc_interval = Duration::from_secs(secs);
+                        }
+                    }
+                    "dfs_gc_interval_secs" | "dfs_gc_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.dfs_gc_interval = Duration::from_secs(secs);
                         }
                     }
                     "threads" => {
@@ -475,6 +523,17 @@ impl StressConfig {
                     "key_distribution" => {
                         if let Some(dist) = KeyDistribution::from_str(value) {
                             config.key_distribution = dist;
+                        }
+                    }
+                    "enable_blob" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.enable_blob = flag;
+                            config.enable_blob_overridden = true;
                         }
                     }
                     "hot_key_percent" => {
@@ -550,16 +609,6 @@ impl StressConfig {
                     "merge_one_in" => {
                         if let Ok(n) = value.parse::<u64>() {
                             config.merge_one_in = n;
-                        }
-                    }
-                    "delete_range_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.delete_range_one_in = n;
-                        }
-                    }
-                    "delete_range_width" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.delete_range_width = n;
                         }
                     }
                     "scan_one_in" => {
@@ -666,6 +715,10 @@ struct TomlStressConfig {
 #[derive(Debug, Serialize, Deserialize)]
 struct TomlTestConfig {
     duration_secs: u64,
+    #[serde(default = "default_gc_interval_secs")]
+    gc_interval_secs: u64,
+    #[serde(default = "default_dfs_gc_interval_secs")]
+    dfs_gc_interval_secs: u64,
     threads: u32,
     key_range: u64,
     value_size: usize,
@@ -683,6 +736,8 @@ struct TomlTestConfig {
     hot_op_percent: u32,
     #[serde(default = "default_zipf_exponent")]
     zipf_exponent: f64,
+    #[serde(default)]
+    enable_blob: bool,
     batch_size: usize,
     ops_per_refstore_sync: u64,
     seed: Option<u64>,
@@ -719,8 +774,6 @@ struct TomlOperationsConfig {
     compaction_one_in: u64,
     split_one_in: u64,
     merge_one_in: u64,
-    delete_range_one_in: u64,
-    delete_range_width: u64,
     scan_one_in: u64,
     scan_max_limit: usize,
     batch_get_one_in: u64,
@@ -761,6 +814,8 @@ impl From<TomlStressConfig> for StressConfig {
 
         Self {
             duration: Duration::from_secs(toml.test.duration_secs),
+            gc_interval: Duration::from_secs(toml.test.gc_interval_secs),
+            dfs_gc_interval: Duration::from_secs(toml.test.dfs_gc_interval_secs),
             threads: toml.test.threads,
             key_range: toml.test.key_range,
             shared_keyspace: toml.test.shared_keyspace,
@@ -768,6 +823,8 @@ impl From<TomlStressConfig> for StressConfig {
             hot_key_percent: toml.test.hot_key_percent,
             hot_op_percent: toml.test.hot_op_percent,
             zipf_exponent: toml.test.zipf_exponent,
+            enable_blob: toml.test.enable_blob,
+            enable_blob_overridden: true,
             value_size: value_size_max,
             value_size_min,
             value_size_max,
@@ -785,8 +842,6 @@ impl From<TomlStressConfig> for StressConfig {
             compaction_one_in: toml.operations.compaction_one_in,
             split_one_in: toml.operations.split_one_in,
             merge_one_in: toml.operations.merge_one_in,
-            delete_range_one_in: toml.operations.delete_range_one_in,
-            delete_range_width: toml.operations.delete_range_width,
             scan_one_in: toml.operations.scan_one_in,
             scan_max_limit: toml.operations.scan_max_limit,
             batch_get_one_in: toml.operations.batch_get_one_in,
@@ -822,6 +877,8 @@ impl From<StressConfig> for TomlStressConfig {
         Self {
             test: TomlTestConfig {
                 duration_secs: config.duration.as_secs(),
+                gc_interval_secs: config.gc_interval.as_secs(),
+                dfs_gc_interval_secs: config.dfs_gc_interval.as_secs(),
                 threads: config.threads,
                 key_range: config.key_range,
                 value_size: config.value_size_max,
@@ -832,6 +889,7 @@ impl From<StressConfig> for TomlStressConfig {
                 hot_key_percent: config.hot_key_percent,
                 hot_op_percent: config.hot_op_percent,
                 zipf_exponent: config.zipf_exponent,
+                enable_blob: config.enable_blob,
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
@@ -856,8 +914,6 @@ impl From<StressConfig> for TomlStressConfig {
                 compaction_one_in: config.compaction_one_in,
                 split_one_in: config.split_one_in,
                 merge_one_in: config.merge_one_in,
-                delete_range_one_in: config.delete_range_one_in,
-                delete_range_width: config.delete_range_width,
                 scan_one_in: config.scan_one_in,
                 scan_max_limit: config.scan_max_limit,
                 batch_get_one_in: config.batch_get_one_in,
@@ -889,6 +945,14 @@ fn default_key_distribution() -> String {
     "uniform".to_string()
 }
 
+fn default_gc_interval_secs() -> u64 {
+    600
+}
+
+fn default_dfs_gc_interval_secs() -> u64 {
+    600
+}
+
 fn default_hot_key_percent() -> u32 {
     10
 }
@@ -902,7 +966,7 @@ fn default_zipf_exponent() -> f64 {
 }
 
 fn default_op_mix_put_pct() -> u32 {
-    35
+    60
 }
 
 fn default_op_mix_get_pct() -> u32 {
@@ -910,7 +974,7 @@ fn default_op_mix_get_pct() -> u32 {
 }
 
 fn default_op_mix_delete_pct() -> u32 {
-    45
+    20
 }
 
 fn default_op_mix_scan_pct() -> u32 {
