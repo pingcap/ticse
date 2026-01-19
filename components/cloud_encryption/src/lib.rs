@@ -727,6 +727,19 @@ impl EncryptionKeyManager {
         self.unencrypted_keyspaces.insert(keyspace_id);
     }
 
+    /// Returns the master key from the given `EncryptionMeta`.
+    /// If the keyspace has not been registered yet, it will be registered first.
+    pub fn get_or_decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
+        let entry = self
+            .keyspace_to_encryption_entry
+            .entry(m.keyspace_id)
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(m, self.runtime.clone()))
+            })
+            .clone();
+        entry.decrypt_master_key(m)
+    }
+
     /// Retrieves the data key for a given keyspace and encryption header.
     fn get_data_key_by_header(
         &self,
