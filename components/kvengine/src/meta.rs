@@ -1244,19 +1244,18 @@ impl ShardMeta {
         }
 
         let is_delete_marker = update_vec_idx.snap_version == 0;
-
         if let Some(pos) = self
             .vector_indexes
             .iter()
             .position(|vec_idx| is_matched_vector_index(vec_idx, update_vec_idx))
         {
             let mut old_idx = self.vector_indexes.remove(pos);
+            if is_delete_marker {
+                return;
+            }
             let mut files = old_idx.take_files().into_vec();
             files.retain(|f| !update_vec_idx.removed.contains(&f.id));
             files.extend_from_slice(update_vec_idx.get_added());
-            if is_delete_marker && files.is_empty() {
-                return;
-            }
             old_idx.set_files(files.into());
             old_idx.set_snap_version(update_vec_idx.snap_version);
             self.vector_indexes.insert(pos, old_idx);

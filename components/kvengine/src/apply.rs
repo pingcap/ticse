@@ -1385,18 +1385,7 @@ impl EngineCore {
             return;
         }
         let update_vector_index = cs.get_update_vector_index();
-        let is_delete_marker = update_vector_index.snap_version == 0;
         let data = shard.get_data();
-        let index_in_schema = data
-            .schema_file
-            .as_ref()
-            .and_then(|sf| sf.get_table(update_vector_index.table_id))
-            .is_some_and(|table_schema| {
-                table_schema.vector_indexes.iter().any(|idx| {
-                    idx.index_id == update_vector_index.index_id
-                        && idx.col_id == update_vector_index.col_id
-                })
-            });
         let mut vector_indexes = data.vector_indexes.clone();
         for added in &update_vector_index.added {
             let vec_idx_file = cs.vec_index_files.get(&added.id).unwrap().clone();
@@ -1408,13 +1397,13 @@ impl EngineCore {
             update_vector_index.col_id,
             &update_vector_index.removed,
         );
-        if is_delete_marker {
+        if update_vector_index.snap_version == 0 {
             vector_indexes.retain(|idx| {
                 idx.table_id != update_vector_index.table_id
                     || idx.index_id != update_vector_index.index_id
                     || idx.col_id != update_vector_index.col_id
             });
-        } else if index_in_schema && update_vector_index.snap_version != 0 {
+        } else {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,
                 update_vector_index.index_id,
