@@ -55,6 +55,38 @@ impl FaultMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyDistribution {
+    Uniform,
+    Hot,
+    Zipf,
+}
+
+impl KeyDistribution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyDistribution::Uniform => "uniform",
+            KeyDistribution::Hot => "hot",
+            KeyDistribution::Zipf => "zipf",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "uniform" => Some(KeyDistribution::Uniform),
+            "hot" => Some(KeyDistribution::Hot),
+            "zipf" => Some(KeyDistribution::Zipf),
+            _ => None,
+        }
+    }
+}
+
+impl Default for KeyDistribution {
+    fn default() -> Self {
+        KeyDistribution::Uniform
+    }
+}
+
 /// Configuration for stress test.
 #[derive(Clone)]
 pub struct StressConfig {
@@ -65,10 +97,34 @@ pub struct StressConfig {
     pub threads: u32,
 
     /// Number of keys per thread.
+    ///
+    /// When shared_keyspace is enabled, this is the total key space shared by
+    /// all threads.
     pub key_range: u64,
 
-    /// Value size in bytes.
+    /// Enable shared keyspace across threads (default: false).
+    pub shared_keyspace: bool,
+
+    /// Key selection distribution (uniform, hot, zipf).
+    pub key_distribution: KeyDistribution,
+
+    /// Percent of keys in the hot subset (hot distribution only).
+    pub hot_key_percent: u32,
+
+    /// Percent of ops targeting the hot subset (hot distribution only).
+    pub hot_op_percent: u32,
+
+    /// Zipf exponent (zipf distribution only).
+    pub zipf_exponent: f64,
+
+    /// Value size in bytes (legacy).
     pub value_size: usize,
+
+    /// Minimum value size in bytes (per operation).
+    pub value_size_min: usize,
+
+    /// Maximum value size in bytes (per operation).
+    pub value_size_max: usize,
 
     /// Minimum interval between crashes.
     pub min_crash_interval: Duration,
@@ -161,6 +217,13 @@ pub struct StressConfig {
     /// Generate only write operations (Put/Delete), skip reads and background ops.
     pub write_only: bool,
 
+    /// Operation mix percentages (sum must be 100).
+    pub op_mix_put_pct: u32,
+    pub op_mix_get_pct: u32,
+    pub op_mix_delete_pct: u32,
+    pub op_mix_scan_pct: u32,
+    pub op_mix_batch_get_pct: u32,
+
     /// Fault injection mode.
     pub fault_mode: FaultMode,
 
@@ -180,7 +243,14 @@ impl Default for StressConfig {
             duration: Duration::from_secs(90),
             threads: 4,
             key_range: 100_000,
+            shared_keyspace: false,
+            key_distribution: KeyDistribution::Uniform,
+            hot_key_percent: 10,
+            hot_op_percent: 80,
+            zipf_exponent: 1.2,
             value_size: 1024,
+            value_size_min: 1024,
+            value_size_max: 1024,
             min_crash_interval: Duration::from_secs(5),
             max_crash_interval: Duration::from_secs(15),
             data_dir: PathBuf::from("/tmp/stress_test_data"),
@@ -205,6 +275,11 @@ impl Default for StressConfig {
             batch_split_one_in: 1000,  // BatchSplit coverage without over-fragmenting
             batch_split_size: 3,       // 3 split keys -> 4 regions
             write_only: false,
+            op_mix_put_pct: 35,
+            op_mix_get_pct: 20,
+            op_mix_delete_pct: 45,
+            op_mix_scan_pct: 0,
+            op_mix_batch_get_pct: 0,
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05, // 5% injection rate for visibility in short tests
@@ -215,6 +290,9 @@ impl Default for StressConfig {
 
 impl StressConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.key_range == 0 {
+            anyhow::bail!("key_range must be >= 1");
+        }
         if self.write_batch_min == 0 || self.write_batch_max == 0 {
             anyhow::bail!("write_batch_min and write_batch_max must be >= 1");
         }
@@ -224,6 +302,55 @@ impl StressConfig {
                 self.write_batch_min,
                 self.write_batch_max
             );
+        }
+        if self.value_size_min == 0 || self.value_size_max == 0 {
+            anyhow::bail!("value_size_min and value_size_max must be >= 1");
+        }
+        if self.value_size_min > self.value_size_max {
+            anyhow::bail!(
+                "value_size_min must be <= value_size_max: min={}, max={}",
+                self.value_size_min,
+                self.value_size_max
+            );
+        }
+        let op_mix_sum = self.op_mix_put_pct
+            + self.op_mix_get_pct
+            + self.op_mix_delete_pct
+            + self.op_mix_scan_pct
+            + self.op_mix_batch_get_pct;
+        if op_mix_sum != 100 {
+            anyhow::bail!(
+                "op_mix percentages must sum to 100: sum={}",
+                op_mix_sum
+            );
+        }
+        if self.write_only && self.op_mix_put_pct + self.op_mix_delete_pct == 0 {
+            anyhow::bail!("write_only requires put/delete mix to be > 0");
+        }
+        match self.key_distribution {
+            KeyDistribution::Uniform => {}
+            KeyDistribution::Hot => {
+                if self.hot_key_percent == 0 || self.hot_key_percent > 100 {
+                    anyhow::bail!(
+                        "hot_key_percent must be in 1..=100: {}",
+                        self.hot_key_percent
+                    );
+                }
+                if self.hot_op_percent == 0 || self.hot_op_percent > 100 {
+                    anyhow::bail!(
+                        "hot_op_percent must be in 1..=100: {}",
+                        self.hot_op_percent
+                    );
+                }
+            }
+            KeyDistribution::Zipf => {
+                if self.zipf_exponent <= 0.0 {
+                    anyhow::bail!("zipf_exponent must be > 0");
+                }
+                if self.key_range > usize::MAX as u64 {
+                    anyhow::bail!("key_range must fit in usize for zipf distribution");
+                }
+            }
         }
         Ok(())
     }
@@ -238,7 +365,14 @@ impl StressConfig {
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
-    /// - `value_size=<n>`: Value size in bytes (default: 256)
+    /// - `shared_keyspace=<true|false>`: Share keyspace across threads
+    /// - `key_distribution=<uniform|hot|zipf>`: Key distribution mode
+    /// - `hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
+    /// - `hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
+    /// - `zipf_exponent=<n>`: Zipf exponent (zipf mode)
+    /// - `value_size=<n>`: Legacy fixed value size in bytes
+    /// - `value_size_min=<n>`: Minimum value size in bytes
+    /// - `value_size_max=<n>`: Maximum value size in bytes
     /// - `data_dir=<path>`: Cluster data directory
     /// - `refstore_path=<path>`: RefStore directory
     /// - `pending_dir=<path>`: Pending directory
@@ -259,6 +393,11 @@ impl StressConfig {
     /// - `write_batch_min=<n>`: Minimum write batch size (default: 50)
     /// - `write_batch_max=<n>`: Maximum write batch size (default: 100)
     /// - `write_only=<true|false>`: Only Put/Delete, skip reads/background ops
+    /// - `op_mix_put_pct=<n>`: Put percent in normal op mix
+    /// - `op_mix_get_pct=<n>`: Get percent in normal op mix
+    /// - `op_mix_delete_pct=<n>`: Delete percent in normal op mix
+    /// - `op_mix_scan_pct=<n>`: Scan percent in normal op mix
+    /// - `op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
     ///
     /// Example:
     /// ```sh
@@ -304,11 +443,53 @@ impl StressConfig {
                     "value_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size = n;
+                            config.value_size_min = n;
+                            config.value_size_max = n;
+                        }
+                    }
+                    "value_size_min" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.value_size_min = n;
+                        }
+                    }
+                    "value_size_max" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.value_size_max = n;
                         }
                     }
                     "batch_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.batch_size = n;
+                        }
+                    }
+                    "shared_keyspace" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.shared_keyspace = flag;
+                        }
+                    }
+                    "key_distribution" => {
+                        if let Some(dist) = KeyDistribution::from_str(value) {
+                            config.key_distribution = dist;
+                        }
+                    }
+                    "hot_key_percent" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.hot_key_percent = n;
+                        }
+                    }
+                    "hot_op_percent" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.hot_op_percent = n;
+                        }
+                    }
+                    "zipf_exponent" => {
+                        if let Ok(n) = value.parse::<f64>() {
+                            config.zipf_exponent = n;
                         }
                     }
                     "write_batch_min" => {
@@ -401,6 +582,31 @@ impl StressConfig {
                             config.write_only = flag;
                         }
                     }
+                    "op_mix_put_pct" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.op_mix_put_pct = n;
+                        }
+                    }
+                    "op_mix_get_pct" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.op_mix_get_pct = n;
+                        }
+                    }
+                    "op_mix_delete_pct" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.op_mix_delete_pct = n;
+                        }
+                    }
+                    "op_mix_scan_pct" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.op_mix_scan_pct = n;
+                        }
+                    }
+                    "op_mix_batch_get_pct" => {
+                        if let Ok(n) = value.parse::<u32>() {
+                            config.op_mix_batch_get_pct = n;
+                        }
+                    }
                     "fault_mode" => {
                         config.fault_mode = match value {
                             "blackbox" => FaultMode::blackbox_only(),
@@ -428,6 +634,7 @@ impl StressConfig {
             }
         }
 
+        config.value_size = config.value_size_max;
         config
     }
 
@@ -462,6 +669,20 @@ struct TomlTestConfig {
     threads: u32,
     key_range: u64,
     value_size: usize,
+    #[serde(default)]
+    value_size_min: usize,
+    #[serde(default)]
+    value_size_max: usize,
+    #[serde(default)]
+    shared_keyspace: bool,
+    #[serde(default = "default_key_distribution")]
+    key_distribution: String,
+    #[serde(default = "default_hot_key_percent")]
+    hot_key_percent: u32,
+    #[serde(default = "default_hot_op_percent")]
+    hot_op_percent: u32,
+    #[serde(default = "default_zipf_exponent")]
+    zipf_exponent: f64,
     batch_size: usize,
     ops_per_refstore_sync: u64,
     seed: Option<u64>,
@@ -479,6 +700,16 @@ struct TomlFaultConfig {
 struct TomlOperationsConfig {
     #[serde(default)]
     write_only: bool,
+    #[serde(default = "default_op_mix_put_pct")]
+    op_mix_put_pct: u32,
+    #[serde(default = "default_op_mix_get_pct")]
+    op_mix_get_pct: u32,
+    #[serde(default = "default_op_mix_delete_pct")]
+    op_mix_delete_pct: u32,
+    #[serde(default = "default_op_mix_scan_pct")]
+    op_mix_scan_pct: u32,
+    #[serde(default = "default_op_mix_batch_get_pct")]
+    op_mix_batch_get_pct: u32,
     #[serde(default = "default_write_batch_min")]
     write_batch_min: usize,
     #[serde(default = "default_write_batch_max")]
@@ -515,12 +746,31 @@ impl From<TomlStressConfig> for StressConfig {
             "none" => FaultMode::none(),
             _ => FaultMode::blackbox_only(),
         };
+        let key_distribution =
+            KeyDistribution::from_str(&toml.test.key_distribution).unwrap_or_default();
+        let value_size_min = if toml.test.value_size_min == 0 {
+            toml.test.value_size
+        } else {
+            toml.test.value_size_min
+        };
+        let value_size_max = if toml.test.value_size_max == 0 {
+            toml.test.value_size
+        } else {
+            toml.test.value_size_max
+        };
 
         Self {
             duration: Duration::from_secs(toml.test.duration_secs),
             threads: toml.test.threads,
             key_range: toml.test.key_range,
-            value_size: toml.test.value_size,
+            shared_keyspace: toml.test.shared_keyspace,
+            key_distribution,
+            hot_key_percent: toml.test.hot_key_percent,
+            hot_op_percent: toml.test.hot_op_percent,
+            zipf_exponent: toml.test.zipf_exponent,
+            value_size: value_size_max,
+            value_size_min,
+            value_size_max,
             batch_size: toml.test.batch_size,
             write_batch_min: toml.operations.write_batch_min,
             write_batch_max: toml.operations.write_batch_max,
@@ -544,6 +794,11 @@ impl From<TomlStressConfig> for StressConfig {
             batch_split_one_in: toml.operations.batch_split_one_in,
             batch_split_size: toml.operations.batch_split_size,
             write_only: toml.operations.write_only,
+            op_mix_put_pct: toml.operations.op_mix_put_pct,
+            op_mix_get_pct: toml.operations.op_mix_get_pct,
+            op_mix_delete_pct: toml.operations.op_mix_delete_pct,
+            op_mix_scan_pct: toml.operations.op_mix_scan_pct,
+            op_mix_batch_get_pct: toml.operations.op_mix_batch_get_pct,
             data_dir: PathBuf::from(toml.paths.data_dir),
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
@@ -569,7 +824,14 @@ impl From<StressConfig> for TomlStressConfig {
                 duration_secs: config.duration.as_secs(),
                 threads: config.threads,
                 key_range: config.key_range,
-                value_size: config.value_size,
+                value_size: config.value_size_max,
+                value_size_min: config.value_size_min,
+                value_size_max: config.value_size_max,
+                shared_keyspace: config.shared_keyspace,
+                key_distribution: config.key_distribution.as_str().to_string(),
+                hot_key_percent: config.hot_key_percent,
+                hot_op_percent: config.hot_op_percent,
+                zipf_exponent: config.zipf_exponent,
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
@@ -582,6 +844,11 @@ impl From<StressConfig> for TomlStressConfig {
             },
             operations: TomlOperationsConfig {
                 write_only: config.write_only,
+                op_mix_put_pct: config.op_mix_put_pct,
+                op_mix_get_pct: config.op_mix_get_pct,
+                op_mix_delete_pct: config.op_mix_delete_pct,
+                op_mix_scan_pct: config.op_mix_scan_pct,
+                op_mix_batch_get_pct: config.op_mix_batch_get_pct,
                 write_batch_min: config.write_batch_min,
                 write_batch_max: config.write_batch_max,
                 ingest_one_in: config.ingest_one_in,
@@ -616,4 +883,40 @@ fn default_write_batch_min() -> usize {
 
 fn default_write_batch_max() -> usize {
     100
+}
+
+fn default_key_distribution() -> String {
+    "uniform".to_string()
+}
+
+fn default_hot_key_percent() -> u32 {
+    10
+}
+
+fn default_hot_op_percent() -> u32 {
+    80
+}
+
+fn default_zipf_exponent() -> f64 {
+    1.2
+}
+
+fn default_op_mix_put_pct() -> u32 {
+    35
+}
+
+fn default_op_mix_get_pct() -> u32 {
+    20
+}
+
+fn default_op_mix_delete_pct() -> u32 {
+    45
+}
+
+fn default_op_mix_scan_pct() -> u32 {
+    0
+}
+
+fn default_op_mix_batch_get_pct() -> u32 {
+    0
 }

@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
+use engine_traits::error_injection as engine_error_injection;
 use kvproto::kvrpcpb::Op;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
 
@@ -99,6 +100,68 @@ impl SyncCoordinator {
                 None
             }
         }
+    }
+}
+
+const KEY_LOCK_SHARDS: usize = 1024;
+
+/// Key-level locking to keep shared-keyspace operations ordered per key.
+struct KeyLock {
+    shards: Vec<Mutex<()>>,
+}
+
+struct KeyLockGuard<'a> {
+    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl KeyLock {
+    fn new(shards: usize) -> Self {
+        let shard_count = shards.max(1);
+        let mut locks = Vec::with_capacity(shard_count);
+        for _ in 0..shard_count {
+            locks.push(Mutex::new(()));
+        }
+        Self { shards: locks }
+    }
+
+    fn lock_key(&self, key: &[u8]) -> KeyLockGuard<'_> {
+        let idx = self.shard_for_key(key);
+        KeyLockGuard {
+            _guards: vec![self.shards[idx].lock().unwrap()],
+        }
+    }
+
+    fn lock_keys(&self, keys: &[Vec<u8>]) -> KeyLockGuard<'_> {
+        if keys.is_empty() {
+            return KeyLockGuard { _guards: Vec::new() };
+        }
+
+        let mut shard_ids: Vec<usize> =
+            keys.iter().map(|key| self.shard_for_key(key)).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+
+        let mut guards = Vec::with_capacity(shard_ids.len());
+        for idx in shard_ids {
+            guards.push(self.shards[idx].lock().unwrap());
+        }
+        KeyLockGuard { _guards: guards }
+    }
+
+    fn lock_all(&self) -> KeyLockGuard<'_> {
+        let mut guards = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            guards.push(shard.lock().unwrap());
+        }
+        KeyLockGuard { _guards: guards }
+    }
+
+    fn shard_for_key(&self, key: &[u8]) -> usize {
+        let mut hash = 0u64;
+        for &byte in key {
+            hash = hash.wrapping_mul(131).wrapping_add(byte as u64);
+        }
+        (hash as usize) % self.shards.len()
     }
 }
 
@@ -586,8 +649,27 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         lines.push(format!("  - {}: {}", name, count));
     }
     lines.push("run_config:".to_string());
+    lines.push(format!("  - key_range: {}", config.key_range));
+    lines.push(format!("  - shared_keyspace: {}", config.shared_keyspace));
+    lines.push(format!(
+        "  - key_distribution: {}",
+        config.key_distribution.as_str()
+    ));
+    lines.push(format!("  - hot_key_percent: {}", config.hot_key_percent));
+    lines.push(format!("  - hot_op_percent: {}", config.hot_op_percent));
+    lines.push(format!("  - zipf_exponent: {:.2}", config.zipf_exponent));
+    lines.push(format!("  - value_size_min: {}", config.value_size_min));
+    lines.push(format!("  - value_size_max: {}", config.value_size_max));
     lines.push(format!("  - write_batch_min: {}", config.write_batch_min));
     lines.push(format!("  - write_batch_max: {}", config.write_batch_max));
+    lines.push(format!("  - op_mix_put_pct: {}", config.op_mix_put_pct));
+    lines.push(format!("  - op_mix_get_pct: {}", config.op_mix_get_pct));
+    lines.push(format!("  - op_mix_delete_pct: {}", config.op_mix_delete_pct));
+    lines.push(format!("  - op_mix_scan_pct: {}", config.op_mix_scan_pct));
+    lines.push(format!(
+        "  - op_mix_batch_get_pct: {}",
+        config.op_mix_batch_get_pct
+    ));
     lines.push(format!(
         "  - ops_per_refstore_sync: {}",
         config.ops_per_refstore_sync
@@ -666,18 +748,27 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         return;
     }
 
-    // Initialize error injection for whitebox testing.
-    //
-    // We use probabilistic failpoints instead of per-operation enable/disable
-    // because many code paths are async (e.g., flush/compaction happen in
-    // background threads). Per-operation failpoints would be disabled before
-    // the async code executes.
+    // Enable deterministic failpoint gating for stress threads.
     if config.fault_mode.is_whitebox() {
-        error_injection::configure_probabilistic_failpoints(config.failpoint_error_rate);
-        info!("Probabilistic failpoints configured"; "rate" => config.failpoint_error_rate);
+        engine_error_injection::enable_deterministic();
+        error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
+        info!(
+            "Deterministic failpoints configured";
+            "rate" => config.failpoint_error_rate
+        );
     }
 
     let sync_coordinator = Arc::new(SyncCoordinator::new());
+    let key_lock = if config.shared_keyspace {
+        let lock = Arc::new(KeyLock::new(KEY_LOCK_SHARDS));
+        info!(
+            "Shared keyspace lock enabled";
+            "shards" => KEY_LOCK_SHARDS
+        );
+        Some(lock)
+    } else {
+        None
+    };
     let stop_at = if config.fault_mode.is_none() {
         Some(Instant::now() + config.duration)
     } else {
@@ -694,6 +785,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         let thread_refstore = refstore.clone();
         let thread_config = config.clone();
         let thread_sync = sync_coordinator.clone();
+        let thread_key_lock = key_lock.clone();
         let panic_tx = panic_tx.clone();
         let thread_stop_at = stop_at;
         let thread_stats_tx = if use_stats {
@@ -714,6 +806,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
                         thread_refstore,
                         thread_config,
                         thread_sync,
+                        thread_key_lock,
                         thread_stop_at,
                         thread_stats_tx,
                     );
@@ -775,13 +868,20 @@ fn run_workload_thread(
     refstore: RefStore,
     config: StressConfig,
     sync_coordinator: Arc<SyncCoordinator>,
+    key_lock: Option<Arc<KeyLock>>,
     stop_at: Option<Instant>,
     stats_tx: Option<mpsc::Sender<ThreadReport>>,
 ) {
-    let mut executor = OpExecutor::new(cluster, client, refstore.clone());
+    let mut executor = OpExecutor::new(cluster, client, refstore.clone(), key_lock);
     let seed = config.seed.unwrap_or(1000);
     let mut context = ThreadContext::new(thread_id, &config, seed);
     let mut stats = WorkloadStats::new();
+
+    if config.fault_mode.is_whitebox() {
+        // Match workload RNG seeding for deterministic injection.
+        let thread_seed = seed.wrapping_add(1000).wrapping_add(thread_id as u64);
+        engine_error_injection::init_thread(thread_seed, config.failpoint_error_rate);
+    }
 
     info!("Worker thread started"; "thread" => thread_id);
 
@@ -868,14 +968,21 @@ struct OpExecutor {
     cluster: StressCluster,
     client: ClusterClient,
     refstore: RefStore,
+    key_lock: Option<Arc<KeyLock>>,
 }
 
 impl OpExecutor {
-    fn new(cluster: StressCluster, client: ClusterClient, refstore: RefStore) -> Self {
+    fn new(
+        cluster: StressCluster,
+        client: ClusterClient,
+        refstore: RefStore,
+        key_lock: Option<Arc<KeyLock>>,
+    ) -> Self {
         Self {
             cluster,
             client,
             refstore,
+            key_lock,
         }
     }
 
@@ -902,7 +1009,11 @@ impl OpExecutor {
             // Read operations (verify against RefStore)
             Operation::Get { key } => self.verify_get(&key),
             Operation::BatchGet { keys } => self.verify_batch_get(&keys),
-            Operation::Scan { start_key, limit } => self.verify_scan(&start_key, limit),
+            Operation::Scan {
+                start_key,
+                limit,
+                reverse,
+            } => self.verify_scan(&start_key, limit, reverse),
 
             // Storage operations
             Operation::Flush => self.cluster.flush(),
@@ -916,6 +1027,18 @@ impl OpExecutor {
                 target_key,
             } => self.cluster.merge_regions(&source_key, &target_key),
         }
+    }
+
+    fn lock_key(&self, key: &[u8]) -> Option<KeyLockGuard<'_>> {
+        self.key_lock.as_ref().map(|lock| lock.lock_key(key))
+    }
+
+    fn lock_keys(&self, keys: &[Vec<u8>]) -> Option<KeyLockGuard<'_>> {
+        self.key_lock.as_ref().map(|lock| lock.lock_keys(keys))
+    }
+
+    fn lock_all(&self) -> Option<KeyLockGuard<'_>> {
+        self.key_lock.as_ref().map(|lock| lock.lock_all())
     }
 
     // -------------------------------------------------------------------------
@@ -932,19 +1055,24 @@ impl OpExecutor {
     ) -> Result<()> {
         let base_num = parse_user_key_num(&key).unwrap_or(0);
 
+        let mut batch_keys = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            batch_keys.push(make_user_key(base_num + i as u64));
+        }
+        let _guard = self.lock_keys(&batch_keys);
+
         let mut mutations = Vec::with_capacity(batch_size);
         let mut batch_kvs = Vec::with_capacity(batch_size);
 
-        for i in 0..batch_size {
-            let batch_key = make_user_key(base_num + i as u64);
-            pending.set(&batch_key);
+        for batch_key in &batch_keys {
+            pending.set(batch_key);
 
             let mut mutation = Mutation::default();
             mutation.op = Op::Put;
             mutation.key = Bytes::from(batch_key.clone());
             mutation.value = Bytes::from(value.clone());
             mutations.push(mutation);
-            batch_kvs.push((batch_key, value.clone()));
+            batch_kvs.push((batch_key.clone(), value.clone()));
         }
 
         let flush_start = Instant::now();
@@ -974,18 +1102,20 @@ impl OpExecutor {
     ) -> Result<()> {
         let base_num = parse_user_key_num(&key).unwrap_or(0);
 
-        let mut mutations = Vec::with_capacity(batch_size);
         let mut batch_keys = Vec::with_capacity(batch_size);
-
         for i in 0..batch_size {
-            let batch_key = make_user_key(base_num + i as u64);
-            pending.set(&batch_key);
+            batch_keys.push(make_user_key(base_num + i as u64));
+        }
+        let _guard = self.lock_keys(&batch_keys);
+
+        let mut mutations = Vec::with_capacity(batch_size);
+        for batch_key in &batch_keys {
+            pending.set(batch_key);
 
             let mut mutation = Mutation::default();
             mutation.op = Op::Del;
             mutation.key = Bytes::from(batch_key.clone());
             mutations.push(mutation);
-            batch_keys.push(batch_key);
         }
 
         let flush_start = Instant::now();
@@ -1017,6 +1147,7 @@ impl OpExecutor {
         if pending_keys.is_empty() {
             return Ok(());
         }
+        let _guard = self.lock_keys(&pending_keys);
 
         for key in &pending_keys {
             pending.set(key);
@@ -1056,6 +1187,7 @@ impl OpExecutor {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
+        let _guard = self.lock_keys(&keys);
         for key in &keys {
             pending.set(key);
         }
@@ -1083,6 +1215,7 @@ impl OpExecutor {
     // -------------------------------------------------------------------------
 
     fn verify_get(&mut self, key: &[u8]) -> Result<()> {
+        let _guard = self.lock_key(key);
         let ts = self.client.get_ts().into_inner();
         let cluster_val = self.client.kv_get(key, ts)?;
         let refstore_val = self.refstore.get(key)?;
@@ -1094,6 +1227,7 @@ impl OpExecutor {
     }
 
     fn verify_batch_get(&mut self, keys: &[Vec<u8>]) -> Result<()> {
+        let _guard = self.lock_keys(keys);
         let ts = self.client.get_ts().into_inner();
         let cluster_vals = self.client.kv_batch_get(keys, ts)?;
 
@@ -1106,10 +1240,16 @@ impl OpExecutor {
         Ok(())
     }
 
-    fn verify_scan(&self, start_key: &[u8], limit: usize) -> Result<()> {
+    fn verify_scan(&self, start_key: &[u8], limit: usize, reverse: bool) -> Result<()> {
+        let _guard = self.lock_all();
         let end_key = scan_end_key(start_key, limit);
-        let cluster_kvs = self.cluster.scan(start_key, &end_key, limit)?;
-        let refstore_kvs = self.refstore.scan_range(start_key, &end_key, limit)?;
+        let cluster_kvs = self.cluster.scan(start_key, &end_key, limit, reverse)?;
+        let refstore_kvs = if reverse {
+            self.refstore
+                .scan_range_reverse(start_key, &end_key, limit)?
+        } else {
+            self.refstore.scan_range(start_key, &end_key, limit)?
+        };
 
         if cluster_kvs == refstore_kvs {
             return Ok(());
@@ -1125,7 +1265,7 @@ impl OpExecutor {
                 let (r_key, r_len) = Self::format_kv_info(right);
                 bail!(
                     "scan mismatch at idx={}: cluster=({:?}, {:?}), refstore=({:?}, {:?}), \
-                     start_key={:?}, limit={}, cluster_len={}, ref_len={}",
+                     start_key={:?}, limit={}, reverse={}, cluster_len={}, ref_len={}",
                     idx,
                     c_key,
                     c_len,
@@ -1133,6 +1273,7 @@ impl OpExecutor {
                     r_len,
                     String::from_utf8_lossy(start_key),
                     limit,
+                    reverse,
                     cluster_kvs.len(),
                     refstore_kvs.len()
                 );
@@ -1140,9 +1281,10 @@ impl OpExecutor {
         }
 
         bail!(
-            "scan mismatch: start_key={:?}, limit={}, cluster_len={}, ref_len={}",
+            "scan mismatch: start_key={:?}, limit={}, reverse={}, cluster_len={}, ref_len={}",
             String::from_utf8_lossy(start_key),
             limit,
+            reverse,
             cluster_kvs.len(),
             refstore_kvs.len()
         )
