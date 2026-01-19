@@ -1243,8 +1243,7 @@ impl ShardMeta {
             self.add_file(file.id, FileMeta::from_vector_index_file(file));
         }
 
-        let is_delete_marker =
-            update_vec_idx.snap_version == 0 && update_vec_idx.get_added().is_empty();
+        let is_delete_marker = update_vec_idx.snap_version == 0;
 
         if let Some(pos) = self
             .vector_indexes

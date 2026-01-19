@@ -1385,8 +1385,7 @@ impl EngineCore {
             return;
         }
         let update_vector_index = cs.get_update_vector_index();
-        let is_delete_marker =
-            update_vector_index.snap_version == 0 && update_vector_index.added.is_empty();
+        let is_delete_marker = update_vector_index.snap_version == 0;
         let data = shard.get_data();
         let index_in_schema = data
             .schema_file
