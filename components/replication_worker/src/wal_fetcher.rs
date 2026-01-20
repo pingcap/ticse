@@ -10,7 +10,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use collections::{HashMap, HashMapExt};
+use collections::{HashMap, HashMapEntry, HashMapExt};
 use http::StatusCode;
 use kvengine::dfs::Dfs;
 use merged_engine::StoreProgress;
@@ -117,7 +117,9 @@ pub(crate) fn spawn_wal_fetcher(
     config: &ReplicationWorkerConfig,
     handle: tokio::runtime::Handle,
 ) -> WalFetcherHandle {
-    let (request_tx, request_rx) = mpsc::channel(1);
+    // This channel must not be lossy: dropped `Applied`/`Synced` feedback can cause the fetcher
+    // to compute overlapping ranges, triggering store progress mismatch on apply.
+    let (request_tx, request_rx) = mpsc::channel(8);
     let (apply_batch_tx, apply_batch_rx) = mpsc::channel(APPLY_BATCH_CHANNEL_CAPACITY);
 
     let io = Arc::new(RealWalFetcherIo::new(
@@ -379,6 +381,14 @@ struct WalFetcher {
     request_rx: mpsc::Receiver<RequestFetch>,
 
     active: Option<ActiveTarget>,
+    /// True once a batch has been emitted and must not be followed by another batch until the
+    /// replication worker reports a successful `sync_merged` via `RequestFetchPhase::Synced`.
+    ///
+    /// This is the key backpressure boundary: the fetch stage must not get ahead of the apply
+    /// stage, otherwise the fetcher can compute overlapping `(start_off, end_off)` ranges (because
+    /// it hasn't observed apply feedback yet), which will trigger `MergedEngine::update_wal`
+    /// `StoreProgressMismatch` on apply.
+    batch_inflight: bool,
     store_progresses: HashMap<u64, StoreProgress>,
 }
 
@@ -409,6 +419,7 @@ impl WalFetcher {
             apply_batch_tx,
             request_rx,
             active: None,
+            batch_inflight: false,
             store_progresses: HashMap::default(),
         }
     }
@@ -422,9 +433,10 @@ impl WalFetcher {
     }
 
     async fn handle_request(&mut self, req: RequestFetch) -> Result<()> {
-        self.refresh_store_progresses(req.store_progresses);
+        self.merge_store_progresses(req.store_progresses);
 
         if req.phase == RequestFetchPhase::Synced {
+            self.batch_inflight = false;
             if let Some(ts) = req.advanced_target_ts {
                 self.synced_target_ts.set(ts);
                 if self
@@ -440,15 +452,33 @@ impl WalFetcher {
         self.ensure_active_target().await?;
 
         match req.phase {
-            RequestFetchPhase::Init | RequestFetchPhase::Synced => self.emit_next_batch().await,
+            RequestFetchPhase::Init => {
+                if self.batch_inflight {
+                    Ok(())
+                } else {
+                    self.emit_next_batch().await
+                }
+            }
+            RequestFetchPhase::Synced => self.emit_next_batch().await,
             RequestFetchPhase::Applied => Ok(()),
         }
     }
 
-    fn refresh_store_progresses(&mut self, progresses: Vec<StoreProgress>) {
-        self.store_progresses.clear();
-        self.store_progresses
-            .extend(progresses.into_iter().map(|p| (p.store_id, p)));
+    fn merge_store_progresses(&mut self, progresses: Vec<StoreProgress>) {
+        for p in progresses {
+            match self.store_progresses.entry(p.store_id) {
+                HashMapEntry::Occupied(mut e) => {
+                    if p.epoch > e.get().epoch
+                        || (p.epoch == e.get().epoch && p.offset > e.get().offset)
+                    {
+                        e.insert(p);
+                    }
+                }
+                HashMapEntry::Vacant(e) => {
+                    e.insert(p);
+                }
+            }
+        }
     }
 
     async fn ensure_active_target(&mut self) -> Result<()> {
@@ -528,6 +558,7 @@ impl WalFetcher {
 
             self.active = Some(active);
             permit.send(FetchedWalsBatch { items, advance_to });
+            self.batch_inflight = true;
             return Ok(());
         }
     }
@@ -943,6 +974,10 @@ impl UpdateWalError {
 mod tests {
     use super::*;
 
+    use std::io::Write;
+
+    use test_pd_client::TestPdClient;
+
     #[test]
     fn test_effective_concurrency_by_budget() {
         // Budget < single fetch bytes => concurrency 1.
@@ -1070,5 +1105,177 @@ mod tests {
             }),
         };
         assert!(!err.err_is_force_advance_eligible());
+    }
+
+    struct FakeIo;
+
+    #[async_trait]
+    impl WalFetcherIo for FakeIo {
+        async fn fetch_from_store(
+            &self,
+            store_id: u64,
+            _status_address: &str,
+            epoch_id: u32,
+            start_off: u64,
+            end_off: u64,
+            spool_dir: &Path,
+        ) -> Result<(StatusCode, native_br::common::TempLocalObject, u64)> {
+            let read_len = end_off.saturating_sub(start_off);
+            let mut obj = create_temp_wal_spool_object(spool_dir, store_id, epoch_id, start_off)?;
+            let mut remaining = read_len;
+            let buf = [0u8; 4096];
+            while remaining > 0 {
+                let n = (buf.len() as u64).min(remaining) as usize;
+                obj.write_all(&buf[..n])
+                    .map_err(|e| -> Error { box_err!("write fake spool failed: {:?}", e) })?;
+                remaining -= n as u64;
+            }
+            obj.flush()
+                .map_err(|e| -> Error { box_err!("flush fake spool failed: {:?}", e) })?;
+            obj.close();
+            Ok((StatusCode::PARTIAL_CONTENT, obj, read_len))
+        }
+
+        async fn fetch_from_s3(
+            &self,
+            _store_id: u64,
+            _epoch_id: u32,
+            _start_off: u64,
+            _target: StoreProgress,
+            _spool_dir: &Path,
+        ) -> Result<(native_br::common::TempLocalObject, u64, bool)> {
+            Err(box_err!("unexpected s3 fetch in test"))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_duplicate_emit_before_synced() {
+        let dir = test_util::temp_dir(Some("wal_fetcher_no_dup_emit"), false);
+
+        let target_ts = TimeStamp::new(42);
+        let store_id = 6;
+        let start_off = 32 * 1024;
+        let end_off = 96 * 1024;
+
+        let mut targets = StoreWalProgresses::default();
+        targets.insert(
+            store_id,
+            Some(StoreProgress {
+                store_id,
+                epoch: 1,
+                offset: end_off,
+            }),
+        );
+
+        let wal_targets = WalProgressTargets::default();
+        wal_targets.push_back((target_ts, targets.clone()));
+
+        let (apply_batch_tx, mut apply_batch_rx) = mpsc::channel(8);
+        let (_request_tx, request_rx) = mpsc::channel(8);
+
+        let mut fetcher = WalFetcher::new(
+            Arc::new(FakeIo),
+            Arc::new(TestPdClient::new(1, false)),
+            dir.path().to_path_buf(),
+            wal_targets,
+            ArcTimeStamp::from(TimeStamp::new(1)),
+            /* tolerate_store_err */ 0,
+            /* max_bytes_per_batch */ 1024 * 1024,
+            /* max_single_fetch_bytes */ 1024 * 1024,
+            /* max_fetch_concurrency */ 8,
+            apply_batch_tx,
+            request_rx,
+        );
+
+        // Pre-seed an active target and store address map to avoid PD calls in unit tests.
+        let mut store_status_addr = HashMap::default();
+        store_status_addr.insert(store_id, "http://127.0.0.1:0".to_string());
+        fetcher.active = Some(ActiveTarget {
+            ts: target_ts,
+            targets,
+            rr_cursor: 0,
+            store_status_addr,
+            errors: HashMap::default(),
+        });
+
+        // First Init => emit one batch.
+        fetcher
+            .handle_request(RequestFetch {
+                phase: RequestFetchPhase::Init,
+                store_progresses: vec![StoreProgress {
+                    store_id,
+                    epoch: 1,
+                    offset: start_off,
+                }],
+                advanced_target_ts: None,
+            })
+            .await
+            .unwrap();
+        let _batch1 = apply_batch_rx.recv().await.unwrap();
+
+        // Second Init before Synced => must not emit another batch, even though the apply channel
+        // has been drained (the worker "received" the first batch but hasn't synced yet).
+        fetcher
+            .handle_request(RequestFetch {
+                phase: RequestFetchPhase::Init,
+                store_progresses: vec![StoreProgress {
+                    store_id,
+                    epoch: 1,
+                    offset: start_off,
+                }],
+                advanced_target_ts: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_batch_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn test_merge_store_progresses_never_regresses() {
+        let dir = test_util::temp_dir(Some("wal_fetcher_merge_progress"), false);
+        let wal_targets = WalProgressTargets::default();
+        let (apply_batch_tx, _apply_batch_rx) = mpsc::channel(1);
+        let (_request_tx, request_rx) = mpsc::channel(1);
+
+        let mut fetcher = WalFetcher::new(
+            Arc::new(FakeIo),
+            Arc::new(TestPdClient::new(1, false)),
+            dir.path().to_path_buf(),
+            wal_targets,
+            ArcTimeStamp::from(TimeStamp::new(1)),
+            0,
+            1,
+            1,
+            1,
+            apply_batch_tx,
+            request_rx,
+        );
+
+        fetcher.merge_store_progresses(vec![StoreProgress {
+            store_id: 1,
+            epoch: 1,
+            offset: 100,
+        }]);
+        fetcher.merge_store_progresses(vec![StoreProgress {
+            store_id: 1,
+            epoch: 1,
+            offset: 50,
+        }]);
+        assert_eq!(fetcher.store_progresses.get(&1).unwrap().offset, 100);
+
+        fetcher.merge_store_progresses(vec![StoreProgress {
+            store_id: 1,
+            epoch: 2,
+            offset: 0,
+        }]);
+        fetcher.merge_store_progresses(vec![StoreProgress {
+            store_id: 1,
+            epoch: 1,
+            offset: 200,
+        }]);
+        assert_eq!(fetcher.store_progresses.get(&1).unwrap().epoch, 2);
     }
 }

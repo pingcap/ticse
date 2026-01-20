@@ -159,6 +159,7 @@ pub struct ReplicationWorker {
     pending_wals_batch: Option<PendingWalsBatch>,
     wal_fetcher_started: bool,
     wal_fetcher_had_sync: bool,
+    pending_fetch_request: Option<RequestFetch>,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
     incr_scan_concurrency_limit: Arc<Semaphore>,
@@ -316,6 +317,7 @@ impl ReplicationWorker {
             pending_wals_batch: None,
             wal_fetcher_started: false,
             wal_fetcher_had_sync: false,
+            pending_fetch_request: None,
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
             incr_scan_concurrency_limit,
@@ -1367,6 +1369,7 @@ impl ReplicationWorker {
         if self.wal_fetcher.is_none() {
             return Ok(());
         }
+        self.flush_fetch_request()?;
 
         if self.pending_wals_batch.is_none() {
             let batch = self.wal_fetcher.as_mut().unwrap().try_recv_batch()?;
@@ -1424,6 +1427,7 @@ impl ReplicationWorker {
                 self.apply_ctx.flush_observer();
                 self.wal_fetcher_had_sync = true;
                 self.send_fetch_request(RequestFetchPhase::Synced, advance_to)?;
+                self.flush_fetch_request()?;
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
@@ -1446,16 +1450,76 @@ impl ReplicationWorker {
         let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
             return Ok(());
         };
+        let request_tx = wal_fetcher.request_tx();
+
+        if !self.should_replace_pending_fetch_request(phase, advanced_target_ts) {
+            self.flush_fetch_request()?;
+            return Ok(());
+        }
+
         let mut store_progresses = Vec::new();
         self.merged_engine.collect_store_progresses(&mut store_progresses);
-        let req = RequestFetch {
+        self.pending_fetch_request = Some(RequestFetch {
             phase,
             store_progresses,
             advanced_target_ts,
-        };
-        // Best-effort: do not block the worker loop.
-        let _ = wal_fetcher.request_tx().try_send(req);
+        });
+
+        // Do not block the worker loop; retry in later iterations if the channel is full.
+        self.flush_fetch_request_with_tx(&request_tx)?;
         Ok(())
+    }
+
+    fn flush_fetch_request(&mut self) -> Result<()> {
+        let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
+            return Ok(());
+        };
+        let request_tx = wal_fetcher.request_tx();
+        self.flush_fetch_request_with_tx(&request_tx)
+    }
+
+    fn flush_fetch_request_with_tx(
+        &mut self,
+        request_tx: &tokio::sync::mpsc::Sender<RequestFetch>,
+    ) -> Result<()> {
+        let Some(req) = self.pending_fetch_request.take() else {
+            return Ok(());
+        };
+        match request_tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(req)) => {
+                self.pending_fetch_request = Some(req);
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_req)) => {
+                Err(box_err!("wal fetcher stopped"))
+            }
+        }
+    }
+
+    fn should_replace_pending_fetch_request(
+        &self,
+        new_phase: RequestFetchPhase,
+        new_advanced_target_ts: Option<TimeStamp>,
+    ) -> bool {
+        let Some(existing) = &self.pending_fetch_request else {
+            return true;
+        };
+        // Never downgrade a request that carries an `advanced_target_ts`.
+        if existing.advanced_target_ts.is_some() && new_advanced_target_ts.is_none() {
+            return false;
+        }
+
+        let rank = |phase: RequestFetchPhase| -> u8 {
+            match phase {
+                RequestFetchPhase::Init => 0,
+                RequestFetchPhase::Applied => 1,
+                RequestFetchPhase::Synced => 2,
+            }
+        };
+        let existing_rank = (existing.advanced_target_ts.is_some() as u8, rank(existing.phase));
+        let new_rank = (new_advanced_target_ts.is_some() as u8, rank(new_phase));
+        new_rank >= existing_rank
     }
 
     fn apply_fetched_wals_batch(&mut self, batch: &mut FetchedWalsBatch) -> Result<()> {
