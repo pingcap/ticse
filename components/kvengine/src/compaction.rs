@@ -3466,7 +3466,7 @@ async fn load_blob_tables(
     for &id in blob_table_ids {
         let afs = fs.clone();
         let task = fs.get_runtime().spawn(async move {
-            afs.read_file(id, opts)
+            afs.read_file(id, opts.with_type(FileType::Blob))
                 .await
                 .map(|data| (id, data))
                 .map_err(|e| Error::DfsError(e))
@@ -5472,9 +5472,7 @@ async fn columnar_major_compact_for_add_tables(
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
-    let opts = dfs::Options::default()
-        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
-        .with_type(FileType::Blob);
+    let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
