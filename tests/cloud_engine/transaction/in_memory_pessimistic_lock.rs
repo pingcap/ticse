@@ -5,8 +5,9 @@
 //! These tests verify that in-memory pessimistic locks are correctly handled
 //! during region changes (split, leader transfer).
 
-use std::{thread, time::Duration};
+use std::{sync::mpsc::sync_channel, thread, time::Duration};
 
+use kvproto::kvrpcpb::{self, Op};
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
 use test_cloud_server::{client::TxnMutations, ServerCluster};
@@ -1490,5 +1491,76 @@ fn test_memory_limit_enforcement() {
         );
     }
 
+    cluster.stop();
+}
+
+#[test]
+fn test_lock_table_check_epoch() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    let region_id = client.get_region_id(&key);
+
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let other_peer = cluster
+        .get_other_peer(region_id)
+        .expect("no other peer found");
+
+    let (fp_tx, fp_rx) = sync_channel(0);
+    fail::cfg_callback("acquire_pessimistic_lock", move || {
+        fp_tx.send(()).unwrap();
+    })
+    .unwrap();
+
+    let store_id = leader.get_store_id();
+    let kv_client = client.get_kv_client(store_id);
+    let ctx = client
+        .new_rpc_ctx(region_id, &key)
+        .expect("failed to create context");
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::PessimisticLock);
+    mutation.set_key(key.clone());
+    let mut req = kvrpcpb::PessimisticLockRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_start_version(10);
+    req.set_for_update_ts(10);
+    req.set_primary_lock(key.clone());
+
+    let lock_resp = thread::spawn(move || kv_client.kv_pessimistic_lock(&req).unwrap());
+
+    // transfer leader twice, the leader is in the original node, but version is
+    // changed
+    cluster.transfer_leader(region_id, other_peer.clone());
+    assert!(
+        cluster.wait_leader(region_id, other_peer.clone(), Duration::from_secs(10)),
+        "leader transfer to other peer should complete"
+    );
+    cluster.transfer_leader(region_id, leader.clone());
+    assert!(
+        cluster.wait_leader(region_id, leader, Duration::from_secs(10)),
+        "leader transfer back should complete"
+    );
+
+    // assert: version change should cause the request to fail with stale command
+    // error
+    fp_rx.recv().unwrap();
+    let resp = lock_resp.join().unwrap();
+    assert!(resp.get_region_error().has_stale_command());
+
+    fail::remove("acquire_pessimistic_lock");
     cluster.stop();
 }
