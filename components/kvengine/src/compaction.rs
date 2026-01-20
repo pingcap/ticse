@@ -5241,12 +5241,7 @@ async fn major_compact(
     let mut ret = pb::MajorCompaction::new();
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(
-        fs.clone(),
-        &major_compaction.blob_tables,
-        opts.with_type(FileType::Blob),
-    )
-    .await?;
+    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
