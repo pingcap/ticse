@@ -1052,4 +1052,138 @@ mod tests {
         encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
         assert_eq!(decrypted, b"hello");
     }
+
+    #[test]
+    fn test_get_or_decrypt_master_key() {
+        // Setup: generate a test master key and encryption meta
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let rt = new_test_runtime();
+        let (master_key, master_key_ciphertext) =
+            rt.block_on(config.generate_new_master_key()).unwrap();
+
+        let keyspace_id = 200;
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.set_keyspace_id(keyspace_id);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        m.set_master_key(mk);
+
+        let data_key = master_key.generate_encryption_key();
+        m.mut_current().data_key_id = data_key.get_key_id();
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        m.mut_data_keys().insert(data_key.get_key_id(), dk);
+
+        // Test: get_or_decrypt_master_key should return the correct master key
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let decrypted_master_key = mgr.get_or_decrypt_master_key(&m).unwrap();
+
+        // Verify: the decrypted master key should be able to generate valid data keys
+        let new_data_key = decrypted_master_key.generate_encryption_key();
+        let mut test_data = vec![];
+        new_data_key.encrypt(b"test data", 456, 78, &mut test_data);
+
+        // Re-decrypt the new data key using the master key export and verify
+        let reloaded_key = decrypted_master_key
+            .decrypt_encryption_key(&new_data_key.export())
+            .unwrap();
+        let mut decrypted_data = vec![];
+        reloaded_key.decrypt(&test_data, 456, 78, &mut decrypted_data);
+        assert_eq!(decrypted_data, b"test data");
+
+        // Verify: calling get_or_decrypt_master_key again returns cached entry
+        let decrypted_master_key2 = mgr.get_or_decrypt_master_key(&m).unwrap();
+        assert_eq!(
+            decrypted_master_key.export(),
+            decrypted_master_key2.export()
+        );
+    }
+
+    #[test]
+    fn test_encryption_meta_roundtrip() {
+        // Setup: create a complete encryption meta with master key and data keys
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let rt = new_test_runtime();
+        let (master_key, master_key_ciphertext) =
+            rt.block_on(config.generate_new_master_key()).unwrap();
+
+        let keyspace_id = 300;
+        let mut original_meta = kvenginepb::EncryptionMeta::default();
+        original_meta.set_keyspace_id(keyspace_id);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.region = "us-west-2".to_owned();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        original_meta.set_master_key(mk);
+
+        // Add multiple data keys
+        let data_key1 = master_key.generate_encryption_key();
+        let data_key2 = master_key.generate_encryption_key();
+
+        for key in [&data_key1, &data_key2] {
+            let mut dk = kvenginepb::DataKey::new();
+            dk.set_ciphertext(key.export());
+            original_meta.mut_data_keys().insert(key.get_key_id(), dk);
+        }
+
+        // Set current epoch
+        let mut current_epoch = kvenginepb::EncryptionEpoch::default();
+        current_epoch.set_file_id(12345);
+        current_epoch.set_data_key_id(data_key2.get_key_id());
+        current_epoch.set_created_at(1000);
+        original_meta.set_current(current_epoch);
+
+        // Serialize to bytes
+        let meta_bytes = original_meta.write_to_bytes().unwrap();
+
+        // Deserialize and verify all fields match
+        let mut loaded_meta = kvenginepb::EncryptionMeta::default();
+        loaded_meta.merge_from_bytes(&meta_bytes).unwrap();
+
+        assert_eq!(loaded_meta.keyspace_id, original_meta.keyspace_id);
+        assert_eq!(
+            loaded_meta.get_master_key().vendor,
+            original_meta.get_master_key().vendor
+        );
+        assert_eq!(
+            loaded_meta.get_master_key().region,
+            original_meta.get_master_key().region
+        );
+        assert_eq!(
+            loaded_meta.get_master_key().ciphertext,
+            original_meta.get_master_key().ciphertext
+        );
+        assert_eq!(
+            loaded_meta.get_current().file_id,
+            original_meta.get_current().file_id
+        );
+        assert_eq!(
+            loaded_meta.get_current().data_key_id,
+            original_meta.get_current().data_key_id
+        );
+        assert_eq!(loaded_meta.data_keys.len(), original_meta.data_keys.len());
+
+        // Verify data keys can be decrypted correctly after roundtrip
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let decrypted_master_key = mgr.get_or_decrypt_master_key(&loaded_meta).unwrap();
+
+        for (key_id, dk) in loaded_meta.get_data_keys() {
+            let loaded_data_key = decrypted_master_key
+                .decrypt_encryption_key(&dk.ciphertext)
+                .unwrap();
+            assert_eq!(loaded_data_key.get_key_id(), *key_id);
+
+            // Verify encryption/decryption works
+            let mut encrypted = vec![];
+            loaded_data_key.encrypt(b"roundtrip test", 999, 1, &mut encrypted);
+            let mut decrypted = vec![];
+            loaded_data_key.decrypt(&encrypted, 999, 1, &mut decrypted);
+            assert_eq!(decrypted, b"roundtrip test");
+        }
+    }
 }
