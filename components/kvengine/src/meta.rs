@@ -190,12 +190,13 @@ impl ShardMeta {
             TxnFileRefPropertyHelper::from_property(self.properties.get(TXN_FILE_REF))
                 .unwrap()
                 .into_txn_file_locks(self.data_sequence);
+        self.txn_file_locks = txn_file_locks;
+
         debug!(
             "{} rebuild_txn_file_locks: {}",
             self.tag(),
             self.txn_file_locks
         );
-        self.txn_file_locks = txn_file_locks;
     }
 
     pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {

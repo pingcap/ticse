@@ -136,8 +136,8 @@ impl CdcApplyObserver {
 impl ApplyObserver for CdcApplyObserver {
     fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
         if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
-            assert_eq!(wb.num_entries(), 0);
-            return self.on_apply_txn_file(
+            debug_assert_eq!(wb.cf_len(WRITE_CF) + wb.cf_len(LOCK_CF), 0);
+            self.on_apply_txn_file(
                 region_id,
                 region_version,
                 log_index,
@@ -145,7 +145,7 @@ impl ApplyObserver for CdcApplyObserver {
             );
         }
 
-        if wb.num_entries() == 0 {
+        if wb.cf_len(WRITE_CF) + wb.cf_len(LOCK_CF) == 0 {
             return;
         }
 
