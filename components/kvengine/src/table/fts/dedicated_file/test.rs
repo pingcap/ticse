@@ -3,7 +3,6 @@
 use std::{
     convert::TryFrom,
     io::Cursor,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,7 +11,10 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
-use tantivy::Directory;
+use tantivy::{
+    IndexSettings, doc,
+    schema::{SchemaBuilder, TEXT},
+};
 use tikv_util::codec::number::NumberEncoder;
 
 use super::*;
@@ -38,19 +40,48 @@ impl DedicatedFile<()> {
 
 pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
     let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    let files = [
-        ("meta.json", b"{}" as &[u8]),
-        (".managed.json", b"{}"),
-        ("seg_1.term", b"term"),
-        ("seg_1.idx", b"idx"),
-        ("seg_1.pos", b"pos"),
-        ("seg_1.store", b"store"),
-        ("seg_1.fast", b"fast"),
-        ("seg_1.fieldnorm", b"fieldnorm"),
-    ];
-    for (name, data) in files {
-        dir.atomic_write(Path::new(name), data).unwrap();
+    let (schema, body_field) = {
+        let mut builder = SchemaBuilder::new();
+        let body_field = builder.add_text_field("body", TEXT);
+        (builder.build(), body_field)
+    };
+    let settings = IndexSettings::default();
+    let index = tantivy::Index::create(dir.clone(), schema, settings).unwrap();
+    // Tantivy enforces a 15MB minimum arena. Use the minimum to avoid
+    // InvalidArgument.
+    let mut writer = index.writer(15_000_000).unwrap();
+    writer
+        .add_document(doc!(body_field => "hello world"))
+        .unwrap();
+    writer.commit().unwrap();
+    index.load_metas().unwrap();
+    dir
+}
+
+pub fn dummy_tantivy_dir_with_document(
+    doc: Vec<&str>,
+) -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
+    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
+
+    let (schema, body_field) = {
+        let mut builder = SchemaBuilder::new();
+        let body_field = builder.add_text_field("body", TEXT);
+        (builder.build(), body_field)
+    };
+
+    let settings = IndexSettings::default();
+    let index = tantivy::Index::create(dir.clone(), schema, settings).unwrap();
+
+    // Tantivy enforces a 15MB minimum arena.
+    let mut writer = index.writer(15_000_000).unwrap();
+
+    for text in doc {
+        writer.add_document(doc!(body_field => text)).unwrap();
     }
+
+    writer.commit().unwrap();
+    index.load_metas().unwrap();
+
     dir
 }
 
@@ -734,4 +765,217 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
             .contains("DedicatedFile footer offsets not monotonic")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod ia_segment_tests {
+    use anyhow::Result;
+
+    use super::*;
+
+    fn make_layout(
+        idx_offset: u64,
+        idx_size: u64,
+        pos_offset: u64,
+        pos_size: u64,
+    ) -> ftspb::TantivyIndexLayout {
+        let mut layout = ftspb::TantivyIndexLayout::new();
+        let mut idx = ftspb::OffsetSize::new();
+        idx.set_offset(idx_offset);
+        idx.set_size(idx_size);
+        layout.set_idx(idx);
+
+        let mut pos = ftspb::OffsetSize::new();
+        pos.set_offset(pos_offset);
+        pos.set_size(pos_size);
+        layout.set_pos(pos);
+        layout
+    }
+
+    fn make_props(
+        idx_offsets: Vec<u64>,
+        pos_offsets: Vec<u64>,
+        idx_offset: u64,
+        idx_size: u64,
+        pos_offset: u64,
+        pos_size: u64,
+    ) -> ftspb::DedFilePropBlock {
+        let mut props = ftspb::DedFilePropBlock::new();
+        props.set_lp_key(b"lp".to_vec());
+        props.set_tantivy_layout(make_layout(idx_offset, idx_size, pos_offset, pos_size));
+        props.set_idx_segment_offsets(idx_offsets);
+        props.set_pos_segment_offsets(pos_offsets);
+        props
+    }
+
+    #[test]
+    fn test_generate_ia_segment_boundaries_merge_offsets() -> Result<()> {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 100, 200, 400];
+
+        let props = make_props(vec![0, 128, 256], vec![0, 64], 0, 500, 500, 200);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 400;
+        footer.iblock_offset = 1100;
+
+        let offsets = generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 150)?;
+        assert_eq!(offsets, vec![0, 200, 400, 528, 656, 900, 964, 1100]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_generate_ia_segment_boundaries_missing_idx_offsets() {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(Vec::new(), vec![0], 0, 128, 128, 64);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let err =
+            generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
+        assert!(err.to_string().contains("missing .idx segment offsets"));
+    }
+
+    #[test]
+    fn test_generate_ia_segment_boundaries_non_monotonic_offsets() {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(vec![0, 64, 32], vec![0], 0, 128, 128, 64);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let err =
+            generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
+        assert!(err.to_string().contains("not monotonic"));
+    }
+
+    #[test]
+    fn test_generate_ia_segment_boundaries_offsets_out_of_range() {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(vec![0, 256], vec![0], 0, 128, 128, 64);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let err =
+            generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
+        assert!(err.to_string().contains("exceeds file size"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_ia_segments() -> Result<()> {
+        use std::io::Cursor;
+
+        use super::test::dummy_tantivy_dir_with_document;
+
+        fn assert_offsets(label: &str, offsets: &[u64], file_size: u64) {
+            if file_size == 0 {
+                assert!(
+                    offsets.is_empty(),
+                    "{} offsets should be empty when file size is 0",
+                    label
+                );
+                return;
+            }
+            assert!(
+                !offsets.is_empty(),
+                "{} offsets should not be empty for non-empty file",
+                label
+            );
+            assert_eq!(offsets[0], 0, "{} offsets must start at 0", label);
+            for window in offsets.windows(2) {
+                assert!(
+                    window[0] < window[1],
+                    "{} offsets not strictly increasing: {:?}",
+                    label,
+                    offsets
+                );
+            }
+            for &offset in offsets {
+                assert!(
+                    offset <= file_size,
+                    "{} offset {} exceeds file size {}",
+                    label,
+                    offset,
+                    file_size
+                );
+            }
+        }
+
+        let mut buffer = Vec::new();
+        let mut options = builder::DedicatedFileBuilderOptions::default();
+        options.handle_block_size = 1024; // set to 1 KB size
+        options.ia_segment_size = 16; // set ia segment size to 2B size
+        let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+            builder::DedicatedFileBuilder::new(
+                Cursor::new(&mut buffer),
+                options,
+                1,
+                0,
+                b"test_lp",
+            )?;
+
+        for i in 0..4 {
+            builder.add_pk(i, 1000, false)?;
+        }
+
+        let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec![
+            "hello world",
+            "tantivy is fast",
+            "rust search engine",
+            "engine system",
+        ]))?;
+
+        let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+
+        let dedicated_file = dedicated_file.as_int().unwrap();
+
+        let props = dedicated_file.props();
+        let layout = props.get_tantivy_layout();
+        let idx_size = layout.get_idx().get_size();
+        let pos_size = layout.get_pos().get_size();
+
+        assert_offsets(".idx", props.get_idx_segment_offsets(), idx_size);
+        assert_offsets(".pos", props.get_pos_segment_offsets(), pos_size);
+
+        let segments = DedicatedFile::generate_ia_segment_boundaries(
+            dedicated_file.file().as_ref(),
+            options.ia_segment_size,
+        )?;
+        assert!(!segments.is_empty(), "segment offsets should not be empty");
+        assert_eq!(segments[0], 0, "segment offsets must start at 0");
+        for window in segments.windows(2) {
+            assert!(
+                window[0] < window[1],
+                "segment offsets not strictly increasing: {:?}",
+                segments
+            );
+        }
+        let data_block_end = dedicated_file.footer().iblock_offset;
+        for &offset in &segments {
+            assert!(
+                offset <= data_block_end,
+                "segment offset {} exceeds data block end {}",
+                offset,
+                data_block_end
+            );
+        }
+        assert_eq!(
+            segments.last().copied(),
+            Some(data_block_end),
+            "segment offsets must end at data block end"
+        );
+
+        Ok(())
+    }
 }

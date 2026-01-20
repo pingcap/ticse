@@ -541,6 +541,15 @@ impl Default for IaConfig {
 }
 
 impl IaConfig {
+    /// Returns a validated IA segment size in bytes.
+    pub fn segment_size_u64(&self) -> u64 {
+        if self.segment_size <= 0 {
+            IA_SEGMENT_SIZE_DEF as u64
+        } else {
+            self.segment_size as u64
+        }
+    }
+
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
         let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
         let sync_read_concurrency = if self.disable_sync_read {

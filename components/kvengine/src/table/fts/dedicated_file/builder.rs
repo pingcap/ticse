@@ -1,18 +1,30 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, convert::TryFrom, io::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::TryFrom,
+    io::Write,
+};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use stable_deref_trait::StableDeref;
+use tantivy::{
+    common::{BinarySerializable, VInt},
+    directory::FileSlice,
+    schema::Field,
+    termdict::TermDictionary,
+};
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
 use super::DedicatedFileFooter;
 use crate::{
     codecutil::next_aligned_offset,
+    ia::util::IaConfig,
     table::{
         ChecksumType,
         fts::iter::{CommonPk, IntPk, PkType},
@@ -40,6 +52,8 @@ pub struct DedicatedFileBuilderOptions {
     /// Number of handles grouped into a single rank entry for fast doc-id
     /// lookup. Must be greater than 0.
     pub handle_rank_stride: u32,
+    /// Target IA segment size used to build term-aligned offsets for .idx/.pos.
+    pub ia_segment_size: u64,
 }
 
 impl Default for DedicatedFileBuilderOptions {
@@ -48,6 +62,7 @@ impl Default for DedicatedFileBuilderOptions {
             handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
             handle_rank_stride: 10_000,
+            ia_segment_size: IaConfig::default().segment_size_u64(),
         }
     }
 }
@@ -105,6 +120,332 @@ impl WrittenSize for Vec<u8> {
     fn written_size(&self) -> usize {
         self.len()
     }
+}
+
+const IDX_HEADER_LEN: u64 = 8;
+// ManagedDirectory footer metadata: [u32 footer_len][u32 magic].
+const TANTIVY_FOOTER_MAGIC_NUMBER: u32 = 1337;
+const TANTIVY_FOOTER_MAX_LEN: u32 = 50_000;
+
+struct BytesStableDeref(Bytes);
+
+impl std::ops::Deref for BytesStableDeref {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+unsafe impl StableDeref for BytesStableDeref {}
+
+struct TermAlignedOffsetsBuilder {
+    label: &'static str,
+    target: u64,
+    file_size: u64,
+    seg_start: u64,
+    last_end: u64,
+    offsets: Vec<u64>,
+}
+
+impl TermAlignedOffsetsBuilder {
+    fn new(label: &'static str, target: u64, file_size: u64) -> Result<Self> {
+        if target == 0 {
+            bail!("{label} ia_segment_size must be greater than 0");
+        }
+        Ok(Self {
+            label,
+            target,
+            file_size,
+            seg_start: 0,
+            last_end: 0,
+            offsets: vec![0],
+        })
+    }
+
+    #[cfg(test)]
+    fn push_term_end(&mut self, base: u64, header: u64, end: u64) -> Result<()> {
+        let abs_end = base
+            .checked_add(header)
+            .and_then(|v| v.checked_add(end))
+            .ok_or_else(|| anyhow!("{} end offset overflow", self.label))?;
+        self.push_abs_end(abs_end)
+    }
+
+    fn push_abs_end(&mut self, abs_end: u64) -> Result<()> {
+        if abs_end < self.last_end {
+            bail!(
+                "{} terminfo range not monotonic: prev_end={}, end={}",
+                self.label,
+                self.last_end,
+                abs_end
+            );
+        }
+        if abs_end > self.file_size {
+            bail!(
+                "{} terminfo end {} exceeds file size {}",
+                self.label,
+                abs_end,
+                self.file_size
+            );
+        }
+        self.last_end = abs_end;
+        let next_boundary = self
+            .seg_start
+            .checked_add(self.target)
+            .ok_or_else(|| anyhow!("{} segment boundary overflow", self.label))?;
+        if abs_end >= next_boundary {
+            self.offsets.push(abs_end);
+            self.seg_start = abs_end;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<u64> {
+        self.offsets
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompositeEntry {
+    field_id: u32,
+    idx: usize,
+    start: u64,
+    end: u64,
+}
+
+// Parse Tantivy composite file footer after stripping the ManagedDirectory
+// footer. Composite layout: data | footer(payload) | u32 footer_len.
+// footer(payload) encodes:
+// - VInt num_entries: number of sub-files in the composite (per field/index).
+// - repeated entries:
+//   * VInt offset_delta: delta to previous start offset (first is absolute).
+//   * Field(u32): schema field id.
+//   * VInt idx: field sub-file index (usually 0).
+fn parse_composite_entries(label: &'static str, data: &Bytes) -> Result<Vec<CompositeEntry>> {
+    if data.len() < 4 {
+        bail!("{label} composite file too small: {}", data.len());
+    }
+    let footer_len_off = data.len() - 4;
+    let mut footer_len_bytes = &data[footer_len_off..];
+    let footer_len = u32::deserialize(&mut footer_len_bytes)? as usize;
+    if footer_len > footer_len_off {
+        bail!(
+            "{label} composite footer length {} exceeds file size {}",
+            footer_len,
+            data.len()
+        );
+    }
+    let footer_start = footer_len_off - footer_len;
+    let mut footer = &data[footer_start..footer_start + footer_len];
+    let num_fields = VInt::deserialize(&mut footer)?.0 as usize;
+    let mut entries = Vec::with_capacity(num_fields);
+    let mut offsets = Vec::with_capacity(num_fields + 1);
+    let mut offset: u64 = 0;
+    for _ in 0..num_fields {
+        let delta = VInt::deserialize(&mut footer)?.0;
+        offset = offset
+            .checked_add(delta)
+            .ok_or_else(|| anyhow!("{label} composite offset overflow"))?;
+        let field = Field::deserialize(&mut footer)?;
+        let idx = VInt::deserialize(&mut footer)?.0 as usize;
+        offsets.push(offset);
+        entries.push(CompositeEntry {
+            field_id: field.field_id(),
+            idx,
+            start: offset,
+            end: 0,
+        });
+    }
+    offsets.push(footer_start as u64);
+    for window in offsets.windows(2) {
+        if window[1] < window[0] {
+            bail!("{label} composite offsets not monotonic: {:?}", offsets);
+        }
+    }
+    for (entry, end) in entries.iter_mut().zip(offsets.iter().skip(1)) {
+        entry.end = *end;
+    }
+    Ok(entries)
+}
+
+fn build_composite_map(
+    label: &'static str,
+    entries: Vec<CompositeEntry>,
+) -> Result<HashMap<(u32, usize), CompositeEntry>> {
+    let mut map = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let key = (entry.field_id, entry.idx);
+        if map.insert(key, entry).is_some() {
+            bail!(
+                "{label} composite has duplicate entry for field {} idx {}",
+                key.0,
+                key.1
+            );
+        }
+    }
+    Ok(map)
+}
+
+// Strip ManagedDirectory footer and return the file body.
+// Footer layout: JSON payload | u32 footer_len | u32 magic (1337).
+// JSON payload fields:
+// - version: Tantivy Version (index_format_version, max/min docstore versions).
+// - crc: CRC32 of the file body (excluding this footer).
+fn strip_tantivy_footer(label: &'static str, data: &Bytes) -> Result<Bytes> {
+    // Minimum footer length is 8
+    if data.len() < 8 {
+        bail!("{label} file too small to contain footer: {}", data.len());
+    }
+    let footer_meta_off = data.len() - 8;
+    let mut footer_meta = &data[footer_meta_off..];
+    let footer_len = u32::deserialize(&mut footer_meta)? as usize;
+    let footer_magic = u32::deserialize(&mut footer_meta)?;
+    if footer_magic != TANTIVY_FOOTER_MAGIC_NUMBER {
+        bail!(
+            "{label} footer magic mismatch: expected {}, got {}",
+            TANTIVY_FOOTER_MAGIC_NUMBER,
+            footer_magic
+        );
+    }
+    if footer_len > TANTIVY_FOOTER_MAX_LEN as usize {
+        bail!(
+            "{label} footer length {} exceeds max {}",
+            footer_len,
+            TANTIVY_FOOTER_MAX_LEN
+        );
+    }
+    let total_footer_len = footer_len + 8;
+    if data.len() < total_footer_len {
+        bail!(
+            "{label} footer length {} exceeds file size {}",
+            total_footer_len,
+            data.len()
+        );
+    }
+    Ok(data.slice(0..data.len() - total_footer_len))
+}
+
+fn build_term_aligned_offsets_from_term_file(
+    term: &Bytes,
+    idx: &Bytes,
+    pos: &Bytes,
+    target: u64,
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    let term_data = strip_tantivy_footer(".term", term)?;
+    let idx_data = strip_tantivy_footer(".idx", idx)?;
+    let pos_data = if pos.is_empty() {
+        Bytes::new()
+    } else {
+        strip_tantivy_footer(".pos", pos)?
+    };
+
+    let term_entries = parse_composite_entries(".term", &term_data)?;
+    let idx_entries = build_composite_map(".idx", parse_composite_entries(".idx", &idx_data)?)?;
+    let pos_entries = if pos_data.is_empty() {
+        None
+    } else {
+        Some(build_composite_map(
+            ".pos",
+            parse_composite_entries(".pos", &pos_data)?,
+        )?)
+    };
+
+    let mut idx_builder = TermAlignedOffsetsBuilder::new(".idx", target, idx_data.len() as u64)?;
+    let mut pos_builder = if pos_data.is_empty() {
+        None
+    } else {
+        Some(TermAlignedOffsetsBuilder::new(
+            ".pos",
+            target,
+            pos_data.len() as u64,
+        )?)
+    };
+
+    for term_entry in term_entries {
+        let key = (term_entry.field_id, term_entry.idx);
+        let idx_entry = idx_entries.get(&key).ok_or_else(|| {
+            anyhow!(
+                "missing .idx composite entry for field {} idx {}",
+                key.0,
+                key.1
+            )
+        })?;
+        if idx_entry.start + IDX_HEADER_LEN > idx_entry.end {
+            bail!(
+                ".idx composite entry for field {} idx {} too small: {} < header {}",
+                key.0,
+                key.1,
+                idx_entry.end.saturating_sub(idx_entry.start),
+                IDX_HEADER_LEN
+            );
+        }
+        let pos_entry = match (&pos_entries, &mut pos_builder) {
+            (Some(map), Some(_)) => Some(map.get(&key).ok_or_else(|| {
+                anyhow!(
+                    "missing .pos composite entry for field {} idx {}",
+                    key.0,
+                    key.1
+                )
+            })?),
+            _ => None,
+        };
+
+        let term_slice = term_data.slice(term_entry.start as usize..term_entry.end as usize);
+        let term_slice = FileSlice::from(BytesStableDeref(term_slice));
+        let term_dict = TermDictionary::open(term_slice).map_err(|e| {
+            anyhow!(
+                "Failed to open .term file for field {} idx {}: {}",
+                key.0,
+                key.1,
+                e
+            )
+        })?;
+        let mut stream = term_dict
+            .stream()
+            .map_err(|e| anyhow!("Failed to read .term stream: {}", e))?;
+
+        while let Some((_term, term_info)) = stream.next() {
+            let postings_end = term_info.postings_range.end as u64;
+            let abs_idx_end = idx_entry
+                .start
+                .checked_add(IDX_HEADER_LEN)
+                .and_then(|v| v.checked_add(postings_end))
+                .ok_or_else(|| anyhow!(".idx term end overflow"))?;
+            if abs_idx_end > idx_entry.end {
+                bail!(
+                    ".idx term end {} exceeds entry end {} for field {} idx {}",
+                    abs_idx_end,
+                    idx_entry.end,
+                    key.0,
+                    key.1
+                );
+            }
+            idx_builder.push_abs_end(abs_idx_end)?;
+            if let (Some(pos_entry), Some(pos_builder)) = (pos_entry, pos_builder.as_mut()) {
+                let positions_end = term_info.positions_range.end as u64;
+                let abs_pos_end = pos_entry
+                    .start
+                    .checked_add(positions_end)
+                    .ok_or_else(|| anyhow!(".pos term end overflow"))?;
+                if abs_pos_end > pos_entry.end {
+                    bail!(
+                        ".pos term end {} exceeds entry end {} for field {} idx {}",
+                        abs_pos_end,
+                        pos_entry.end,
+                        key.0,
+                        key.1
+                    );
+                }
+                pos_builder.push_abs_end(abs_pos_end)?;
+            }
+        }
+    }
+
+    Ok((
+        idx_builder.finish(),
+        pos_builder.map(|b| b.finish()).unwrap_or_default(),
+    ))
 }
 
 /// Builder for creating FTS DedicatedFile.
@@ -490,6 +831,18 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
+        let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
+        let (idx_offsets, pos_offsets) = build_term_aligned_offsets_from_term_file(
+            &dir.term,
+            &dir.idx,
+            &dir.pos,
+            self.options.ia_segment_size,
+        )?;
+        self.props.set_ia_segment_size(self.options.ia_segment_size);
+        self.props.set_idx_segment_offsets(idx_offsets);
+        if !dir.pos.is_empty() {
+            self.props.set_pos_segment_offsets(pos_offsets);
+        }
         let mut write_sub_file = |b: Bytes| -> Result<ftspb::OffsetSize> {
             if b.is_empty() {
                 return Ok(ftspb::OffsetSize::new());
@@ -509,8 +862,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
 
             Ok(range)
         };
-
-        let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
         let mut layout = ftspb::TantivyIndexLayout::new();
         layout.set_meta(write_sub_file(dir.meta_json)?);
         layout.set_managed(write_sub_file(dir.managed_json)?);
@@ -817,5 +1168,38 @@ mod tests {
         assert_eq!(summary.props.pk_total, 4);
         assert_eq!(summary.props.pk_live_unique, 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_term_aligned_offsets_idx_header() -> Result<()> {
+        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 10, 64)?;
+        for end in [4u64, 8, 16] {
+            builder.push_term_end(0, 8, end)?;
+        }
+        assert_eq!(builder.finish(), vec![0, 12, 24]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_term_aligned_offsets_large_term() -> Result<()> {
+        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 64, 256)?;
+        builder.push_term_end(0, 8, 128)?;
+        assert_eq!(builder.finish(), vec![0, 136]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_term_aligned_offsets_non_monotonic() {
+        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 16, 128).unwrap();
+        builder.push_term_end(0, 8, 24).unwrap();
+        let err = builder.push_term_end(0, 8, 23).unwrap_err();
+        assert!(err.to_string().contains("not monotonic"));
+    }
+
+    #[test]
+    fn test_term_aligned_offsets_out_of_range() {
+        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 16, 32).unwrap();
+        let err = builder.push_term_end(0, 8, 32).unwrap_err();
+        assert!(err.to_string().contains("exceeds file size"));
     }
 }

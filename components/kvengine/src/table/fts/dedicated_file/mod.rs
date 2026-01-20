@@ -496,74 +496,180 @@ impl DedicatedFile<()> {
     pub fn generate_ia_segment_boundaries(file: &dyn File, segment_size: u64) -> Result<Vec<u64>> {
         let footer = DedicatedFile::load_footer(file)?;
         let iblock = DedicatedFile::load_iblock(file, &footer)?;
-
-        let mut segment_offsets = vec![0]; // Always start with offset 0
-        let mut current_segment_start = 0u64;
-
-        // 1. First, create segments based on handle block boundaries
-        // Handle blocks are typically small and numerous, so we group them into
-        // segments
-        for &block_offset in &iblock.hblock_offsets {
-            // If this handle block would make the current segment exceed the segment size,
-            // start a new segment
-            if block_offset >= current_segment_start + segment_size {
-                segment_offsets.push(block_offset);
-                current_segment_start = block_offset;
-            }
-        }
-
-        // 2. Handle the data block (Tantivy data) which is typically very large
-        // The data block starts after all handle blocks
-        let data_block_start = footer.data_block_offset;
-        if data_block_start >= current_segment_start + segment_size {
-            segment_offsets.push(data_block_start);
-            current_segment_start = data_block_start;
-        }
-
-        // 3. Create segment boundaries based on individual Tantivy files within the
-        //    data_block
-        // Load props to get Tantivy file information
         let props = DedicatedFile::load_props(file, &footer)?;
-        let layout = props.get_tantivy_layout();
 
-        // Collect boundaries of all Tantivy files
-        let mut tantivy_file_boundaries = Vec::new();
-        let file_ranges = [
-            layout.get_meta(),
-            layout.get_managed(),
-            layout.get_term(),
-            layout.get_idx(),
-            layout.get_pos(),
-            layout.get_store(),
-            layout.get_fast(),
-            layout.get_fieldnorm(),
-        ];
-
-        for file_range in file_ranges {
-            if file_range.get_size() > 0 {
-                let file_start = data_block_start + file_range.get_offset();
-                tantivy_file_boundaries.push(file_start);
-            }
-        }
-
-        // Sort by file start position and remove duplicates.
-        tantivy_file_boundaries.sort_unstable();
-        tantivy_file_boundaries.dedup();
-
-        // Create segment boundaries for each Tantivy file.
-        for &file_start in &tantivy_file_boundaries {
-            // If the file start is far enough from the current segment start, create a new
-            // segment.
-            if file_start >= current_segment_start + segment_size {
-                segment_offsets.push(file_start);
-                current_segment_start = file_start;
-            }
-        }
-
-        segment_offsets.push(footer.iblock_offset);
-
-        Ok(segment_offsets)
+        generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, segment_size)
     }
+}
+
+fn append_term_segment_offsets(
+    segment_offsets: &mut Vec<u64>,
+    label: &'static str,
+    file_start: u64,
+    file_size: u64,
+    data_block_end: u64,
+    offsets: &[u64],
+) -> Result<()> {
+    if offsets.is_empty() {
+        bail!("missing {label} segment offsets for non-empty file");
+    }
+
+    let file_end = file_start
+        .checked_add(file_size)
+        .ok_or_else(|| anyhow!("{label} file end overflow"))?;
+    if file_end > data_block_end {
+        bail!(
+            "{label} file end {} exceeds data block end {}",
+            file_end,
+            data_block_end
+        );
+    }
+
+    let mut prev = None;
+    for &offset in offsets {
+        if let Some(prev) = prev {
+            if offset <= prev {
+                bail!(
+                    "{label} segment offsets not monotonic: {} <= {}",
+                    offset,
+                    prev
+                );
+            }
+        } else if offset != 0 {
+            bail!("{label} segment offsets must start at 0");
+        }
+
+        if offset > file_size {
+            bail!(
+                "{label} segment offset {} exceeds file size {}",
+                offset,
+                file_size
+            );
+        }
+        let abs_offset = file_start
+            .checked_add(offset)
+            .ok_or_else(|| anyhow!("{label} offset overflow"))?;
+        if abs_offset > data_block_end {
+            bail!(
+                "{label} segment offset {} exceeds data block end {}",
+                abs_offset,
+                data_block_end
+            );
+        }
+        segment_offsets.push(abs_offset);
+        prev = Some(offset);
+    }
+
+    Ok(())
+}
+
+fn generate_ia_segment_boundaries_from_meta(
+    iblock: &ftspb::DedFileIBlock,
+    props: &ftspb::DedFilePropBlock,
+    footer: &DedicatedFileFooter,
+    segment_size: u64,
+) -> Result<Vec<u64>> {
+    if segment_size == 0 {
+        bail!("ia segment_size must be greater than 0");
+    }
+
+    let mut segment_offsets = vec![0];
+    let mut current_segment_start = 0u64;
+
+    // 1) Handle Blocks: keep segment boundaries aligned to handle block starts.
+    for &block_offset in &iblock.hblock_offsets {
+        if block_offset >= current_segment_start + segment_size {
+            segment_offsets.push(block_offset);
+            current_segment_start = block_offset;
+        }
+    }
+
+    // 2) Data Block start: ensure Tantivy data is not glued to a large handle
+    //    segment.
+    let data_block_start = footer.data_block_offset;
+    if data_block_start >= current_segment_start + segment_size {
+        segment_offsets.push(data_block_start);
+    }
+
+    let data_block_end = footer.iblock_offset;
+    let layout = props.get_tantivy_layout();
+
+    // 3) Other Tantivy files: keep boundaries at file starts to avoid mixing them
+    //    into large segments. These files are small and stay mmap'ed as a whole.
+    let file_ranges = [
+        layout.get_meta(),
+        layout.get_managed(),
+        layout.get_term(),
+        layout.get_store(),
+        layout.get_fast(),
+        layout.get_fieldnorm(),
+    ];
+    for file_range in &file_ranges {
+        if file_range.get_size() > 0 {
+            let file_start = data_block_start
+                .checked_add(file_range.get_offset())
+                .ok_or_else(|| anyhow!("tantivy file start overflow"))?;
+            segment_offsets.push(file_start);
+        }
+    }
+
+    // 4) .idx: use term-aligned offsets (relative to .idx start) from props.
+    let idx = layout.get_idx();
+    let idx_size = idx.get_size();
+    let idx_start = data_block_start
+        .checked_add(idx.get_offset())
+        .ok_or_else(|| anyhow!("idx start overflow"))?;
+    if idx_size > 0 {
+        append_term_segment_offsets(
+            &mut segment_offsets,
+            ".idx",
+            idx_start,
+            idx_size,
+            data_block_end,
+            props.get_idx_segment_offsets(),
+        )?;
+    }
+
+    // 5) .pos: use term-aligned offsets (relative to .pos start) from props.
+    let pos = layout.get_pos();
+    let pos_size = pos.get_size();
+    let pos_start = data_block_start
+        .checked_add(pos.get_offset())
+        .ok_or_else(|| anyhow!("pos start overflow"))?;
+    if pos_size > 0 {
+        append_term_segment_offsets(
+            &mut segment_offsets,
+            ".pos",
+            pos_start,
+            pos_size,
+            data_block_end,
+            props.get_pos_segment_offsets(),
+        )?;
+    }
+
+    // 6) Normalize boundaries: sort, dedup, and ensure data block end is present.
+    segment_offsets.sort_unstable();
+    segment_offsets.dedup();
+    if segment_offsets.last().copied() != Some(data_block_end) {
+        segment_offsets.push(data_block_end);
+    }
+
+    // 7) Final sanity checks.
+    if segment_offsets.len() < 2 {
+        bail!(
+            "segment_offsets must have at least 2 entries, got {}",
+            segment_offsets.len()
+        );
+    }
+    if segment_offsets.last().copied() != Some(data_block_end) {
+        bail!(
+            "segment_offsets last entry must be data block end {:#x}, got {:#x}",
+            data_block_end,
+            segment_offsets.last().copied().unwrap_or_default()
+        );
+    }
+
+    Ok(segment_offsets)
 }
 
 impl<Pk: PkType> Debug for DedicatedFile<Pk> {
@@ -796,9 +902,18 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         let data_off = footer.data_block_offset;
         let layout = props.get_tantivy_layout();
 
-        let load = |off: u64, size: u64| async move {
+        let load = |need_load: bool, off: u64, size: u64| async move {
             if size == 0 {
                 return Ok::<_, anyhow::Error>((Bytes::new(), Option::<FileMmapGuard>::None));
+            }
+            // Note: Currently, we set the ia segment for .idx/.pos to be based on the
+            // .idx/.pos range size of termInfo. This can cause errors when
+            // performing mmap_range on the entire .idx/.pos file, as it may cross segments.
+
+            // The directory will be refactored later to support on-demand mmap_range for
+            // .idx/.pos files.
+            if !need_load {
+                return Ok::<_, anyhow::Error>((Bytes::new(), None));
             }
             let (b, guard) = self
                 .file()
@@ -817,14 +932,18 @@ impl<Pk: PkType> DedicatedFile<Pk> {
             (fast, fast_guard),
             (fieldnorm, fieldnorm_guard),
         ) = tokio::try_join!(
-            load(layout.get_meta().offset, layout.get_meta().size),
-            load(layout.get_managed().offset, layout.get_managed().size),
-            load(layout.get_term().offset, layout.get_term().size),
-            load(layout.get_idx().offset, layout.get_idx().size),
-            load(layout.get_pos().offset, layout.get_pos().size),
-            load(layout.get_store().offset, layout.get_store().size),
-            load(layout.get_fast().offset, layout.get_fast().size),
-            load(layout.get_fieldnorm().offset, layout.get_fieldnorm().size),
+            load(true, layout.get_meta().offset, layout.get_meta().size),
+            load(true, layout.get_managed().offset, layout.get_managed().size),
+            load(true, layout.get_term().offset, layout.get_term().size),
+            load(false, layout.get_idx().offset, layout.get_idx().size),
+            load(false, layout.get_pos().offset, layout.get_pos().size),
+            load(true, layout.get_store().offset, layout.get_store().size),
+            load(true, layout.get_fast().offset, layout.get_fast().size),
+            load(
+                true,
+                layout.get_fieldnorm().offset,
+                layout.get_fieldnorm().size
+            ),
         )?;
 
         let mut mmap_guards = Vec::new();

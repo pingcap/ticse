@@ -2957,6 +2957,9 @@ pub struct DedFilePropBlock {
     pub smallest_key: ::std::vec::Vec<u8>,
     pub biggest_key: ::std::vec::Vec<u8>,
     pub tantivy_layout: ::protobuf::SingularPtrField<TantivyIndexLayout>,
+    pub ia_segment_size: u64,
+    pub idx_segment_offsets: ::std::vec::Vec<u64>,
+    pub pos_segment_offsets: ::std::vec::Vec<u64>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3158,6 +3161,71 @@ impl DedFilePropBlock {
     pub fn take_tantivy_layout(&mut self) -> TantivyIndexLayout {
         self.tantivy_layout.take().unwrap_or_else(|| TantivyIndexLayout::new())
     }
+
+    // uint64 ia_segment_size = 31;
+
+
+    pub fn get_ia_segment_size(&self) -> u64 {
+        self.ia_segment_size
+    }
+    pub fn clear_ia_segment_size(&mut self) {
+        self.ia_segment_size = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_ia_segment_size(&mut self, v: u64) {
+        self.ia_segment_size = v;
+    }
+
+    // repeated uint64 idx_segment_offsets = 32;
+
+
+    pub fn get_idx_segment_offsets(&self) -> &[u64] {
+        &self.idx_segment_offsets
+    }
+    pub fn clear_idx_segment_offsets(&mut self) {
+        self.idx_segment_offsets.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_idx_segment_offsets(&mut self, v: ::std::vec::Vec<u64>) {
+        self.idx_segment_offsets = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_idx_segment_offsets(&mut self) -> &mut ::std::vec::Vec<u64> {
+        &mut self.idx_segment_offsets
+    }
+
+    // Take field
+    pub fn take_idx_segment_offsets(&mut self) -> ::std::vec::Vec<u64> {
+        ::std::mem::replace(&mut self.idx_segment_offsets, ::std::vec::Vec::new())
+    }
+
+    // repeated uint64 pos_segment_offsets = 33;
+
+
+    pub fn get_pos_segment_offsets(&self) -> &[u64] {
+        &self.pos_segment_offsets
+    }
+    pub fn clear_pos_segment_offsets(&mut self) {
+        self.pos_segment_offsets.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_pos_segment_offsets(&mut self, v: ::std::vec::Vec<u64>) {
+        self.pos_segment_offsets = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_pos_segment_offsets(&mut self) -> &mut ::std::vec::Vec<u64> {
+        &mut self.pos_segment_offsets
+    }
+
+    // Take field
+    pub fn take_pos_segment_offsets(&mut self) -> ::std::vec::Vec<u64> {
+        ::std::mem::replace(&mut self.pos_segment_offsets, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for DedFilePropBlock {
@@ -3221,6 +3289,19 @@ impl ::protobuf::Message for DedFilePropBlock {
                 30 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_layout)?;
                 },
+                31 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.ia_segment_size = tmp;
+                },
+                32 => {
+                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.idx_segment_offsets)?;
+                },
+                33 => {
+                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.pos_segment_offsets)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -3261,6 +3342,15 @@ impl ::protobuf::Message for DedFilePropBlock {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
+        if self.ia_segment_size != 0 {
+            my_size += ::protobuf::rt::value_size(31, self.ia_segment_size, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.idx_segment_offsets {
+            my_size += ::protobuf::rt::value_size(32, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
+        for value in &self.pos_segment_offsets {
+            my_size += ::protobuf::rt::value_size(33, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -3296,6 +3386,15 @@ impl ::protobuf::Message for DedFilePropBlock {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
+        if self.ia_segment_size != 0 {
+            os.write_uint64(31, self.ia_segment_size)?;
+        }
+        for v in &self.idx_segment_offsets {
+            os.write_uint64(32, *v)?;
+        };
+        for v in &self.pos_segment_offsets {
+            os.write_uint64(33, *v)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -3383,6 +3482,21 @@ impl ::protobuf::Message for DedFilePropBlock {
                     |m: &DedFilePropBlock| { &m.tantivy_layout },
                     |m: &mut DedFilePropBlock| { &mut m.tantivy_layout },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "ia_segment_size",
+                    |m: &DedFilePropBlock| { &m.ia_segment_size },
+                    |m: &mut DedFilePropBlock| { &mut m.ia_segment_size },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "idx_segment_offsets",
+                    |m: &DedFilePropBlock| { &m.idx_segment_offsets },
+                    |m: &mut DedFilePropBlock| { &mut m.idx_segment_offsets },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "pos_segment_offsets",
+                    |m: &DedFilePropBlock| { &m.pos_segment_offsets },
+                    |m: &mut DedFilePropBlock| { &mut m.pos_segment_offsets },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedFilePropBlock>(
                     "DedFilePropBlock",
                     fields,
@@ -3414,6 +3528,9 @@ impl ::protobuf::Clear for DedFilePropBlock {
         self.smallest_key.clear();
         self.biggest_key.clear();
         self.tantivy_layout.clear();
+        self.ia_segment_size = 0;
+        self.idx_segment_offsets.clear();
+        self.pos_segment_offsets.clear();
         self.unknown_fields.clear();
     }
 }
@@ -3432,6 +3549,9 @@ impl ::protobuf::PbPrint for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
         ::protobuf::PbPrint::fmt(&self.biggest_key, "biggest_key", buf);
         ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", buf);
+        ::protobuf::PbPrint::fmt(&self.ia_segment_size, "ia_segment_size", buf);
+        ::protobuf::PbPrint::fmt(&self.idx_segment_offsets, "idx_segment_offsets", buf);
+        ::protobuf::PbPrint::fmt(&self.pos_segment_offsets, "pos_segment_offsets", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3451,6 +3571,9 @@ impl ::std::fmt::Debug for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.biggest_key, "biggest_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.tantivy_layout, "tantivy_layout", &mut s);
+        ::protobuf::PbPrint::fmt(&self.ia_segment_size, "ia_segment_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.idx_segment_offsets, "idx_segment_offsets", &mut s);
+        ::protobuf::PbPrint::fmt(&self.pos_segment_offsets, "pos_segment_offsets", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3496,14 +3619,16 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\
     \x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_\
     handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\
-    \x18\x05\x20\x03(\rB\0:\0\"\xfc\x01\n\x10DedFilePropBlock\x12\x10\n\x06l\
+    \x18\x05\x20\x03(\rB\0:\0\"\xd5\x02\n\x10DedFilePropBlock\x12\x10\n\x06l\
     p_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\
     \x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index\
     _id\x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\
     \x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmalle\
     st_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\
     \x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.Tant\
-    ivyIndexLayoutB\0:\0B\0b\x06proto3\
+    ivyIndexLayoutB\0\x12\x19\n\x0fia_segment_size\x18\x1f\x20\x01(\x04B\0\
+    \x12\x1d\n\x13idx_segment_offsets\x18\x20\x20\x03(\x04B\0\x12\x1d\n\x13p\
+    os_segment_offsets\x18!\x20\x03(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
