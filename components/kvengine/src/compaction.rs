@@ -4990,13 +4990,8 @@ async fn compact_for_cf(
                             shard_id, blob_ref.fid, key,
                         )
                     });
-                    // If the encryption ver is changed, we should decrypt the blob value and
-                    // encrypt with the new encryption ver.
-                    let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
-                        blob_table.encryption_ver != encryption_key.current_ver
-                    } else {
-                        false
-                    };
+                    // If the encryption enabled, we always need to re-encrypt due to iv changes.
+                    let need_re_encrypt = ctx.encryption_key.is_some();
                     if blob_table.compression_tp() != bt_config.compression_type
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
