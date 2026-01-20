@@ -871,6 +871,14 @@ fn format_test_report(
         "  - require_coverage: {}",
         config.require_coverage
     ));
+    lines.push(format!(
+        "  - require_multi_region: {}",
+        config.require_multi_region
+    ));
+    lines.push(format!(
+        "  - require_failpoint_hits: {}",
+        config.require_failpoint_hits
+    ));
 
     lines.push("regions:".to_string());
     match (final_region_count, max_region_count) {
@@ -1176,6 +1184,37 @@ fn write_test_report(
                 anyhow::bail!("coverage requirement failed; ops stats missing");
             }
             _ => {}
+        }
+    }
+    if config.require_multi_region {
+        match max_region_count {
+            Some(max) if max >= 2 => {}
+            Some(max) => {
+                anyhow::bail!(
+                    "multi-region requirement failed; max_region_count={}",
+                    max
+                );
+            }
+            None => {
+                anyhow::bail!("multi-region requirement failed; region stats missing");
+            }
+        }
+    }
+    if config.require_failpoint_hits {
+        let expected = config.fault_mode.is_whitebox() && config.failpoint_error_rate > 0.0;
+        if !expected {
+            anyhow::bail!(
+                "require_failpoint_hits set but whitebox disabled or rate=0"
+            );
+        }
+        match ops_stats {
+            Some(stats) if stats.failpoint_hits_total > 0 => {}
+            Some(_) => {
+                anyhow::bail!("failpoint requirement failed; no hits recorded");
+            }
+            None => {
+                anyhow::bail!("failpoint requirement failed; ops stats missing");
+            }
         }
     }
     Ok(())
