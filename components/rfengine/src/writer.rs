@@ -18,6 +18,8 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
+use engine_traits::error_injection;
+use fail::fail_point;
 use file_system::open_direct_file;
 use tikv_util::{
     error, info,
@@ -437,10 +439,14 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
-        fail::fail_point!("rfengine_wal_write_io_error", |_| {
-            error!("failpoint triggered"; "name" => "rfengine_wal_write_io_error");
-            return Err(Error::Other("injected wal write error".to_string()));
-        });
+        fail_point!(
+            "rfengine_wal_write_io_error",
+            error_injection::should_inject("rfengine_wal_write_io_error"),
+            |_| {
+                error!("failpoint triggered"; "name" => "rfengine_wal_write_io_error");
+                return Err(Error::Other("injected wal write error".to_string()));
+            }
+        );
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);

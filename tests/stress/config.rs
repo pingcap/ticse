@@ -385,6 +385,15 @@ impl StressConfig {
                 "dfs_gc_interval is set but cse-ctl not found; ensure cse-ctl is in PATH"
             );
         }
+        if self.fault_mode.is_whitebox()
+            && self.failpoint_error_rate > 0.0
+            && !cfg!(feature = "failpoints")
+        {
+            anyhow::bail!("whitebox failpoints require --features failpoints");
+        }
+        if self.require_failpoint_hits && !cfg!(feature = "failpoints") {
+            anyhow::bail!("require_failpoint_hits requires --features failpoints");
+        }
         let op_mix_sum = self.op_mix_put_pct
             + self.op_mix_get_pct
             + self.op_mix_delete_pct
