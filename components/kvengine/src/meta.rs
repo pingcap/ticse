@@ -122,15 +122,6 @@ impl ShardMeta {
         let snap = get_any_snap_from_changeset(cs).unwrap();
         let properties = Properties::new().apply_pb(snap.get_properties());
 
-        // To fix the issue that `MANUAL_MAJOR_COMPACTION` is not removed after apply
-        // major compaction.
-        // TODO: remove after next upgrade.
-        properties.remove(MANUAL_MAJOR_COMPACTION);
-
-        let txn_file_locks = TxnFileRefPropertyHelper::from_property(properties.get(TXN_FILE_REF))
-            .unwrap()
-            .into_txn_file_locks(snap.data_sequence);
-
         let mut meta = Self {
             engine_id,
             id: cs.shard_id,
@@ -145,9 +136,9 @@ impl ShardMeta {
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
-            txn_file_locks,
             ..Default::default()
         };
+        meta.rebuild_txn_file_locks_from_properties();
         for l0 in snap.get_l0_creates() {
             meta.add_file(l0.id, FileMeta::from_l0_table(l0));
         }
@@ -192,6 +183,19 @@ impl ShardMeta {
         meta.fts_pending_l0_ids = snap.get_fts_pending_l0_ids().to_vec();
         meta.fts_l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         meta
+    }
+
+    pub fn rebuild_txn_file_locks_from_properties(&mut self) {
+        let txn_file_locks =
+            TxnFileRefPropertyHelper::from_property(self.properties.get(TXN_FILE_REF))
+                .unwrap()
+                .into_txn_file_locks(self.data_sequence);
+        debug!(
+            "{} rebuild_txn_file_locks: {}",
+            self.tag(),
+            self.txn_file_locks
+        );
+        self.txn_file_locks = txn_file_locks;
     }
 
     pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {
@@ -1815,7 +1819,7 @@ impl ShardMeta {
         debug!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
             "log_index" => log_index,
-            "locks" => ?self.txn_file_locks);
+            "locks" => %self.txn_file_locks);
     }
 
     pub fn has_txn_file_locks(&self) -> bool {
