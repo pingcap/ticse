@@ -728,14 +728,13 @@ impl EncryptionKeyManager {
     }
 
     /// Returns the master key from the given `EncryptionMeta`.
-    /// If the keyspace has not been registered yet, it will be registered first.
+    /// If the keyspace has not been registered yet, it will be registered
+    /// first.
     pub fn get_or_decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
         let entry = self
             .keyspace_to_encryption_entry
             .entry(m.keyspace_id)
-            .or_insert_with(|| {
-                Arc::new(KeyspaceEncryptionEntry::new(m, self.runtime.clone()))
-            })
+            .or_insert_with(|| Arc::new(KeyspaceEncryptionEntry::new(m, self.runtime.clone())))
             .clone();
         entry.decrypt_master_key(m)
     }

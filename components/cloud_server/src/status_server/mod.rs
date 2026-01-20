@@ -16,7 +16,6 @@ use std::{
 };
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
-use pd_client::PdClient;
 use async_stream::stream;
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
@@ -53,6 +52,7 @@ use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
     x509::X509,
 };
+use pd_client::PdClient;
 use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
@@ -1668,10 +1668,15 @@ impl StatusServer {
         let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect();
-        let keyspace_id = params.get("keyspace_id").and_then(|v| v.parse::<u32>().ok());
+        let keyspace_id = params
+            .get("keyspace_id")
+            .and_then(|v| v.parse::<u32>().ok());
 
         if keyspace_id.is_none() {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "missing keyspace_id"));
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing keyspace_id",
+            ));
         }
         let keyspace_id = keyspace_id.unwrap();
 
