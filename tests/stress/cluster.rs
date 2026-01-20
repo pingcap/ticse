@@ -25,7 +25,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, config::ReadableSize};
 
 use crate::{config::StressConfig, ingest_helper};
 
@@ -33,8 +33,8 @@ use crate::{config::StressConfig, ingest_helper};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NODE_ID: u16 = 1;
-// Higher worker count to support stress throughput.
-const TIKV_WORKER_CNT: usize = 8;
+// Use fewer workers to reduce memory pressure for stress test.
+const TIKV_WORKER_CNT: usize = 2;
 // Stable bucket/prefix so DFS data survives restarts.
 const DFS_PREFIX: &str = "t";
 
@@ -150,6 +150,8 @@ impl StressCluster {
         let data_dir = self.config.data_dir.clone();
         let tikv_log = data_dir.join("tikv.log");
         let enable_blob = self.config.enable_blob;
+        let local_file_gc_interval = self.config.local_file_gc_interval;
+        let local_file_gc_timeout = self.config.local_file_gc_timeout;
         let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 // Configure for stress testing - use consistent paths across restarts
@@ -164,6 +166,10 @@ impl StressCluster {
                     split_size_factor: 1.0,
                     enable_blob,
                 }];
+                conf.raft_store.local_file_gc_tick_interval =
+                    ReadableDuration::secs(local_file_gc_interval.as_secs());
+                conf.raft_store.local_file_gc_timeout =
+                    ReadableDuration::secs(local_file_gc_timeout.as_secs());
                 conf.dfs = dfs_config.clone();
                 // Disable region buckets to avoid PD report_buckets in test PD mock.
                 conf.coprocessor.enable_region_bucket = false;
@@ -227,6 +233,8 @@ impl StressCluster {
         let data_dir = self.config.data_dir.clone();
         let tikv_log = data_dir.join("tikv.log");
         let enable_blob = self.config.enable_blob;
+        let local_file_gc_interval = self.config.local_file_gc_interval;
+        let local_file_gc_timeout = self.config.local_file_gc_timeout;
         let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
                 let data_dir_str = data_dir.to_string_lossy().to_string();
                 conf.storage.data_dir = data_dir_str.clone();
@@ -239,6 +247,10 @@ impl StressCluster {
                     split_size_factor: 1.0,
                     enable_blob,
                 }];
+                conf.raft_store.local_file_gc_tick_interval =
+                    ReadableDuration::secs(local_file_gc_interval.as_secs());
+                conf.raft_store.local_file_gc_timeout =
+                    ReadableDuration::secs(local_file_gc_timeout.as_secs());
                 conf.dfs = dfs_config.clone();
                 // Disable region buckets to avoid PD report_buckets in test PD mock.
                 conf.coprocessor.enable_region_bucket = false;
