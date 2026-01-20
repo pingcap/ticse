@@ -352,7 +352,7 @@ pre-format: unset-override
 
 format: pre-format
 	@cargo fmt
-	@cargo sort -w >/dev/null 
+	@cargo sort -w >/dev/null
 
 doc:
 	@cargo doc --workspace --document-private-items \
@@ -364,7 +364,9 @@ pre-clippy: unset-override
 
 clippy: pre-clippy
 	@./scripts/check-redact-log
-	@./scripts/check-dashboards
+	# Disable check-dashboards temporarily.
+	# Enable it after fully merging dedicated branch into cloud-engine
+	# @./scripts/check-dashboards
 	@./scripts/check-docker-build
 	@./scripts/check-license
 	@./scripts/clippy-all
