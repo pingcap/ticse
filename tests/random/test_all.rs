@@ -55,7 +55,7 @@ const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const FLUSH_BATCH_SIZE: usize = 4 * 1024; // 4KiB
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
-const ENABLE_BLOB_KEYSPACE_COUNT: usize = 4;
+const ENABLE_BLOB_RATIO: f64 = 0.4;
 const BIG_REGION_SIZE_KEYSPACE_COUNT: usize = 2;
 const BIG_REGION_SIZE_FACTOR_OPTIONS: &[f64] = &[2.0, 3.0, 4.0];
 const INITIAL_TABLE_COUNT: usize = 3;
@@ -375,15 +375,11 @@ fn prepare_cluster(
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
-    let big_region_size_keyspaces: HashSet<u32> = (0..initial_keyspace_count as u32)
+    let big_region_size_keyspaces: HashSet<u32> = (1..=initial_keyspace_count as u32)
         .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT)
         .into_iter()
         .collect();
-    let blob_enabled_keyspaces: HashSet<u32> = (0..initial_keyspace_count as u32)
-        .choose_multiple(&mut rng, ENABLE_BLOB_KEYSPACE_COUNT)
-        .into_iter()
-        .collect();
-    let per_keyspace_configs = (0..initial_keyspace_count as u32)
+    let per_keyspace_configs = (1..=initial_keyspace_count as u32)
         .map(|keyspace| kvengine::config::PerKeyspaceConfig {
             keyspace,
             split_size_factor: if big_region_size_keyspaces.contains(&keyspace) {
@@ -394,7 +390,7 @@ fn prepare_cluster(
             } else {
                 1.0
             },
-            enable_blob: blob_enabled_keyspaces.contains(&keyspace),
+            enable_blob: rng.gen_bool(ENABLE_BLOB_RATIO),
         })
         .collect::<Vec<_>>();
 

@@ -363,7 +363,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     let rfengine_target_file_size = switches.rfengine_target_file_size;
 
     let mut rng = rand::thread_rng();
-    let per_keyspace_configs: Vec<PerKeyspaceConfig> = (0..initial_keyspace_count as u32)
+    let per_keyspace_configs: Vec<PerKeyspaceConfig> = (1..=initial_keyspace_count as u32)
         .map(|keyspace| PerKeyspaceConfig {
             keyspace,
             enable_blob: rng.gen_bool(ENABLE_BLOB_RATIO),
