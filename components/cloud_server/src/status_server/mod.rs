@@ -40,6 +40,7 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
+    new_change_set,
     table::file::File,
     util::new_table_create_pb,
     IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, WRITE_CF,
@@ -1674,6 +1675,10 @@ impl StatusServer {
         }
         let keyspace_id = keyspace_id.unwrap();
 
+        let max_key_age = params
+            .get("max_key_age")
+            .and_then(|v| v.parse::<u64>().ok());
+
         let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
         let region = match pd_client.get_region(&encoded_key) {
@@ -1714,6 +1719,30 @@ impl StatusServer {
             ));
         }
 
+        // Check if key rotation is needed based on max_key_age
+        let current_time = tikv_util::time::UnixSecs::now().into_inner();
+        let created_at = meta.get_current().get_created_at();
+        let key_age = current_time.saturating_sub(created_at);
+
+        if let Some(max_age) = max_key_age {
+            if key_age <= max_age {
+                // Key is not expired, return current info without rotation
+                let response = serde_json::json!({
+                    "file_id": meta.get_current().get_file_id(),
+                    "data_key_id": meta.get_current().get_data_key_id(),
+                    "rotated": false,
+                    "created_at": created_at,
+                    "key_age": key_age,
+                });
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(response.to_string()))
+                    .unwrap());
+            }
+        }
+
+        // Key is expired or max_key_age not specified, generate new key
         let encryption_key_manager = engine.get_encryption_key_manager();
         let master_key = match encryption_key_manager.get_or_decrypt_master_key(&meta) {
             Ok(k) => k,
@@ -1748,7 +1777,8 @@ impl StatusServer {
         let mut current = kvenginepb::EncryptionEpoch::default();
         current.set_file_id(tso);
         current.set_data_key_id(new_data_key.get_key_id());
-        current.set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+        let new_created_at = tikv_util::time::UnixSecs::now().into_inner();
+        current.set_created_at(new_created_at);
         meta.set_current(current);
 
         let mut opts = kvengine::dfs::Options::default();
@@ -1765,6 +1795,100 @@ impl StatusServer {
         let response = serde_json::json!({
             "file_id": tso,
             "data_key_id": new_data_key.get_key_id(),
+            "rotated": true,
+            "created_at": new_created_at,
+            "key_age": 0,
+        });
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(response.to_string()))
+            .unwrap())
+    }
+
+    async fn encryption_meta_sync_latest(
+        req: Request<Body>,
+        router: RaftRouter,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+
+        let region_id = params
+            .get("region_id")
+            .and_then(|v| v.parse::<u64>().ok());
+
+        if region_id.is_none() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing region_id",
+            ));
+        }
+        let region_id = region_id.unwrap();
+
+        // Get shard and extract keyspace_id
+        let shard = match engine.get_shard(region_id) {
+            Some(s) => s,
+            None => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("shard {} not found", region_id),
+                ));
+            }
+        };
+
+        // Extract keyspace_id from shard's range
+        let keyspace_id = shard.range.keyspace_id;
+
+        // Get encryption config from PD
+        let encryption_cfg = match pd_client.get_keyspace_encryption(keyspace_id) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to get keyspace encryption config: {}", e),
+                ));
+            }
+        };
+
+        let file_id = match encryption_cfg.encryption_meta_file_id {
+            Some(id) => id,
+            None => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    "encryption_meta_file_id not found in keyspace config",
+                ));
+            }
+        };
+
+        // Read encryption meta from S3
+        let mut opts = kvengine::dfs::Options::default();
+        opts.file_type = FileType::EncryptionDict;
+        let meta_bytes = match engine.core.fs.read_file(file_id, opts).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to read encryption meta from S3: {}", e),
+                ));
+            }
+        };
+
+        let mut cs = new_change_set(shard.id, shard.ver);
+        cs.set_property_key(ENCRYPTION_META_KEY.to_string());
+        cs.set_property_value(meta_bytes.to_vec());
+
+        router.send_store_msg(StoreMsg::GenerateEngineChangeSet(cs));
+
+        let response = serde_json::json!({
+            "status": "success",
+            "region_id": region_id,
+            "file_id": file_id,
+            "keyspace_id": keyspace_id,
         });
 
         Ok(Response::builder()
@@ -2544,6 +2668,9 @@ impl StatusServer {
                             },
                             (Method::POST, path) if path.starts_with("/encryption-meta-gen") => {
                                 Self::encryption_meta_gen(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption-meta-sync-latest") => {
+                                Self::encryption_meta_sync_latest(req, ctx.router.clone(), ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
                             _ => {
                                 is_unknown_path = true;

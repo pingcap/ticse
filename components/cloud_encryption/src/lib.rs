@@ -79,6 +79,7 @@ pub struct KeyspaceEncryptionConfig {
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+    pub encryption_meta_file_id: Option<u64>,
 }
 #[derive(Clone)]
 pub struct EncryptionKey {
