@@ -2632,6 +2632,15 @@ impl<'a> StoreMsgHandler<'a> {
             tag, region
         );
 
+        {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.clear();
+            info!(
+                "clear in-memory pessimistic locks in on_restore_shard_result, region {:?}",
+                region
+            );
+        }
+
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
