@@ -5,12 +5,12 @@ use std::{fs, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
+use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Request};
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde_derive::{Deserialize, Serialize};
-use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
 
 pub const OIDC_PROVIDER_ARN: &str = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN";
 pub const ROLE_ARN: &str = "ALIBABA_CLOUD_ROLE_ARN";
@@ -407,12 +407,10 @@ pub async fn generate_data_key(
     let resp = generate_data_key_with_credential(key_id, &cred, region).await?;
 
     // Aliyun KMS returns base64-encoded plaintext/ciphertext strings.
-    let plaintext_key = base64::decode(resp.plaintext).map_err(|e| {
-        CredentialsError::new(format!("failed to decode plaintext base64: {e}"))
-    })?;
-    let ciphertext_key = base64::decode(resp.ciphertext_blob).map_err(|e| {
-        CredentialsError::new(format!("failed to decode ciphertext base64: {e}"))
-    })?;
+    let plaintext_key = base64::decode(resp.plaintext)
+        .map_err(|e| CredentialsError::new(format!("failed to decode plaintext base64: {e}")))?;
+    let ciphertext_key = base64::decode(resp.ciphertext_blob)
+        .map_err(|e| CredentialsError::new(format!("failed to decode ciphertext base64: {e}")))?;
 
     Ok(DataKeyPair {
         encrypted: EncryptedKey::new(ciphertext_key)
