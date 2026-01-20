@@ -1026,10 +1026,16 @@ fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
 
 /// Run the worker subprocess.
 pub fn run_worker() -> Result<()> {
-    let config = StressConfig::from_args();
+    let mut config = StressConfig::from_args();
     config.validate()?;
 
     let has_existing_data = config.data_dir.join("db").exists();
+
+    // Finalize and save config only on first run (not restart after crash)
+    // and only if not loaded from an explicit config file.
+    if !has_existing_data && !StressConfig::has_config_file_arg() {
+        config.finalize_and_save(&config.data_dir.clone())?;
+    }
 
     let mut cluster = StressCluster::new(&config)?;
     if has_existing_data {

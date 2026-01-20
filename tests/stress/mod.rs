@@ -176,10 +176,10 @@ const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 ///
 /// Spawns worker subprocess, waits random interval, sends SIGKILL,
 /// then verifies data consistency. Repeats until duration expires.
-pub fn run_stress_test(config: StressConfig) -> Result<()> {
+pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
     if config.fault_mode.is_none() {
-        return run_no_fault_test(config);
+        return run_no_fault_test(args, config);
     }
 
     let start = Instant::now();
@@ -201,8 +201,8 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
     );
 
     while start.elapsed() < config.duration {
-        // Spawn worker subprocess
-        let worker = spawn_worker(&config)?;
+        // Spawn worker subprocess with passthrough args
+        let worker = spawn_worker(args, &config.data_dir)?;
         let worker_pid = worker.id();
 
         info!("Worker spawned"; "pid" => worker_pid, "crash_count" => crash_count);
@@ -266,7 +266,7 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_no_fault_test(config: StressConfig) -> Result<()> {
+fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
     info!(
         "No-fault stress test started";
@@ -274,7 +274,7 @@ fn run_no_fault_test(config: StressConfig) -> Result<()> {
         "threads" => config.threads
     );
 
-    let mut worker = spawn_worker(&config)?;
+    let mut worker = spawn_worker(args, &config.data_dir)?;
     let status = worker.wait().context("failed to wait for worker")?;
     if !status.success() {
         anyhow::bail!("worker exited with non-zero status");
@@ -300,88 +300,19 @@ fn run_no_fault_test(config: StressConfig) -> Result<()> {
     Ok(())
 }
 
-/// Build config arguments for worker subprocess.
-fn build_config_args(config: &StressConfig) -> Vec<String> {
-    let fault_mode_str = match (config.fault_mode.blackbox, config.fault_mode.whitebox) {
-        (true, true) => "combined",
-        (false, true) => "whitebox",
-        (true, false) => "blackbox",
-        _ => "none",
-    };
+/// Collect stress test arguments from command line.
+///
+/// Returns key=value pairs that should be passed through to worker subprocess.
+fn collect_stress_args() -> Vec<String> {
+    std::env::args()
+        .filter(|arg| arg.contains('='))
+        .collect()
+}
 
-    let mut args = vec![
-        // Test settings
-        format!("duration={}", config.duration.as_secs()),
-        format!("gc_interval_secs={}", config.gc_interval.as_secs()),
-        format!("dfs_gc_interval_secs={}", config.dfs_gc_interval.as_secs()),
-        format!(
-            "local_file_gc_interval_secs={}",
-            config.local_file_gc_interval.as_secs()
-        ),
-        format!(
-            "local_file_gc_timeout_secs={}",
-            config.local_file_gc_timeout.as_secs()
-        ),
-        format!(
-            "dfs_gc_start_time_safe_interval_secs={}",
-            config.dfs_gc_start_time_safe_interval.as_secs()
-        ),
-        format!(
-            "dfs_gc_lifetime_secs={}",
-            config.dfs_gc_lifetime.map(|d| d.as_secs()).unwrap_or(0)
-        ),
-        format!("threads={}", config.threads),
-        format!("key_range={}", config.key_range),
-        format!("shared_keyspace={}", config.shared_keyspace),
-        format!(
-            "key_distribution={}",
-            config.key_distribution.as_str()
-        ),
-        format!("hot_key_percent={}", config.hot_key_percent),
-        format!("hot_op_percent={}", config.hot_op_percent),
-        format!("zipf_exponent={}", config.zipf_exponent),
-        format!("enable_blob={}", config.enable_blob),
-        format!("value_size_min={}", config.value_size_min),
-        format!("value_size_max={}", config.value_size_max),
-        format!("batch_size={}", config.batch_size),
-        format!("write_batch_min={}", config.write_batch_min),
-        format!("write_batch_max={}", config.write_batch_max),
-        format!("ops_per_refstore_sync={}", config.ops_per_refstore_sync),
-        // Paths
-        format!("data_dir={}", config.data_dir.to_string_lossy()),
-        format!("refstore_path={}", config.refstore_path.to_string_lossy()),
-        format!("pending_dir={}", config.pending_dir.to_string_lossy()),
-        // Background operation frequencies
-        format!("ingest_one_in={}", config.ingest_one_in),
-        format!("flush_one_in={}", config.flush_one_in),
-        format!("compaction_one_in={}", config.compaction_one_in),
-        format!("split_one_in={}", config.split_one_in),
-        format!("merge_one_in={}", config.merge_one_in),
-        format!("scan_one_in={}", config.scan_one_in),
-        format!("scan_max_limit={}", config.scan_max_limit),
-        format!("batch_get_one_in={}", config.batch_get_one_in),
-        format!("batch_get_size={}", config.batch_get_size),
-        format!("batch_split_one_in={}", config.batch_split_one_in),
-        format!("batch_split_size={}", config.batch_split_size),
-        format!("write_only={}", config.write_only),
-        format!("op_mix_put_pct={}", config.op_mix_put_pct),
-        format!("op_mix_get_pct={}", config.op_mix_get_pct),
-        format!("op_mix_delete_pct={}", config.op_mix_delete_pct),
-        format!("op_mix_scan_pct={}", config.op_mix_scan_pct),
-        format!("op_mix_batch_get_pct={}", config.op_mix_batch_get_pct),
-        // Fault injection
-        format!("fault_mode={}", fault_mode_str),
-        format!("failpoint_rate={}", config.failpoint_error_rate),
-    ];
-
-    if let Some(seed) = config.seed {
-        args.push(format!("seed={}", seed));
-    }
-    if let Some(ref path) = config.log_allowlist_path {
-        args.push(format!("log_allowlist={}", path.to_string_lossy()));
-    }
-
-    args
+/// Check if whitebox mode is requested in arguments.
+fn is_whitebox_mode(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=combined")
 }
 
 fn read_perf_report(data_dir: &std::path::Path) -> Option<String> {
@@ -399,35 +330,32 @@ fn read_perf_report(data_dir: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Spawn worker subprocess with config passed via command line arguments.
-fn spawn_worker(config: &StressConfig) -> Result<Child> {
+/// Spawn worker subprocess with arguments passed through directly.
+fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
 
-    debug!("Spawning worker"; "exe" => ?current_exe);
+    debug!("Spawning worker"; "exe" => ?current_exe, "args" => ?args);
 
     let mut cmd = Command::new(&current_exe);
 
     // Set worker process environment
     cmd.env(WORKER_ENV_VAR, "1");
-    if config.fault_mode.is_whitebox() {
+    if is_whitebox_mode(args) {
         cmd.env("FAIL_POINT", "1");
     }
 
     // Worker process logs to tikv.log (TiKV runtime logs for validation)
-    // Note: TiKV's internal logging is configured via conf.log.file.filename in
-    // cluster.rs
-    let tikv_log = config.data_dir.join("tikv.log");
+    let tikv_log = data_dir.join("tikv.log");
     cmd.env("LOG_FILE", &tikv_log);
     cmd.env("LOG_APPEND", "1");
 
     // Test harness arguments
     cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
 
-    // Config arguments (passed after --)
-    cmd.args(build_config_args(config));
+    // Passthrough original arguments
+    cmd.args(args);
 
     // Suppress worker stdout/stderr - logs go to tikv.log file
-    // Control process stdout remains clean for framework logs
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -457,60 +385,22 @@ pub fn is_worker_process() -> bool {
 /// Entry point for stress test.
 ///
 /// Checks if running as worker or control process and dispatches accordingly.
-pub fn stress_test_main(mut config: StressConfig) -> Result<()> {
+pub fn stress_test_main(config: StressConfig) -> Result<()> {
     if is_worker_process() {
         worker::worker_main();
         Ok(())
     } else {
-        // Generate seed if not set
-        if config.seed.is_none() {
-            use std::time::SystemTime;
-            let seed = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            config.seed = Some(seed);
-            info!("Generated seed from timestamp"; "seed" => seed);
-        }
+        // Collect original args for passthrough to worker
+        let args = collect_stress_args();
 
-        if !config.enable_blob_overridden {
-            let seed = config.seed.unwrap_or(0);
-            config.enable_blob = seed % 2 == 0;
-            config.enable_blob_overridden = true;
-            info!(
-                "Randomized blob table setting";
-                "enable_blob" => config.enable_blob,
-                "seed" => seed
-            );
-        }
-
-        // Clean up from any previous runs BEFORE saving config
+        // Clean up from any previous runs
         let _ = std::fs::remove_dir_all(&config.refstore_path);
         clear_pending_dir(&config.pending_dir);
 
         // Initialize clean cluster data dir
         let _ = StressCluster::new_clean(&config);
 
-        // Save config to TOML file AFTER data_dir is created
-        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let current_path = config.data_dir.join("stress-test.toml");
-        let archive_path = config
-            .data_dir
-            .join(format!("stress-test-{}.toml", timestamp));
-
-        if let Err(e) = config.save_toml(&current_path) {
-            warn!("Failed to save config to TOML"; "error" => ?e, "path" => ?current_path);
-        } else {
-            info!("Config saved"; "path" => ?current_path);
-        }
-
-        if let Err(e) = config.save_toml(&archive_path) {
-            warn!("Failed to save archived config"; "error" => ?e, "path" => ?archive_path);
-        } else {
-            info!("Archived config saved"; "path" => ?archive_path);
-        }
-
-        run_stress_test(config)
+        run_stress_test(&args, config)
     }
 }
 
