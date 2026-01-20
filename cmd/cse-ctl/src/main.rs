@@ -9,6 +9,7 @@ mod backup;
 mod check_table;
 mod common;
 mod dfsgc;
+mod encryption;
 mod http;
 mod mvcc;
 mod pack_backup;
@@ -37,6 +38,7 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
+    encryption::{execute_encryption, EncryptionArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
     pack_backup::{execute_pack_backup, PackBackupArgs},
@@ -54,6 +56,10 @@ use crate::{
 };
 
 fn main() {
+    // Suppress logs for encryption command
+    if std::env::args().any(|arg| arg == "encryption") {
+        std::env::set_var("LOG_LEVEL", "error");
+    }
     init_logger();
     step_to_stdout();
     let x: Cli = Cli::parse();
@@ -103,6 +109,9 @@ fn main() {
         }
         Region(region_cmd) => {
             execute_region_command(region_cmd);
+        }
+        Encryption(args) => {
+            execute_encryption(args);
         }
     }
 }
@@ -185,6 +194,8 @@ pub enum Commands {
     Test(TestArgs),
     /// Region related commands.
     Region(RegionCommand),
+    /// Show encryption status for regions or keyspaces.
+    Encryption(EncryptionArgs),
 }
 
 #[derive(Args)]
