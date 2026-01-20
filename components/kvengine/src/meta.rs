@@ -1096,11 +1096,9 @@ impl ShardMeta {
                         files.push(vec_file.clone());
                     }
                 }
-                if !files.is_empty() {
-                    let mut new_vec_idx = vec_idx.clone();
-                    new_vec_idx.set_files(files.into());
-                    new_shard.vector_indexes.push(new_vec_idx);
-                }
+                let mut new_vec_idx = vec_idx.clone();
+                new_vec_idx.set_files(files.into());
+                new_shard.vector_indexes.push(new_vec_idx);
             }
             Self::apply_fts_split_to_new_shard(new_shard, old);
         }
@@ -1235,18 +1233,36 @@ impl ShardMeta {
     }
 
     pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {
-        if let Some(old_idx) = self
+        for &id in &update_vec_idx.removed {
+            self.files.remove(&id);
+        }
+        for file in update_vec_idx.get_added() {
+            self.add_file(file.id, FileMeta::from_vector_index_file(file));
+        }
+
+        let is_delete_marker = update_vec_idx.snap_version == 0;
+        if let Some(pos) = self
             .vector_indexes
-            .iter_mut()
-            .find(|vec_idx| is_matched_vector_index(vec_idx, update_vec_idx))
+            .iter()
+            .position(|vec_idx| is_matched_vector_index(vec_idx, update_vec_idx))
         {
-            let mut old_files = old_idx.take_files().into_vec();
-            old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
-            old_files.extend_from_slice(update_vec_idx.get_added());
-            old_idx.set_files(old_files.into());
+            let mut old_idx = self.vector_indexes.remove(pos);
+            if is_delete_marker {
+                return;
+            }
+            let mut files = old_idx.take_files().into_vec();
+            files.retain(|f| !update_vec_idx.removed.contains(&f.id));
+            files.extend_from_slice(update_vec_idx.get_added());
+            old_idx.set_files(files.into());
             old_idx.set_snap_version(update_vec_idx.snap_version);
+            self.vector_indexes.insert(pos, old_idx);
             return;
         }
+
+        if is_delete_marker {
+            return;
+        }
+
         let mut vec_idx = kvenginepb::VectorIndex::new();
         vec_idx.table_id = update_vec_idx.table_id;
         vec_idx.index_id = update_vec_idx.index_id;
@@ -1698,6 +1714,9 @@ impl ShardMeta {
                     old_idx.files.push(file.clone());
                 }
             }
+            let snap_version =
+                std::cmp::max(old_idx.get_snap_version(), vec_idx.get_snap_version());
+            old_idx.set_snap_version(snap_version);
         } else {
             self.vector_indexes.push(vec_idx.clone());
         }
@@ -2830,6 +2849,92 @@ mod tests {
             assert_eq!(new_idx.files.len(), 1);
             assert_eq!(new_idx.files[0].id, 6);
         }
+    }
+
+    #[test]
+    fn test_merge_vector_index_snap_version() {
+        let make_vector_index = |table_id: i64,
+                                 index_id: i64,
+                                 col_id: i64,
+                                 snap_version: u64,
+                                 files: Vec<kvenginepb::VectorIndexFile>|
+         -> VectorIndex {
+            let mut vec_idx = VectorIndex::new();
+            vec_idx.set_table_id(table_id);
+            vec_idx.set_index_id(index_id);
+            vec_idx.set_col_id(col_id);
+            if snap_version != 0 {
+                vec_idx.set_snap_version(snap_version);
+            }
+            vec_idx.set_files(files.into());
+            vec_idx
+        };
+
+        let mut meta = ShardMeta::default();
+        meta.merge_vector_index(&make_vector_index(1, 2, 3, 10, vec![]));
+        meta.merge_vector_index(&make_vector_index(1, 2, 3, 42, vec![]));
+        assert_eq!(meta.vector_indexes.len(), 1);
+        assert_eq!(meta.vector_indexes[0].get_snap_version(), 42);
+    }
+
+    #[test]
+    fn test_apply_update_vector_index_delete_marker() {
+        let make_vec_idx_file = |id: u64| -> kvenginepb::VectorIndexFile {
+            let mut file = kvenginepb::VectorIndexFile::new();
+            file.set_id(id);
+            file.set_smallest(b"key1".to_vec());
+            file.set_biggest(b"key2".to_vec());
+            file.set_meta_offset(100);
+            file
+        };
+
+        let mut meta = ShardMeta::default();
+        let mut vec_idx = kvenginepb::VectorIndex::new();
+        vec_idx.set_table_id(1);
+        vec_idx.set_index_id(2);
+        vec_idx.set_col_id(3);
+        vec_idx.set_snap_version(42);
+        vec_idx.mut_files().push(make_vec_idx_file(10));
+        vec_idx.mut_files().push(make_vec_idx_file(11));
+        meta.vector_indexes.push(vec_idx);
+        meta.add_file(10, FileMeta::from_vector_index_file(&make_vec_idx_file(10)));
+        meta.add_file(11, FileMeta::from_vector_index_file(&make_vec_idx_file(11)));
+
+        let mut update = pb::UpdateVectorIndex::new();
+        update.set_table_id(1);
+        update.set_index_id(2);
+        update.set_col_id(3);
+        update.set_removed(vec![10, 11]);
+        update.set_snap_version(0);
+        meta.apply_update_vector_index(&update);
+
+        assert!(meta.vector_indexes.is_empty());
+        assert!(!meta.files.contains_key(&10));
+        assert!(!meta.files.contains_key(&11));
+    }
+
+    #[test]
+    fn test_apply_update_vector_index_keep_empty_watermark() {
+        let mut meta = ShardMeta::default();
+        let mut update = pb::UpdateVectorIndex::new();
+        update.set_table_id(1);
+        update.set_index_id(2);
+        update.set_col_id(3);
+        update.set_snap_version(42);
+        meta.apply_update_vector_index(&update);
+
+        assert_eq!(meta.vector_indexes.len(), 1);
+        assert_eq!(meta.vector_indexes[0].get_snap_version(), 42);
+        assert!(meta.vector_indexes[0].files.is_empty());
+
+        // Delete marker should remove the empty watermark.
+        let mut delete = pb::UpdateVectorIndex::new();
+        delete.set_table_id(1);
+        delete.set_index_id(2);
+        delete.set_col_id(3);
+        delete.set_snap_version(0);
+        meta.apply_update_vector_index(&delete);
+        assert!(meta.vector_indexes.is_empty());
     }
 
     #[test]

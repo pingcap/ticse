@@ -12,13 +12,15 @@ use clap::Args;
 use futures::future::join_all;
 use kvengine::{
     IoContext,
-    dfs::{DFSConfig, FileType, Options, new_dfs_from_config},
+    dfs::{DFSConfig, FileType},
     table::{
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},
     },
 };
+
+use crate::common::get_file_data_from_dfs;
 
 #[derive(Args)]
 pub struct ShowSstArgs {
@@ -48,14 +50,6 @@ pub(crate) fn get_file_data_from_local(local: &Path) -> bytes::Bytes {
         panic!("failed to read local file from {:?}: {:?}", local, err);
     });
     bytes::Bytes::from(data)
-}
-
-fn get_file_data_from_dfs(id: u64, config: ShowSstConfig) -> bytes::Bytes {
-    let dfs = new_dfs_from_config(config.dfs);
-    let runtime = dfs.get_runtime();
-    runtime
-        .block_on(dfs.read_file(id, Options::default().with_type(FileType::Sst)))
-        .expect("failed to read file from dfs")
 }
 
 #[derive(Debug)]
@@ -104,7 +98,7 @@ pub fn execute_show_sst(args: ShowSstArgs) {
 
     let data = match args.local {
         Some(local) => get_file_data_from_local(&local),
-        None => get_file_data_from_dfs(args.id, config),
+        None => get_file_data_from_dfs(args.id, FileType::Sst, &config.dfs),
     };
     let file = Arc::new(InMemFile::new(args.id, data));
     let sst_type = detect_sst_type(file.as_ref());

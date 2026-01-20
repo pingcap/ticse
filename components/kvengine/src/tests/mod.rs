@@ -1540,6 +1540,7 @@ fn new_test_options(
     opts.table_builder_options.flush_split_l0 = true;
     opts.columnar_build_options.max_columnar_table_size = 1024;
     opts.columnar_build_options.pack_max_row_count = 9;
+    opts.set_build_fts_index(true);
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
