@@ -1,0 +1,1074 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    cmp,
+    io,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use collections::{HashMap, HashMapExt};
+use http::StatusCode;
+use kvengine::dfs::Dfs;
+use merged_engine::StoreProgress;
+use native_br::{
+    common::{CollectWalChunksContext, assemble_wal_chunks, collect_wal_chunks_with_retry},
+    error::Error as BrError,
+    wal::AssembledWalData,
+};
+use parking_lot::Mutex;
+use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
+use rfengine::MIN_EPOCH_ROTATE_LEN;
+use tikv_util::{box_err, box_try, info, warn};
+use tokio::sync::mpsc;
+use txn_types::TimeStamp;
+
+use crate::{
+    Error, ReplicationWorkerConfig, Result,
+    util::{ArcTimeStamp, send_request_to_store_with_writer},
+    wal::{StoreTargetAndLag, StoreWalProgresses, UpdateWalError, WalCache, WalProgressTargets},
+    wal_spool::{TempLocalObjectWriter, create_temp_wal_spool_object, spool_dir_for_store},
+};
+
+const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
+const APPLY_BATCH_CHANNEL_CAPACITY: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFetchPhase {
+    Init,
+    Applied,
+    Synced,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RequestFetch {
+    pub(crate) phase: RequestFetchPhase,
+    pub(crate) store_progresses: Vec<StoreProgress>,
+    pub(crate) advanced_target_ts: Option<TimeStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalFetchSource {
+    Store,
+    S3,
+}
+
+impl WalFetchSource {
+    fn as_str(&self) -> &'static str {
+        match self {
+            WalFetchSource::Store => "store",
+            WalFetchSource::S3 => "s3",
+        }
+    }
+}
+
+pub(crate) enum FetchedWalItem {
+    Spool {
+        store_id: u64,
+        epoch: u32,
+        start_off: u64,
+        end_off: u64,
+        rotate: bool,
+        size: u64,
+        source: WalFetchSource,
+        spool: native_br::common::TempLocalObject,
+    },
+    ForceAdvance {
+        store_id: u64,
+        epoch: u32,
+        offset: u64,
+    },
+}
+
+pub(crate) struct FetchedWalsBatch {
+    pub(crate) items: Vec<FetchedWalItem>,
+    pub(crate) advance_to: Option<TimeStamp>,
+}
+
+pub(crate) struct WalFetcherHandle {
+    request_tx: mpsc::Sender<RequestFetch>,
+    apply_batch_rx: mpsc::Receiver<FetchedWalsBatch>,
+}
+
+impl WalFetcherHandle {
+    pub(crate) fn request_tx(&self) -> mpsc::Sender<RequestFetch> {
+        self.request_tx.clone()
+    }
+
+    pub(crate) fn try_recv_batch(&mut self) -> Result<Option<FetchedWalsBatch>> {
+        match self.apply_batch_rx.try_recv() {
+            Ok(batch) => Ok(Some(batch)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(box_err!("wal fetcher stopped")),
+        }
+    }
+}
+
+pub(crate) fn spawn_wal_fetcher(
+    pd: Arc<dyn PdClient>,
+    fs: Arc<dyn Dfs>,
+    http_client: Arc<security::HttpClient>,
+    worker_dir: PathBuf,
+    targets: WalProgressTargets,
+    synced_target_ts: ArcTimeStamp,
+    config: &ReplicationWorkerConfig,
+    handle: tokio::runtime::Handle,
+) -> WalFetcherHandle {
+    let (request_tx, request_rx) = mpsc::channel(1);
+    let (apply_batch_tx, apply_batch_rx) = mpsc::channel(APPLY_BATCH_CHANNEL_CAPACITY);
+
+    let io = Arc::new(RealWalFetcherIo::new(
+        pd.clone(),
+        fs,
+        http_client,
+        worker_dir.clone(),
+    ));
+
+    let fetcher = WalFetcher::new(
+        io,
+        pd,
+        worker_dir,
+        targets,
+        synced_target_ts,
+        config.tolerate_store_err as usize,
+        config.update_stores_wal_size_limit.as_memory_size(),
+        config.max_single_fetch_bytes.0,
+        config.max_fetch_concurrency,
+        apply_batch_tx,
+        request_rx,
+    );
+    handle.spawn(fetcher.run());
+
+    WalFetcherHandle {
+        request_tx,
+        apply_batch_rx,
+    }
+}
+
+struct ActiveTarget {
+    ts: TimeStamp,
+    targets: StoreWalProgresses,
+    rr_cursor: usize,
+    store_status_addr: HashMap<u64, String>,
+    errors: HashMap<u64, UpdateWalError>,
+}
+
+impl ActiveTarget {
+    fn store_count(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+#[async_trait]
+trait WalFetcherIo: Send + Sync {
+    async fn fetch_from_store(
+        &self,
+        store_id: u64,
+        status_address: &str,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+        spool_dir: &Path,
+    ) -> Result<(StatusCode, native_br::common::TempLocalObject, u64 /* read_len */)>;
+
+    async fn fetch_from_s3(
+        &self,
+        store_id: u64,
+        epoch_id: u32,
+        start_off: u64,
+        target: StoreProgress,
+        spool_dir: &Path,
+    ) -> Result<(native_br::common::TempLocalObject, u64 /* end_off */, bool /* rotate */)>;
+}
+
+struct RealWalFetcherIo {
+    inner: Arc<RealWalFetcherIoInner>,
+}
+
+impl RealWalFetcherIo {
+    fn new(
+        pd: Arc<dyn PdClient>,
+        fs: Arc<dyn Dfs>,
+        http_client: Arc<security::HttpClient>,
+        worker_dir: PathBuf,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RealWalFetcherIoInner {
+                pd,
+                fs,
+                http_client,
+                worker_dir,
+                wal_cache: Mutex::new(WalCache::default()),
+            }),
+        }
+    }
+
+    fn store_cache_dir(&self, store_id: u64) -> PathBuf {
+        self.inner
+            .worker_dir
+            .join(store_id.to_string())
+            .join("cache")
+    }
+
+    fn copy_reader_to_temp_obj<R: io::Read>(
+        mut reader: R,
+        mut obj: native_br::common::TempLocalObject,
+    ) -> Result<native_br::common::TempLocalObject> {
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| -> Error { box_err!("read wal chunk failed: {:?}", e) })?;
+            if n == 0 {
+                break;
+            }
+            obj.write_all(&buf[..n])
+                .map_err(|e| -> Error { box_err!("write wal spool failed: {:?}", e) })?;
+        }
+        obj.flush()
+            .map_err(|e| -> Error { box_err!("flush wal spool failed: {:?}", e) })?;
+        obj.close();
+        Ok(obj)
+    }
+
+    fn take_or_fetch_epoch_wal_from_s3(
+        &self,
+        store_id: u64,
+        epoch_id: u32,
+    ) -> Result<AssembledWalData> {
+        if let Some(wal) = self.inner.wal_cache.lock().take(store_id, epoch_id) {
+            return Ok(wal);
+        }
+
+        let cache_dir = self.store_cache_dir(store_id);
+        if !self.inner.wal_cache.lock().contains_store(store_id) {
+            box_try!(std::fs::create_dir_all(&cache_dir));
+        }
+
+        let collect_ctx = CollectWalChunksContext {
+            pd_client: self.inner.pd.clone(),
+            dfs: self.inner.fs.clone(),
+            store_id,
+            complete_wal_chunks: true,
+            fetch_wal_timeout: FETCH_WAL_TIMEOUT,
+            cache_dir: Some(cache_dir),
+            wal_chunks_cache: None,
+            retry_for_wal_chunk_integrity_error: false,
+        };
+        let tag = format!("{}:{}", store_id, epoch_id);
+        let (chunks, online_chunk, has_last_chunk) =
+            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id, u64::MAX)?;
+        debug_assert!(online_chunk.is_none());
+        debug_assert!(has_last_chunk);
+
+        let mut epoch_wal = assemble_wal_chunks(chunks, false)?;
+        epoch_wal.freeze();
+        Ok(epoch_wal)
+    }
+}
+
+struct RealWalFetcherIoInner {
+    pd: Arc<dyn PdClient>,
+    fs: Arc<dyn Dfs>,
+    http_client: Arc<security::HttpClient>,
+    worker_dir: PathBuf,
+    wal_cache: Mutex<WalCache>,
+}
+
+#[async_trait]
+impl WalFetcherIo for RealWalFetcherIo {
+    async fn fetch_from_store(
+        &self,
+        store_id: u64,
+        status_address: &str,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+        spool_dir: &Path,
+    ) -> Result<(StatusCode, native_br::common::TempLocalObject, u64)> {
+        let security_mgr = self.inner.pd.get_security_mgr();
+        let uri = security_mgr
+            .build_uri(format!(
+                "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+                status_address, epoch_id, start_off, end_off
+            ))
+            .unwrap();
+        let req = http::Request::get(uri).body(hyper::Body::empty()).unwrap();
+
+        let (status, writer, read_len) = send_request_to_store_with_writer(
+            req,
+            self.inner.http_client.as_ref(),
+            FETCH_WAL_TIMEOUT,
+            || {
+                let obj = create_temp_wal_spool_object(spool_dir, store_id, epoch_id, start_off)?;
+                Ok(TempLocalObjectWriter::new(obj))
+            },
+        )
+        .await?;
+
+        let mut obj = writer.into_inner();
+        obj.close();
+        Ok((status, obj, read_len))
+    }
+
+    async fn fetch_from_s3(
+        &self,
+        store_id: u64,
+        epoch_id: u32,
+        start_off: u64,
+        target: StoreProgress,
+        spool_dir: &Path,
+    ) -> Result<(native_br::common::TempLocalObject, u64, bool)> {
+        let inner = self.inner.clone();
+        let spool_dir = spool_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(native_br::common::TempLocalObject, u64, bool)> {
+            let io = RealWalFetcherIo { inner };
+
+            let mut wal_data = io.take_or_fetch_epoch_wal_from_s3(store_id, epoch_id)?;
+            let end_off = if epoch_id == target.epoch {
+                target.offset
+            } else {
+                wal_data.len()
+            };
+            let rotate = end_off == wal_data.len(); // `wal_data` must be a complete epoch.
+            let res = (|| -> Result<native_br::common::TempLocalObject> {
+                let reader = wal_data.range_reader(start_off, end_off)?;
+                let obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
+                RealWalFetcherIo::copy_reader_to_temp_obj(reader, obj)
+            })();
+
+            // Keep the per-store epoch cache unless we have successfully spooled and
+            // observed that this epoch is complete.
+            let mut cache = io.inner.wal_cache.lock();
+            match (res, rotate) {
+                (Ok(obj), true) => {
+                    cache.remove_cache(store_id);
+                    Ok((obj, end_off, rotate))
+                }
+                (Ok(obj), false) => {
+                    cache.put(store_id, epoch_id, wal_data);
+                    Ok((obj, end_off, rotate))
+                }
+                (Err(err), _) => {
+                    cache.put(store_id, epoch_id, wal_data);
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|e| -> Error { box_err!("fetch wal from s3 task join failed: {:?}", e) })?
+    }
+}
+
+struct WalFetcher {
+    io: Arc<dyn WalFetcherIo>,
+    pd: Arc<dyn PdClient>,
+    worker_dir: PathBuf,
+    targets: WalProgressTargets,
+    synced_target_ts: ArcTimeStamp,
+
+    tolerate_store_err: usize,
+    max_bytes_per_batch: u64,
+    max_single_fetch_bytes: u64,
+    max_fetch_concurrency: usize,
+
+    apply_batch_tx: mpsc::Sender<FetchedWalsBatch>,
+    request_rx: mpsc::Receiver<RequestFetch>,
+
+    active: Option<ActiveTarget>,
+    store_progresses: HashMap<u64, StoreProgress>,
+}
+
+impl WalFetcher {
+    fn new(
+        io: Arc<dyn WalFetcherIo>,
+        pd: Arc<dyn PdClient>,
+        worker_dir: PathBuf,
+        targets: WalProgressTargets,
+        synced_target_ts: ArcTimeStamp,
+        tolerate_store_err: usize,
+        max_bytes_per_batch: u64,
+        max_single_fetch_bytes: u64,
+        max_fetch_concurrency: usize,
+        apply_batch_tx: mpsc::Sender<FetchedWalsBatch>,
+        request_rx: mpsc::Receiver<RequestFetch>,
+    ) -> Self {
+        Self {
+            io,
+            pd,
+            worker_dir,
+            targets,
+            synced_target_ts,
+            tolerate_store_err,
+            max_bytes_per_batch,
+            max_single_fetch_bytes,
+            max_fetch_concurrency: max_fetch_concurrency.max(1),
+            apply_batch_tx,
+            request_rx,
+            active: None,
+            store_progresses: HashMap::default(),
+        }
+    }
+
+    async fn run(mut self) {
+        while let Some(req) = self.request_rx.recv().await {
+            if let Err(err) = self.handle_request(req).await {
+                warn!("WalFetcher: handle request failed: {:?}", err);
+            }
+        }
+    }
+
+    async fn handle_request(&mut self, req: RequestFetch) -> Result<()> {
+        self.refresh_store_progresses(req.store_progresses);
+
+        if req.phase == RequestFetchPhase::Synced {
+            if let Some(ts) = req.advanced_target_ts {
+                self.synced_target_ts.set(ts);
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.ts == ts)
+                {
+                    self.active = None;
+                }
+            }
+        }
+
+        self.ensure_active_target().await?;
+
+        match req.phase {
+            RequestFetchPhase::Init | RequestFetchPhase::Synced => self.emit_next_batch().await,
+            RequestFetchPhase::Applied => Ok(()),
+        }
+    }
+
+    fn refresh_store_progresses(&mut self, progresses: Vec<StoreProgress>) {
+        self.store_progresses.clear();
+        self.store_progresses
+            .extend(progresses.into_iter().map(|p| (p.store_id, p)));
+    }
+
+    async fn ensure_active_target(&mut self) -> Result<()> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+
+        let Some((ts, targets)) = self.targets.pop_front() else {
+            return Ok(());
+        };
+
+        let store_status_addr = self.refresh_store_status_address_map().await?;
+        self.active = Some(ActiveTarget {
+            ts,
+            targets,
+            rr_cursor: 0,
+            store_status_addr,
+            errors: HashMap::default(),
+        });
+        Ok(())
+    }
+
+    async fn refresh_store_status_address_map(&self) -> Result<HashMap<u64, String>> {
+        let stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
+        let mut map = HashMap::with_capacity(stores.len());
+        for store in stores {
+            map.insert(store.id, store.status_address);
+        }
+        Ok(map)
+    }
+
+    fn effective_concurrency(&self, store_count: usize) -> usize {
+        effective_concurrency(
+            self.max_bytes_per_batch,
+            self.max_single_fetch_bytes,
+            self.max_fetch_concurrency,
+            store_count,
+        )
+    }
+
+    async fn emit_next_batch(&mut self) -> Result<()> {
+        let apply_batch_tx = self.apply_batch_tx.clone();
+        let Ok(permit) = apply_batch_tx.reserve().await else {
+            return Err(box_err!("wal fetcher apply channel closed"));
+        };
+
+        loop {
+            let Some(mut active) = self.active.take() else {
+                return Ok(());
+            };
+
+            let (mut items, advance_to, decision) = self.build_batch(&mut active).await?;
+            match decision {
+                TargetDecision::Drop => {
+                    warn!("WalFetcher: drop target"; "target_ts" => ?active.ts);
+                    self.ensure_active_target().await?;
+                    continue;
+                }
+                TargetDecision::Keep => {}
+            }
+
+            if let Some(target_ts) = advance_to {
+                // Encode force-advances for errors with explicit targets.
+                for err in active.errors.values() {
+                    if let Some(target) = err.target
+                        && err.err_is_force_advance_eligible()
+                    {
+                        items.push(FetchedWalItem::ForceAdvance {
+                            store_id: target.store_id,
+                            epoch: target.epoch,
+                            offset: target.offset,
+                        });
+                    }
+                }
+                info!("WalFetcher: target finished"; "target_ts" => ?target_ts);
+            }
+
+            self.active = Some(active);
+            permit.send(FetchedWalsBatch { items, advance_to });
+            return Ok(());
+        }
+    }
+
+    async fn build_batch(
+        &mut self,
+        active: &mut ActiveTarget,
+    ) -> Result<(Vec<FetchedWalItem>, Option<TimeStamp>, TargetDecision)> {
+        if active.targets.is_empty() {
+            return Ok((Vec::new(), Some(active.ts), TargetDecision::Keep));
+        }
+
+        // Refresh store address map best-effort when it is empty (e.g. PD hiccup).
+        if active.store_status_addr.is_empty() {
+            active.store_status_addr = self.refresh_store_status_address_map().await?;
+        }
+
+        let effective_concurrency = self.effective_concurrency(active.store_count());
+        let targets_and_lags = get_decreasing_stores_lag(&active.targets, &self.store_progresses);
+        let selected = select_round_robin_stores(
+            &targets_and_lags,
+            effective_concurrency,
+            &self.store_progresses,
+            &active.targets,
+            &mut active.rr_cursor,
+        );
+
+        let mut predicted = HashMap::default();
+        predicted.extend(self.store_progresses.iter().map(|(&k, &v)| (k, v)));
+
+        // Pre-fill target-none errors.
+        for (&store_id, target) in &active.targets {
+            if target.is_none() {
+                active.errors.insert(
+                    store_id,
+                    UpdateWalError {
+                        err: Error::StoreUnhealthy { store_id },
+                        target: None,
+                    },
+                );
+            }
+        }
+
+        // Target-level drop: store-unhealthy beyond tolerance cannot be recovered for this target.
+        let unhealthy_cnt = active.targets.values().filter(|t| t.is_none()).count();
+        if unhealthy_cnt > self.tolerate_store_err {
+            return Ok((Vec::new(), None, TargetDecision::Drop));
+        }
+
+        let spool_dir_base = &self.worker_dir;
+        let mut join_set = tokio::task::JoinSet::new();
+        for store_id in selected {
+            let Some(target) = active.targets.get(&store_id).copied().flatten() else {
+                continue;
+            };
+
+            let current = predicted.get(&store_id).copied().unwrap_or(StoreProgress {
+                store_id,
+                epoch: 1,
+                offset: 0,
+            });
+            if current >= target {
+                active.errors.remove(&store_id);
+                continue;
+            }
+
+            let store_status_addr = active.store_status_addr.get(&store_id).cloned();
+            let io = self.io.clone();
+            let spool_dir = spool_dir_for_store(spool_dir_base, store_id);
+            join_set.spawn(async move {
+                fetch_one_store(
+                    io,
+                    store_id,
+                    store_status_addr,
+                    current,
+                    target,
+                    spool_dir,
+                )
+                .await
+            });
+        }
+
+        let mut items = Vec::new();
+        while let Some(task) = join_set.join_next().await {
+            match task {
+                Ok(Ok(item)) => {
+                    // Update predicted progress for finish decision.
+                    if let FetchedWalItem::Spool {
+                        store_id,
+                        epoch,
+                        end_off,
+                        rotate,
+                        ..
+                    } = &item
+                    {
+                        let next = if *rotate {
+                            StoreProgress {
+                                store_id: *store_id,
+                                epoch: epoch + 1,
+                                offset: 0,
+                            }
+                        } else {
+                            StoreProgress {
+                                store_id: *store_id,
+                                epoch: *epoch,
+                                offset: *end_off,
+                            }
+                        };
+                        predicted.insert(*store_id, next);
+                        active.errors.remove(store_id);
+                    }
+                    items.push(item);
+                }
+                Ok(Err((store_id, target, err))) => {
+                    warn!("WalFetcher: fetch failed: {:?}", err; "store" => store_id);
+                    let eligible = matches!(err, Error::BrError(BrError::WalChunkIntegrityError(_)));
+                    active.errors.insert(
+                        store_id,
+                        UpdateWalError {
+                            err,
+                            target: eligible.then_some(target),
+                        },
+                    );
+                }
+                Err(join_err) => {
+                    warn!("WalFetcher: fetch task panicked: {:?}", join_err);
+                }
+            }
+        }
+
+        // Decide whether the target can be advanced after applying this batch.
+        let (advance_to, decision) =
+            decide_advance_to(active.ts, &active.targets, &predicted, &mut active.errors, self.tolerate_store_err);
+        Ok((items, advance_to, decision))
+    }
+}
+
+fn effective_concurrency(
+    max_bytes_per_batch: u64,
+    max_single_fetch_bytes: u64,
+    max_fetch_concurrency: usize,
+    store_count: usize,
+) -> usize {
+    let by_budget = if max_single_fetch_bytes == 0 {
+        1
+    } else {
+        cmp::max(1, (max_bytes_per_batch / max_single_fetch_bytes) as usize)
+    };
+    cmp::min(cmp::min(by_budget, store_count.max(1)), max_fetch_concurrency.max(1)).max(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetDecision {
+    Keep,
+    Drop,
+}
+
+async fn fetch_one_store(
+    io: Arc<dyn WalFetcherIo>,
+    store_id: u64,
+    store_status_addr: Option<String>,
+    current: StoreProgress,
+    target: StoreProgress,
+    spool_dir: PathBuf,
+) -> std::result::Result<FetchedWalItem, (u64, StoreProgress, Error)> {
+    crate::metrics::REP_UPDATE_STORE_FETCH_INFLIGHT.inc();
+    tikv_util::defer!({
+        crate::metrics::REP_UPDATE_STORE_FETCH_INFLIGHT.dec();
+    });
+    let start_time = tikv_util::time::Instant::now_coarse();
+
+    let (epoch_id, start_off) = (current.epoch, current.offset);
+    let end_off = if epoch_id < target.epoch { 0 } else { target.offset };
+
+    // Use S3/DFS when store is missing or WAL is near overwritten.
+    if store_status_addr.is_none() || epoch_id <= near_overwritten_epoch(target.epoch, MIN_EPOCH_ROTATE_LEN) {
+        return match io
+            .fetch_from_s3(store_id, epoch_id, start_off, target, &spool_dir)
+            .await
+        {
+            Ok((spool, effective_end_off, rotate)) => {
+                let size = effective_end_off.saturating_sub(start_off);
+                crate::metrics::REP_UPDATE_STORE_FETCH_DURATION
+                    .with_label_values(&[WalFetchSource::S3.as_str()])
+                    .observe(start_time.saturating_elapsed().as_secs_f64());
+                crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
+                    .with_label_values(&[WalFetchSource::S3.as_str()])
+                    .inc_by(size);
+                Ok(FetchedWalItem::Spool {
+                    store_id,
+                    epoch: epoch_id,
+                    start_off,
+                    end_off: effective_end_off,
+                    rotate,
+                    size,
+                    source: WalFetchSource::S3,
+                    spool,
+                })
+            }
+            Err(err) => Err((store_id, target, err)),
+        };
+    }
+
+    let status_addr = store_status_addr.unwrap();
+    let (status, spool, read_len) = io
+        .fetch_from_store(store_id, &status_addr, epoch_id, start_off, end_off, &spool_dir)
+        .await
+        .map_err(|err| (store_id, target, err))?;
+
+    if status == StatusCode::GONE {
+        drop(spool);
+        let (spool, effective_end_off, rotate) = io
+            .fetch_from_s3(store_id, epoch_id, start_off, target, &spool_dir)
+            .await
+            .map_err(|err| (store_id, target, err))?;
+        let size = effective_end_off.saturating_sub(start_off);
+        crate::metrics::REP_UPDATE_STORE_FETCH_DURATION
+            .with_label_values(&[WalFetchSource::S3.as_str()])
+            .observe(start_time.saturating_elapsed().as_secs_f64());
+        crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
+            .with_label_values(&[WalFetchSource::S3.as_str()])
+            .inc_by(size);
+        return Ok(FetchedWalItem::Spool {
+            store_id,
+            epoch: epoch_id,
+            start_off,
+            end_off: effective_end_off,
+            rotate,
+            size,
+            source: WalFetchSource::S3,
+            spool,
+        });
+    }
+
+    if !status.is_success() {
+        // Keep allocation bounded for unexpected large error bodies.
+        let err_prefix = read_file_prefix(spool.path.as_ref(), 8 * 1024)
+            .unwrap_or_else(|_| "<failed to read error body>".to_string());
+        drop(spool);
+        return Err((
+            store_id,
+            target,
+            box_err!("store {} dump wal_chunk failed: {}", store_id, err_prefix),
+        ));
+    }
+
+    let effective_end_off = start_off + read_len;
+    let rotate = if epoch_id < target.epoch {
+        debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        true
+    } else {
+        status == StatusCode::OK
+    };
+    crate::metrics::REP_UPDATE_STORE_FETCH_DURATION
+        .with_label_values(&[WalFetchSource::Store.as_str()])
+        .observe(start_time.saturating_elapsed().as_secs_f64());
+    crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
+        .with_label_values(&[WalFetchSource::Store.as_str()])
+        .inc_by(read_len);
+    Ok(FetchedWalItem::Spool {
+        store_id,
+        epoch: epoch_id,
+        start_off,
+        end_off: effective_end_off,
+        rotate,
+        size: read_len,
+        source: WalFetchSource::Store,
+        spool,
+    })
+}
+
+fn read_file_prefix(path: &Path, max_len: usize) -> io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; max_len];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+// Ref: ObjectStorageWorker::near_overwritten_epoch
+fn near_overwritten_epoch(current_epoch: u32, epoch_rotate_len: usize) -> u32 {
+    current_epoch.saturating_sub(epoch_rotate_len as u32 - 2)
+}
+
+fn get_decreasing_stores_lag(
+    targets: &StoreWalProgresses,
+    store_progresses: &HashMap<u64, StoreProgress>,
+) -> Vec<(u64, StoreTargetAndLag)> {
+    let mut lags = Vec::with_capacity(targets.len());
+    for (&store_id, target) in targets {
+        let target_and_lag = if let Some(target) = target {
+            let current = store_progresses.get(&store_id).copied().unwrap_or(StoreProgress {
+                store_id,
+                epoch: 1,
+                offset: 0,
+            });
+            let epoch_lag = target.epoch.saturating_sub(current.epoch);
+            let offset_lag = target.offset as i64 - current.offset as i64;
+            StoreTargetAndLag {
+                target: Some(*target),
+                epoch_lag,
+                offset_lag,
+            }
+        } else {
+            StoreTargetAndLag {
+                target: None,
+                epoch_lag: 0,
+                offset_lag: 0,
+            }
+        };
+        lags.push((store_id, target_and_lag));
+    }
+    lags.sort_by(|m, n| n.1.compare(&m.1)); // Decreasing sort.
+    lags
+}
+
+fn select_round_robin_stores(
+    targets_and_lags: &[(u64, StoreTargetAndLag)],
+    max_count: usize,
+    store_progresses: &HashMap<u64, StoreProgress>,
+    targets: &StoreWalProgresses,
+    rr_cursor: &mut usize,
+) -> Vec<u64> {
+    if max_count == 0 || targets_and_lags.is_empty() {
+        return Vec::new();
+    }
+
+    let mut selected = Vec::with_capacity(max_count);
+    let mut idx = *rr_cursor % targets_and_lags.len();
+    let mut visited = 0usize;
+    while selected.len() < max_count && visited < targets_and_lags.len() {
+        let store_id = targets_and_lags[idx].0;
+        idx = (idx + 1) % targets_and_lags.len();
+        visited += 1;
+
+        let Some(target) = targets.get(&store_id).copied().flatten() else {
+            continue;
+        };
+        let current = store_progresses.get(&store_id).copied().unwrap_or(StoreProgress {
+            store_id,
+            epoch: 1,
+            offset: 0,
+        });
+        if current < target {
+            selected.push(store_id);
+        }
+    }
+    *rr_cursor = idx;
+    selected
+}
+
+fn decide_advance_to(
+    target_ts: TimeStamp,
+    targets: &StoreWalProgresses,
+    predicted: &HashMap<u64, StoreProgress>,
+    errors: &mut HashMap<u64, UpdateWalError>,
+    tolerate_store_err: usize,
+) -> (Option<TimeStamp>, TargetDecision) {
+    let mut behind_with_error = 0usize;
+    let mut behind_without_error = 0usize;
+    let mut has_store_unhealthy = false;
+
+    for (&store_id, target) in targets {
+        let Some(target) = target else {
+            has_store_unhealthy = true;
+            behind_with_error += 1;
+            continue;
+        };
+
+        let current = predicted.get(&store_id).copied().unwrap_or(StoreProgress {
+            store_id,
+            epoch: 1,
+            offset: 0,
+        });
+        if current >= *target {
+            errors.remove(&store_id);
+            continue;
+        }
+
+        if errors.contains_key(&store_id) {
+            behind_with_error += 1;
+        } else {
+            behind_without_error += 1;
+        }
+    }
+
+    if behind_without_error > 0 {
+        return (None, TargetDecision::Keep);
+    }
+
+    if behind_with_error <= tolerate_store_err {
+        return (Some(target_ts), TargetDecision::Keep);
+    }
+
+    // Beyond tolerance:
+    // - StoreUnhealthy is not retryable for this target: drop target by keeping advance_to=None
+    //   and leaving `active` cleared by the caller.
+    // - Other errors are retryable: keep the current target active.
+    if has_store_unhealthy {
+        return (None, TargetDecision::Drop);
+    }
+    (None, TargetDecision::Keep)
+}
+
+impl UpdateWalError {
+    fn err_is_force_advance_eligible(&self) -> bool {
+        matches!(self.err, Error::BrError(BrError::WalChunkIntegrityError(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_effective_concurrency_by_budget() {
+        // Budget < single fetch bytes => concurrency 1.
+        assert_eq!(
+            effective_concurrency(
+                64 * 1024 * 1024,
+                512 * 1024 * 1024,
+                8,
+                20
+            ),
+            1
+        );
+
+        // Budget >= 2 * single fetch bytes => concurrency 2 (bounded by store count and max cap).
+        assert_eq!(
+            effective_concurrency(
+                2 * 512 * 1024 * 1024,
+                512 * 1024 * 1024,
+                8,
+                20
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn test_round_robin_selection_only_picks_behind_stores() {
+        let mut targets = StoreWalProgresses::default();
+        targets.insert(
+            1,
+            Some(StoreProgress {
+                store_id: 1,
+                epoch: 1,
+                offset: 10,
+            }),
+        );
+        targets.insert(
+            2,
+            Some(StoreProgress {
+                store_id: 2,
+                epoch: 1,
+                offset: 10,
+            }),
+        );
+        let mut progresses = HashMap::default();
+        progresses.insert(
+            1,
+            StoreProgress {
+                store_id: 1,
+                epoch: 1,
+                offset: 10,
+            },
+        );
+        progresses.insert(
+            2,
+            StoreProgress {
+                store_id: 2,
+                epoch: 1,
+                offset: 0,
+            },
+        );
+        let lags = get_decreasing_stores_lag(&targets, &progresses);
+        let mut rr = 0;
+        let picked = select_round_robin_stores(&lags, 2, &progresses, &targets, &mut rr);
+        assert_eq!(picked, vec![2]);
+    }
+
+    #[test]
+    fn test_decide_advance_to_drop_on_store_unhealthy_beyond_tolerance() {
+        let target_ts = TimeStamp::new(42);
+        let mut targets = StoreWalProgresses::default();
+        targets.insert(1, None);
+        targets.insert(
+            2,
+            Some(StoreProgress {
+                store_id: 2,
+                epoch: 2,
+                offset: 10,
+            }),
+        );
+
+        let mut predicted = HashMap::default();
+        predicted.insert(
+            2,
+            StoreProgress {
+                store_id: 2,
+                epoch: 2,
+                offset: 10,
+            },
+        );
+
+        let mut errors = HashMap::default();
+        errors.insert(
+            1,
+            UpdateWalError {
+                err: Error::StoreUnhealthy { store_id: 1 },
+                target: None,
+            },
+        );
+
+        let (advance_to, decision) =
+            decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
+        assert_eq!(advance_to, None);
+        assert_eq!(decision, TargetDecision::Drop);
+    }
+
+    #[test]
+    fn test_force_advance_eligible_only_for_integrity_error() {
+        let err = UpdateWalError {
+            err: Error::BrError(BrError::WalChunkIntegrityError("oops".to_string())),
+            target: Some(StoreProgress {
+                store_id: 7,
+                epoch: 3,
+                offset: 123,
+            }),
+        };
+        assert!(err.err_is_force_advance_eligible());
+
+        let err = UpdateWalError {
+            err: Error::StoreTimeout("timeout".to_string()),
+            target: Some(StoreProgress {
+                store_id: 7,
+                epoch: 3,
+                offset: 123,
+            }),
+        };
+        assert!(!err.err_is_force_advance_eligible());
+    }
+}

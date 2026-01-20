@@ -487,8 +487,23 @@ impl WalCache {
         }
     }
 
+    pub(crate) fn take(&mut self, store_id: u64, epoch: u32) -> Option<AssembledWalData> {
+        let slot = self.inner.get_mut(&store_id)?;
+        let taken = slot.take()?;
+        if taken.0 != epoch {
+            // Put it back for later epochs.
+            *slot = Some(taken);
+            return None;
+        }
+        Some(taken.1)
+    }
+
     pub(crate) fn insert(&mut self, store_id: u64, epoch: u32, wal_data: AssembledWalData) {
         self.inner.insert(store_id, Some((epoch, wal_data)));
+    }
+
+    pub(crate) fn put(&mut self, store_id: u64, epoch: u32, wal_data: AssembledWalData) {
+        self.insert(store_id, epoch, wal_data);
     }
 
     pub(crate) fn remove_cache(&mut self, store_id: u64) {

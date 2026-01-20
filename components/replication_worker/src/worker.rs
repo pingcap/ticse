@@ -86,6 +86,7 @@ use crate::{
         StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
         WalProgressFetcher, WalProgressTargets,
     },
+    wal_fetcher::{FetchedWalItem, FetchedWalsBatch, RequestFetch, RequestFetchPhase, WalFetcherHandle, spawn_wal_fetcher},
     wal_spool::{
         TempLocalObjectWriter, cleanup_stale_wal_spool_dirs,
         create_temp_wal_spool_object, spool_dir_for_store,
@@ -154,6 +155,10 @@ pub struct ReplicationWorker {
     /// `last_update_ts` depends on WAL targets.
     synced_target_ts: ArcTimeStamp,
     wal_progress_targets: WalProgressTargets,
+    wal_fetcher: Option<WalFetcherHandle>,
+    pending_wals_batch: Option<PendingWalsBatch>,
+    wal_fetcher_started: bool,
+    wal_fetcher_had_sync: bool,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
     incr_scan_concurrency_limit: Arc<Semaphore>,
@@ -163,6 +168,11 @@ pub struct ReplicationWorker {
     force_stop: ForceStop,
 
     resolved_ts_stats: Option<ResolvedTsStats>,
+}
+
+struct PendingWalsBatch {
+    batch: FetchedWalsBatch,
+    applied: bool,
 }
 
 impl Drop for ReplicationWorker {
@@ -302,6 +312,10 @@ impl ReplicationWorker {
             last_update_ts: TimeStamp::zero(),
             synced_target_ts: ArcTimeStamp::from(synced_target_ts),
             wal_progress_targets: WalProgressTargets::default(),
+            wal_fetcher: None,
+            pending_wals_batch: None,
+            wal_fetcher_started: false,
+            wal_fetcher_had_sync: false,
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
             incr_scan_concurrency_limit,
@@ -419,6 +433,19 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.runtime.enter();
         info!("replication worker started");
+
+        if self.wal_fetcher.is_none() {
+            self.wal_fetcher = Some(spawn_wal_fetcher(
+                self.ctx.pd.clone(),
+                self.ctx.fs.clone(),
+                self.http_client.clone(),
+                self.working_dir.clone(),
+                self.wal_progress_targets.clone(),
+                self.synced_target_ts.clone(),
+                &self.config,
+                self.runtime.handle().clone(),
+            ));
+        }
 
         WalProgressFetcher::run(
             self.ctx.pd.clone(),
@@ -1337,67 +1364,158 @@ impl ReplicationWorker {
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        let Some((target_ts, target_progresses)) = self.wal_progress_targets.front() else {
-            debug!("maybe_update_merged_engine: no new target"; "store" => self.merged_store_id());
+        if self.wal_fetcher.is_none() {
+            return Ok(());
+        }
+
+        if self.pending_wals_batch.is_none() {
+            let batch = self.wal_fetcher.as_mut().unwrap().try_recv_batch()?;
+            if let Some(batch) = batch {
+                self.pending_wals_batch = Some(PendingWalsBatch {
+                    batch,
+                    applied: false,
+                });
+            } else {
+                // No batch is ready yet: request (or refresh) fetching and return so the main
+                // loop can keep handling CDC messages and emitting resolved-ts.
+                if !self.wal_fetcher_started {
+                    self.send_fetch_request(RequestFetchPhase::Init, None)?;
+                    self.wal_fetcher_started = true;
+                } else {
+                    // Best-effort "refresh" to handle cases where the current active target
+                    // changes but the worker has not yet observed a ready batch.
+                    let phase = if self.wal_fetcher_had_sync {
+                        RequestFetchPhase::Synced
+                    } else {
+                        RequestFetchPhase::Init
+                    };
+                    self.send_fetch_request(phase, None)?;
+                }
+                return Ok(());
+            }
+        }
+
+        let mut pending = self.pending_wals_batch.take().unwrap();
+        if !pending.applied {
+            match self.apply_fetched_wals_batch(&mut pending.batch) {
+                Ok(()) => {
+                    pending.applied = true;
+                    self.send_fetch_request(RequestFetchPhase::Applied, None)?;
+                }
+                Err(err) => {
+                    // Apply failures can leave a partially-applied in-memory state. Persist it by
+                    // retrying `sync_merged(advance_to=None)` in the next loop, and do not allow
+                    // `WalFetcher` to emit the next batch until `sync_merged` succeeds.
+                    pending.applied = true;
+                    pending.batch.advance_to = None;
+                    self.send_fetch_request(RequestFetchPhase::Applied, None)?;
+                    self.pending_wals_batch = Some(pending);
+                    return Err(err);
+                }
+            }
+        }
+
+        let advance_to = pending.batch.advance_to;
+        let sync_res = self
+            .merged_engine
+            .sync_merged(&mut self.apply_ctx, advance_to);
+        match sync_res {
+            Ok(()) => {
+                self.apply_ctx.flush_observer();
+                self.wal_fetcher_had_sync = true;
+                self.send_fetch_request(RequestFetchPhase::Synced, advance_to)?;
+                if let Some(ts) = advance_to {
+                    self.last_update_ts = ts;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // Keep the pending batch for retry. Step 1/2 has already been applied, and must
+                // not be re-applied on retry.
+                self.pending_wals_batch = Some(pending);
+                Err(err.into())
+            }
+        }
+    }
+
+    fn send_fetch_request(
+        &mut self,
+        phase: RequestFetchPhase,
+        advanced_target_ts: Option<TimeStamp>,
+    ) -> Result<()> {
+        let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
             return Ok(());
         };
-        let update_stores_res =
-            self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
-        debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
-
-        // Handle errors on finished for easy.
-        // Errors happen during not finished will be retried in next loop.
-        let synced_target_ts = match update_stores_res {
-            UpdateWalResult::Finished { errors, .. }
-                if errors.len() <= self.tolerate_store_err() =>
-            {
-                for err in errors {
-                    if let Some(target) = err.target {
-                        let store_id_str = target.store_id.to_string();
-                        REP_UPDATE_STORE_COUNTER
-                            .with_label_values(&[&store_id_str, "on_error_advance_target"])
-                            .inc();
-                        warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
-                                "err" => ?err.err, "store" => self.merged_store_id());
-                        self.merged_engine.update_store_progress(
-                            target.store_id,
-                            target.epoch,
-                            target.offset,
-                        );
-                    }
-                }
-                Some(target_ts)
-            }
-            UpdateWalResult::Finished { errors, .. } => {
-                if errors
-                    .iter()
-                    .any(|err| matches!(err.err, Error::StoreUnhealthy { .. }))
-                {
-                    let target = self.wal_progress_targets.pop_front();
-                    debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-                }
-                return Err(Error::UpdateStores(
-                    errors.into_iter().map(|e| e.err).collect(),
-                ));
-            }
-            UpdateWalResult::NotFinished { wal_size } => {
-                info!("maybe_update_merged_engine: update_stores not finished";
-                    "store" => self.merged_store_id(), "wal_size" => wal_size,
-                    "last_update_ts" => self.last_update_ts, "target_ts" => target_ts);
-                None
-            }
+        let mut store_progresses = Vec::new();
+        self.merged_engine.collect_store_progresses(&mut store_progresses);
+        let req = RequestFetch {
+            phase,
+            store_progresses,
+            advanced_target_ts,
         };
+        // Best-effort: do not block the worker loop.
+        let _ = wal_fetcher.request_tx().try_send(req);
+        Ok(())
+    }
 
-        self.merged_engine
-            .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
-        self.apply_ctx.flush_observer();
+    fn apply_fetched_wals_batch(&mut self, batch: &mut FetchedWalsBatch) -> Result<()> {
+        let start_time = Instant::now_coarse();
+        let mut apply_bytes: u64 = 0;
 
-        if let Some(synced_target_ts) = synced_target_ts {
-            let target = self.wal_progress_targets.pop_front();
-            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
-            self.last_update_ts = synced_target_ts;
-            self.synced_target_ts.set(synced_target_ts);
+        // Apply step 1: update_wal + optional rotate_wal (single-threaded), then delete spools.
+        // Apply step 2: force advance store progress for tolerated errors.
+        //
+        // Note: this consumes the batch items to ensure spool files are deleted even when
+        // `sync_merged` later fails (the worker must not re-apply step 1/2 on retry).
+        let items = std::mem::take(&mut batch.items);
+        let mut force_advances = Vec::new();
+        for item in items {
+            match item {
+                FetchedWalItem::Spool {
+                    store_id,
+                    epoch,
+                    start_off,
+                    end_off,
+                    rotate,
+                    size,
+                    source: _source,
+                    mut spool,
+                    ..
+                } => {
+                    apply_bytes = apply_bytes.saturating_add(size);
+                    let apply_res = (|| -> Result<()> {
+                        let file = box_try!(spool.file(true));
+                        let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+                        self.merged_engine
+                            .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                        if rotate {
+                            self.merged_engine.rotate_wal(store_id, epoch, end_off)?;
+                        }
+                        Ok(())
+                    })();
+                    drop(spool);
+                    apply_res?;
+                }
+                FetchedWalItem::ForceAdvance {
+                    store_id,
+                    epoch,
+                    offset,
+                } => {
+                    force_advances.push((store_id, epoch, offset));
+                }
+            }
         }
+        for (store_id, epoch, offset) in force_advances {
+            let store_id_str = store_id.to_string();
+            REP_UPDATE_STORE_COUNTER
+                .with_label_values(&[&store_id_str, "force_advance"])
+                .inc();
+            self.merged_engine
+                .update_store_progress(store_id, epoch, offset);
+        }
+
+        REP_UPDATE_STORE_APPLY_BYTES.inc_by(apply_bytes);
+        REP_UPDATE_STORE_APPLY_DURATION.observe(start_time.saturating_elapsed().as_secs_f64());
         Ok(())
     }
 

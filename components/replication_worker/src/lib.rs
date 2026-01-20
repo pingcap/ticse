@@ -13,6 +13,7 @@ mod scheduler;
 mod ticdc_util;
 mod util;
 mod wal;
+mod wal_fetcher;
 mod wal_spool;
 mod worker;
 
@@ -52,7 +53,7 @@ pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableDuration},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info, warn,
 };
 use txn_types::TimeStamp;
@@ -80,6 +81,14 @@ pub struct ReplicationWorkerConfig {
     /// WAL.
     pub tolerate_store_err: bool,
     pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
+    /// The conservative upper bound for a single WAL fetch response size.
+    ///
+    /// This should match the cluster's rfengine WAL file target size
+    /// (`rfengine.target-file-size`) to keep update-store batching safe when
+    /// enabling parallel remote IO.
+    pub max_single_fetch_bytes: ReadableSize,
+    /// The hard cap for concurrent remote WAL fetches.
+    pub max_fetch_concurrency: usize,
 
     /// The maximum concurrency for incremental scan.
     ///
@@ -120,6 +129,8 @@ impl Default for ReplicationWorkerConfig {
             namespace: "".to_string(),
             tolerate_store_err: false,
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
+            max_single_fetch_bytes: ReadableSize::mb(512),
+            max_fetch_concurrency: 4,
             incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
