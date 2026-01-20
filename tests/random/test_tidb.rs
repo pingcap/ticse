@@ -11,12 +11,14 @@ use std::{
 use anyhow::Context;
 use dashmap::{DashMap, mapref::entry::Entry as DashMapEntry};
 use kvengine::{
+    config::PerKeyspaceConfig,
     dfs::DFSConfig,
     ia::util::IaConfig,
     metrics::{
         ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
         ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     },
+    table::blobtable::builder::BlobTableBuildOptions,
 };
 use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
@@ -66,6 +68,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
 // keyspaces are covered by test_random_all.
 pub(crate) const INITIAL_KEYSPACE_COUNT: usize = 1;
+const ENABLE_BLOB_RATIO: f64 = 0.4;
 pub(crate) const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
@@ -300,6 +303,7 @@ pub(crate) fn prepare_cluster(
         nodes_count,
         &tikv_worker_nodes,
         switches,
+        initial_keyspace_count,
     );
     let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
@@ -349,6 +353,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     tikv_server_nodes_count: usize,
     tikv_worker_nodes: &'a [u16],
     switches: &'a Switches,
+    initial_keyspace_count: usize,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
     let cpu_cores = SysQuota::cpu_cores_quota() as u64;
     // It's 512 for 4 cores & 4 nodes.
@@ -356,6 +361,15 @@ pub(crate) fn generate_update_conf_fn<'a>(
         DFS_LOAD_MEMORY_USAGE / cpu_cores / tikv_server_nodes_count as u64 / KV_TARGET_FILE_SIZE.0;
     let dfs_load_concurrency_per_request = dfs_load_concurrency_per_core / 8; // 64
     let rfengine_target_file_size = switches.rfengine_target_file_size;
+
+    let mut rng = rand::thread_rng();
+    let per_keyspace_configs: Vec<PerKeyspaceConfig> = (1..=initial_keyspace_count as u32)
+        .map(|keyspace| PerKeyspaceConfig {
+            keyspace,
+            enable_blob: rng.gen_bool(ENABLE_BLOB_RATIO),
+            ..Default::default()
+        })
+        .collect();
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
@@ -410,6 +424,14 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
         conf.kvengine.dfs_load_concurrency_per_request = dfs_load_concurrency_per_request as usize;
+        conf.kvengine.blob_table_build_options = BlobTableBuildOptions {
+            min_blob_size: 16,
+            block_size: 2 * 1024,              // 2KB, same as writecf.block_size
+            max_blob_table_size: 32 * 1024,    // 32KB, same as target_file_size_base
+            target_blob_table_size: 16 * 1024, // 16KB
+            ..Default::default()
+        };
+        conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
         conf.kvengine.value_cache_capacity = if switches.enable_value_cache {
             ReadableSize::mb(1).into()
         } else {
