@@ -193,7 +193,11 @@ pub fn run_stress_test(config: StressConfig) -> Result<()> {
         "min_crash_interval" => ?config.min_crash_interval,
         "max_crash_interval" => ?config.max_crash_interval,
         "gc_interval" => ?config.gc_interval,
-        "dfs_gc_interval" => ?config.dfs_gc_interval
+        "dfs_gc_interval" => ?config.dfs_gc_interval,
+        "local_file_gc_interval" => ?config.local_file_gc_interval,
+        "local_file_gc_timeout" => ?config.local_file_gc_timeout,
+        "dfs_gc_start_time_safe_interval" => ?config.dfs_gc_start_time_safe_interval,
+        "dfs_gc_lifetime" => ?config.dfs_gc_lifetime
     );
 
     while start.elapsed() < config.duration {
@@ -310,6 +314,22 @@ fn build_config_args(config: &StressConfig) -> Vec<String> {
         format!("duration={}", config.duration.as_secs()),
         format!("gc_interval_secs={}", config.gc_interval.as_secs()),
         format!("dfs_gc_interval_secs={}", config.dfs_gc_interval.as_secs()),
+        format!(
+            "local_file_gc_interval_secs={}",
+            config.local_file_gc_interval.as_secs()
+        ),
+        format!(
+            "local_file_gc_timeout_secs={}",
+            config.local_file_gc_timeout.as_secs()
+        ),
+        format!(
+            "dfs_gc_start_time_safe_interval_secs={}",
+            config.dfs_gc_start_time_safe_interval.as_secs()
+        ),
+        format!(
+            "dfs_gc_lifetime_secs={}",
+            config.dfs_gc_lifetime.map(|d| d.as_secs()).unwrap_or(0)
+        ),
         format!("threads={}", config.threads),
         format!("key_range={}", config.key_range),
         format!("shared_keyspace={}", config.shared_keyspace),

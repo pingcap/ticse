@@ -136,12 +136,27 @@ fn find_cse_ctl() -> Option<PathBuf> {
     None
 }
 
-fn run_dfs_gc(ctl_path: &PathBuf, config_path: &PathBuf) -> Result<()> {
-    let status = Command::new(ctl_path)
-        .arg("dfs-gc")
-        .arg("--config")
-        .arg(config_path)
-        .status();
+fn format_readable_duration(duration: Duration) -> String {
+    format!("{}s", duration.as_secs())
+}
+
+fn append_dfs_gc_args(cmd: &mut Command, config_path: &PathBuf, config: &StressConfig) {
+    cmd.arg("--config").arg(config_path);
+    cmd.arg("--start-time-safe-interval")
+        .arg(format_readable_duration(
+            config.dfs_gc_start_time_safe_interval,
+        ));
+    if let Some(lifetime) = config.dfs_gc_lifetime {
+        cmd.arg("--gc-lifetime")
+            .arg(format_readable_duration(lifetime));
+    }
+}
+
+fn run_dfs_gc(ctl_path: &PathBuf, config_path: &PathBuf, config: &StressConfig) -> Result<()> {
+    let mut cmd = Command::new(ctl_path);
+    cmd.arg("dfs-gc");
+    append_dfs_gc_args(&mut cmd, config_path, config);
+    let status = cmd.status();
     match status {
         Ok(status) if status.success() => return Ok(()),
         Ok(status) => {
@@ -158,11 +173,10 @@ fn run_dfs_gc(ctl_path: &PathBuf, config_path: &PathBuf) -> Result<()> {
         }
     }
 
-    let status = Command::new(ctl_path)
-        .arg("dfsgc")
-        .arg("--config")
-        .arg(config_path)
-        .status();
+    let mut cmd = Command::new(ctl_path);
+    cmd.arg("dfsgc");
+    append_dfs_gc_args(&mut cmd, config_path, config);
+    let status = cmd.status();
     match status {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => anyhow::bail!("dfsgc failed with status {:?}", status),
@@ -226,7 +240,7 @@ fn spawn_gc_background(
                     && last_dfs_gc.elapsed() >= config.dfs_gc_interval
                 {
                     info!("Triggering dfs-gc via cse-ctl");
-                    match run_dfs_gc(ctl_path, config_path) {
+                    match run_dfs_gc(ctl_path, config_path, &config) {
                         Ok(()) => {
                             info!("dfs-gc completed");
                             last_dfs_gc = Instant::now();

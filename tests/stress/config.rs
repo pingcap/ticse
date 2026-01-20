@@ -152,6 +152,18 @@ pub struct StressConfig {
     /// Interval between DFS GC triggers via cse-ctl (0 = disabled).
     pub dfs_gc_interval: Duration,
 
+    /// Interval between local file GC ticks.
+    pub local_file_gc_interval: Duration,
+
+    /// Age threshold for local file GC.
+    pub local_file_gc_timeout: Duration,
+
+    /// DFS GC start time safe interval.
+    pub dfs_gc_start_time_safe_interval: Duration,
+
+    /// DFS GC lifetime for permanently removing deleted files (None = disabled).
+    pub dfs_gc_lifetime: Option<Duration>,
+
     /// Directory for cluster data.
     pub data_dir: PathBuf,
 
@@ -245,6 +257,12 @@ pub struct StressConfig {
 
     /// Path to log validation allowlist file (TOML).
     pub log_allowlist_path: Option<PathBuf>,
+
+    /// Enable remote compaction via tikv_workers (default: false).
+    ///
+    /// When false, compaction runs locally in-process. When true, compaction
+    /// is offloaded to tikv_worker processes for distributed execution.
+    pub use_remote_compaction: bool,
 }
 
 impl Default for StressConfig {
@@ -267,6 +285,10 @@ impl Default for StressConfig {
             max_crash_interval: Duration::from_secs(15),
             gc_interval: Duration::from_secs(600),
             dfs_gc_interval: Duration::from_secs(600),
+            local_file_gc_interval: Duration::from_secs(600),
+            local_file_gc_timeout: Duration::from_secs(1800),
+            dfs_gc_start_time_safe_interval: Duration::from_secs(3600),
+            dfs_gc_lifetime: None,
             data_dir: PathBuf::from("/tmp/stress_test_data"),
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
@@ -298,6 +320,7 @@ impl Default for StressConfig {
             log_allowlist_path: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
             ),
+            use_remote_compaction: false,
         }
     }
 }
@@ -325,6 +348,19 @@ impl StressConfig {
                 "value_size_min must be <= value_size_max: min={}, max={}",
                 self.value_size_min,
                 self.value_size_max
+            );
+        }
+        if self.local_file_gc_interval.is_zero() {
+            anyhow::bail!("local_file_gc_interval must be > 0");
+        }
+        if self.local_file_gc_timeout.is_zero() {
+            anyhow::bail!("local_file_gc_timeout must be > 0");
+        }
+        if self.local_file_gc_timeout < self.local_file_gc_interval {
+            anyhow::bail!(
+                "local_file_gc_timeout must be >= local_file_gc_interval: timeout={:?}, interval={:?}",
+                self.local_file_gc_timeout,
+                self.local_file_gc_interval
             );
         }
         let op_mix_sum = self.op_mix_put_pct
@@ -380,6 +416,10 @@ impl StressConfig {
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
     /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 = disabled)
     /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
+    /// - `local_file_gc_interval_secs=<secs>`: Local file GC tick interval
+    /// - `local_file_gc_timeout_secs=<secs>`: Local file GC timeout
+    /// - `dfs_gc_start_time_safe_interval_secs=<secs>`: DFS GC start time safe interval
+    /// - `dfs_gc_lifetime_secs=<secs>`: DFS GC lifetime (0 = disabled)
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
     /// - `shared_keyspace=<true|false>`: Share keyspace across threads
@@ -476,6 +516,27 @@ impl StressConfig {
                     "dfs_gc_interval_secs" | "dfs_gc_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.dfs_gc_interval = Duration::from_secs(secs);
+                        }
+                    }
+                    "local_file_gc_interval_secs" | "local_file_gc_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.local_file_gc_interval = Duration::from_secs(secs);
+                        }
+                    }
+                    "local_file_gc_timeout_secs" | "local_file_gc_timeout" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.local_file_gc_timeout = Duration::from_secs(secs);
+                        }
+                    }
+                    "dfs_gc_start_time_safe_interval_secs"
+                    | "dfs_gc_start_time_safe_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.dfs_gc_start_time_safe_interval = Duration::from_secs(secs);
+                        }
+                    }
+                    "dfs_gc_lifetime_secs" | "dfs_gc_lifetime" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.dfs_gc_lifetime = (secs > 0).then(|| Duration::from_secs(secs));
                         }
                     }
                     "threads" => {
@@ -678,6 +739,16 @@ impl StressConfig {
                     "log_allowlist" => {
                         config.log_allowlist_path = Some(PathBuf::from(value));
                     }
+                    "use_remote_compaction" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.use_remote_compaction = flag;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -719,6 +790,14 @@ struct TomlTestConfig {
     gc_interval_secs: u64,
     #[serde(default = "default_dfs_gc_interval_secs")]
     dfs_gc_interval_secs: u64,
+    #[serde(default = "default_local_file_gc_interval_secs")]
+    local_file_gc_interval_secs: u64,
+    #[serde(default = "default_local_file_gc_timeout_secs")]
+    local_file_gc_timeout_secs: u64,
+    #[serde(default = "default_dfs_gc_start_time_safe_interval_secs")]
+    dfs_gc_start_time_safe_interval_secs: u64,
+    #[serde(default)]
+    dfs_gc_lifetime_secs: u64,
     threads: u32,
     key_range: u64,
     value_size: usize,
@@ -741,6 +820,8 @@ struct TomlTestConfig {
     batch_size: usize,
     ops_per_refstore_sync: u64,
     seed: Option<u64>,
+    #[serde(default)]
+    use_remote_compaction: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -816,6 +897,13 @@ impl From<TomlStressConfig> for StressConfig {
             duration: Duration::from_secs(toml.test.duration_secs),
             gc_interval: Duration::from_secs(toml.test.gc_interval_secs),
             dfs_gc_interval: Duration::from_secs(toml.test.dfs_gc_interval_secs),
+            local_file_gc_interval: Duration::from_secs(toml.test.local_file_gc_interval_secs),
+            local_file_gc_timeout: Duration::from_secs(toml.test.local_file_gc_timeout_secs),
+            dfs_gc_start_time_safe_interval: Duration::from_secs(
+                toml.test.dfs_gc_start_time_safe_interval_secs,
+            ),
+            dfs_gc_lifetime: (toml.test.dfs_gc_lifetime_secs > 0)
+                .then(|| Duration::from_secs(toml.test.dfs_gc_lifetime_secs)),
             threads: toml.test.threads,
             key_range: toml.test.key_range,
             shared_keyspace: toml.test.shared_keyspace,
@@ -858,6 +946,7 @@ impl From<TomlStressConfig> for StressConfig {
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
             log_allowlist_path: toml.paths.log_allowlist_path.map(PathBuf::from),
+            use_remote_compaction: toml.test.use_remote_compaction,
         }
     }
 }
@@ -879,6 +968,15 @@ impl From<StressConfig> for TomlStressConfig {
                 duration_secs: config.duration.as_secs(),
                 gc_interval_secs: config.gc_interval.as_secs(),
                 dfs_gc_interval_secs: config.dfs_gc_interval.as_secs(),
+                local_file_gc_interval_secs: config.local_file_gc_interval.as_secs(),
+                local_file_gc_timeout_secs: config.local_file_gc_timeout.as_secs(),
+                dfs_gc_start_time_safe_interval_secs: config
+                    .dfs_gc_start_time_safe_interval
+                    .as_secs(),
+                dfs_gc_lifetime_secs: config
+                    .dfs_gc_lifetime
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
                 threads: config.threads,
                 key_range: config.key_range,
                 value_size: config.value_size_max,
@@ -893,6 +991,7 @@ impl From<StressConfig> for TomlStressConfig {
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
+                use_remote_compaction: config.use_remote_compaction,
             },
             fault: TomlFaultConfig {
                 mode: fault_mode_str.to_string(),
@@ -951,6 +1050,18 @@ fn default_gc_interval_secs() -> u64 {
 
 fn default_dfs_gc_interval_secs() -> u64 {
     600
+}
+
+fn default_local_file_gc_interval_secs() -> u64 {
+    600
+}
+
+fn default_local_file_gc_timeout_secs() -> u64 {
+    1800
+}
+
+fn default_dfs_gc_start_time_safe_interval_secs() -> u64 {
+    3600
 }
 
 fn default_hot_key_percent() -> u32 {

@@ -26,4 +26,21 @@ warnings = [
     "memory limit exceeded, limiter: MemoryLimiter",
     "remove disk latency inspector file failed",
     "failed to propose merge, err: KvEngine check merge shards have over bound data",
+    # Stale compaction change set applied after split/merge changes shard version
+    "shard not match, shard",
+    "failed to apply change set to kvengine, err ShardNotMatch",
+    # Slow scheduler command warnings
+    "scheduler handle command",
+    # Merge failures - source shard not initial flushed
+    "check merge source not initial flushed",
+    # Merge failures - regions not sibling (random merge target selection)
+    "are not sibling, skip proposing",
+    # SST persist channel closed (race during shutdown or compaction abort)
+    "persist_sst: SendError",
+    # Disk latency inspector file cleanup
+    "remove disk latency inspector file failed",
+    # Batch split timeout - some keys not split yet
+    "split_regions not finished",
+    # Slow store message handling
+    "handle store messages",
 ]
