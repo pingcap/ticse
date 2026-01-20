@@ -1061,6 +1061,82 @@ pub fn run_worker() -> Result<()> {
     Ok(())
 }
 
+/// Minimum operations before enabling failpoints to ensure data is persisted.
+const WARMUP_OPS_BEFORE_FAILPOINT: u64 = 100;
+
+/// Run warm-up phase to ensure data is persisted before failpoint injection.
+///
+/// This prevents the scenario where failpoints trigger before any data is written,
+/// causing the cluster to crash with zero regions.
+fn run_warmup_phase(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
+    info!(
+        "Starting warm-up phase";
+        "ops" => WARMUP_OPS_BEFORE_FAILPOINT
+    );
+
+    let mut client = cluster.new_client().expect("failed to create client for warm-up");
+    let seed = config.seed.unwrap_or(0);
+    let mut generator = WorkloadGenerator::new(0, config, seed);
+
+    let mut write_count = 0u64;
+    for i in 0..WARMUP_OPS_BEFORE_FAILPOINT {
+        let op = generator.next_op();
+        match op {
+            Operation::Put { key, value, .. } => {
+                let mut mutation = Mutation::default();
+                mutation.op = Op::Put;
+                mutation.key = Bytes::from(key.clone());
+                mutation.value = Bytes::from(value.clone());
+
+                if let Err(e) = client.kv_mutate(vec![mutation]) {
+                    warn!("Warm-up put failed"; "error" => ?e, "op" => i);
+                    continue;
+                }
+                if let Err(e) = refstore.put_batch(&[(key, value)]) {
+                    warn!("Warm-up refstore update failed"; "error" => ?e);
+                }
+                write_count += 1;
+            }
+            Operation::Delete { key, .. } => {
+                let mut mutation = Mutation::default();
+                mutation.op = Op::Del;
+                mutation.key = Bytes::from(key.clone());
+
+                if let Err(e) = client.kv_mutate(vec![mutation]) {
+                    warn!("Warm-up delete failed"; "error" => ?e, "op" => i);
+                    continue;
+                }
+                if let Err(e) = refstore.delete_batch(&[key]) {
+                    warn!("Warm-up refstore update failed"; "error" => ?e);
+                }
+                write_count += 1;
+            }
+            _ => {
+                // Skip non-write operations during warm-up
+            }
+        }
+    }
+
+    // Sync refstore to ensure data is persisted
+    if let Err(e) = refstore.sync() {
+        warn!("Warm-up refstore sync failed"; "error" => ?e);
+    }
+
+    // Flush all regions to ensure data is on disk
+    if let Ok(region_ids) = cluster.get_region_ids() {
+        for region_id in region_ids {
+            if let Err(e) = cluster.flush(region_id) {
+                warn!("Warm-up flush failed"; "error" => ?e, "region_id" => region_id);
+            }
+        }
+    }
+
+    info!(
+        "Warm-up phase completed";
+        "write_count" => write_count
+    );
+}
+
 /// Run workload operations in a loop until process is killed.
 fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
     if config.threads == 0 {
@@ -1071,12 +1147,18 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         return;
     }
 
-    // Enable deterministic failpoint gating for stress threads.
+    // For whitebox mode, run warm-up operations BEFORE enabling failpoints.
+    // This ensures some data is persisted before crash injection begins.
+    if config.fault_mode.is_whitebox() {
+        run_warmup_phase(cluster, refstore, config);
+    }
+
+    // Enable deterministic failpoint gating for stress threads AFTER warm-up.
     if config.fault_mode.is_whitebox() {
         engine_error_injection::enable_deterministic();
         error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
         info!(
-            "Deterministic failpoints configured";
+            "Deterministic failpoints configured after warm-up";
             "rate" => config.failpoint_error_rate
         );
     }
