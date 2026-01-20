@@ -173,7 +173,6 @@ impl BlobTable {
         &'a self,
         blob_ref: &BlobRef,
         need_decompress: bool,
-        need_decrypt: bool,
         buf: &'a mut Vec<u8>,
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
@@ -185,19 +184,17 @@ impl BlobTable {
         verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
 
         if let Some(encryption_key) = &encryption_key {
-            if need_decrypt {
-                decryption_buf.clear();
-                encryption_key.decrypt(
-                    data_slice,
-                    // Must use blob_ref.fid instead of self.id(), since self.file is not
-                    // initialized by BlobTable::from_bytes() at preload.
-                    blob_ref.fid,
-                    blob_ref.offset,
-                    self.encryption_ver,
-                    decryption_buf,
-                );
-                data_slice = decryption_buf;
-            }
+            decryption_buf.clear();
+            encryption_key.decrypt(
+                data_slice,
+                // Must use blob_ref.fid instead of self.id(), since self.file is not
+                // initialized by BlobTable::from_bytes() at preload.
+                blob_ref.fid,
+                blob_ref.offset,
+                self.encryption_ver,
+                decryption_buf,
+            );
+            data_slice = decryption_buf;
         }
         if need_decompress
             && self.decompress(
@@ -573,7 +570,6 @@ mod tests {
         let result = table.get_from_preloaded(
             &blob_ref,
             true,
-            true,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key.clone(),
@@ -591,7 +587,6 @@ mod tests {
         // Verify that buffer reuse works by using the same buffers again
         let result2 = table.get_from_preloaded(
             &blob_ref,
-            true,
             true,
             &mut decompress_buf,
             &mut decrypt_buf,
@@ -802,7 +797,6 @@ mod tests {
             let result = table.get_from_preloaded(
                 &blob_ref,
                 compression_type != NO_COMPRESSION,
-                enable_encryption,
                 &mut decompress_buf,
                 &mut decrypt_buf,
                 encryption_key.clone(),

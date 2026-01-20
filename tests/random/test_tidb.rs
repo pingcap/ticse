@@ -70,7 +70,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 pub(crate) const INITIAL_KEYSPACE_COUNT: usize = 1;
 const ENABLE_BLOB_RATIO: f64 = 0.4;
 pub(crate) const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
+const TEST_DURATION: u64 = 120; // Test for longer as TiDB bootstrap may cost 30s+.
 
 pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
@@ -115,6 +115,8 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
+pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
+    "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -143,6 +145,8 @@ fn test_random_with_tidb() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
+
+    let test_duration = Duration::from_secs(env_param("TEST_DURATION", TEST_DURATION));
 
     let switches = Switches::from_env();
     info!("switches: {:?}", switches);
@@ -181,7 +185,7 @@ fn test_random_with_tidb() {
 
     // Main loop.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < TEST_DURATION {
+    while start_time.saturating_elapsed() < test_duration {
         // Restart nodes.
         random_node_restart(&mut cluster, |_, _| {}, false);
     }
@@ -422,6 +426,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
+        conf.kvengine.build_fts_index = true;
+        conf.kvengine.fts_build_options.l0_file_max_size = ReadableSize::kb(512);
+        conf.kvengine.fts_build_options.l1_file_max_size = ReadableSize::kb(512);
+        conf.kvengine.fts_build_options.min_l2_lp_size = ReadableSize::kb(256);
         conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
         conf.kvengine.dfs_load_concurrency_per_request = dfs_load_concurrency_per_request as usize;
         conf.kvengine.blob_table_build_options = BlobTableBuildOptions {
@@ -583,6 +591,7 @@ pub(crate) fn prepare_workloads(
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             switches.vector_common_handle,
+            switches.enable_columnar_fulltext_workload,
         )));
     }
     runtime
@@ -1098,6 +1107,7 @@ pub(crate) struct Switches {
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
+    pub enable_columnar_fulltext_workload: bool,
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
 }
 
@@ -1132,8 +1142,9 @@ impl Switches {
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
+        let enable_columnar_fulltext_workload =
+            env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
-
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
@@ -1158,6 +1169,7 @@ impl Switches {
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
+            enable_columnar_fulltext_workload,
             rep_log_level,
         }
     }
