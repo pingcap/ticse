@@ -325,7 +325,7 @@ impl Display for PdTask {
             ),
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
-                "heartbeat for region {:?}, leader {}, replication status {:?}, bucket meta {:?}",
+                "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
                 hb_task.region,
                 hb_task.peer.get_id(),
                 hb_task.replication_status,
