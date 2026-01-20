@@ -913,11 +913,6 @@ impl Shard {
         data.get_all_fts_files()
     }
 
-    pub fn export_fts_level_file_ids(&self) -> [Vec<u64>; 3] {
-        let data = self.get_data();
-        data.fts_levels.get_all_file_ids()
-    }
-
     #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
         self.get_data().has_txn_file_locks()
