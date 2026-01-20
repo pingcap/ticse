@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashSet,
     io::Write as _,
     path::Path,
     sync::{Arc, RwLock, atomic::Ordering},
@@ -11,10 +12,12 @@ use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{
-    dfs::{self, DFSConfig, DFSConnOptions, FileType, S3Fs},
+    dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
     metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
-    table::{ChecksumType, schema_file::build_schema_file},
+    table::{
+        ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
+    },
 };
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
@@ -52,6 +55,7 @@ const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const FLUSH_BATCH_SIZE: usize = 4 * 1024; // 4KiB
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
+const ENABLE_BLOB_RATIO: f64 = 0.4;
 const BIG_REGION_SIZE_KEYSPACE_COUNT: usize = 2;
 const BIG_REGION_SIZE_FACTOR_OPTIONS: &[f64] = &[2.0, 3.0, 4.0];
 const INITIAL_TABLE_COUNT: usize = 3;
@@ -139,7 +143,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
 
     let dfs_conf = dfs_config.clone();
-    let s3fs = S3Fs::new_from_config(dfs_conf);
+    let s3fs = new_dfs_from_config(dfs_conf);
 
     // Start workloads & schedulers.
     let running = Running::new_start();
@@ -153,7 +157,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         handles.push(spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),
-            &s3fs,
+            s3fs.clone(),
             INITIAL_TABLE_COUNT,
             TABLE_SCHEMA_ENABLE_RATIO,
             TIMEOUT,
@@ -183,7 +187,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         Some(RfEngineCache::new(
             rfengine_cache_dir,
             restore_config.clone(),
-            Arc::new(s3fs.clone()),
+            s3fs.clone(),
             pd_client.clone(),
         ))
     } else {
@@ -198,7 +202,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 runtime.block_on(cluster.new_keyspace_client()),
                 restore_config.clone(),
                 keyspace_manager.clone(),
-                &s3fs,
+                s3fs.clone(),
                 switches.enable_oss_chaos,
                 object_cache.clone(),
                 limiter.clone(),
@@ -246,7 +250,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             keyspace_manager.clone(),
             backup_config,
             backup_worker,
-            &s3fs,
+            s3fs.clone(),
             Duration::from_secs(5),
             TIMEOUT,
         ));
@@ -371,17 +375,22 @@ fn prepare_cluster(
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
-    let big_region_size_keyspaces = (0..initial_keyspace_count as u32)
-        .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT);
-    let per_keyspace_configs = big_region_size_keyspaces
+    let big_region_size_keyspaces: HashSet<u32> = (1..=initial_keyspace_count as u32)
+        .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT)
         .into_iter()
+        .collect();
+    let per_keyspace_configs = (1..=initial_keyspace_count as u32)
         .map(|keyspace| kvengine::config::PerKeyspaceConfig {
             keyspace,
-            split_size_factor: *BIG_REGION_SIZE_FACTOR_OPTIONS
-                .iter()
-                .choose(&mut rng)
-                .unwrap(),
-            ..Default::default()
+            split_size_factor: if big_region_size_keyspaces.contains(&keyspace) {
+                *BIG_REGION_SIZE_FACTOR_OPTIONS
+                    .iter()
+                    .choose(&mut rng)
+                    .unwrap()
+            } else {
+                1.0
+            },
+            enable_blob: rng.gen_bool(ENABLE_BLOB_RATIO),
         })
         .collect::<Vec<_>>();
 
@@ -470,6 +479,13 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
+        conf.kvengine.blob_table_build_options = BlobTableBuildOptions {
+            min_blob_size: 16,
+            block_size: 4 * 1024,             // 4KB, same as writecf.block_size
+            max_blob_table_size: 16 * 1024,   // 16KB, same as target_file_size_base
+            target_blob_table_size: 8 * 1024, // 8KB
+            ..Default::default()
+        };
         conf.kvengine.value_cache_capacity = if switches.enable_value_cache {
             ReadableSize::mb(1).into()
         } else {

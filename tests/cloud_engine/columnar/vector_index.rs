@@ -12,7 +12,7 @@ use kvengine::{
     SnapAccess,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs,
-    dfs::{FileType, S3Fs},
+    dfs::{FileType, new_dfs_from_config},
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
@@ -88,8 +88,17 @@ fn test_build_vector_index() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || kvengine.get_all_shard_id_vers().len() == 8,
+        10,
+        || {
+            format!(
+                "expected 8 shards, got {}",
+                kvengine.get_all_shard_id_vers().len()
+            )
+        },
+    );
     let all_ids_vers = kvengine.get_all_shard_id_vers();
-    assert_eq!(all_ids_vers.len(), 8);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(
@@ -225,10 +234,10 @@ fn test_build_vector_index() {
         .segment_size(64)
         .build()
         .unwrap();
-    let s3fs = S3Fs::new_from_config(dfs_config);
+    let ia_dfs = new_dfs_from_config(dfs_config);
     let ia_mgr = IaManager::new(
         options,
-        Arc::new(s3fs.clone()),
+        ia_dfs.clone(),
         None,
         dfs.get_runtime().handle().clone().into(),
     )
@@ -326,6 +335,25 @@ fn test_build_vector_index() {
     }
     let stats = vector_index_cache.stats();
     assert!(stats.cache_hit.load(Ordering::Relaxed) > 0);
+
+    // The background compaction process updates the snap_version of the columnar
+    // file and the snap_version of the vector index.
+    // For `collect_columnar_index_stats_request` to collect the latest statistics,
+    // it needs to wait for the vector index snap_version and the columnar file
+    // snap_version to remain synchronized.
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(target_region).unwrap();
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
+        },
+        20,
+        || "vector index snap_version not caught up".to_string(),
+    );
+
     let rt = dfs.get_runtime();
     let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
         &status_addr,
@@ -369,8 +397,17 @@ fn test_build_vector_index_with_all_rows_deleted() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || kvengine.get_all_shard_id_vers().len() == 8,
+        10,
+        || {
+            format!(
+                "expected 8 shards, got {}",
+                kvengine.get_all_shard_id_vers().len()
+            )
+        },
+    );
     let all_ids_vers = kvengine.get_all_shard_id_vers();
-    assert_eq!(all_ids_vers.len(), 8);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(
@@ -623,8 +660,17 @@ fn test_read_distance_from_vector_index_and_table() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || kvengine.get_all_shard_id_vers().len() == 8,
+        10,
+        || {
+            format!(
+                "expected 8 shards, got {}",
+                kvengine.get_all_shard_id_vers().len()
+            )
+        },
+    );
     let all_ids_vers = kvengine.get_all_shard_id_vers();
-    assert_eq!(all_ids_vers.len(), 8);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(
@@ -864,6 +910,25 @@ fn test_read_distance_from_vector_index_and_table() {
             _ => {}
         }
     }
+
+    // The background compaction process updates the snap_version of the columnar
+    // file and the snap_version of the vector index.
+    // For `collect_columnar_index_stats_request` to collect the latest statistics,
+    // it needs to wait for the vector index snap_version and the columnar file
+    // snap_version to remain synchronized.
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(target_region).unwrap();
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
+        },
+        20,
+        || "vector index snap_version not caught up".to_string(),
+    );
+
     let rt = dfs.get_runtime();
     let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
         &status_addr,
@@ -904,8 +969,17 @@ fn test_read_distance_from_vector_index() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || kvengine.get_all_shard_id_vers().len() == 8,
+        10,
+        || {
+            format!(
+                "expected 8 shards, got {}",
+                kvengine.get_all_shard_id_vers().len()
+            )
+        },
+    );
     let all_ids_vers = kvengine.get_all_shard_id_vers();
-    assert_eq!(all_ids_vers.len(), 8);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(
@@ -1087,6 +1161,25 @@ fn test_read_distance_from_vector_index() {
         );
         assert_eq!(topn[i].distance, *distance);
     }
+
+    // The background compaction process updates the snap_version of the columnar
+    // file and the snap_version of the vector index.
+    // For `collect_columnar_index_stats_request` to collect the latest statistics,
+    // it needs to wait for the vector index snap_version and the columnar file
+    // snap_version to remain synchronized.
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(target_region).unwrap();
+            let vec_snap = shard
+                .get_vector_index(t1, 1, 2)
+                .map(|v| v.snap_version())
+                .unwrap_or_default();
+            vec_snap.is_not_zero() && vec_snap >= shard.get_columnar_snap_version()
+        },
+        20,
+        || "vector index snap_version not caught up".to_string(),
+    );
+
     let rt = dfs.get_runtime();
     let columnar_index_stats = rt.block_on(send_collect_columnar_index_stats_request(
         &status_addr,
@@ -1128,8 +1221,17 @@ fn test_drop_vector_index() {
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
     let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || kvengine.get_all_shard_id_vers().len() == 8,
+        10,
+        || {
+            format!(
+                "expected 8 shards, got {}",
+                kvengine.get_all_shard_id_vers().len()
+            )
+        },
+    );
     let all_ids_vers = kvengine.get_all_shard_id_vers();
-    assert_eq!(all_ids_vers.len(), 8);
     must_wait(
         || {
             dfs.get_runtime().block_on(send_schema_file_request(

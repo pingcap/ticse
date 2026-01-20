@@ -1393,6 +1393,8 @@ mod tests {
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
         let cfg = Config::new(wal_size);
+        let mut check_cfg = cfg.clone();
+        check_cfg.disable_compaction = true;
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
@@ -1415,7 +1417,7 @@ mod tests {
         assert_eq!(engine.peers.peers.len(), 10);
         engine.stop_worker(true);
         for _ in 0..2 {
-            let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+            let engine = RfEngine::open(dir_path, &check_cfg, None, None).unwrap();
             assert_eq!(engine.peers.peers.len(), 10);
             engine.stop_worker(true);
         }
@@ -1472,7 +1474,7 @@ mod tests {
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
-                        let open_engine = RfEngine::open(dir_path, &cfg, None, None);
+                        let open_engine = RfEngine::open(dir_path, &check_cfg, None, None);
                         // RfEngine can auto recover from corruption for the last epoch wal
                         // corruption.
                         assert!(if ep == current_epoch {
