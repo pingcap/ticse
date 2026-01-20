@@ -1192,9 +1192,6 @@ pub struct VectorIndexBuildOptions {
 
     // When the vector index file size exceed this value, a new vector index file will be built.
     pub max_file_size: usize,
-
-    // TODO: remove this option after servers upgraded.
-    pub enable_empty_vector_index: bool,
 }
 
 impl Default for VectorIndexBuildOptions {
@@ -1203,7 +1200,6 @@ impl Default for VectorIndexBuildOptions {
             delta_size: 16 * 1024 * 1024,
             rebuild_file_count: 4,
             max_file_size: 2 * 1024 * 1024 * 1024, // 2GB
-            enable_empty_vector_index: false,
         }
     }
 }
