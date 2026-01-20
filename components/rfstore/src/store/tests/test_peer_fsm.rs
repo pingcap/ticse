@@ -690,7 +690,7 @@ fn test_on_manual_major_compact(
 
     // Call on_manual_major_compact
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_manual_major_compact(major_compact, cb_factory());
+    handler.on_manual_major_compact(major_compact, false, cb_factory());
 
     // Check if a new proposal was made
     let new_propose_count = raft_ctx.raft_metrics.propose.all.get();

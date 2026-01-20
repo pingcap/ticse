@@ -332,7 +332,7 @@ impl<'a> PeerMsgHandler<'a> {
                 major_compact,
                 columnar,
                 callback,
-            } => self.on_manual_major_compact_internal(major_compact, columnar, callback),
+            } => self.on_manual_major_compact(major_compact, columnar, callback),
             CasualMessage::UpdateSchemaFile(schema_file) => self.on_update_schema_file(schema_file),
             CasualMessage::CheckLeader {
                 shard_ver,
@@ -1629,7 +1629,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_manual_major_compact_internal(
+    pub(crate) fn on_manual_major_compact(
         &mut self,
         major_compact: bool,
         columnar: bool,
@@ -1656,10 +1656,6 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
-    }
-
-    pub(crate) fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
-        self.on_manual_major_compact_internal(major_compact, false, callback);
     }
 
     fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
