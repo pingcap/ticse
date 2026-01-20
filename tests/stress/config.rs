@@ -1,7 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// Fault injection mode configuration.
@@ -459,13 +464,18 @@ impl StressConfig {
     ///
     /// Example:
     /// ```sh
-    /// cargo test -p tests --test stress test_stress -- duration=600 ingest_one_in=100
+    /// # Command line arguments
+    /// cargo test -p tests --test stress test_stress -- duration=600 fault_mode=whitebox
+    ///
+    /// # Using config file
+    /// cargo test -p tests --test stress test_stress -- config=/path/to/config.toml
     /// ```
     pub fn from_args() -> Self {
         let args: Vec<String> = std::env::args().collect();
         let mut config = Self::default();
         let mut config_path = None;
 
+        // Check for config path in args
         for arg in &args {
             if let Some((key, value)) = arg.split_once('=') {
                 if key == "config" {
@@ -484,6 +494,7 @@ impl StressConfig {
             }
         }
 
+        // Apply command-line args
         for arg in &args {
             if let Some((key, value)) = arg.split_once('=') {
                 match key {
@@ -771,6 +782,48 @@ impl StressConfig {
         let content = toml::to_string_pretty(&toml_config)?;
         fs::write(path, content)?;
         Ok(())
+    }
+
+    /// Finalize configuration and save to file.
+    ///
+    /// Called by worker after parsing args. This method:
+    /// 1. Generates seed if not specified
+    /// 2. Randomizes enable_blob based on seed if not explicitly set
+    /// 3. Saves the complete configuration to data_dir/stress-test.toml
+    pub fn finalize_and_save(&mut self, data_dir: &Path) -> Result<()> {
+        // Generate seed if not set
+        if self.seed.is_none() {
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            self.seed = Some(seed);
+            info!("Generated seed from timestamp"; "seed" => seed);
+        }
+
+        // Randomize enable_blob if not explicitly set
+        if !self.enable_blob_overridden {
+            let seed = self.seed.unwrap_or(0);
+            self.enable_blob = seed % 2 == 0;
+            self.enable_blob_overridden = true;
+            info!(
+                "Randomized blob table setting";
+                "enable_blob" => self.enable_blob,
+                "seed" => seed
+            );
+        }
+
+        // Save to TOML
+        let config_path = data_dir.join("stress-test.toml");
+        self.save_toml(&config_path)?;
+        info!("Config saved"; "path" => ?config_path);
+
+        Ok(())
+    }
+
+    /// Check if config was loaded from a file (config=<path> argument).
+    pub fn has_config_file_arg() -> bool {
+        std::env::args().any(|arg| arg.starts_with("config="))
     }
 }
 

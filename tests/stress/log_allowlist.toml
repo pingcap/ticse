@@ -7,6 +7,8 @@ errors = [
     "snapshot is unavailable",
     "peer is not leader",
     "rfengine lock failed, maybe already used by another process",
+    # Channel closed during shutdown (SendError race condition)
+    "SendError(..)",
 ]
 
 warnings = [
