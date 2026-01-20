@@ -266,6 +266,12 @@ pub struct StressConfig {
     /// Require all enabled operations to trigger at least once.
     pub require_coverage: bool,
 
+    /// Require at least two regions during the run.
+    pub require_multi_region: bool,
+
+    /// Require failpoint hits when whitebox injection is enabled.
+    pub require_failpoint_hits: bool,
+
     /// Enable remote compaction via tikv_workers (default: false).
     ///
     /// When false, compaction runs locally in-process. When true, compaction
@@ -329,6 +335,8 @@ impl Default for StressConfig {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
             ),
             require_coverage: false,
+            require_multi_region: false,
+            require_failpoint_hits: false,
             use_remote_compaction: false,
         }
     }
@@ -471,6 +479,8 @@ impl StressConfig {
     /// - `op_mix_scan_pct=<n>`: Scan percent in normal op mix
     /// - `op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
     /// - `require_coverage=<true|false>`: Fail if enabled ops never trigger
+    /// - `require_multi_region=<true|false>`: Fail if regions stay at 1
+    /// - `require_failpoint_hits=<true|false>`: Fail if no failpoint hits
     ///
     /// Example:
     /// ```sh
@@ -610,6 +620,26 @@ impl StressConfig {
                         };
                         if let Some(flag) = parsed {
                             config.require_coverage = flag;
+                        }
+                    }
+                    "require_multi_region" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.require_multi_region = flag;
+                        }
+                    }
+                    "require_failpoint_hits" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.require_failpoint_hits = flag;
                         }
                     }
                     "key_distribution" => {
@@ -896,6 +926,10 @@ struct TomlTestConfig {
     #[serde(default)]
     require_coverage: bool,
     #[serde(default)]
+    require_multi_region: bool,
+    #[serde(default)]
+    require_failpoint_hits: bool,
+    #[serde(default)]
     use_remote_compaction: bool,
 }
 
@@ -1022,6 +1056,8 @@ impl From<TomlStressConfig> for StressConfig {
             pending_dir: PathBuf::from(toml.paths.pending_dir),
             log_allowlist_path: toml.paths.log_allowlist_path.map(PathBuf::from),
             require_coverage: toml.test.require_coverage,
+            require_multi_region: toml.test.require_multi_region,
+            require_failpoint_hits: toml.test.require_failpoint_hits,
             use_remote_compaction: toml.test.use_remote_compaction,
         }
     }
@@ -1068,6 +1104,8 @@ impl From<StressConfig> for TomlStressConfig {
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
                 require_coverage: config.require_coverage,
+                require_multi_region: config.require_multi_region,
+                require_failpoint_hits: config.require_failpoint_hits,
                 use_remote_compaction: config.use_remote_compaction,
             },
             fault: TomlFaultConfig {
