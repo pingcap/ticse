@@ -403,9 +403,16 @@ impl BlobPrefetcher {
                     blob_table.id()
                 )
             });
+            assert!(
+                blob_ref.offset as usize + data_size <= blob_table.meta_offset() as usize,
+                "blob_ref out of range, blob_ref: {:?}, file size: {}, blob table footer: {:?}",
+                blob_ref,
+                file.size(),
+                blob_table.footer
+            );
             let len = cmp::min(
                 cmp::max(self.prefetch_size, data_size),
-                file.size() as usize - blob_ref.offset as usize - blob_table.meta_offset() as usize,
+                blob_table.meta_offset() as usize - blob_ref.offset as usize,
             );
             if len != buffer.len() {
                 buffer.resize(len, 0);
