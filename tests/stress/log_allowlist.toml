@@ -30,6 +30,7 @@ warnings = [
     "Op failed, error: split failed",
     "Op failed, error: flush failed",
     "Op failed, error: compact failed",
+    "write_sst failed: status 500",
     "pending files not cleared",
     "region is splitting",
     "deprecated configuration, raftstore.region-split-size",
@@ -60,6 +61,19 @@ warnings = [
     "remove disk latency inspector file failed",
     # Batch split timeout - some keys not split yet
     "split_regions not finished",
+    "SplitRegionsNotFinished",
+    # Failpoint-injected IO errors
+    "injected sst read error",
+    "injected sst write error",
+    "injected sst sync error",
+    "injected file rename error",
+    "injected file delete error",
+    "injected wal write error",
+    "injected wal sync error",
+    "injected wal read error",
+    "injected rlog write error",
+    "injected states write error",
+    "injected manifest update error",
     # Slow store message handling
     "handle store messages",
     # Duplicated change set during crash recovery replay

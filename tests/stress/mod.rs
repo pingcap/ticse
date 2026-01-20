@@ -1153,6 +1153,9 @@ fn write_test_report(
     perf_report: Option<String>,
 ) -> Result<()> {
     let ops_stats = load_ops_stats(&config.data_dir)?;
+    let failpoint_hits_total = ops_stats
+        .as_ref()
+        .map(|stats| stats.failpoint_hits_total);
     let not_triggered = ops_stats
         .as_ref()
         .map(|stats| collect_not_triggered(config, stats));
@@ -1207,8 +1210,8 @@ fn write_test_report(
                 "require_failpoint_hits set but whitebox disabled or rate=0"
             );
         }
-        match ops_stats {
-            Some(stats) if stats.failpoint_hits_total > 0 => {}
+        match failpoint_hits_total {
+            Some(total) if total > 0 => {}
             Some(_) => {
                 anyhow::bail!("failpoint requirement failed; no hits recorded");
             }
