@@ -77,10 +77,19 @@ impl RfEngineCache {
         &self,
         store_id: u64,
         keyspace_id: u32,
+        backup_ts: u64,
         truncate_ts: u64,
         dir: &Path,
     ) -> Option<RfEngine> {
         let core = self.core.read().unwrap();
+        if backup_ts != core.backup_ts {
+            info!(
+                "RfengineCache miss for keyspace {}, backup_ts {} does not match cached {}",
+                keyspace_id, backup_ts, core.backup_ts,
+            );
+            NATIVE_BR_RFENGINE_CACHE_MISS.inc();
+            return None;
+        }
         if truncate_ts > core.backup_ts || truncate_ts < core.conservative_safe_ts {
             info!(
                 "RfengineCache miss for keyspace {}, truncate_ts {} not in range [{}, {}]",

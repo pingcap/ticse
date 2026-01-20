@@ -979,9 +979,13 @@ impl BackupCluster {
     ) -> Result<RfEngine> {
         if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-            if let Some(cached_engine) =
-                cache.get_for_keyspace(store_id, keyspace_id, truncate_ts, raft_db_path)
-            {
+            if let Some(cached_engine) = cache.get_for_keyspace(
+                store_id,
+                keyspace_id,
+                cluster_backup.backup_ts,
+                truncate_ts,
+                raft_db_path,
+            ) {
                 info!(
                     "Keyspace {} use cached raft engine for store {}",
                     tag, store_id
