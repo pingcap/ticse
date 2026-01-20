@@ -4990,8 +4990,6 @@ async fn compact_for_cf(
                             shard_id, blob_ref.fid, key,
                         )
                     });
-                    // If the encryption enabled, we always need to re-encrypt due to iv changes.
-                    let need_re_encrypt = ctx.encryption_key.is_some();
                     if blob_table.compression_tp() != bt_config.compression_type
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
@@ -5003,7 +5001,6 @@ async fn compact_for_cf(
                         .get_from_preloaded(
                             &blob_ref,
                             need_recompress_blob,
-                            need_re_encrypt,
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
@@ -5023,12 +5020,8 @@ async fn compact_for_cf(
                         } else {
                             Some(blob_ref.original_len)
                         };
-                        let new_blob_ref = bt_builder.add_blob(
-                            key,
-                            blob_or_compressed_blob,
-                            already_compressed,
-                            need_re_encrypt,
-                        );
+                        let new_blob_ref =
+                            bt_builder.add_blob(key, blob_or_compressed_blob, already_compressed);
                         sst_builder.add(key, &val, Some(new_blob_ref));
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
