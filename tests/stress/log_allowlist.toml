@@ -14,6 +14,22 @@ errors = [
 warnings = [
     # Expected warnings during stress test
     "slow transaction",
+    # Failpoint injection causes async write callbacks to be dropped
+    "async write on_applied callback is dropped",
+    "async snapshot callback is dropped",
+    "Op failed, error: Region error undetermined_result",
+    "undetermined error",
+    # Channel send failures during failpoint injection
+    "send failed",
+    "send store failed",
+    # gRPC cancellation during failpoint injection
+    "CANCELLED",
+    "Canceled",
+    "fail to get response",
+    # Operation failures during failpoint injection
+    "Op failed, error: split failed",
+    "Op failed, error: flush failed",
+    "Op failed, error: compact failed",
     "pending files not cleared",
     "region is splitting",
     "deprecated configuration, raftstore.region-split-size",
