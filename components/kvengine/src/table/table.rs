@@ -316,11 +316,12 @@ impl Value {
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
         unsafe {
-            ptr::copy(
-                self.ptr.add(self.user_meta_len()),
-                buf[offset..].as_mut_ptr(),
-                self.value_len(),
-            );
+            let value_ptr = if self.blob_ptr.is_null() {
+                self.ptr.add(self.user_meta_len())
+            } else {
+                self.blob_ptr
+            };
+            ptr::copy(value_ptr, buf[offset..].as_mut_ptr(), self.value_len());
         }
     }
 
@@ -1133,6 +1134,34 @@ pub fn get_local_dir(dirs: &[PathBuf], file_id: u64) -> &PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_value_encode_after_fill_in_blob() {
+        let version = 42;
+        let user_meta = b"user_meta";
+        let meta = BIT_BLOB_REF;
+
+        let dummy_blob_ref = [0xABu8; size_of::<BlobRef>()];
+        let mut buf =
+            vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + dummy_blob_ref.len()];
+        let offset = Value::encode_preamble(&mut buf, meta, version, user_meta);
+        buf[offset..offset + dummy_blob_ref.len()].copy_from_slice(&dummy_blob_ref);
+
+        let mut val = Value::decode(&buf);
+        assert!(val.is_blob_ref());
+
+        let blob = b"this_is_a_blob_value_longer_than_blob_ref";
+        val.fill_in_blob(blob);
+
+        let mut encoded = vec![0; val.encoded_size()];
+        val.encode(&mut encoded);
+
+        let decoded = Value::decode(&encoded);
+        assert_eq!(decoded.version, version);
+        assert_eq!(decoded.user_meta(), user_meta);
+        assert!(!decoded.is_blob_ref());
+        assert_eq!(decoded.get_value(), blob);
+    }
 
     #[test]
     fn test_data_bound_overlap() {
