@@ -19,7 +19,7 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-use tikv_util::{error, info, mpsc::Sender, trace};
+use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
 use txn_types::{Lock, TimeStamp};
 
@@ -364,6 +364,7 @@ impl EventBuilder {
 
 impl CdcApplyObserver {
     // Panic on error. Otherwise, events may be lost.
+    // TODO: Blacklist the keyspace.
     fn on_apply_txn_file(
         &mut self,
         region_id: u64,
@@ -387,7 +388,7 @@ impl CdcApplyObserver {
             tag
         );
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
-        info!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
+        debug!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
 
         let is_locked = txn_file_ref.is_locked();
         let lock_prefix = is_locked.then(|| {
@@ -406,8 +407,8 @@ impl CdcApplyObserver {
         let mut event_builder = EventBuilder::new(snap_access, log_index);
         let task = async move {
             let prepare_task = runtime.spawn_blocking(move || {
-                // Set to false to handle the case when apply is slow and the prepared txn file
-                // is already GCed.
+                // Set `is_prepared` false to handle the case when apply is slow and the
+                // prepared txn file is already GCed.
                 let is_prepared = false;
                 txn_chunk_manager.load_txn_file_from_ref(
                     region_id,
