@@ -62,4 +62,6 @@ warnings = [
     "split_regions not finished",
     # Slow store message handling
     "handle store messages",
+    # Duplicated change set during crash recovery replay
+    "shard meta is duplicated change set",
 ]
