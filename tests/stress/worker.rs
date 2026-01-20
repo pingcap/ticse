@@ -7,18 +7,20 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
     panic::{catch_unwind, AssertUnwindSafe},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Error, Result};
+use anyhow::{bail, Context, Error, Result};
 use bytes::Bytes;
 use engine_traits::error_injection as engine_error_injection;
 use kvproto::kvrpcpb::Op;
+use serde::Serialize;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
 
 use crate::{
@@ -27,6 +29,7 @@ use crate::{
     error_injection,
     pending::PendingTracker,
     refstore::RefStore,
+    state_validator,
     workload::{make_user_key, parse_user_key_num, Operation, WorkloadGenerator},
 };
 
@@ -108,6 +111,11 @@ impl SyncCoordinator {
 }
 
 const KEY_LOCK_SHARDS: usize = 1024;
+const OPS_STATS_DIR_NAME: &str = "ops_stats";
+const STATS_FLUSH_INTERVAL_OPS: u64 = 1000;
+const EFFECT_SAMPLE_LIMIT: u64 = 3;
+const WORKER_READY_NAME: &str = "worker_ready";
+const GC_STATS_FILE_NAME: &str = "gc_stats.json";
 
 /// Key-level locking to keep shared-keyspace operations ordered per key.
 struct KeyLock {
@@ -123,6 +131,14 @@ fn find_cse_ctl() -> Option<PathBuf> {
         let candidate = PathBuf::from(path);
         if candidate.exists() {
             return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for path in std::env::split_paths(&paths) {
+            let candidate = path.join("cse-ctl");
+            if candidate.exists() {
+                return Some(candidate);
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -216,6 +232,8 @@ fn spawn_gc_background(
     Some(thread::spawn(move || {
         let mut last_gc = Instant::now();
         let mut last_dfs_gc = Instant::now();
+        let mut gc_runs = 0u64;
+        let mut dfs_gc_runs = 0u64;
         loop {
             if let Some(deadline) = stop_at {
                 if Instant::now() >= deadline {
@@ -230,6 +248,16 @@ fn spawn_gc_background(
                 } else {
                     info!("Background GC completed");
                     last_gc = Instant::now();
+                    gc_runs = gc_runs.saturating_add(1);
+                    if let Err(err) = write_gc_stats_snapshot(
+                        &config.data_dir,
+                        &GcStatsSnapshot {
+                            gc_runs,
+                            dfs_gc_runs,
+                        },
+                    ) {
+                        warn!("Failed to persist GC stats"; "error" => ?err);
+                    }
                 }
             }
 
@@ -244,6 +272,16 @@ fn spawn_gc_background(
                         Ok(()) => {
                             info!("dfs-gc completed");
                             last_dfs_gc = Instant::now();
+                            dfs_gc_runs = dfs_gc_runs.saturating_add(1);
+                            if let Err(err) = write_gc_stats_snapshot(
+                                &config.data_dir,
+                                &GcStatsSnapshot {
+                                    gc_runs,
+                                    dfs_gc_runs,
+                                },
+                            ) {
+                                warn!("Failed to persist GC stats"; "error" => ?err);
+                            }
                         }
                         Err(err) => {
                             warn!("dfs-gc failed"; "error" => ?err);
@@ -311,7 +349,7 @@ impl KeyLock {
 
 
 /// Tracks operation counts for progress reporting.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize)]
 struct OpCounters {
     put: u64,
     delete: u64,
@@ -454,7 +492,7 @@ impl OpKind {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize)]
 struct ErrorCounters {
     put: u64,
     delete: u64,
@@ -562,6 +600,38 @@ impl ErrorSamples {
     }
 }
 
+#[derive(Default, Clone, Copy, Serialize)]
+struct EffectCounters {
+    split_effective: u64,
+    split_no_effect: u64,
+    merge_effective: u64,
+    merge_no_effect: u64,
+    batch_split_no_effect: u64,
+    ingest_sst_changed: u64,
+    ingest_sst_unchanged: u64,
+    ingest_sst_errors: u64,
+    flush_sst_changed: u64,
+    flush_sst_unchanged: u64,
+    flush_sst_errors: u64,
+    compaction_sst_changed: u64,
+    compaction_sst_unchanged: u64,
+    compaction_sst_errors: u64,
+}
+
+impl EffectCounters {
+    fn ingest_checks(&self) -> u64 {
+        self.ingest_sst_changed + self.ingest_sst_unchanged + self.ingest_sst_errors
+    }
+
+    fn flush_checks(&self) -> u64 {
+        self.flush_sst_changed + self.flush_sst_unchanged + self.flush_sst_errors
+    }
+
+    fn compaction_checks(&self) -> u64 {
+        self.compaction_sst_changed + self.compaction_sst_unchanged + self.compaction_sst_errors
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WriteKeyKind {
     Put,
@@ -594,12 +664,14 @@ impl WriteKeyCounters {
 
 /// Runtime statistics for the workload loop.
 struct WorkloadStats {
+    attempts_total: u64,
     ops_count: u64,
     errors: u64,
     error_counters: ErrorCounters,
     error_samples: ErrorSamples,
     ops_since_sync: u64,
     counters: OpCounters,
+    effect_counters: EffectCounters,
     write_keys: u64,
     write_key_counters: WriteKeyCounters,
     op_time: Duration,
@@ -612,17 +684,20 @@ struct WorkloadStats {
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
     start_time: std::time::Instant,
+    batch_split_region_hist: BTreeMap<u64, u64>,
 }
 
 impl WorkloadStats {
     fn new() -> Self {
         Self {
+            attempts_total: 0,
             ops_count: 0,
             errors: 0,
             error_counters: ErrorCounters::default(),
             error_samples: ErrorSamples::default(),
             ops_since_sync: 0,
             counters: OpCounters::default(),
+            effect_counters: EffectCounters::default(),
             write_keys: 0,
             write_key_counters: WriteKeyCounters::default(),
             op_time: Duration::ZERO,
@@ -635,7 +710,12 @@ impl WorkloadStats {
             refstore_sync_time: Duration::ZERO,
             pending_clear_time: Duration::ZERO,
             start_time: std::time::Instant::now(),
+            batch_split_region_hist: BTreeMap::new(),
         }
+    }
+
+    fn record_attempt(&mut self) {
+        self.attempts_total += 1;
     }
 
     fn record_success(&mut self, is_write_op: bool) {
@@ -685,6 +765,66 @@ impl WorkloadStats {
         self.pending_clear_time += metrics.pending_clear;
     }
 
+    fn record_batch_split_regions(&mut self, regions: u64) {
+        if regions == 0 {
+            return;
+        }
+        let entry = self.batch_split_region_hist.entry(regions).or_insert(0);
+        *entry += 1;
+    }
+
+    fn record_batch_split_no_effect(&mut self) {
+        self.effect_counters.batch_split_no_effect += 1;
+    }
+
+    fn record_split_effect(&mut self, before: usize, after: usize) {
+        if after > before {
+            self.effect_counters.split_effective += 1;
+        } else {
+            self.effect_counters.split_no_effect += 1;
+        }
+    }
+
+    fn record_merge_effect(&mut self, merged: bool) {
+        if merged {
+            self.effect_counters.merge_effective += 1;
+        } else {
+            self.effect_counters.merge_no_effect += 1;
+        }
+    }
+
+    fn should_sample_sst_effect(&self, kind: SstEffectKind) -> bool {
+        let checks = match kind {
+            SstEffectKind::Ingest => self.effect_counters.ingest_checks(),
+            SstEffectKind::Flush => self.effect_counters.flush_checks(),
+            SstEffectKind::Compaction => self.effect_counters.compaction_checks(),
+        };
+        checks < EFFECT_SAMPLE_LIMIT
+    }
+
+    fn record_sst_effect(&mut self, kind: SstEffectKind, changed: bool) {
+        match (kind, changed) {
+            (SstEffectKind::Ingest, true) => self.effect_counters.ingest_sst_changed += 1,
+            (SstEffectKind::Ingest, false) => self.effect_counters.ingest_sst_unchanged += 1,
+            (SstEffectKind::Flush, true) => self.effect_counters.flush_sst_changed += 1,
+            (SstEffectKind::Flush, false) => self.effect_counters.flush_sst_unchanged += 1,
+            (SstEffectKind::Compaction, true) => {
+                self.effect_counters.compaction_sst_changed += 1
+            }
+            (SstEffectKind::Compaction, false) => {
+                self.effect_counters.compaction_sst_unchanged += 1
+            }
+        }
+    }
+
+    fn record_sst_error(&mut self, kind: SstEffectKind) {
+        match kind {
+            SstEffectKind::Ingest => self.effect_counters.ingest_sst_errors += 1,
+            SstEffectKind::Flush => self.effect_counters.flush_sst_errors += 1,
+            SstEffectKind::Compaction => self.effect_counters.compaction_sst_errors += 1,
+        }
+    }
+
     fn reset_sync_counter(&mut self) {
         self.ops_since_sync = 0;
     }
@@ -695,6 +835,10 @@ impl WorkloadStats {
 
     fn should_log_progress(&self) -> bool {
         self.ops_count % 100 == 0
+    }
+
+    fn should_persist_stats(&self) -> bool {
+        self.attempts_total > 0 && self.attempts_total % STATS_FLUSH_INTERVAL_OPS == 0
     }
 
     fn log_progress(&self, thread_id: u32) {
@@ -727,6 +871,63 @@ impl WorkloadStats {
             refstore_write_time: self.refstore_write_time,
             refstore_sync_time: self.refstore_sync_time,
             pending_clear_time: self.pending_clear_time,
+            batch_split_region_hist: self.batch_split_region_hist,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OpStatsSnapshot {
+    thread_id: u32,
+    elapsed_ms: u64,
+    ops_attempt_total: u64,
+    ops_success_total: u64,
+    attempts: OpCounters,
+    errors: ErrorCounters,
+    batch_split_region_hist: BTreeMap<u64, u64>,
+    effect_counters: EffectCounters,
+    failpoint_hits_total: u64,
+    failpoint_hits_by_name: BTreeMap<String, u64>,
+}
+
+impl OpStatsSnapshot {
+    fn from_stats(thread_id: u32, stats: &WorkloadStats) -> Self {
+        let failpoint_hits_total = engine_error_injection::failpoint_hits_total();
+        let failpoint_hits_by_name = engine_error_injection::failpoint_hits_by_name();
+        Self {
+            thread_id,
+            elapsed_ms: stats.start_time.elapsed().as_millis() as u64,
+            ops_attempt_total: stats.attempts_total,
+            ops_success_total: stats.ops_count,
+            attempts: stats.counters,
+            errors: stats.error_counters,
+            batch_split_region_hist: stats.batch_split_region_hist.clone(),
+            effect_counters: stats.effect_counters,
+            failpoint_hits_total,
+            failpoint_hits_by_name,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GcStatsSnapshot {
+    gc_runs: u64,
+    dfs_gc_runs: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SstEffectKind {
+    Ingest,
+    Flush,
+    Compaction,
+}
+
+impl SstEffectKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            SstEffectKind::Ingest => "ingest",
+            SstEffectKind::Flush => "flush",
+            SstEffectKind::Compaction => "compaction",
         }
     }
 }
@@ -772,6 +973,7 @@ struct ThreadReport {
     refstore_write_time: Duration,
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
+    batch_split_region_hist: BTreeMap<u64, u64>,
 }
 
 struct PerfTotals {
@@ -792,6 +994,7 @@ struct PerfTotals {
     refstore_write_time: Duration,
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
+    batch_split_region_hist: BTreeMap<u64, u64>,
 }
 
 impl PerfTotals {
@@ -814,6 +1017,7 @@ impl PerfTotals {
             refstore_write_time: Duration::ZERO,
             refstore_sync_time: Duration::ZERO,
             pending_clear_time: Duration::ZERO,
+            batch_split_region_hist: BTreeMap::new(),
         };
 
         for report in reports {
@@ -836,9 +1040,17 @@ impl PerfTotals {
             totals.refstore_write_time += report.refstore_write_time;
             totals.refstore_sync_time += report.refstore_sync_time;
             totals.pending_clear_time += report.pending_clear_time;
+            merge_histogram(&mut totals.batch_split_region_hist, &report.batch_split_region_hist);
         }
 
         totals
+    }
+}
+
+fn merge_histogram(target: &mut BTreeMap<u64, u64>, source: &BTreeMap<u64, u64>) {
+    for (regions, count) in source {
+        let entry = target.entry(*regions).or_insert(0);
+        *entry += count;
     }
 }
 
@@ -1018,6 +1230,31 @@ fn write_perf_report(data_dir: &std::path::Path, report: &str) -> std::io::Resul
     std::fs::write(path, report.as_bytes())
 }
 
+fn write_ops_stats_snapshot(
+    data_dir: &std::path::Path,
+    snapshot: &OpStatsSnapshot,
+) -> Result<()> {
+    let stats_dir = data_dir.join(OPS_STATS_DIR_NAME);
+    std::fs::create_dir_all(&stats_dir).context("create ops_stats dir failed")?;
+    let path = stats_dir.join(format!("thread_{}.json", snapshot.thread_id));
+    let payload = serde_json::to_vec(snapshot).context("serialize ops stats failed")?;
+    std::fs::write(&path, payload).context("write ops stats failed")?;
+    Ok(())
+}
+
+fn write_gc_stats_snapshot(data_dir: &Path, snapshot: &GcStatsSnapshot) -> Result<()> {
+    let path = data_dir.join(GC_STATS_FILE_NAME);
+    let payload = serde_json::to_vec(snapshot).context("serialize gc stats failed")?;
+    fs::write(&path, payload).context("write gc stats failed")?;
+    Ok(())
+}
+
+fn write_worker_ready(data_dir: &Path) -> Result<()> {
+    let path = data_dir.join(WORKER_READY_NAME);
+    fs::write(&path, b"ready").context("write worker_ready failed")?;
+    Ok(())
+}
+
 fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
     parse_user_key_num(start_key)
         .map(|start_num| make_user_key(start_num.saturating_add(limit as u64)))
@@ -1155,7 +1392,9 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 
     // Enable deterministic failpoint gating for stress threads AFTER warm-up.
     if config.fault_mode.is_whitebox() {
-        engine_error_injection::enable_deterministic();
+        let seed = config.seed.unwrap_or(0);
+        engine_error_injection::reset_failpoint_hits();
+        engine_error_injection::enable_deterministic_with_seed(seed, config.failpoint_error_rate);
         error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
         info!(
             "Deterministic failpoints configured after warm-up";
@@ -1226,6 +1465,12 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         handles.push(handle);
     }
 
+    if let Err(err) = write_worker_ready(&config.data_dir) {
+        warn!("Failed to write worker_ready marker"; "error" => ?err);
+    } else {
+        info!("Worker ready marker written"; "path" => ?config.data_dir.join(WORKER_READY_NAME));
+    }
+
     drop(panic_tx);
     if use_stats {
         drop(stats_tx);
@@ -1284,9 +1529,8 @@ fn run_workload_thread(
     let mut stats = WorkloadStats::new();
 
     if config.fault_mode.is_whitebox() {
-        // Match workload RNG seeding for deterministic injection.
-        let thread_seed = seed.wrapping_add(1000).wrapping_add(thread_id as u64);
-        engine_error_injection::init_thread(thread_seed, config.failpoint_error_rate);
+        // Failpoint RNG uses the global seed for deterministic per-thread injection.
+        engine_error_injection::init_thread(seed, config.failpoint_error_rate);
     }
 
     info!("Worker thread started"; "thread" => thread_id);
@@ -1298,6 +1542,7 @@ fn run_workload_thread(
             }
         }
         let op = context.generator.next_op();
+        stats.record_attempt();
 
         if let Some(op_name) = stats.counters.record(&op) {
             info!("First occurrence"; "thread" => thread_id, "op" => op_name);
@@ -1322,9 +1567,21 @@ fn run_workload_thread(
         );
         stats.record_op_latency(category, success, op_start.elapsed());
 
+        if stats.should_persist_stats() {
+            let snapshot = OpStatsSnapshot::from_stats(thread_id, &stats);
+            if let Err(err) = write_ops_stats_snapshot(&config.data_dir, &snapshot) {
+                warn!("Failed to persist ops stats"; "error" => ?err);
+            }
+        }
+
         if stats.should_log_progress() {
             stats.log_progress(thread_id);
         }
+    }
+
+    let snapshot = OpStatsSnapshot::from_stats(thread_id, &stats);
+    if let Err(err) = write_ops_stats_snapshot(&config.data_dir, &snapshot) {
+        warn!("Failed to persist ops stats on shutdown"; "error" => ?err);
     }
 
     if let Some(stats_tx) = stats_tx {
@@ -1422,16 +1679,16 @@ impl OpExecutor {
             } => self.verify_scan(&start_key, limit, reverse),
 
             // Storage operations
-            Operation::Flush { region_selector } => self.flush(region_selector),
-            Operation::Compaction { region_selector } => self.compact(region_selector),
+            Operation::Flush { region_selector } => self.flush(stats, region_selector),
+            Operation::Compaction { region_selector } => self.compact(stats, region_selector),
 
             // Region operations
-            Operation::Split { split_key } => self.cluster.split_region(&split_key),
-            Operation::BatchSplit { split_keys } => self.cluster.batch_split_regions(&split_keys),
+            Operation::Split { split_key } => self.split(stats, split_key),
+            Operation::BatchSplit { split_keys } => self.batch_split(stats, split_keys),
             Operation::Merge {
                 source_key,
                 target_key,
-            } => self.cluster.merge_regions(&source_key, &target_key),
+            } => self.merge(stats, source_key, target_key),
         }
     }
 
@@ -1445,14 +1702,101 @@ impl OpExecutor {
         Ok(region_ids[idx])
     }
 
-    fn flush(&self, selector: u64) -> Result<()> {
-        let region_id = self.select_region_id(selector)?;
-        self.cluster.flush(region_id)
+    fn maybe_collect_sst_counts(
+        &self,
+        stats: &mut WorkloadStats,
+        kind: SstEffectKind,
+    ) -> Option<state_validator::SstCounts> {
+        if !stats.should_sample_sst_effect(kind) {
+            return None;
+        }
+        match state_validator::collect_sst_counts(&self.cluster) {
+            Ok(counts) => Some(counts),
+            Err(err) => {
+                warn!(
+                    "Failed to collect SST counts for effect sampling";
+                    "op" => kind.as_str(),
+                    "error" => ?err
+                );
+                stats.record_sst_error(kind);
+                None
+            }
+        }
     }
 
-    fn compact(&self, selector: u64) -> Result<()> {
+    fn finalize_sst_effect(
+        &self,
+        stats: &mut WorkloadStats,
+        kind: SstEffectKind,
+        before: Option<state_validator::SstCounts>,
+    ) {
+        let before = match before {
+            Some(counts) => counts,
+            None => return,
+        };
+        match state_validator::collect_sst_counts(&self.cluster) {
+            Ok(after) => {
+                let changed = before.write != after.write
+                    || before.lock != after.lock
+                    || before.extra != after.extra
+                    || before.total != after.total;
+                stats.record_sst_effect(kind, changed);
+            }
+            Err(err) => {
+                warn!(
+                    "Failed to collect SST counts after operation";
+                    "op" => kind.as_str(),
+                    "error" => ?err
+                );
+                stats.record_sst_error(kind);
+            }
+        }
+    }
+
+    fn flush(&self, stats: &mut WorkloadStats, selector: u64) -> Result<()> {
+        let before = self.maybe_collect_sst_counts(stats, SstEffectKind::Flush);
         let region_id = self.select_region_id(selector)?;
-        self.cluster.compact(region_id)
+        self.cluster.flush(region_id)?;
+        self.finalize_sst_effect(stats, SstEffectKind::Flush, before);
+        Ok(())
+    }
+
+    fn compact(&self, stats: &mut WorkloadStats, selector: u64) -> Result<()> {
+        let before = self.maybe_collect_sst_counts(stats, SstEffectKind::Compaction);
+        let region_id = self.select_region_id(selector)?;
+        self.cluster.compact(region_id)?;
+        self.finalize_sst_effect(stats, SstEffectKind::Compaction, before);
+        Ok(())
+    }
+
+    fn split(&self, stats: &mut WorkloadStats, split_key: Vec<u8>) -> Result<()> {
+        let before = self.cluster.get_region_ids()?.len();
+        self.cluster.split_region(&split_key)?;
+        let after = self.cluster.get_region_ids()?.len();
+        stats.record_split_effect(before, after);
+        Ok(())
+    }
+
+    fn batch_split(&self, stats: &mut WorkloadStats, split_keys: Vec<Vec<u8>>) -> Result<()> {
+        let regions = self.cluster.batch_split_regions(&split_keys)?;
+        let region_count = regions.len() as u64;
+        if region_count > 0 {
+            stats.record_batch_split_regions(region_count);
+        } else {
+            stats.record_batch_split_no_effect();
+        }
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        stats: &mut WorkloadStats,
+        source_key: Vec<u8>,
+        target_key: Vec<u8>,
+    ) -> Result<()> {
+        let merged = self.cluster.merge_regions(&source_key, &target_key)?;
+        stats.record_merge_effect(merged);
+        Ok(())
     }
 
     fn lock_key<'a>(
@@ -1578,6 +1922,7 @@ impl OpExecutor {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
+        let before = self.maybe_collect_sst_counts(stats, SstEffectKind::Ingest);
         let key_lock = self.key_lock.clone();
         let _guard = Self::lock_keys(&key_lock, &keys);
         for key in &keys {
@@ -1599,6 +1944,7 @@ impl OpExecutor {
         ref_result?;
 
         stats.add_write_keys(WriteKeyKind::Ingest, kvs.len() as u64);
+        self.finalize_sst_effect(stats, SstEffectKind::Ingest, before);
         Ok(())
     }
 

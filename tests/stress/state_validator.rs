@@ -33,6 +33,15 @@ const CF_LEVELS: [usize; 3] = [3, 2, 1];
 /// CF names for logging.
 const CF_NAMES: [&str; 3] = ["write", "lock", "extra"];
 
+/// SST file counts per CF.
+#[derive(Default, Clone, Copy)]
+pub struct SstCounts {
+    pub write: u64,
+    pub lock: u64,
+    pub extra: u64,
+    pub total: u64,
+}
+
 /// Result of state validation.
 pub struct LsmValidationResult {
     /// Number of level checks passed (one per CF per level per shard).
@@ -203,6 +212,35 @@ pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationRe
     }
 
     Ok(result)
+}
+
+/// Collect SST file counts per CF for reporting.
+pub fn collect_sst_counts(cluster: &StressCluster) -> Result<SstCounts> {
+    let kvengine = cluster.get_kvengine()?;
+    let mut counts = SstCounts::default();
+
+    for shard in kvengine.shards() {
+        if !shard.is_active() {
+            continue;
+        }
+        let shard_id = shard.id;
+        for cf in [WRITE_CF, LOCK_CF, EXTRA_CF] {
+            let levels_files = kvengine.get_cf_levels_files(shard_id, cf);
+            let mut cf_count = 0u64;
+            for files in levels_files {
+                cf_count += files.len() as u64;
+            }
+            match cf {
+                WRITE_CF => counts.write += cf_count,
+                LOCK_CF => counts.lock += cf_count,
+                EXTRA_CF => counts.extra += cf_count,
+                _ => {}
+            }
+        }
+    }
+
+    counts.total = counts.write + counts.lock + counts.extra;
+    Ok(counts)
 }
 
 #[cfg(test)]

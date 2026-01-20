@@ -263,6 +263,9 @@ pub struct StressConfig {
     /// Path to log validation allowlist file (TOML).
     pub log_allowlist_path: Option<PathBuf>,
 
+    /// Require all enabled operations to trigger at least once.
+    pub require_coverage: bool,
+
     /// Enable remote compaction via tikv_workers (default: false).
     ///
     /// When false, compaction runs locally in-process. When true, compaction
@@ -325,6 +328,7 @@ impl Default for StressConfig {
             log_allowlist_path: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
             ),
+            require_coverage: false,
             use_remote_compaction: false,
         }
     }
@@ -366,6 +370,11 @@ impl StressConfig {
                 "local_file_gc_timeout must be >= local_file_gc_interval: timeout={:?}, interval={:?}",
                 self.local_file_gc_timeout,
                 self.local_file_gc_interval
+            );
+        }
+        if self.dfs_gc_interval > Duration::ZERO && find_cse_ctl().is_none() {
+            anyhow::bail!(
+                "dfs_gc_interval is set but cse-ctl not found; ensure cse-ctl is in PATH"
             );
         }
         let op_mix_sum = self.op_mix_put_pct
@@ -461,6 +470,7 @@ impl StressConfig {
     /// - `op_mix_delete_pct=<n>`: Delete percent in normal op mix
     /// - `op_mix_scan_pct=<n>`: Scan percent in normal op mix
     /// - `op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
+    /// - `require_coverage=<true|false>`: Fail if enabled ops never trigger
     ///
     /// Example:
     /// ```sh
@@ -590,6 +600,16 @@ impl StressConfig {
                         };
                         if let Some(flag) = parsed {
                             config.shared_keyspace = flag;
+                        }
+                    }
+                    "require_coverage" => {
+                        let parsed = match value {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => value.parse::<bool>().ok(),
+                        };
+                        if let Some(flag) = parsed {
+                            config.require_coverage = flag;
                         }
                     }
                     "key_distribution" => {
@@ -874,6 +894,8 @@ struct TomlTestConfig {
     ops_per_refstore_sync: u64,
     seed: Option<u64>,
     #[serde(default)]
+    require_coverage: bool,
+    #[serde(default)]
     use_remote_compaction: bool,
 }
 
@@ -999,6 +1021,7 @@ impl From<TomlStressConfig> for StressConfig {
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
             log_allowlist_path: toml.paths.log_allowlist_path.map(PathBuf::from),
+            require_coverage: toml.test.require_coverage,
             use_remote_compaction: toml.test.use_remote_compaction,
         }
     }
@@ -1044,6 +1067,7 @@ impl From<StressConfig> for TomlStressConfig {
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
+                require_coverage: config.require_coverage,
                 use_remote_compaction: config.use_remote_compaction,
             },
             fault: TomlFaultConfig {
@@ -1147,4 +1171,30 @@ fn default_op_mix_scan_pct() -> u32 {
 
 fn default_op_mix_batch_get_pct() -> u32 {
     0
+}
+
+fn find_cse_ctl() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_cse-ctl") {
+        let candidate = PathBuf::from(path);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for path in std::env::split_paths(&paths) {
+            let candidate = path.join("cse-ctl");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
+            let candidate = debug_dir.join("cse-ctl");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
