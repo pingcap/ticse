@@ -10,26 +10,26 @@ use std::{
 use api_version::ApiV2;
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
-use rfengine::{load_store_ident, region_state_key, RfEngine, STORE_IDENT_KEY};
+use rfengine::{RfEngine, STORE_IDENT_KEY, load_store_ident, region_state_key};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::{load_raft_engine_meta, load_region_state};
 use security::{GetSecurityManager, SecurityConfig};
 use tikv::config::TikvConfig;
 use tikv_util::{
     box_try,
-    config::{ensure_dir_exist, ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, ensure_dir_exist},
     debug, info, warn,
 };
 
 use crate::{
     backup::backup_file_full_path,
     common::{
-        check_store_id_exists, collect_snapshot_meta_rlog_files, generate_etcd_connect_opt,
-        get_latest_backup_meta, replay_wal_logs_from_backup, ReplayWalLogsContext,
+        ReplayWalLogsContext, check_store_id_exists, collect_snapshot_meta_rlog_files,
+        generate_etcd_connect_opt, get_latest_backup_meta, replay_wal_logs_from_backup,
     },
     error::{Error, Result},
     restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
@@ -70,14 +70,14 @@ pub fn restore_tikv(
     let tag = format!("restore_tikv:{store_id}");
     let mut dfs_conf = config.dfs.clone();
     dfs_conf.read_only = true; // Set read only for safety.
-    let s3fs = S3Fs::new_from_config(dfs_conf);
-    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
-    let s3fs_clone = s3fs.clone();
+    let dfs = new_dfs_from_config(dfs_conf);
+    let cluster_backup = get_cluster_backup_meta(dfs.as_ref(), name);
+    let dfs_clone = dfs.clone();
     // Get the alloc_id in the cluster latest backup meta.
-    let latest_cluster_backup = s3fs_clone
+    let latest_cluster_backup = dfs_clone
         .get_runtime()
         .block_on(get_latest_backup_meta(
-            &s3fs_clone,
+            dfs_clone.as_ref(),
             cluster_backup.cluster_id,
         ))
         .unwrap_or_else(|_| cluster_backup.clone());
@@ -90,7 +90,7 @@ pub fn restore_tikv(
             "check new store id {} for store id {}",
             new_store_id, store.store_id
         );
-        match check_store_id_exists(&s3fs_clone, new_store_id) {
+        match check_store_id_exists(dfs_clone.as_ref(), new_store_id) {
             Ok(false) => {}
             Ok(true) => {
                 panic!("new store id {} already exists", new_store_id);
@@ -114,7 +114,7 @@ pub fn restore_tikv(
             alloc_id,
             &cluster_backup,
             &tikv_conf,
-            Arc::new(s3fs),
+            dfs,
             config.lower_memory,
         )
         .unwrap();
@@ -231,7 +231,6 @@ fn generate_store_config(path: &str, wal_target_size: ReadableSize) -> TikvConfi
 
     let mut config = TikvConfig::default();
     config.raft_store.raftdb_path = path.to_string();
-    config.raft_engine.enable = false;
     config.rfengine.lightweight_backup = false;
     config.rfengine.target_file_size = wal_target_size;
     config.rfengine.cli_mode = true;
@@ -244,7 +243,7 @@ fn setup_raft_engine(
     alloc_id: u64,
     cluster_backup: &ClusterBackupMeta,
     conf: &TikvConfig,
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     lower_memory: bool,
 ) -> Result<()> {
     let rlog_files = collect_snapshot_meta_rlog_files(
@@ -297,12 +296,15 @@ fn setup_raft_engine(
 
 pub fn restore_pd(config: RestoreConfig, name: String) {
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new_from_config(dfs_conf);
-    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    let dfs = new_dfs_from_config(dfs_conf);
+    let cluster_backup = get_cluster_backup_meta(dfs.as_ref(), name);
     // Get the alloc_id in the cluster latest backup meta.
-    let latest_cluster_backup = s3fs
+    let latest_cluster_backup = dfs
         .get_runtime()
-        .block_on(get_latest_backup_meta(&s3fs, cluster_backup.cluster_id))
+        .block_on(get_latest_backup_meta(
+            dfs.as_ref(),
+            cluster_backup.cluster_id,
+        ))
         .unwrap_or_else(|_| cluster_backup.clone());
     if latest_cluster_backup.keyspace_meta.is_empty() {
         panic!("No keyspace meta in backup");
@@ -323,14 +325,14 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
     ));
 }
 
-pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
-    let runtime = s3fs.get_runtime();
-    runtime.block_on(get_cluster_backup_meta_async(s3fs, name))
+pub fn get_cluster_backup_meta(dfs: &dyn Dfs, name: String) -> ClusterBackupMeta {
+    let runtime = dfs.get_runtime();
+    runtime.block_on(get_cluster_backup_meta_async(dfs, name))
 }
 
-pub async fn get_cluster_backup_meta_async(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
-    let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
-    let data = s3fs
+pub async fn get_cluster_backup_meta_async(dfs: &dyn Dfs, name: String) -> ClusterBackupMeta {
+    let backup_key = backup_file_full_path(dfs.get_prefix(), name.clone(), None);
+    let data = dfs
         .get_object(backup_key, name, engine_traits::GetObjectOptions::default())
         .await
         .unwrap();
@@ -450,6 +452,7 @@ async fn restore_pd_keyspace_meta(
 const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
 pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
+pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY: usize = 16;
 pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
@@ -469,6 +472,8 @@ pub struct RestoreConfig {
     pub timeout_wait_flush: ReadableDuration,
     /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub timeout_restore_snapshot: ReadableDuration,
+    /// The concurrency number of restoring snapshots.
+    pub restore_snapshot_concurrency: usize,
     /// The maximum number of retries for the process from split regions to
     /// restore snapshots.
     pub max_retry: usize,
@@ -511,6 +516,7 @@ impl Default for RestoreConfig {
             new_store_id_delta: 0,
             timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
             timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+            restore_snapshot_concurrency: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,
             timeout_fetch_wal: DEFAULT_TIMEOUT_FETCH_WAL,
             timeout_split_regions: DEFAULT_TIMEOUT_SPLIT_REGIONS,
             timeout_pd_control: DEFAULT_TIMEOUT_PD_CONTROL,

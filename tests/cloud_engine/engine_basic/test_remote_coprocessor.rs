@@ -5,18 +5,19 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
-    dfs::S3Fs,
+    ShardStats, SnapAccess, WRITE_CF,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    dfs::{Dfs, new_dfs_from_config},
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
     table::{
         columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
         sstable::{BlockCache, BlockCacheType},
     },
-    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
-    ShardStats, SnapAccess, WRITE_CF,
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvproto::{
     coprocessor::{self as coppb, Request},
@@ -28,18 +29,18 @@ use rstest::rstest;
 use security::SecurityConfig;
 use tempfile::TempDir;
 use test_cloud_server::{
-    client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
-    oss::{prepare_dfs, ObjectStorageService},
-    util::Mutation,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
+    oss::{ObjectStorageService, prepare_dfs},
+    util::Mutation,
 };
 use test_coprocessor::{
-    next_id, offset_for_column, Column, ColumnBuilder, DagChunkSpliter, DagSelect, Table,
-    TableBuilder, TYPE_LONG, TYPE_VAR_CHAR,
+    Column, ColumnBuilder, DagChunkSpliter, DagSelect, TYPE_LONG, TYPE_VAR_CHAR, Table,
+    TableBuilder, next_id, offset_for_column,
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{
-    codec::{datum, table, Datum},
+    codec::{Datum, datum, table},
     expr::EvalContext,
 };
 use tikv::coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
@@ -2374,7 +2375,7 @@ pub(crate) struct DagTestContext {
     temp_dir: TempDir,
     _oss: ObjectStorageService,
     pub(crate) rt: tokio::runtime::Runtime,
-    s3fs: S3Fs,
+    dfs: Arc<dyn Dfs>,
 }
 
 impl DagTestContext {
@@ -2382,13 +2383,13 @@ impl DagTestContext {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (temp_dir, oss, dfs_cfg) = prepare_dfs("oss_");
         let dfs_conf = dfs_cfg.clone();
-        let s3fs = S3Fs::new_from_config(dfs_conf);
+        let dfs = new_dfs_from_config(dfs_conf);
         (
             Self {
                 temp_dir,
                 _oss: oss,
                 rt,
-                s3fs,
+                dfs,
             },
             dfs_cfg,
         )
@@ -2453,6 +2454,8 @@ impl<'a> DagTest<'a> {
             block_cache,
             vector_index_cache: None,
             columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
@@ -2734,7 +2737,7 @@ impl<'a> DagTest<'a> {
                 .unwrap();
             let ia_mgr = IaManager::new(
                 opts,
-                Arc::new(self.ctx.s3fs.clone()),
+                self.ctx.dfs.clone(),
                 None,
                 self.ctx.rt.handle().clone().into(),
             )

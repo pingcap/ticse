@@ -3,12 +3,13 @@
 pub mod blobtable;
 pub mod columnar;
 pub mod file;
-pub mod fts_index;
+pub mod fts;
 pub mod memtable;
 pub mod merge_iterator;
 pub mod schema_file;
 pub mod sstable;
 pub mod table;
+pub mod tiny_meta;
 pub mod txn_file;
 pub mod vector_index;
 

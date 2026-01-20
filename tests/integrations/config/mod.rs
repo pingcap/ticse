@@ -2,8 +2,6 @@
 
 use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 
-use batch_system::Config as BatchSystemConfig;
-use causal_ts::Config as CausalTsConfig;
 use collections::{HashMap, HashSet};
 use encryption::{EncryptionConfig, FileConfig, MasterKeyConfig};
 use engine_rocks::{
@@ -13,11 +11,9 @@ use engine_rocks::{
         DBRecoveryMode, PrepopulateBlockCache,
     },
 };
-use engine_traits::PerfLevel;
 use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
-use raft_log_engine::{ReadableSize as RaftEngineReadableSize, RecoveryMode};
 use raftstore::{
     coprocessor::{Config as CopConfig, ConsistencyCheckMethod},
     store::Config as RaftstoreConfig,
@@ -28,8 +24,8 @@ use tikv::{
     config::*,
     import::Config as ImportConfig,
     server::{
-        config::GrpcCompressionType, gc_worker::GcConfig,
-        lock_manager::Config as PessimisticTxnConfig, Config as ServerConfig,
+        Config as ServerConfig, config::GrpcCompressionType, gc_worker::GcConfig,
+        lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{
         BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoRateLimitConfig,
@@ -102,6 +98,7 @@ fn test_serde_custom_tikv_config() {
         grpc_concurrency_factor: 0.75,
         grpc_keepalive_time: ReadableDuration::secs(3),
         grpc_keepalive_timeout: ReadableDuration::secs(60),
+        grpc_connection_idle_time: ReadableDuration::secs(30 * 60),
         cop_max_resp_size: ReadableSize::mb(32),
         end_point_concurrency: None,
         end_point_max_tasks: None,
@@ -113,7 +110,6 @@ fn test_serde_custom_tikv_config() {
         end_point_enable_batch_if_possible: true,
         end_point_request_max_handle_duration: ReadableDuration::secs(12),
         end_point_max_concurrency: 10,
-        end_point_perf_level: PerfLevel::EnableTime,
         snap_max_write_bytes_per_sec: ReadableSize::mb(10),
         snap_max_total_size: ReadableSize::gb(10),
         stats_concurrency: 10,
@@ -165,14 +161,6 @@ fn test_serde_custom_tikv_config() {
         address: "".to_string(),
         job: "tikv_1".to_owned(),
     };
-    let mut apply_batch_system = BatchSystemConfig::default();
-    apply_batch_system.max_batch_size = Some(22);
-    apply_batch_system.pool_size = 4;
-    apply_batch_system.reschedule_duration = ReadableDuration::secs(3);
-    let mut store_batch_system = BatchSystemConfig::default();
-    store_batch_system.max_batch_size = Some(21);
-    store_batch_system.pool_size = 3;
-    store_batch_system.reschedule_duration = ReadableDuration::secs(2);
     value.raft_store = RaftstoreConfig {
         prevote: false,
         raftdb_path: "/var".to_owned(),
@@ -233,8 +221,6 @@ fn test_serde_custom_tikv_config() {
         region_max_size: ReadableSize(0),
         region_split_size: ReadableSize(0),
         local_read_batch_size: 33,
-        apply_batch_system,
-        store_batch_system,
         store_io_pool_size: 5,
         store_io_notify_capacity: 123456,
         future_poll_size: 2,
@@ -242,7 +228,6 @@ fn test_serde_custom_tikv_config() {
         dev_assert: true,
         apply_yield_duration: ReadableDuration::millis(333),
         apply_yield_write_size: ReadableSize(12345),
-        perf_level: PerfLevel::Disable,
         evict_cache_on_memory_ratio: 0.8,
         cmd_batch: false,
         cmd_batch_concurrent_ready_max_count: 123,
@@ -370,8 +355,6 @@ fn test_serde_custom_tikv_config() {
             hard_pending_compaction_bytes_limit: Some(ReadableSize::gb(12)),
             force_consistency_checks: true,
             titan: titan_cf_config.clone(),
-            prop_size_index_distance: 4000000,
-            prop_keys_index_distance: 40000,
             enable_doubly_skiplist: false,
             enable_compaction_guard: false,
             compaction_guard_min_output_file_size: ReadableSize::mb(12),
@@ -438,8 +421,6 @@ fn test_serde_custom_tikv_config() {
                 max_sorted_runs: 20,
                 gc_merge_rewrite: false,
             },
-            prop_size_index_distance: 4000000,
-            prop_keys_index_distance: 40000,
             enable_doubly_skiplist: true,
             enable_compaction_guard: false,
             compaction_guard_min_output_file_size: ReadableSize::mb(12),
@@ -506,8 +487,6 @@ fn test_serde_custom_tikv_config() {
                 max_sorted_runs: 20,
                 gc_merge_rewrite: false,
             },
-            prop_size_index_distance: 4000000,
-            prop_keys_index_distance: 40000,
             enable_doubly_skiplist: true,
             enable_compaction_guard: true,
             compaction_guard_min_output_file_size: ReadableSize::mb(12),
@@ -574,8 +553,6 @@ fn test_serde_custom_tikv_config() {
                 max_sorted_runs: 20,
                 gc_merge_rewrite: false,
             },
-            prop_size_index_distance: 4000000,
-            prop_keys_index_distance: 40000,
             enable_doubly_skiplist: true,
             enable_compaction_guard: true,
             compaction_guard_min_output_file_size: ReadableSize::mb(12),
@@ -657,8 +634,6 @@ fn test_serde_custom_tikv_config() {
             hard_pending_compaction_bytes_limit: Some(ReadableSize::gb(12)),
             force_consistency_checks: true,
             titan: titan_cf_config,
-            prop_size_index_distance: 4000000,
-            prop_keys_index_distance: 40000,
             enable_doubly_skiplist: true,
             enable_compaction_guard: true,
             compaction_guard_min_output_file_size: ReadableSize::mb(12),
@@ -672,16 +647,6 @@ fn test_serde_custom_tikv_config() {
         },
         titan: titan_db_config,
     };
-    value.raft_engine.enable = false;
-    let raft_engine_config = value.raft_engine.mut_config();
-    raft_engine_config.dir = "test-dir".to_owned();
-    raft_engine_config.batch_compression_threshold.0 = ReadableSize::kb(1).0;
-    raft_engine_config.target_file_size.0 = ReadableSize::mb(1).0;
-    raft_engine_config.purge_threshold.0 = ReadableSize::gb(1).0;
-    raft_engine_config.recovery_mode = RecoveryMode::TolerateTailCorruption;
-    raft_engine_config.recovery_read_block_size.0 = ReadableSize::kb(1).0;
-    raft_engine_config.recovery_threads = 2;
-    raft_engine_config.memory_limit = Some(RaftEngineReadableSize::gb(1));
     value.storage = StorageConfig {
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
@@ -748,7 +713,6 @@ fn test_serde_custom_tikv_config() {
         region_max_keys: Some(100000),
         region_split_keys: Some(100000),
         consistency_check_method: ConsistencyCheckMethod::Raw,
-        perf_level: PerfLevel::Uninitialized,
         enable_region_bucket: true,
         region_bucket_size: ReadableSize::mb(1),
         region_size_threshold_for_approximate: ReadableSize::mb(3),
@@ -832,12 +796,6 @@ fn test_serde_custom_tikv_config() {
         enable: true,
         advance_ts_interval: ReadableDuration::secs(5),
         scan_lock_pool_size: 1,
-    };
-    value.causal_ts = CausalTsConfig {
-        renew_interval: ReadableDuration::millis(100),
-        renew_batch_min_size: 100,
-        renew_batch_max_size: 8192,
-        alloc_ahead_buffer: ReadableDuration::millis(3000),
     };
 
     let custom = read_file_in_project_dir("integrations/config/test-custom.toml");

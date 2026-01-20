@@ -189,3 +189,55 @@ pub(crate) fn elapsed_secs(t: Instant) -> f64 {
     let nanos = f64::from(d.subsec_nanos());
     d.as_secs() as f64 + (nanos / 1_000_000_000.0)
 }
+
+make_static_metric! {
+    pub label_enum PrepareMetric {
+        total_files,
+        local_files,
+        local_ia_files,
+        local_auto_ia_files,
+        remote_files,
+        remote_ia_files,
+        remote_auto_ia_files,
+        tiny_meta_hit,
+        tiny_meta_segment_offsets_hit,
+        load_parent_shards,
+        load_shards,
+    }
+
+    pub struct PrepareCounterVec: IntCounter {
+        "metric" => PrepareMetric,
+    }
+
+    pub label_enum MetaPackActionMetric {
+        pack,
+        compact,
+    }
+
+    pub struct MetaPackActionCounterVec: IntCounter {
+        "metric" => MetaPackActionMetric,
+    }
+}
+
+lazy_static! {
+    pub static ref PREPARE_COUNTER_VEC: PrepareCounterVec = register_static_int_counter_vec!(
+        PrepareCounterVec,
+        "kv_engine_prepare_counter",
+        "Total number of prepare table file operations",
+        &["metric"]
+    )
+    .unwrap();
+    pub static ref META_PACK_ACTION_COUNTER_VEC: MetaPackActionCounterVec =
+        register_static_int_counter_vec!(
+            MetaPackActionCounterVec,
+            "kv_engine_meta_packer_action_counter",
+            "Total number of meta pack operations",
+            &["metric"]
+        )
+        .unwrap();
+    pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
+        "kv_engine_meta_packer_metas_count",
+        "Number of metas in meta packer",
+    )
+    .unwrap();
+}

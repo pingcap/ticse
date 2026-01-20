@@ -3,11 +3,10 @@
 use std::{
     collections::Bound::{Excluded, Unbounded},
     fmt::{Display, Formatter, Result as FmtResult},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
-use engine_traits::KvEngine;
 use itertools::Itertools;
 use kvproto::metapb::Region;
 use papaya::HashMap;
@@ -19,8 +18,8 @@ use tikv_util::{
 };
 
 use super::{
-    metrics::*, BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost,
-    ObserverContext, RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver,
+    BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost, ObserverContext,
+    RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver, metrics::*,
 };
 
 /// `RegionInfoAccessor` is used to collect all regions' information on this
@@ -40,7 +39,6 @@ use super::{
 /// perfectly precise. Some regions may be temporarily absent while merging or
 /// splitting is in progress. Also, `RegionInfoAccessor`'s information may
 /// slightly lag the actual regions on the TiKV.
-
 /// `RaftStoreEvent` Represents events dispatched from raftstore coprocessor.
 #[derive(Debug)]
 pub enum RaftStoreEvent {
@@ -206,7 +204,7 @@ impl RoleObserver for RegionEventListener {
 
 /// Creates an `RegionEventListener` and register it to given coprocessor host.
 fn register_region_event_listener(
-    host: &mut CoprocessorHost<impl KvEngine>,
+    host: &mut CoprocessorHost,
     scheduler: Scheduler<RegionInfoQuery>,
 ) {
     let listener = RegionEventListener { scheduler };
@@ -719,7 +717,7 @@ impl RegionInfoAccessor {
     /// `RegionInfoAccessor` doesn't need, and should not be created more than
     /// once. If it's needed in different places, just clone it, and their
     /// contents are shared.
-    pub fn new(host: &mut CoprocessorHost<impl KvEngine>) -> Self {
+    pub fn new(host: &mut CoprocessorHost) -> Self {
         let worker = WorkerBuilder::new("region-collector-worker").create();
         let collector = RegionCollector::default();
         let scheduler = worker.start_with_timer("region-collector-worker", collector.clone());
@@ -975,8 +973,7 @@ mod tests {
         if is_regions_equal {
             for (expect_region, expect_role) in regions {
                 is_regions_equal = is_regions_equal
-                    && c.regions.get(&expect_region.get_id(), &guard).map_or(
-                        false,
+                    && c.regions.get(&expect_region.get_id(), &guard).is_some_and(
                         |RegionInfo { region, role, .. }| {
                             expect_region == region && expect_role == role
                         },
@@ -1103,7 +1100,7 @@ mod tests {
                 assert!(
                     c.region_ranges_skl
                         .get(&RangeKey::from_end_key(old_end_key))
-                        .map_or(true, |e| *e.value() != region.get_id())
+                        .is_none_or(|e| *e.value() != region.get_id())
                 );
             }
         }
@@ -1141,7 +1138,7 @@ mod tests {
             assert!(
                 c.region_ranges_skl
                     .get(&RangeKey::from_end_key(end_key))
-                    .map_or(true, |e| *e.value() != id)
+                    .is_none_or(|e| *e.value() != id)
             );
         }
     }

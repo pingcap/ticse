@@ -1,12 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-// #[PerformanceCriticalPath]
-#[cfg(any(test, feature = "testexport"))]
-use std::sync::Arc;
 use std::{borrow::Cow, fmt};
 
-use collections::HashSet;
-use engine_traits::{CompactedEvent, KvEngine, Snapshot};
 use futures::channel::mpsc::UnboundedSender;
 use kvproto::{
     brpb::CheckAdminResponse,
@@ -19,31 +14,23 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::ReplicationStatus,
 };
-#[cfg(any(test, feature = "testexport"))]
-use pd_client::BucketMeta;
 use raft::SnapshotStatus;
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 use tikv_util::{deadline::Deadline, escape, memory::HeapSize, time::Instant};
-use tracker::{get_tls_tracker_token, TrackerToken, GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN};
+use tracker::{GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, TrackerToken, get_tls_tracker_token};
 
-use super::{local_metrics::TimeTracker, region_meta::RegionMeta, FetchedLogs, RegionSnapshot};
+use super::{RegionSnapshot, local_metrics::TimeTracker};
 use crate::store::{
-    fsm::apply::{CatchUpLogs, ChangeObserver, TaskRes as ApplyTaskRes},
-    metrics::RaftEventDurationType,
-    peer::{
-        SnapshotRecoveryWaitApplySyncer, UnsafeRecoveryExecutePlanSyncer,
-        UnsafeRecoveryFillOutReportSyncer, UnsafeRecoveryForceLeaderSyncer,
-        UnsafeRecoveryWaitApplySyncer,
-    },
-    util::{KeysInfoFormatter, LatencyInspector},
-    worker::{Bucket, BucketRange},
     SnapKey,
+    fsm::apply::ChangeObserver,
+    metrics::RaftEventDurationType,
+    util::{KeysInfoFormatter, LatencyInspector},
 };
 
 #[derive(Debug)]
-pub struct ReadResponse<S: Snapshot> {
+pub struct ReadResponse {
     pub response: RaftCmdResponse,
-    pub snapshot: Option<RegionSnapshot<S>>,
+    pub snapshot: Option<RegionSnapshot>,
     pub txn_extra_op: TxnExtraOp,
 }
 
@@ -52,22 +39,11 @@ pub struct WriteResponse {
     pub response: RaftCmdResponse,
 }
 
-// Peer's internal stat, for test purpose only
-#[cfg(any(test, feature = "testexport"))]
-#[derive(Debug)]
-pub struct PeerInternalStat {
-    pub buckets: Arc<BucketMeta>,
-    pub bucket_ranges: Option<Vec<BucketRange>>,
-}
-
 // This is only necessary because of seeming limitations in derive(Clone) w/r/t
 // generics. If it can be deleted in the future in favor of derive, it should
 // be.
-impl<S> Clone for ReadResponse<S>
-where
-    S: Snapshot,
-{
-    fn clone(&self) -> ReadResponse<S> {
+impl Clone for ReadResponse {
+    fn clone(&self) -> ReadResponse {
         ReadResponse {
             response: self.response.clone(),
             snapshot: self.snapshot.clone(),
@@ -76,24 +52,21 @@ where
     }
 }
 
-pub type BoxReadCallback<S> = Box<dyn FnOnce(ReadResponse<S>) + Send>;
+pub type BoxReadCallback = Box<dyn FnOnce(ReadResponse) + Send>;
 pub type BoxWriteCallback = Box<dyn FnOnce(WriteResponse) + Send>;
 pub type ExtCallback = Box<dyn FnOnce() + Send>;
-
-#[cfg(any(test, feature = "testexport"))]
-pub type TestCallback = Box<dyn FnOnce(PeerInternalStat) + Send>;
 
 /// Variants of callbacks for `Msg`.
 ///  - `Read`: a callback for read only requests including `StatusRequest`,
 ///    `GetRequest` and `SnapRequest`
 ///  - `Write`: a callback for write only requests including `AdminRequest`
 ///    `PutRequest`, `DeleteRequest` and `DeleteRangeRequest`.
-pub enum Callback<S: Snapshot> {
+pub enum Callback {
     /// No callback.
     None,
     /// Read callback.
     Read {
-        cb: BoxReadCallback<S>,
+        cb: BoxReadCallback,
 
         tracker: TrackerToken,
     },
@@ -112,18 +85,12 @@ pub enum Callback<S: Snapshot> {
 
         trackers: SmallVec<[TimeTracker; 4]>,
     },
-    #[cfg(any(test, feature = "testexport"))]
-    /// Test purpose callback
-    Test { cb: TestCallback },
 }
 
-impl<S: Snapshot> HeapSize for Callback<S> {}
+impl HeapSize for Callback {}
 
-impl<S> Callback<S>
-where
-    S: Snapshot,
-{
-    pub fn read(cb: BoxReadCallback<S>) -> Self {
+impl Callback {
+    pub fn read(cb: BoxReadCallback) -> Self {
         let tracker = get_tls_tracker_token();
         Callback::Read { cb, tracker }
     }
@@ -171,8 +138,6 @@ where
                 let resp = WriteResponse { response: resp };
                 cb(resp);
             }
-            #[cfg(any(test, feature = "testexport"))]
-            Callback::Test { .. } => (),
         }
     }
 
@@ -201,7 +166,7 @@ where
         }
     }
 
-    pub fn invoke_read(self, args: ReadResponse<S>) {
+    pub fn invoke_read(self, args: ReadResponse) {
         match self {
             Callback::Read { cb, .. } => cb(args),
             other => panic!("expect Callback::read(..), got {:?}", other),
@@ -259,8 +224,8 @@ impl<C: ErrorCallback> ErrorCallback for Vec<C> {
     }
 }
 
-impl<S: Snapshot> ReadCallback for Callback<S> {
-    type Response = ReadResponse<S>;
+impl ReadCallback for Callback {
+    type Response = ReadResponse;
 
     #[inline]
     fn set_result(self, result: Self::Response) {
@@ -275,7 +240,7 @@ impl<S: Snapshot> ReadCallback for Callback<S> {
     }
 }
 
-impl<S: Snapshot> WriteCallback for Callback<S> {
+impl WriteCallback for Callback {
     type Response = RaftCmdResponse;
 
     #[inline]
@@ -349,7 +314,7 @@ where
     }
 }
 
-impl<S: Snapshot> ErrorCallback for Callback<S> {
+impl ErrorCallback for Callback {
     #[inline]
     fn report_error(self, err: RaftCmdResponse) {
         self.invoke_with_response(err);
@@ -361,17 +326,12 @@ impl<S: Snapshot> ErrorCallback for Callback<S> {
     }
 }
 
-impl<S> fmt::Debug for Callback<S>
-where
-    S: Snapshot,
-{
+impl fmt::Debug for Callback {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Callback::None => write!(fmt, "Callback::None"),
             Callback::Read { .. } => write!(fmt, "Callback::Read(..)"),
             Callback::Write { .. } => write!(fmt, "Callback::Write(..)"),
-            #[cfg(any(test, feature = "testexport"))]
-            Callback::Test { .. } => write!(fmt, "Callback::Test(..)"),
         }
     }
 }
@@ -477,10 +437,7 @@ pub enum MergeResultKind {
 /// Some significant messages sent to raftstore. Raftstore will dispatch these
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
-pub enum SignificantMsg<SK>
-where
-    SK: Snapshot,
-{
+pub enum SignificantMsg {
     /// Reports whether the snapshot sending is successful or not.
     SnapshotStatus {
         region_id: u64,
@@ -495,8 +452,6 @@ where
         region_id: u64,
         to_peer_id: u64,
     },
-    /// Source region catch up logs for merging
-    CatchUpLogs(CatchUpLogs),
     /// Result of the fact that the region is merged.
     MergeResult {
         target_region_id: u64,
@@ -511,39 +466,25 @@ where
     CaptureChange {
         cmd: ChangeObserver,
         region_epoch: RegionEpoch,
-        callback: Callback<SK>,
+        callback: Callback,
     },
-    LeaderCallback(Callback<SK>),
+    LeaderCallback(Callback),
     RaftLogGcFlushed,
-    // Reports the result of asynchronous Raft logs fetching.
-    RaftlogFetched(FetchedLogs),
-    EnterForceLeaderState {
-        syncer: UnsafeRecoveryForceLeaderSyncer,
-        failed_stores: HashSet<u64>,
-    },
     ExitForceLeaderState,
-    UnsafeRecoveryDemoteFailedVoters {
-        syncer: UnsafeRecoveryExecutePlanSyncer,
-        failed_voters: Vec<metapb::Peer>,
-    },
-    UnsafeRecoveryDestroy(UnsafeRecoveryExecutePlanSyncer),
-    UnsafeRecoveryWaitApply(UnsafeRecoveryWaitApplySyncer),
-    UnsafeRecoveryFillOutReport(UnsafeRecoveryFillOutReportSyncer),
-    SnapshotRecoveryWaitApply(SnapshotRecoveryWaitApplySyncer),
     CheckPendingAdmin(UnboundedSender<CheckAdminResponse>),
 }
 
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
-pub enum CasualMessage<EK: KvEngine> {
+pub enum CasualMessage {
     /// Split the target region into several partitions.
     SplitRegion {
         region_epoch: RegionEpoch,
         // It's an encoded key.
         // TODO: support meta key.
         split_keys: Vec<Vec<u8>>,
-        callback: Callback<EK::Snapshot>,
+        callback: Callback,
         source: Cow<'static, str>,
     },
 
@@ -576,7 +517,7 @@ pub enum CasualMessage<EK: KvEngine> {
         end_key: Option<Vec<u8>>,
         policy: CheckPolicy,
         source: &'static str,
-        cb: Callback<EK::Snapshot>,
+        cb: Callback,
     },
     /// Remove snapshot files in `snaps`.
     GcSnap {
@@ -593,9 +534,6 @@ pub enum CasualMessage<EK: KvEngine> {
     /// however `ForceCompactRaftLogs` only cares the leader itself.
     ForceCompactRaftLogs,
 
-    /// A message to access peer's internal state.
-    AccessPeer(Box<dyn FnOnce(RegionMeta) + Send + 'static>),
-
     /// Region info from PD
     QueryRegionLeaderResp {
         region: metapb::Region,
@@ -605,12 +543,6 @@ pub enum CasualMessage<EK: KvEngine> {
     /// For drop raft messages at an upper layer.
     RejectRaftAppend {
         peer_id: u64,
-    },
-    RefreshRegionBuckets {
-        region_epoch: RegionEpoch,
-        buckets: Vec<Bucket>,
-        bucket_ranges: Option<Vec<BucketRange>>,
-        cb: Callback<EK::Snapshot>,
     },
 
     // Try renew leader lease
@@ -623,7 +555,7 @@ pub enum CasualMessage<EK: KvEngine> {
     Campaign,
 }
 
-impl<EK: KvEngine> fmt::Debug for CasualMessage<EK> {
+impl fmt::Debug for CasualMessage {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CasualMessage::ComputeHashResult {
@@ -671,12 +603,10 @@ impl<EK: KvEngine> fmt::Debug for CasualMessage<EK> {
             CasualMessage::RegionOverlapped => write!(fmt, "RegionOverlapped"),
             CasualMessage::SnapshotGenerated => write!(fmt, "SnapshotGenerated"),
             CasualMessage::ForceCompactRaftLogs => write!(fmt, "ForceCompactRaftLogs"),
-            CasualMessage::AccessPeer(_) => write!(fmt, "AccessPeer"),
             CasualMessage::QueryRegionLeaderResp { .. } => write!(fmt, "QueryRegionLeaderResp"),
             CasualMessage::RejectRaftAppend { peer_id } => {
                 write!(fmt, "RejectRaftAppend(peer_id={})", peer_id)
             }
-            CasualMessage::RefreshRegionBuckets { .. } => write!(fmt, "RefreshRegionBuckets"),
             CasualMessage::RenewLease => write!(fmt, "RenewLease"),
             CasualMessage::SnapshotApplied => write!(fmt, "SnapshotApplied"),
             CasualMessage::Campaign => write!(fmt, "Campaign"),
@@ -694,16 +624,16 @@ pub struct RaftCmdExtraOpts {
 /// Raft command is the command that is expected to be proposed by the
 /// leader of the target raft group.
 #[derive(Debug)]
-pub struct RaftCommand<S: Snapshot> {
+pub struct RaftCommand {
     pub send_time: Instant,
     pub request: RaftCmdRequest,
-    pub callback: Callback<S>,
+    pub callback: Callback,
     pub extra_opts: RaftCmdExtraOpts,
 }
 
-impl<S: Snapshot> RaftCommand<S> {
+impl RaftCommand {
     #[inline]
-    pub fn new(request: RaftCmdRequest, callback: Callback<S>) -> RaftCommand<S> {
+    pub fn new(request: RaftCmdRequest, callback: Callback) -> RaftCommand {
         RaftCommand {
             request,
             callback,
@@ -714,9 +644,9 @@ impl<S: Snapshot> RaftCommand<S> {
 
     pub fn new_ext(
         request: RaftCmdRequest,
-        callback: Callback<S>,
+        callback: Callback,
         extra_opts: RaftCmdExtraOpts,
-    ) -> RaftCommand<S> {
+    ) -> RaftCommand {
         RaftCommand {
             request,
             callback,
@@ -736,7 +666,7 @@ pub struct InspectedRaftMessage {
 
 /// Message that can be sent to a peer.
 #[allow(clippy::large_enum_variant)]
-pub enum PeerMsg<EK: KvEngine> {
+pub enum PeerMsg {
     /// Raft message is the message sent between raft nodes in the same
     /// raft group. Messages need to be redirected to raftstore if target
     /// peer doesn't exist.
@@ -744,18 +674,14 @@ pub enum PeerMsg<EK: KvEngine> {
     /// Raft command is the command that is expected to be proposed by the
     /// leader of the target raft group. If it's failed to be sent, callback
     /// usually needs to be called before dropping in case of resource leak.
-    RaftCommand(RaftCommand<EK::Snapshot>),
+    RaftCommand(RaftCommand),
     /// Tick is periodical task. If target peer doesn't exist there is a
     /// potential that the raft node will not work anymore.
     Tick(PeerTick),
-    /// Result of applying committed entries. The message can't be lost.
-    ApplyRes {
-        res: ApplyTaskRes<EK::Snapshot>,
-    },
     /// Message that can't be lost but rarely created. If they are lost, real
     /// bad things happen like some peers will be considered dead in the
     /// group.
-    SignificantMsg(SignificantMsg<EK::Snapshot>),
+    SignificantMsg(SignificantMsg),
     /// Start the FSM.
     Start,
     /// A message only used to notify a peer.
@@ -765,7 +691,7 @@ pub enum PeerMsg<EK: KvEngine> {
         ready_number: u64,
     },
     /// Message that is not important and can be dropped occasionally.
-    CasualMessage(CasualMessage<EK>),
+    CasualMessage(CasualMessage),
     /// Ask region to report a heartbeat to PD.
     HeartbeatPd,
     /// Asks region to change replication mode.
@@ -773,7 +699,7 @@ pub enum PeerMsg<EK: KvEngine> {
     Destroy(u64),
 }
 
-impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
+impl fmt::Debug for PeerMsg {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PeerMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
@@ -784,7 +710,6 @@ impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
                 tick
             },
             PeerMsg::SignificantMsg(msg) => write!(fmt, "{:?}", msg),
-            PeerMsg::ApplyRes { res } => write!(fmt, "ApplyRes {:?}", res),
             PeerMsg::Start => write!(fmt, "Startup"),
             PeerMsg::Noop => write!(fmt, "Noop"),
             PeerMsg::Persisted {
@@ -803,7 +728,7 @@ impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
     }
 }
 
-impl<EK: KvEngine> PeerMsg<EK> {
+impl PeerMsg {
     /// For some specific kind of messages, it's actually acceptable if failed
     /// to send it by `significant_send`. This function determine if the
     /// current message is acceptable to fail.
@@ -815,10 +740,7 @@ impl<EK: KvEngine> PeerMsg<EK> {
     }
 }
 
-pub enum StoreMsg<EK>
-where
-    EK: KvEngine,
-{
+pub enum StoreMsg {
     RaftMessage(InspectedRaftMessage),
 
     ValidateSstResult {
@@ -834,9 +756,6 @@ where
     StoreUnreachable {
         store_id: u64,
     },
-
-    // Compaction finished event
-    CompactedEvent(EK::CompactedEvent),
     Tick(StoreTick),
     Start {
         store: metapb::Store,
@@ -856,10 +775,6 @@ where
     Validate(Box<dyn FnOnce(&crate::store::Config) + Send>),
 
     UnsafeRecoveryReport(pdpb::StoreReport),
-    UnsafeRecoveryCreatePeer {
-        syncer: UnsafeRecoveryExecutePlanSyncer,
-        create: metapb::Region,
-    },
 
     GcSnapshotFinish,
 
@@ -868,17 +783,13 @@ where
     },
 }
 
-impl<EK> fmt::Debug for StoreMsg<EK>
-where
-    EK: KvEngine,
-{
+impl fmt::Debug for StoreMsg {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             StoreMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
             StoreMsg::StoreUnreachable { store_id } => {
                 write!(fmt, "Store {}  is unreachable", store_id)
             }
-            StoreMsg::CompactedEvent(ref event) => write!(fmt, "CompactedEvent cf {}", event.cf()),
             StoreMsg::ValidateSstResult { .. } => write!(fmt, "Validate SST Result"),
             StoreMsg::ClearRegionSizeInRange {
                 ref start_key,
@@ -895,9 +806,6 @@ where
             StoreMsg::UpdateReplicationMode(_) => write!(fmt, "UpdateReplicationMode"),
             StoreMsg::LatencyInspect { .. } => write!(fmt, "LatencyInspect"),
             StoreMsg::UnsafeRecoveryReport(..) => write!(fmt, "UnsafeRecoveryReport"),
-            StoreMsg::UnsafeRecoveryCreatePeer { .. } => {
-                write!(fmt, "UnsafeRecoveryCreatePeer")
-            }
             StoreMsg::GcSnapshotFinish => write!(fmt, "GcSnapshotFinish"),
             StoreMsg::AwakenRegions { .. } => write!(fmt, "AwakenRegions"),
         }

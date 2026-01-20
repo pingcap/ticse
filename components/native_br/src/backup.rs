@@ -8,12 +8,12 @@ use std::{
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use fail::fail_point;
-use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
+use futures::{StreamExt, compat::Stream01CompatExt, executor::block_on};
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::{DFSConfig, new_dfs_from_config};
 use kvproto::metapb::Store;
-use pd_client::{util::get_all_stores_except_tiflash, PdClient};
+use pd_client::{PdClient, util::get_all_stores_except_tiflash};
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -27,8 +27,8 @@ use tikv_util::{
 
 use crate::{
     common::{
-        create_pd_client, generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
-        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT, create_pd_client,
+        generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
     },
     error::{Error, SharedError},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
@@ -48,7 +48,8 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 //    "/pd/$cluster_id/tso/keyspace_groups/membership/"
 // 6. resource group information: "resource_group/" (Note: no leading slash)
 // 7. tidb worker keys: "/tidb/remote/worker/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
+// 8. pd config: "/pd/$cluster_id/config"
+const PD_KEY_SPACE_META_PATH: [(&str, bool); 8] = [
     ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
@@ -56,6 +57,7 @@ const PD_KEY_SPACE_META_PATH: [(&str, bool); 7] = [
     ("tso/keyspace_groups/membership/", true),
     ("resource_group/", false),
     ("/tidb/remote/worker/", false),
+    ("config", true),
 ];
 
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
@@ -190,10 +192,10 @@ pub fn backup_cluster_with_ts(
         .unwrap();
 
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new_from_config(dfs_conf);
+    let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
     let last_backup_meta = last_backup_meta.or_else(|| {
-        match runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id)) {
+        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
             Ok(latest) => Some(latest),
             Err(err) => {
                 warn!("get latest backup meta failed"; "err" => ?err);
@@ -257,10 +259,10 @@ pub fn backup_cluster_with_ts(
     cluster_backup_meta
         .set_tolerated_err_stores(tolerated_err_stores.into_iter().map(|s| s.id).collect());
 
-    let backup_key = backup_file_full_path(s3fs.get_prefix(), name, Some(backup_ts));
+    let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
     runtime
-        .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
+        .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
 
     let stores_has_missing_commit_record = cluster_backup_meta
@@ -365,7 +367,8 @@ async fn backup_store(
     let req = Request::post(uri.clone())
         .body(Body::from(json_string.clone()))
         .unwrap();
-    let res = match send_request_to_store(req, store, security_mgr, timeout).await {
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let res = match send_request_to_store(req, store, &client, timeout).await {
         Ok((_, resp)) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
@@ -654,7 +657,6 @@ impl IncrementalBackupFile {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    use kvengine::dfs::Dfs;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
     use test_cloud_server::oss::prepare_dfs;
     use test_pd_client::TestPdClient;
@@ -730,15 +732,15 @@ mod tests {
         test_util::init_log_for_test();
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        let s3fs = S3Fs::new_from_config(dfs_config);
+        let dfs = new_dfs_from_config(dfs_config);
         let pd_client = TestPdClient::new(1, false);
 
         // Use cluster_id to distinguish with different backup meta.
         const CLUSTER_ID_INCREMENTAL: u64 = 1;
         const CLUSTER_ID_MANUAL: u64 = 2;
 
-        let prefix = s3fs.get_prefix();
-        s3fs.get_runtime().block_on(async {
+        let prefix = dfs.get_prefix();
+        dfs.get_runtime().block_on(async {
             {
                 let backup_ts = pd_client.get_tso().await.unwrap().into_inner();
                 let mut backup_meta = ClusterBackupMeta::new();
@@ -746,7 +748,7 @@ mod tests {
                 let backup_key =
                     backup_file_full_path(prefix.clone(), "".to_string(), Some(backup_ts));
                 let backup_data = Bytes::from(backup_meta.write_to_bytes().unwrap());
-                s3fs.put_object(backup_key.clone(), backup_data, backup_key)
+                dfs.put_object(backup_key.clone(), backup_data, backup_key)
                     .await
                     .unwrap();
             }
@@ -759,21 +761,21 @@ mod tests {
                 let backup_key =
                     backup_file_full_path(prefix.clone(), "check_table".to_string(), None);
                 let backup_data = Bytes::from(backup_meta.write_to_bytes().unwrap());
-                s3fs.put_object(backup_key.clone(), backup_data, backup_key)
+                dfs.put_object(backup_key.clone(), backup_data, backup_key)
                     .await
                     .unwrap();
             }
 
             // `check_table` will be the latest one if we don't filter incremental backup
             // metas.
-            let (objects, ..) = s3fs.list("", Some("backup/"), None).await.unwrap();
+            let (objects, ..) = dfs.list("", Some("backup/"), None).await.unwrap();
             assert_eq!(objects.len(), 2);
             assert_eq!(
                 objects.last().unwrap().key,
                 format!("{}/backup/check_table", prefix)
             );
 
-            let _ = get_latest_backup_meta(&s3fs, CLUSTER_ID_INCREMENTAL)
+            let _ = get_latest_backup_meta(dfs.as_ref(), CLUSTER_ID_INCREMENTAL)
                 .await
                 .unwrap();
         });

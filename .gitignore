@@ -45,6 +45,9 @@ core.*
 *.log
 
 .claude/
+.codex/
+!.codex/skills/
+!.codex/skills/**
 
 # Coverage directory
 coverage/

@@ -8,7 +8,7 @@ use kvproto::{
     errorpb::{self, EpochNotMatch, StaleCommand},
     kvrpcpb::Context,
 };
-use tikv_kv::{SnapshotExt, SEEK_BOUND};
+use tikv_kv::{SEEK_BOUND, SnapshotExt};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteRef, WriteType};
 
 use crate::storage::{
@@ -16,9 +16,8 @@ use crate::storage::{
         Cursor, CursorBuilder, Error as KvError, ScanMode, Snapshot as EngineSnapshot, Statistics,
     },
     mvcc::{
-        default_not_found_error,
-        reader::{cloud_reader::CloudReader, OverlappedWrite, TxnCommitRecord},
-        Result,
+        Result, default_not_found_error,
+        reader::{OverlappedWrite, TxnCommitRecord, cloud_reader::CloudReader},
     },
 };
 
@@ -431,7 +430,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
         //
         // When it switches to another key in prefix seek mode, creates a new cursor for
         // it because the current position of the cursor is seldom around `key`.
-        if self.scan_mode.is_none() && self.current_key.as_ref().map_or(true, |k| k != key) {
+        if self.scan_mode.is_none() && (self.current_key.as_ref() != Some(key)) {
             self.current_key = Some(key.clone());
             self.write_cursor.take();
         }
@@ -892,17 +891,11 @@ impl<S: EngineSnapshot> MvccReader<S> {
 
 #[cfg(test)]
 pub mod tests {
-    use std::{ops::Bound, u64};
+    use std::ops::Bound;
 
     use concurrency_manager::ConcurrencyManager;
-    use engine_rocks::{
-        properties::MvccPropertiesCollectorFactory, RocksCfOptions, RocksDbOptions, RocksEngine,
-        RocksSnapshot,
-    };
-    use engine_traits::{
-        CompactExt, IterOptions, MiscExt, Mutable, SyncMutable, WriteBatch, WriteBatchExt, ALL_CFS,
-        CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE,
-    };
+    use engine_rocks::{RocksCfOptions, RocksDbOptions, RocksEngine};
+    use engine_traits::{ALL_CFS, CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE, IterOptions};
     use kvproto::{
         kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*},
         metapb::{Peer, Region},
@@ -912,13 +905,13 @@ pub mod tests {
 
     use super::*;
     use crate::storage::{
-        kv::Modify,
-        mvcc::{tests::write, MvccReader, MvccTxn},
-        txn::{
-            acquire_pessimistic_lock, cleanup, commit, gc, prewrite, CommitKind, TransactionKind,
-            TransactionProperties,
-        },
         Engine, TestEngineBuilder,
+        kv::Modify,
+        mvcc::{MvccReader, MvccTxn, tests::write},
+        txn::{
+            CommitKind, TransactionKind, TransactionProperties, acquire_pessimistic_lock, cleanup,
+            commit, prewrite,
+        },
     };
 
     pub struct RegionEngine {
@@ -934,9 +927,9 @@ pub mod tests {
             }
         }
 
-        pub fn snapshot(&self) -> RegionSnapshot<RocksSnapshot> {
+        pub fn snapshot(&self) -> RegionSnapshot {
             let db = self.db.clone();
-            RegionSnapshot::<RocksSnapshot>::from_raw(db, self.region.clone())
+            RegionSnapshot::from_raw(db, self.region.clone())
         }
 
         pub fn put(
@@ -1108,21 +1101,6 @@ pub mod tests {
             self.write(txn.into_modifies());
         }
 
-        pub fn gc(&mut self, pk: &[u8], safe_point: impl Into<TimeStamp> + Copy) {
-            let cm = ConcurrencyManager::new(safe_point.into());
-            loop {
-                let snap = self.snapshot();
-                let mut txn = MvccTxn::new(safe_point.into(), cm.clone());
-                let mut reader = MvccReader::new(snap, None, true);
-                gc(&mut txn, &mut reader, Key::from_raw(pk), safe_point.into()).unwrap();
-                let modifies = txn.into_modifies();
-                if modifies.is_empty() {
-                    return;
-                }
-                self.write(modifies);
-            }
-        }
-
         pub fn write(&mut self, modifies: Vec<Modify>) {
             let db = &self.db;
             let mut wb = db.write_batch();
@@ -1158,24 +1136,12 @@ pub mod tests {
                 self.db.flush_cf(cf, true).unwrap();
             }
         }
-
-        pub fn compact(&mut self) {
-            for cf in ALL_CFS {
-                self.db.compact_range(cf, None, None, false, 1).unwrap();
-            }
-        }
     }
 
-    pub fn open_db(path: &str, with_properties: bool) -> RocksEngine {
+    pub fn open_db(path: &str, _with_properties: bool) -> RocksEngine {
         let db_opt = RocksDbOptions::default();
         let mut cf_opts = RocksCfOptions::default();
         cf_opts.set_write_buffer_size(32 * 1024 * 1024);
-        if with_properties {
-            cf_opts.add_table_properties_collector_factory(
-                "tikv.test-collector",
-                MvccPropertiesCollectorFactory::default(),
-            );
-        }
         let cfs_opts = vec![
             (CF_DEFAULT, RocksCfOptions::default()),
             (CF_RAFT, RocksCfOptions::default()),
@@ -1219,7 +1185,7 @@ pub mod tests {
         engine.put(&[12], 11, 12);
         engine.flush();
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
 
         let tests = vec![
             // set nothing.
@@ -1264,51 +1230,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_ts_filter_lost_delete() {
-        let dir = tempfile::Builder::new()
-            .prefix("test_ts_filter_lost_deletion")
-            .tempdir()
-            .unwrap();
-        let path = dir.path().to_str().unwrap();
-        let region = make_region(1, vec![0], vec![]);
-
-        let db = open_db(path, true);
-        let mut engine = RegionEngine::new(&db, &region);
-
-        let key1 = &[1];
-        engine.put(key1, 2, 3);
-        engine.flush();
-        engine.compact();
-
-        // Delete key 1 commit ts@5 and GC@6
-        // Put key 2 commit ts@7
-        let key2 = &[2];
-        engine.put(key2, 6, 7);
-        engine.delete(key1, 4, 5);
-        engine.gc(key1, 6);
-        engine.flush();
-
-        // Scan kv with ts filter [1, 6].
-        let mut iopt = IterOptions::default();
-        iopt.set_hint_min_ts(Bound::Included(1));
-        iopt.set_hint_max_ts(Bound::Included(6));
-
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
-        let mut iter = snap.iter(CF_WRITE, iopt).unwrap();
-
-        // Must not omit the latest deletion of key1 to prevent seeing outdated record.
-        assert_eq!(iter.seek_to_first().unwrap(), true);
-        assert_eq!(
-            Key::from_encoded_slice(iter.key())
-                .to_raw()
-                .unwrap()
-                .as_slice(),
-            key2
-        );
-        assert_eq!(iter.next().unwrap(), false);
-    }
-
-    #[test]
     fn test_get_txn_commit_record() {
         let path = tempfile::Builder::new()
             .prefix("_test_storage_mvcc_reader_get_txn_commit_record")
@@ -1343,7 +1264,7 @@ pub mod tests {
         engine.prewrite_pessimistic_lock(m, k, 45);
         engine.commit(k, 45, 50);
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
         let mut reader = MvccReader::new(snap, None, false);
 
         // Let's assume `50_45 PUT` means a commit version with start ts is 45 and
@@ -1455,7 +1376,7 @@ pub mod tests {
         engine.prewrite_pessimistic_lock(m, k, 1);
         engine.commit(k, 1, 4);
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
         let mut reader = MvccReader::new(snap, None, false);
 
         let (commit_ts, write_type) = reader
@@ -1517,7 +1438,7 @@ pub mod tests {
         // ts is 2.
         // Commit versions: [25_23 PUT, 20_10 PUT, 17_15 PUT, 7_7 Rollback, 5_1 PUT, 3_3
         // Rollback].
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
+        let snap = RegionSnapshot::from_raw(db.clone(), region.clone());
         let mut reader = MvccReader::new(snap, None, false);
 
         let k = Key::from_raw(k);
@@ -1589,7 +1510,7 @@ pub mod tests {
         engine.prewrite(m2, k2, 1);
         engine.commit(k2, 1, 2);
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region);
+        let snap = RegionSnapshot::from_raw(db.clone(), region);
         let mut reader = MvccReader::new(snap, None, false);
 
         let (commit_ts, write) = reader
@@ -1611,7 +1532,7 @@ pub mod tests {
 
         // Test seek_write touches region's end.
         let region1 = make_region(1, vec![], Key::from_raw(b"k1").into_encoded());
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region1);
+        let snap = RegionSnapshot::from_raw(db, region1);
         let mut reader = MvccReader::new(snap, None, false);
 
         assert!(reader.seek_write(&k, 2.into()).unwrap().is_none());
@@ -1661,7 +1582,7 @@ pub mod tests {
         let m = Mutation::make_put(Key::from_raw(k), v.to_vec());
         engine.prewrite(m, k, 24);
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
         let mut reader = MvccReader::new(snap, None, false);
 
         // Let's assume `2_1 PUT` means a commit version with start ts is 1 and commit
@@ -1805,7 +1726,7 @@ pub mod tests {
                                limit,
                                expect_res: &[_],
                                expect_is_remain| {
-            let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
+            let snap = RegionSnapshot::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, None, false);
             let res = reader
                 .scan_locks(
@@ -2032,7 +1953,7 @@ pub mod tests {
         ];
 
         for (idx, case) in cases.iter().enumerate() {
-            let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
+            let snap = RegionSnapshot::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, Some(ScanMode::Forward), false);
             let res = reader
                 .scan_latest_user_keys(
@@ -2149,7 +2070,7 @@ pub mod tests {
 
         for case in cases {
             engine.write(case.modifies);
-            let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
+            let snap = RegionSnapshot::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, case.scan_mode, false);
             let result = reader.load_data(&case.key, case.write.clone());
             assert_eq!(format!("{:?}", result), format!("{:?}", case.expected));
@@ -2249,7 +2170,7 @@ pub mod tests {
 
         for case in cases {
             engine.write(case.modifies);
-            let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
+            let snap = RegionSnapshot::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, None, false);
             let result = reader.get(&case.key, case.ts, case.gc_fence_limit);
             assert_eq!(format!("{:?}", result), format!("{:?}", case.expected));
@@ -2502,7 +2423,7 @@ pub mod tests {
             engine.lock(k, start_ts, start_ts + 1);
         }
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
         let mut reader = MvccReader::new(snap, None, false);
 
         let key = Key::from_raw(k);
@@ -2555,7 +2476,7 @@ pub mod tests {
             engine.lock(k, start_ts, start_ts + 1);
         }
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
+        let snap = RegionSnapshot::from_raw(db, region);
         let mut reader = MvccReader::new(snap, None, false);
 
         let res = reader

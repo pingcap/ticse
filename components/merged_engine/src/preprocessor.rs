@@ -2,10 +2,10 @@
 
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{ShardMeta, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY};
+use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
-use rfstore::store::{state::RaftState, PreprocessRef, RAFT_INIT_LOG_TERM};
+use rfstore::store::{PreprocessRef, RAFT_INIT_LOG_TERM, state::RaftState};
 use tikv_util::{codec::bytes::encode_bytes, info};
 
 pub(crate) struct Preprocessor {
@@ -66,7 +66,12 @@ impl Preprocessor {
         let mut region_state = raft
             .load_region_state(shard_meta.id, shard_meta.ver)
             .unwrap_or_else(|| {
-                panic!("{} failed to load region state", shard_meta.tag());
+                let states = raft.get_peer_all_states(shard_meta.id, false);
+                panic!(
+                    "{} failed to load region state, states: {:?}",
+                    shard_meta.tag(),
+                    states
+                );
             });
         let merge_state = region_state
             .has_merge_state()

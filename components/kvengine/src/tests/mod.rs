@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
@@ -13,13 +14,13 @@ use std::{
     ops::Deref,
     path::Path,
     rc::Rc,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{Arc, atomic::AtomicU64},
     thread,
     time::Duration,
-    u64, vec,
+    vec,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -37,9 +38,9 @@ use crate::{
     ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     table::{
+        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
         file::{File, InMemFile},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
-        BoundedDataSet, ChecksumType, DataBound, InnerKey, BIT_DELETE, OP_PUT,
     },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
@@ -66,7 +67,7 @@ const TABLE_KEY_PREFIX: &str = "t_";
 
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
-struct TestEngine {
+pub(crate) struct TestEngine {
     engine: Engine,
     key_builder: KeyBuilder,
 }
@@ -101,17 +102,35 @@ impl TestEngine {
     }
 }
 
-fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
+pub(crate) fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
 }
 
-fn new_test_engine_opt(
+pub(crate) fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+}
+
+fn new_test_engine_opt_with_custom_options(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+}
+
+fn build_test_engine_from_tester(
+    tester: EngineTester,
+    enable_inner_key_off: bool,
+    key_prefix: &str,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
@@ -131,6 +150,7 @@ fn new_test_engine_opt(
         None,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),
+        true,
     )
     .unwrap();
     {
@@ -216,7 +236,7 @@ fn test_destroy_range() {
     for prefix in [10, 20] {
         let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix, engine.opts.blob_table_build_options.min_blob_size);
-        wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
+        wb.set_property(DEL_PREFIXES_KEY, &key.as_bytes()[..key.len() - 1]);
         write_data(wb, &applier_tx);
     }
     assert!(!engine.get_shard(1).unwrap().get_del_prefixes().is_empty());
@@ -295,7 +315,7 @@ fn test_destroy_range() {
     // Unsafe destroy keys [100, 150).
     let mut wb = WriteBatch::new(1);
     let key = i_to_key(100, engine.opts.blob_table_build_options.min_blob_size);
-    wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
+    wb.set_property(DEL_PREFIXES_KEY, &key.as_bytes()[..key.len() - 2]);
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
     check_get(
@@ -454,6 +474,76 @@ async fn test_read_iterator_all_versions() {
         assert_eq!(iter.val(), key.repeat(2).as_slice());
         iter.next().await;
     }
+}
+
+#[test]
+fn test_new_delta_write_iterator_filters_mixed_tables() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+
+    let since_ts = 150;
+
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    write_cf_builder.add_table(new_table(&engine, 11, 0, 5, 120, false, &mut saved_vals), 1);
+    write_cf_builder.add_table(
+        new_table(&engine, 12, 5, 10, 200, false, &mut saved_vals),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 13, 10, 15, 250, false, &mut saved_vals),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table_ext(
+            &engine,
+            14,
+            15,
+            20,
+            |i| if i < 18 { 140 } else { 160 },
+            false,
+            &mut saved_vals,
+        ),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 15, 20, 25, 210, false, &mut saved_vals),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 16, 20, 30, 150, false, &mut saved_vals),
+        2,
+    );
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([write_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_delta_write_iterator(since_ts);
+    iter.rewind();
+
+    let mut expected = 5;
+    while iter.valid() {
+        let expected_key = engine.key_builder.i_to_inner_key(expected);
+        assert_eq!(iter.key(), expected_key.as_ref());
+        let expected_version = if expected < 10 {
+            200
+        } else if expected < 15 {
+            250
+        } else if expected < 18 {
+            140 // caller should filter out this
+        } else if expected < 20 {
+            160
+        } else {
+            210
+        };
+        assert_eq!(iter.value().version, expected_version);
+        expected += 1;
+        iter.next();
+    }
+    assert_eq!(expected, 25);
 }
 
 #[test]
@@ -1099,14 +1189,14 @@ fn prepare_table_region(
     // Split keyspace
     let keyspace_1_prefix = keyspace_prefix(keyspace_id);
     let mut table_1_prefix = keyspace_1_prefix.clone();
-    table_1_prefix.extend_from_slice(&[b't']);
+    table_1_prefix.extend_from_slice(b"t");
     table_1_prefix.extend_from_slice(
         encode_i64_to_comparable_u64(table_id)
             .to_be_bytes()
             .as_slice(),
     );
     let mut table_2_prefix = keyspace_1_prefix;
-    table_2_prefix.extend_from_slice(&[b't']);
+    table_2_prefix.extend_from_slice(b"t");
     table_2_prefix.extend_from_slice(
         encode_i64_to_comparable_u64(table_id + 1)
             .to_be_bytes()
@@ -1154,12 +1244,21 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
+        Self::new_with_custom_options(enable_inner_key_off, block_size, |_| {})
+    }
+
+    fn new_with_custom_options(
+        enable_inner_key_off: bool,
+        block_size: usize,
+        customize: impl FnOnce(&mut Options),
+    ) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
-        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        customize(&mut opts);
         let config = KvEngineConfig::default();
 
         Self {
@@ -1295,14 +1394,7 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(
-                                    cs,
-                                    false,
-                                    FilePrepareType::Local,
-                                    None,
-                                    None,
-                                    None
-                                )
+                                .prepare_change_set(cs, PrepareOpts::default())
                                 .unwrap()
                         ),
                         "applier apply changeset"
@@ -1314,7 +1406,7 @@ impl Applier {
     }
 }
 
-struct ApplyTask {
+pub(crate) struct ApplyTask {
     wb: Option<WriteBatch>,
     cs: Option<pb::ChangeSet>,
     result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
@@ -1448,6 +1540,7 @@ fn new_test_options(
     opts.table_builder_options.flush_split_l0 = true;
     opts.columnar_build_options.max_columnar_table_size = 1024;
     opts.columnar_build_options.pack_max_row_count = 9;
+    opts.set_build_fts_index(true);
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
@@ -1466,15 +1559,18 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
 }
 
 #[maybe_async::both]
-async fn new_table(
+async fn new_table_ext<F>(
     engine: &TestEngine,
     id: u64,
     begin: usize,
     end: usize,
-    version: u64,
+    version: F,
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
-) -> SsTable {
+) -> SsTable
+where
+    F: Fn(usize) -> u64,
+{
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
@@ -1488,6 +1584,7 @@ async fn new_table(
         None,
     );
     for i in begin..end {
+        let version = version(i);
         let key = engine.key_builder.i_to_inner_key(i);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
@@ -1509,6 +1606,19 @@ async fn new_table(
         .unwrap();
     let file = InMemFile::new(id, data).await;
     SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+}
+
+#[maybe_async::both]
+async fn new_table(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    version: u64,
+    del: bool,
+    saved_vals: &mut Vec<Rc<Vec<u8>>>,
+) -> SsTable {
+    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
 }
 
 fn dfs_create_table(

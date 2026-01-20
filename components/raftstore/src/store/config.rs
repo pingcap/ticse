@@ -1,25 +1,19 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::min, collections::HashMap, sync::Arc, time::Duration, u64};
+use std::{cmp::min, time::Duration};
 
-use batch_system::Config as BatchSystemConfig;
-use engine_traits::{perf_level_serde, PerfLevel};
 use lazy_static::lazy_static;
-use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
+use online_config::OnlineConfig;
 use prometheus::register_gauge_vec;
 use serde::{Deserialize, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
-    config::{ReadableDuration, ReadableSize, VersionTrack},
-    error, info,
-    sys::SysQuota,
+    config::{ReadableDuration, ReadableSize},
     warn,
-    worker::Scheduler,
 };
 use time::Duration as TimeDuration;
 
-use super::worker::{RaftStoreBatchComponent, RefreshConfigTask};
 use crate::Result;
 
 pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
@@ -201,14 +195,6 @@ pub struct Config {
     /// Maximum size of every local read task batch.
     pub local_read_batch_size: u64,
 
-    #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_apply")]
-    pub apply_batch_system: BatchSystemConfig,
-
-    #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_store")]
-    pub store_batch_system: BatchSystemConfig,
-
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
@@ -233,10 +219,6 @@ pub struct Config {
     // is unlikely to exceed this threshold, but in case when raftstore is the bottleneck,
     // we still allow big raft batch for better throughput.
     pub apply_yield_write_size: ReadableSize,
-
-    #[serde(with = "perf_level_serde")]
-    #[online_config(skip)]
-    pub perf_level: PerfLevel,
 
     #[doc(hidden)]
     #[online_config(skip)]
@@ -371,7 +353,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(8),
+            raft_entry_max_size: ReadableSize::mb(32),
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             raft_log_gc_threshold: 50,
@@ -402,12 +384,16 @@ impl Default for Config {
             peer_long_check_interval: ReadableDuration::minutes(5),
             leader_transfer_max_log_lag: 512,
             snap_apply_batch_size: ReadableSize::mb(10),
-            region_worker_tick_interval: if cfg!(feature = "test") {
+            region_worker_tick_interval: if cfg!(any(test, feature = "testexport")) {
                 ReadableDuration::millis(200)
             } else {
                 ReadableDuration::millis(1000)
             },
-            clean_stale_ranges_tick: if cfg!(feature = "test") { 1 } else { 10 },
+            clean_stale_ranges_tick: if cfg!(any(test, feature = "testexport")) {
+                1
+            } else {
+                10
+            },
             lock_cf_compact_interval: ReadableDuration::minutes(10),
             lock_cf_compact_bytes_threshold: ReadableSize::mb(256),
             // Disable consistency check by default as it will hurt performance.
@@ -424,8 +410,6 @@ impl Default for Config {
             snap_generator_pool_size: 2,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             local_read_batch_size: 1024,
-            apply_batch_system: BatchSystemConfig::default(),
-            store_batch_system: BatchSystemConfig::default(),
             store_io_pool_size: 0,
             store_io_notify_capacity: 40960,
             future_poll_size: 1,
@@ -433,7 +417,6 @@ impl Default for Config {
             dev_assert: false,
             apply_yield_duration: ReadableDuration::millis(500),
             apply_yield_write_size: ReadableSize::kb(32),
-            perf_level: PerfLevel::Uninitialized,
             evict_cache_on_memory_ratio: 0.0,
             cmd_batch: true,
             cmd_batch_concurrent_ready_max_count: 1,
@@ -702,47 +685,6 @@ impl Config {
             return Err(box_err!("local-read-batch-size must be greater than 0"));
         }
 
-        // Since the following configuration supports online update, in order to
-        // prevent mistakenly inputting too large values, the max limit is made
-        // according to the cpu quota * 10. Notice 10 is only an estimate, not an
-        // empirical value.
-        let limit = SysQuota::cpu_cores_quota() as usize * 10;
-        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
-            return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
-            ));
-        }
-        if let Some(size) = self.apply_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
-                return Err(box_err!(
-                    "apply-max-batch-size should be greater than 0 and less than or equal to 10240"
-                ));
-            }
-        } else {
-            self.apply_batch_system.max_batch_size = Some(256);
-        }
-        if self.store_batch_system.pool_size == 0 || self.store_batch_system.pool_size > limit {
-            return Err(box_err!(
-                "store-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
-            ));
-        }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
-        }
-        if let Some(size) = self.store_batch_system.max_batch_size {
-            if size == 0 || size > 10240 {
-                return Err(box_err!(
-                    "store-max-batch-size should be greater than 0 and less than or equal to 10240"
-                ));
-            }
-        } else if self.hibernate_regions {
-            self.store_batch_system.max_batch_size = Some(256);
-        } else {
-            self.store_batch_system.max_batch_size = Some(1024);
-        }
         if self.store_io_notify_capacity == 0 {
             return Err(box_err!(
                 "store-io-notify-capacity should be greater than 0"
@@ -999,18 +941,6 @@ impl Config {
             .with_label_values(&["apply_yield_write_size"])
             .set(self.apply_yield_write_size.0 as f64);
         CONFIG_RAFTSTORE_GAUGE
-            .with_label_values(&["apply_max_batch_size"])
-            .set(self.apply_batch_system.max_batch_size() as f64);
-        CONFIG_RAFTSTORE_GAUGE
-            .with_label_values(&["apply_pool_size"])
-            .set(self.apply_batch_system.pool_size as f64);
-        CONFIG_RAFTSTORE_GAUGE
-            .with_label_values(&["store_max_batch_size"])
-            .set(self.store_batch_system.max_batch_size() as f64);
-        CONFIG_RAFTSTORE_GAUGE
-            .with_label_values(&["store_pool_size"])
-            .set(self.store_batch_system.pool_size as f64);
-        CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["store_io_pool_size"])
             .set(self.store_io_pool_size as f64);
         CONFIG_RAFTSTORE_GAUGE
@@ -1043,86 +973,6 @@ impl Config {
         CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["io_reschedule_hotpot_duration"])
             .set(self.io_reschedule_hotpot_duration.as_secs_f64());
-    }
-
-    fn write_change_into_metrics(change: ConfigChange) {
-        for (name, value) in change {
-            if let Ok(v) = match value {
-                ConfigValue::F64(v) => Ok(v),
-                ConfigValue::U64(v) => Ok(v as f64),
-                ConfigValue::Size(v) => Ok(v as f64),
-                ConfigValue::Usize(v) => Ok(v as f64),
-                ConfigValue::Bool(v) => Ok((v as i32).into()),
-                ConfigValue::Duration(v) => Ok((v / 1000) as f64), // millis -> secs
-                _ => Err(()),
-            } {
-                CONFIG_RAFTSTORE_GAUGE
-                    .with_label_values(&[name.as_str()])
-                    .set(v);
-            }
-        }
-    }
-}
-
-pub struct RaftstoreConfigManager {
-    scheduler: Scheduler<RefreshConfigTask>,
-    config: Arc<VersionTrack<Config>>,
-}
-
-impl RaftstoreConfigManager {
-    pub fn new(
-        scheduler: Scheduler<RefreshConfigTask>,
-        config: Arc<VersionTrack<Config>>,
-    ) -> RaftstoreConfigManager {
-        RaftstoreConfigManager { scheduler, config }
-    }
-
-    fn schedule_config_change(
-        &self,
-        pool: RaftStoreBatchComponent,
-        cfg_change: &HashMap<String, ConfigValue>,
-    ) {
-        if let Some(pool_size) = cfg_change.get("pool_size") {
-            let scale_pool = RefreshConfigTask::ScalePool(pool, pool_size.into());
-            if let Err(e) = self.scheduler.schedule(scale_pool) {
-                error!("raftstore configuration manager schedule scale {} pool_size work task failed", pool; "err"=> ?e);
-            }
-        }
-        if let Some(size) = cfg_change.get("max_batch_size") {
-            let scale_batch = RefreshConfigTask::ScaleBatchSize(pool, size.into());
-            if let Err(e) = self.scheduler.schedule(scale_batch) {
-                error!("raftstore configuration manager schedule scale {} max_batch_size work task failed", pool; "err"=> ?e);
-            }
-        }
-    }
-}
-
-impl ConfigManager for RaftstoreConfigManager {
-    fn dispatch(
-        &mut self,
-        change: ConfigChange,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        {
-            let change = change.clone();
-            self.config
-                .update(move |cfg: &mut Config| cfg.update(change))?;
-        }
-        if let Some(ConfigValue::Module(raft_batch_system_change)) =
-            change.get("store_batch_system")
-        {
-            self.schedule_config_change(RaftStoreBatchComponent::Store, raft_batch_system_change);
-        }
-        if let Some(ConfigValue::Module(apply_batch_system_change)) =
-            change.get("apply_batch_system")
-        {
-            self.schedule_config_change(RaftStoreBatchComponent::Apply, apply_batch_system_change);
-        }
-        info!(
-            "raftstore config changed";
-            "change" => ?change,
-        );
-        Config::write_change_into_metrics(change);
-        Ok(())
     }
 }
 
@@ -1232,56 +1082,6 @@ mod tests {
         cfg.local_read_batch_size = 0;
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
-
-        cfg = Config::new();
-        cfg.apply_batch_system.max_batch_size = Some(0);
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.apply_batch_system.pool_size = 0;
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.store_batch_system.max_batch_size = Some(0);
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.store_batch_system.pool_size = 0;
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.apply_batch_system.max_batch_size = Some(10241);
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.store_batch_system.max_batch_size = Some(10241);
-        cfg.validate(split_size, false, ReadableSize(0))
-            .unwrap_err();
-
-        cfg = Config::new();
-        cfg.hibernate_regions = true;
-        cfg.validate(split_size, false, ReadableSize(0)).unwrap();
-        assert_eq!(cfg.store_batch_system.max_batch_size, Some(256));
-        assert_eq!(cfg.apply_batch_system.max_batch_size, Some(256));
-
-        cfg = Config::new();
-        cfg.hibernate_regions = false;
-        cfg.validate(split_size, false, ReadableSize(0)).unwrap();
-        assert_eq!(cfg.store_batch_system.max_batch_size, Some(1024));
-        assert_eq!(cfg.apply_batch_system.max_batch_size, Some(256));
-
-        cfg = Config::new();
-        cfg.hibernate_regions = true;
-        cfg.store_batch_system.max_batch_size = Some(123);
-        cfg.apply_batch_system.max_batch_size = Some(234);
-        cfg.validate(split_size, false, ReadableSize(0)).unwrap();
-        assert_eq!(cfg.store_batch_system.max_batch_size, Some(123));
-        assert_eq!(cfg.apply_batch_system.max_batch_size, Some(234));
 
         cfg = Config::new();
         cfg.future_poll_size = 0;

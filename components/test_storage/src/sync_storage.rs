@@ -1,25 +1,18 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    marker::PhantomData,
-    sync::{atomic::AtomicU64, Arc},
-};
+use std::marker::PhantomData;
 
 use api_version::{ApiV1, KvFormat};
 use collections::HashMap;
 use futures::executor::block_on;
 use kvproto::{
-    kvrpcpb::{ChecksumAlgorithm, Context, GetRequest, KeyRange, LockInfo, RawGetRequest},
+    kvrpcpb::{Context, GetRequest, LockInfo},
     metapb,
 };
-use raftstore::coprocessor::{region_info_accessor::MockRegionInfoProvider, RegionInfoProvider};
-use tikv::{
-    server::gc_worker::{AutoGcConfig, GcConfig, GcSafePointProvider, GcWorker},
-    storage::{
-        config::Config, kv::RocksEngine, lock_manager::MockLockManager, test_util::GetConsumer,
-        txn::commands, Engine, KvGetStatistics, PrewriteResult, Result, Storage, TestEngineBuilder,
-        TestStorageBuilder, TxnStatus,
-    },
+use tikv::storage::{
+    Engine, KvGetStatistics, PrewriteResult, Result, Storage, TestEngineBuilder, TxnStatus,
+    config::Config, kv::RocksEngine, lock_manager::MockLockManager, test_util::GetConsumer,
+    txn::commands,
 };
 use tikv_util::time::Instant;
 use tracker::INVALID_TRACKER_TOKEN;
@@ -29,9 +22,8 @@ use txn_types::{Key, KvPair, Mutation, TimeStamp, Value};
 ///
 /// Only used for test purpose.
 pub struct SyncTestStorageBuilder<E: Engine, F: KvFormat> {
-    engine: E,
+    _engine: E,
     config: Option<Config>,
-    gc_config: Option<GcConfig>,
     _phantom: PhantomData<F>,
 }
 
@@ -42,12 +34,11 @@ pub type SyncTestStorageBuilderApiV1<E> = SyncTestStorageBuilder<E, ApiV1>;
 impl<F: KvFormat> SyncTestStorageBuilder<RocksEngine, F> {
     pub fn new() -> Self {
         Self {
-            engine: TestEngineBuilder::new()
+            _engine: TestEngineBuilder::new()
                 .api_version(F::TAG)
                 .build()
                 .unwrap(),
             config: None,
-            gc_config: None,
             _phantom: PhantomData,
         }
     }
@@ -62,9 +53,8 @@ impl Default for SyncTestStorageBuilder<RocksEngine, ApiV1> {
 impl<E: Engine, F: KvFormat> SyncTestStorageBuilder<E, F> {
     pub fn from_engine(engine: E) -> Self {
         Self {
-            engine,
+            _engine: engine,
             config: None,
-            gc_config: None,
             _phantom: PhantomData,
         }
     }
@@ -75,26 +65,8 @@ impl<E: Engine, F: KvFormat> SyncTestStorageBuilder<E, F> {
         self
     }
 
-    #[must_use]
-    pub fn gc_config(mut self, gc_config: GcConfig) -> Self {
-        self.gc_config = Some(gc_config);
-        self
-    }
-
-    pub fn build(mut self, store_id: u64) -> Result<SyncTestStorage<E, F>> {
-        let mut builder = TestStorageBuilder::<_, _, F>::from_engine_and_lock_mgr(
-            self.engine.clone(),
-            MockLockManager::new(),
-        );
-        if let Some(config) = self.config.take() {
-            builder = builder.config(config);
-        }
-        builder = builder.set_api_version(F::TAG);
-        SyncTestStorage::from_storage(
-            store_id,
-            builder.build()?,
-            self.gc_config.unwrap_or_default(),
-        )
+    pub fn build(self, _store_id: u64) -> Result<SyncTestStorage<E, F>> {
+        unimplemented!()
     }
 }
 
@@ -103,7 +75,6 @@ impl<E: Engine, F: KvFormat> SyncTestStorageBuilder<E, F> {
 /// Only used for test purpose.
 #[derive(Clone)]
 pub struct SyncTestStorage<E: Engine, F: KvFormat> {
-    gc_worker: GcWorker<E>,
     store: Storage<E, MockLockManager, F>,
 }
 
@@ -112,35 +83,6 @@ pub struct SyncTestStorage<E: Engine, F: KvFormat> {
 pub type SyncTestStorageApiV1<E> = SyncTestStorage<E, ApiV1>;
 
 impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
-    pub fn from_storage(
-        store_id: u64,
-        storage: Storage<E, MockLockManager, F>,
-        config: GcConfig,
-    ) -> Result<Self> {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut gc_worker = GcWorker::new(
-            storage.get_engine(),
-            tx,
-            config,
-            Default::default(),
-            Arc::new(MockRegionInfoProvider::new(Vec::new())),
-        );
-        gc_worker.start(store_id)?;
-        Ok(Self {
-            gc_worker,
-            store: storage,
-        })
-    }
-
-    pub fn start_auto_gc<S: GcSafePointProvider, R: RegionInfoProvider + Clone + 'static>(
-        &mut self,
-        cfg: AutoGcConfig<S, R>,
-    ) {
-        self.gc_worker
-            .start_auto_gc(cfg, Arc::new(AtomicU64::new(0)))
-            .unwrap();
-    }
-
     pub fn get_storage(&self) -> Storage<E, MockLockManager, F> {
         self.store.clone()
     }
@@ -345,11 +287,11 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
 
     pub fn gc(
         &self,
-        region: metapb::Region,
+        _region: metapb::Region,
         _: Context,
-        safe_point: impl Into<TimeStamp>,
+        _safe_point: impl Into<TimeStamp>,
     ) -> Result<()> {
-        wait_op!(|cb| self.gc_worker.gc(region, safe_point.into(), cb)).unwrap()
+        unimplemented!()
     }
 
     pub fn delete_range(
@@ -363,164 +305,5 @@ impl<E: Engine, F: KvFormat> SyncTestStorage<E, F> {
             .store
             .delete_range(ctx, start_key, end_key, notify_only, cb))
         .unwrap()
-    }
-
-    pub fn raw_get(&self, ctx: Context, cf: String, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        block_on(self.store.raw_get(ctx, cf, key))
-    }
-
-    pub fn raw_get_key_ttl(&self, ctx: Context, cf: String, key: Vec<u8>) -> Result<Option<u64>> {
-        block_on(self.store.raw_get_key_ttl(ctx, cf, key))
-    }
-
-    pub fn raw_batch_get(
-        &self,
-        ctx: Context,
-        cf: String,
-        keys: Vec<Vec<u8>>,
-    ) -> Result<Vec<Result<KvPair>>> {
-        block_on(self.store.raw_batch_get(ctx, cf, keys))
-    }
-
-    pub fn raw_batch_get_command(
-        &self,
-        ctx: Context,
-        cf: String,
-        keys: Vec<Vec<u8>>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
-        let mut ids = vec![];
-        let requests: Vec<RawGetRequest> = keys
-            .into_iter()
-            .map(|key| {
-                let mut req = RawGetRequest::default();
-                req.set_context(ctx.clone());
-                req.set_key(key);
-                req.set_cf(cf.to_owned());
-                ids.push(ids.len() as u64);
-                req
-            })
-            .collect();
-        let p = GetConsumer::new();
-        block_on(self.store.raw_batch_get_command(requests, ids, p.clone()))?;
-        let mut values = vec![];
-        for value in p.take_data().into_iter() {
-            values.push(value?);
-        }
-        Ok(values)
-    }
-
-    pub fn raw_put(&self, ctx: Context, cf: String, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        wait_op!(|cb| self.store.raw_put(ctx, cf, key, value, 0, cb)).unwrap()
-    }
-
-    pub fn raw_batch_put(&self, ctx: Context, cf: String, pairs: Vec<KvPair>) -> Result<()> {
-        let ttls = vec![0; pairs.len()];
-        wait_op!(|cb| self.store.raw_batch_put(ctx, cf, pairs, ttls, cb)).unwrap()
-    }
-
-    pub fn raw_delete(&self, ctx: Context, cf: String, key: Vec<u8>) -> Result<()> {
-        wait_op!(|cb| self.store.raw_delete(ctx, cf, key, cb)).unwrap()
-    }
-
-    pub fn raw_delete_range(
-        &self,
-        ctx: Context,
-        cf: String,
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-    ) -> Result<()> {
-        wait_op!(|cb| self.store.raw_delete_range(ctx, cf, start_key, end_key, cb)).unwrap()
-    }
-
-    pub fn raw_batch_delete(&self, ctx: Context, cf: String, keys: Vec<Vec<u8>>) -> Result<()> {
-        wait_op!(|cb| self.store.raw_batch_delete(ctx, cf, keys, cb)).unwrap()
-    }
-
-    pub fn raw_scan(
-        &self,
-        ctx: Context,
-        cf: String,
-        start_key: Vec<u8>,
-        end_key: Option<Vec<u8>>,
-        limit: usize,
-    ) -> Result<Vec<Result<KvPair>>> {
-        block_on(
-            self.store
-                .raw_scan(ctx, cf, start_key, end_key, limit, false, false),
-        )
-    }
-
-    pub fn reverse_raw_scan(
-        &self,
-        ctx: Context,
-        cf: String,
-        start_key: Vec<u8>,
-        end_key: Option<Vec<u8>>,
-        limit: usize,
-    ) -> Result<Vec<Result<KvPair>>> {
-        block_on(
-            self.store
-                .raw_scan(ctx, cf, start_key, end_key, limit, false, true),
-        )
-    }
-
-    pub fn raw_batch_scan(
-        &self,
-        ctx: Context,
-        cf: String,
-        ranges: Vec<KeyRange>,
-        limit: usize,
-    ) -> Result<Vec<Result<KvPair>>> {
-        block_on(
-            self.store
-                .raw_batch_scan(ctx, cf, ranges, limit, false, false),
-        )
-    }
-
-    pub fn raw_compare_and_swap_atomic(
-        &self,
-        ctx: Context,
-        cf: String,
-        key: Vec<u8>,
-        previous_value: Option<Vec<u8>>,
-        value: Vec<u8>,
-        ttl: u64,
-    ) -> Result<(Option<Vec<u8>>, bool)> {
-        wait_op!(|cb| self.store.raw_compare_and_swap_atomic(
-            ctx,
-            cf,
-            key,
-            previous_value,
-            value,
-            ttl,
-            cb
-        ))
-        .unwrap()
-    }
-
-    pub fn raw_batch_put_atomic(
-        &self,
-        ctx: Context,
-        cf: String,
-        pairs: Vec<KvPair>,
-        ttls: Vec<u64>,
-    ) -> Result<()> {
-        wait_op!(|cb| self.store.raw_batch_put_atomic(ctx, cf, pairs, ttls, cb)).unwrap()
-    }
-
-    pub fn raw_batch_delete_atomic(
-        &self,
-        ctx: Context,
-        cf: String,
-        keys: Vec<Vec<u8>>,
-    ) -> Result<()> {
-        wait_op!(|cb| self.store.raw_batch_delete_atomic(ctx, cf, keys, cb)).unwrap()
-    }
-
-    pub fn raw_checksum(&self, ctx: Context, ranges: Vec<KeyRange>) -> Result<(u64, u64, u64)> {
-        block_on(
-            self.store
-                .raw_checksum(ctx, ChecksumAlgorithm::Crc64Xor, ranges),
-        )
     }
 }

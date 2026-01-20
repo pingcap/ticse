@@ -6,20 +6,20 @@ use std::{
     fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
-    ops::Deref,
+    ops::{Add, Deref},
     path::PathBuf,
     ptr, result, slice,
     sync::{atomic, atomic::AtomicU64},
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
-use crate::{dfs, GLOBAL_SHARD_END_KEY};
+use crate::{GLOBAL_SHARD_END_KEY, dfs};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
@@ -518,6 +518,8 @@ pub enum Error {
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
+    #[error("Corrupted meta pack: {0}")]
+    CorruptedMetaPack(String),
     #[error("{0}")]
     Other(String),
 }
@@ -526,6 +528,12 @@ impl From<dfs::Error> for Error {
     #[inline]
     fn from(e: dfs::Error) -> Error {
         Error::Io(e.to_string())
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for Error {
+    fn from(e: Box<dyn std::error::Error + Send + Sync>) -> Error {
+        Error::Other(e.to_string())
     }
 }
 
@@ -548,6 +556,25 @@ where
         }
     }
     i
+}
+
+/// Simple rewrite of golang sort.Search
+/// Return i, f(x) == false when x in [0, i), f(x) == true when x in [i, n)
+pub fn try_search<E>(
+    n: usize,
+    f: impl Fn(usize) -> std::result::Result<bool, E>,
+) -> std::result::Result<usize, E> {
+    let mut i = 0;
+    let mut j = n;
+    while i < j {
+        let h = (i + j) / 2;
+        if !f(h)? {
+            i = h + 1;
+        } else {
+            j = h;
+        }
+    }
+    Ok(i)
 }
 
 pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
@@ -1033,6 +1060,22 @@ impl SnapVersion {
 
     pub fn is_not_zero(self) -> bool {
         self.0 != 0
+    }
+}
+
+impl Add<u64> for SnapVersion {
+    type Output = SnapVersion;
+
+    fn add(self, rhs: u64) -> Self::Output {
+        SnapVersion(self.0 + rhs)
+    }
+}
+
+impl Add<SnapVersion> for SnapVersion {
+    type Output = SnapVersion;
+
+    fn add(self, rhs: SnapVersion) -> Self::Output {
+        SnapVersion(self.0 + rhs.0)
     }
 }
 

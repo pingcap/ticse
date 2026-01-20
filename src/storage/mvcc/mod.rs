@@ -3,7 +3,6 @@
 // #[PerformanceCriticalPath]
 //! Multi-version concurrency control functionality.
 
-mod consistency_check;
 pub(super) mod metrics;
 pub(crate) mod reader;
 pub(super) mod txn;
@@ -15,15 +14,14 @@ use kvproto::kvrpcpb::{self, Assertion, IsolationLevel};
 use thiserror::Error;
 use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
 pub use txn_types::{
-    Key, Lock, LockType, Mutation, TimeStamp, Value, Write, WriteRef, WriteType,
-    SHORT_VALUE_MAX_LEN,
+    Key, Lock, LockType, Mutation, SHORT_VALUE_MAX_LEN, TimeStamp, Value, Write, WriteRef,
+    WriteType,
 };
 
 pub use self::{
-    consistency_check::{Mvcc as MvccConsistencyCheckObserver, MvccInfoIterator},
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,
-    txn::{GcInfo, MvccTxn, ReleasedLock, MAX_TXN_WRITE_SIZE},
+    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
 };
 
 #[derive(Debug, Error)]

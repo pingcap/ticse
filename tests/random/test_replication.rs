@@ -6,6 +6,7 @@ use api_version::ApiV2;
 use chrono::Utc;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
+use kvengine::table::tiny_meta::MetaPackConfig;
 use log_wrappers::Value as LogValue;
 use native_br::{backup, backup_worker};
 use pd_client::{PdClient, RpcClient};
@@ -14,7 +15,7 @@ use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
     must_wait, must_wait_result, oss::prepare_dfs, sync_diff_inspector::*, ticdc::*,
-    tidb::ConnParams, TryWaiter,
+    tidb::ConnParams,
 };
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
@@ -30,10 +31,16 @@ const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYSPACE_ID: u32 = 1;
-const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
-// The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
-// sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
-const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+
+// Interval for TiCDC to generate sync points.
+// Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
+
+// Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
+const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+
+// Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn test_random_replication() {
@@ -91,6 +98,7 @@ fn test_random_replication() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
+        tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -164,6 +172,7 @@ fn test_random_replication() {
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
+    rep_config.tolerate_store_err = true;
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
@@ -180,6 +189,12 @@ fn test_random_replication() {
     rep_config.merged_engine.block_cache_size = ReadableSize::mb(64).into();
     rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
     rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);
+    rep_config.merged_engine.meta_pack = MetaPackConfig {
+        enabled: true,
+        max_pending: 1000,
+        try_compact_threshold: ReadableSize::kb(2),
+        compact_ratio: 2.0,
+    };
 
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
@@ -235,7 +250,7 @@ fn test_random_replication() {
         start_ts: Some(start_ts),
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
-            sync_point_interval: "30s".into(),
+            sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
             ..Default::default()
         },
     };
@@ -290,7 +305,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
-        SYNC_DIFF_COMPARE_INTERVAL,
+        SYNC_POINT_INTERVAL,
     );
 
     // Start workload.
@@ -309,6 +324,22 @@ fn test_random_replication() {
     );
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
+    }
+
+    if !async_handles.is_empty() {
+        // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS
+        // worker is healthy before test end.
+        // Specify store id as we can only tolerate unhealthy of no more than one
+        // store.
+        let dfs_unhealthy_store_id = {
+            let node_id = *cluster.get_nodes().first().unwrap();
+            cluster.get_rfengine(node_id).get_engine_id()
+        };
+        sync_handles.push(spawn_dfs_unhealthy_chaos(
+            dfs_unhealthy_store_id,
+            Duration::from_secs(3),
+            TEST_DURATION / 2,
+        ));
     }
 
     for i in 6..=10 {
@@ -491,19 +522,13 @@ fn test_random_replication() {
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
-    TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
-        .interval(1)
-        .must_wait(
-            || {
-                let Some(summary) = runtime.block_on(sync_differ.compare()) else {
-                    return false;
-                };
-                info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
-                assert!(summary.success);
-                summary.upstream_snapshot.unwrap_or_default() >= verify_ts
-            },
-            || "wait for sync timeout".into(),
-        );
+    sync_differ.must_wait_sync_to(
+        verify_ts,
+        WAIT_SYNC_TIMEOUT,
+        NO_PROGRESS_TIMEOUT,
+        SYNC_POINT_INTERVAL,
+    );
+
     let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {

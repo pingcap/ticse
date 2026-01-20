@@ -9,8 +9,8 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -19,8 +19,8 @@ use protobuf::Message;
 use tikv_util::{error, info, warn};
 
 use crate::{
-    metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN, PeerMeta,
-    TRUNCATE_ALL_INDEX,
+    PeerMeta, TRUNCATE_ALL_INDEX, metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name,
+    writer::EPOCH_SNAPSHOT_LEN,
 };
 
 const REWRITE_DIFF: u32 = 10;
@@ -93,6 +93,7 @@ impl Manifest {
         let file_path = manifest_path(dir);
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .read(true)
             .open(&file_path)?;
@@ -279,7 +280,7 @@ impl Manifest {
 
     /// The epoch of next snapshot.
     pub(crate) fn next_snapshot_epoch(epoch_id: u32) -> u32 {
-        epoch_id.saturating_add(EPOCH_SNAPSHOT_LEN) / EPOCH_SNAPSHOT_LEN * EPOCH_SNAPSHOT_LEN
+        epoch_id.saturating_add(EPOCH_SNAPSHOT_LEN - 1) / EPOCH_SNAPSHOT_LEN * EPOCH_SNAPSHOT_LEN
     }
 }
 
@@ -313,12 +314,12 @@ mod tests {
 
     #[test]
     fn test_next_snapshot_epoch() {
-        assert_eq!(Manifest::next_snapshot_epoch(0), 8);
+        assert_eq!(Manifest::next_snapshot_epoch(0), 0);
         assert_eq!(Manifest::next_snapshot_epoch(1), 8);
         assert_eq!(Manifest::next_snapshot_epoch(3), 8);
         assert_eq!(Manifest::next_snapshot_epoch(4), 8);
         assert_eq!(Manifest::next_snapshot_epoch(7), 8);
-        assert_eq!(Manifest::next_snapshot_epoch(8), 16);
+        assert_eq!(Manifest::next_snapshot_epoch(8), 8);
         assert_eq!(Manifest::next_snapshot_epoch(9), 16);
         assert_eq!(Manifest::next_snapshot_epoch(u32::MAX), 0xffff_fff8);
     }

@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{min, Ordering},
+    cmp::{Ordering, min},
     collections::HashMap,
     mem,
     ops::Deref,
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use aligned_vec::{avec, AVec};
+use aligned_vec::{AVec, avec};
 use api_version::ApiV2;
 use arrow_buffer::i256;
 use async_trait::async_trait;
@@ -17,28 +17,27 @@ use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use futures::future::try_join_all;
 use tidb_query_datatype::{
+    FieldTypeFlag, FieldTypeTp,
     codec::{
-        datum,
+        Datum, datum,
         datum::{
-            decode, BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG,
-            INT_FLAG, JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG,
-            VECTOR_FLOAT32_FLAG,
+            BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG,
+            JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
+            decode,
         },
         mysql::{Decimal, DecimalDecoder, JsonEncoder, VectorFloat32Encoder},
-        row::v2::{decode_v2_i64, decode_v2_u64, RowSlice, CODEC_VERSION},
+        row::v2::{CODEC_VERSION, RowSlice, decode_v2_i64, decode_v2_u64},
         table::{
-            decode_common_handle, decode_int_handle, encode_common_handle_row_key, encode_row_key,
-            PREFIX_LEN,
+            PREFIX_LEN, decode_common_handle, decode_int_handle, encode_common_handle_row_key,
+            encode_row_key,
         },
-        Datum,
     },
-    FieldTypeFlag, FieldTypeTp,
 };
 use tikv_util::{
     codec::{
+        BytesSlice,
         bytes::{decode_bytes, decode_compact_bytes},
         number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
-        BytesSlice,
     },
     deadline::Deadline,
 };
@@ -46,23 +45,23 @@ use tipb::ColumnInfo;
 
 use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
+    WRITE_CF,
     dfs::FileType,
     ia::{manager::IaManager, types::FileSegmentIdent},
     table::{
-        self,
+        self, InnerKey,
         blobtable::blobtable::BlobTable,
         columnar::{
             columnar::{
-                decompress_pack, get_fixed_size, Block, ColumnBuffer, ColumnMeta, ColumnarFile,
-                TableMeta,
+                Block, ColumnBuffer, ColumnMeta, ColumnarFile, TableMeta, decompress_pack,
+                get_fixed_size,
             },
             get_primary_key,
         },
         file::File,
         schema_file::Schema,
-        search, InnerKey,
+        search,
     },
-    WRITE_CF,
 };
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
@@ -657,6 +656,18 @@ pub trait ColumnarFilterReader: Send {
     }
     fn get_schema(&self) -> &Schema;
 
+    fn reset(&mut self) {}
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        _tag: &str,
+        _ia_mgr: &IaManager,
+        _keyspace_id: u32,
+        _timeout: Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        Ok(None)
+    }
+
     // Try read block, return the number of rows read and whether the reader is
     // drained.
     async fn try_read_block(
@@ -670,15 +681,31 @@ pub trait ColumnarFilterReader: Send {
     async fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         loop {
             let (read_row, drained) = self.try_read_block(block, limit).await?;
-            if drained {
-                return Ok(0);
-            }
             if read_row > 0 {
                 return Ok(read_row);
+            }
+            if drained {
+                return Ok(0);
             }
             // If all rows are filtered, we should try to read next block.
             continue;
         }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    async fn read_all(&mut self) -> Block {
+        let schema = self.get_schema().clone();
+        let mut out = Block::new(&schema);
+        let mut buf = Block::new(&schema);
+        loop {
+            buf.reset();
+            let read = self.read_block(&mut buf, 1024).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            out.append(&buf, 0, read);
+        }
+        out
     }
 
     async fn set_unbounded_handle_range(&mut self) -> crate::table::Result<()> {
@@ -779,12 +806,60 @@ impl ColumnarMvccReader {
             prev_common_handle: vec![],
         }
     }
+}
 
-    pub fn reset(&mut self) {
+#[async_trait]
+impl ColumnarFilterReader for ColumnarMvccReader {
+    async fn set_handle_range(
+        &mut self,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> crate::table::Result<()> {
+        self.end_handle = end_handle.to_vec();
+        self.src.seek(start_handle).await?;
+        self.filter.clear();
+        Ok(())
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.end_int_handle = end_handle;
+        self.src.seek(&start_handle.to_le_bytes()).await?;
+        self.filter.clear();
+        Ok(())
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.filter.clear();
+
+        if get_fixed_size(&self.src.schema().handle_column) > 0 {
+            let int_handle = (&handle[..]).get_i64_le();
+            self.end_int_handle = int_handle.checked_add(1);
+            self.end_handle.clear();
+        } else {
+            self.end_int_handle = None;
+            self.end_handle = handle.to_vec();
+            self.end_handle.push(0);
+        }
+
+        self.src.seek(handle).await?;
+        Ok(())
+    }
+
+    fn get_schema(&self) -> &Schema {
+        self.src.schema()
+    }
+
+    fn reset(&mut self) {
         self.src.reset().unwrap();
     }
 
-    pub async fn prefetch_ia_remote_segments(
+    async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,
         ia_mgr: &IaManager,
@@ -829,43 +904,6 @@ impl ColumnarMvccReader {
                 tag
             ))),
         }
-    }
-}
-
-#[async_trait]
-impl ColumnarFilterReader for ColumnarMvccReader {
-    async fn set_handle_range(
-        &mut self,
-        start_handle: &[u8],
-        end_handle: &[u8],
-    ) -> crate::table::Result<()> {
-        self.end_handle = end_handle.to_vec();
-        self.src.seek(start_handle).await?;
-        self.filter.clear();
-        Ok(())
-    }
-
-    async fn set_int_handle_range(
-        &mut self,
-        start_handle: i64,
-        end_handle: Option<i64>,
-    ) -> crate::table::Result<()> {
-        self.end_int_handle = end_handle;
-        self.src.seek(&start_handle.to_le_bytes()).await?;
-        self.filter.clear();
-        Ok(())
-    }
-
-    async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
-        self.end_handle = GLOBAL_COMMON_HANDLE_END.to_vec();
-        self.end_int_handle = None;
-        self.src.seek(handle).await?;
-        self.filter.clear();
-        Ok(())
-    }
-
-    fn get_schema(&self) -> &Schema {
-        self.src.schema()
     }
 
     async fn try_read_block(
@@ -991,6 +1029,15 @@ impl ColumnarFilterReader for ColumnarCompactReader {
         self.src.schema()
     }
 
+    fn reset(&mut self) {
+        self.end_handle.clear();
+        self.end_int_handle = None;
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.filter.clear();
+        self.src.reset().unwrap();
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -1104,6 +1151,13 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
 
     fn get_schema(&self) -> &Schema {
         self.src.schema()
+    }
+
+    fn reset(&mut self) {
+        self.end_handle.clear();
+        self.end_int_handle = None;
+        self.filter.clear();
+        self.src.reset().unwrap();
     }
 
     async fn try_read_block(
@@ -1404,7 +1458,7 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 }
 
-fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
+pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
     let mut default_val = col_info.get_default_val();
     if default_val.is_empty() {
         return None;
@@ -2014,9 +2068,13 @@ pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8
 }
 
 #[cfg(test)]
+pub use tests::MockColumnarFilterReader;
+
+#[cfg(test)]
 pub mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use futures::executor::block_on;
     use proptest::{arbitrary::any, proptest};
     use rand::Rng;
@@ -2024,31 +2082,85 @@ pub mod tests {
     use schema::schema::StorageClassSpec;
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
-        codec::row::v2::encoder_for_test::{Column, RowEncoder},
-        expr::EvalContext,
         Collation::Utf8Mb4GeneralCi,
         FieldTypeTp,
+        codec::row::v2::encoder_for_test::{Column, RowEncoder},
+        expr::EvalContext,
     };
 
     use super::*;
     use crate::{
+        UserMeta, WRITE_CF,
         table::{
             columnar::{
+                ColumnarMetaCache,
                 builder::{
+                    ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
                     new_common_handle_column_info, new_int_handle_column_info,
-                    new_version_column_info, ColumnarFileBuilder, ColumnarTableBuildOptions,
-                    ColumnarTableBuilder,
+                    new_version_column_info,
                 },
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
-                ColumnarMetaCache,
             },
             file::{File, InMemFile},
             memtable::{CfTable, WriteBatch},
             schema_file::{SchemaBuf, SchemaBufBuilder},
         },
-        UserMeta, WRITE_CF,
     };
+
+    /// A simple `ColumnarFilterReader` implementation for tests that returns a
+    /// prebuilt block once.
+    pub struct MockColumnarFilterReader {
+        schema: Schema,
+        block: Option<Block>,
+    }
+
+    impl MockColumnarFilterReader {
+        pub fn new(schema: Schema, block: Block) -> Self {
+            Self {
+                schema,
+                block: Some(block),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ColumnarFilterReader for MockColumnarFilterReader {
+        async fn set_handle_range(
+            &mut self,
+            _start_handle: &[u8],
+            _end_handle: &[u8],
+        ) -> crate::table::Result<()> {
+            Ok(())
+        }
+
+        async fn set_int_handle_range(
+            &mut self,
+            _start_handle: i64,
+            _end_handle: Option<i64>,
+        ) -> crate::table::Result<()> {
+            Ok(())
+        }
+
+        fn get_schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        async fn try_read_block(
+            &mut self,
+            block: &mut Block,
+            _limit: usize,
+        ) -> crate::table::Result<(usize, bool)> {
+            block.reset();
+            if let Some(data) = self.block.take() {
+                let rows = data.length();
+                block.append(&data, 0, rows);
+                Ok((rows, true))
+            } else {
+                Ok((0, true))
+            }
+        }
+    }
 
     #[derive(Default, Clone)]
     pub struct RefRow {
@@ -2121,6 +2233,7 @@ pub mod tests {
             columns,
             vec![],
             0,
+            vec![],
             vec![],
             StorageClassSpec::default(),
             None,
@@ -2482,7 +2595,7 @@ pub mod tests {
                 false,
                 encryption_key.clone(),
             );
-            let files = vec![file_1, file_2, file_3];
+            let files = [file_1, file_2, file_3];
             let ref_rows = vec![
                 ref_1.pop().unwrap(),
                 ref_2.pop().unwrap(),
@@ -2536,7 +2649,7 @@ pub mod tests {
             let (file_1, ref_1) = build_table(1, &schema, 100, 150, 100);
             let (file_2, ref_2) = build_table(2, &schema, 160, 190, 100);
             let (file_3, ref_3) = build_table(3, &schema, 191, 240, 100);
-            let files = vec![file_1, file_2, file_3];
+            let files = [file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
             let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone(), None, columnar_meta_cache.clone()).unwrap()).collect();
             for _ in 0..50 {
@@ -2662,6 +2775,7 @@ pub mod tests {
             schema.pk_col_ids.clone(),
             100,
             schema.vector_indexes.clone(),
+            schema.fulltext_indexes.clone(),
         );
         let new_schema = Schema::new(schema_buf_builder.build());
         // Add a new column with default value to read.

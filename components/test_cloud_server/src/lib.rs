@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(slice_pattern)]
-#![feature(extract_if)]
 #![feature(assert_matches)]
 
 pub mod client;
@@ -31,18 +30,22 @@ lazy_static::lazy_static! {
     static ref NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
     // Ref: https://nexte.st/docs/configuration/env-vars/?h=env#environment-variables-nextest-sets
-    static ref IN_NEXTEST: bool = std::env::var("NEXTEST").map_or(false, |x| x == "1");
+    static ref IN_NEXTEST: bool = std::env::var("NEXTEST").is_ok_and(|x| x == "1");
 }
 
 pub fn alloc_node_id() -> u16 {
-    let node_id = if *IN_NEXTEST {
-        random_alloc_node_id()
-    } else {
-        NODE_ALLOCATOR.fetch_add(1, Ordering::Relaxed)
-    };
-
-    tikv_util::info!("allocated node_id {}", node_id);
-    node_id
+    loop {
+        let node_id = if *IN_NEXTEST {
+            random_alloc_node_id()
+        } else {
+            NODE_ALLOCATOR.fetch_add(1, Ordering::Relaxed)
+        };
+        if are_ports_available_for_node_id(node_id) {
+            tikv_util::info!("allocated node_id {}", node_id);
+            return node_id;
+        }
+        tikv_util::info!("skip allocated node_id {}, port already in use", node_id);
+    }
 }
 
 pub fn alloc_node_id_vec(count: usize) -> Vec<u16> {
@@ -59,11 +62,11 @@ fn random_alloc_node_id() -> u16 {
         sync::Mutex,
     };
 
-    use libc::{fcntl, flock, F_SETLK, F_WRLCK, SEEK_SET};
+    use libc::{F_SETLK, F_WRLCK, SEEK_SET, fcntl, flock};
     use rand::Rng;
 
     lazy_static::lazy_static! {
-        static ref LOCK_FILE: File = OpenOptions::new().read(true).create(true).write(true).open(std::env::temp_dir().join("cse-alloc-node-id.lock")).unwrap();
+        static ref LOCK_FILE: File = OpenOptions::new().read(true).create(true).truncate(false).write(true).open(std::env::temp_dir().join("cse-alloc-node-id.lock")).unwrap();
         static ref ALLOCATED_NODE_IDS: Mutex<HashSet<u16>> = Mutex::new(HashSet::new());
     }
     let fd = LOCK_FILE.as_raw_fd();
@@ -73,6 +76,9 @@ fn random_alloc_node_id() -> u16 {
         // See cluster.rs, `node_addr`, `node_status_addr`, `tikv_worker_addr`.
         // TODO: get free port from OS.
         let node_id = rand::thread_rng().gen_range(0..4000);
+        if !are_ports_available_for_node_id(node_id) {
+            continue;
+        }
 
         if !ALLOCATED_NODE_IDS.lock().unwrap().insert(node_id) {
             continue;
@@ -94,4 +100,13 @@ fn random_alloc_node_id() -> u16 {
 
         return node_id;
     }
+}
+
+fn are_ports_available_for_node_id(node_id: u16) -> bool {
+    fn try_bind(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+    // tikv-server port base: 21000, status port base: 25000.
+    // See cluster.rs, `node_addr`, `node_status_addr`.
+    try_bind(node_id + 21000) && try_bind(node_id + 25000)
 }

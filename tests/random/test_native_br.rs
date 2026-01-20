@@ -1,19 +1,21 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{atomic::Ordering, Arc},
-    thread::{sleep, JoinHandle},
+    sync::{Arc, atomic::Ordering},
+    thread::{JoinHandle, sleep},
     time::Duration,
 };
 
 use engine_traits::ObjectCache;
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::{Dfs, new_dfs_from_config};
 use native_br::{
     backup::BackupConfig,
     backup_worker,
     error::Error,
-    restore::{get_cluster_backup_meta, get_cluster_backup_meta_async, RestoreConfig},
+    limiter::ThroughputLimiter,
+    restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+    rfengine_cache::RfEngineCache,
 };
 use pd_client::PdClient;
 use rand::Rng;
@@ -27,8 +29,8 @@ use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
-    create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
-    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
+    BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
+    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -43,24 +45,31 @@ pub(crate) fn do_restore_keyspace(
     keyspace: u32,
     target_keyspace: u32,
     backup_name: &str,
-    truncate_ts: Option<u64>,
+    truncate_ts: u64,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    rfengine_cache: Option<RfEngineCache>,
 ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config));
+    let dfs = new_dfs_from_config(dfs_config);
+    if let Some(rf_cache) = &rfengine_cache {
+        rf_cache.fill_cache(backup_name, truncate_ts, object_cache.clone())?;
+    }
     restore_keyspace::restore_keyspace(
         keyspace,
         target_keyspace,
         backup_name,
         None,
-        s3fs,
+        dfs,
         config,
         pd_client,
         runtime,
-        truncate_ts,
+        Some(truncate_ts),
         reporter,
         object_cache,
+        limiter,
+        rfengine_cache,
     )
 }
 
@@ -69,11 +78,11 @@ pub(crate) fn spawn_backup(
     keyspace_manager: KeyspaceManager,
     config: BackupConfig,
     backup_worker: Arc<backup_worker::BackupWorker>,
-    s3fs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let s3fs = s3fs.clone();
+    let dfs = dfs.clone();
     tokio::spawn(async move {
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
@@ -115,9 +124,11 @@ pub(crate) fn spawn_backup(
             keyspace_manager.add_backup(keyspace_backup);
             drop(shared_guard);
 
-            let backup_meta =
-                get_cluster_backup_meta_async(&s3fs, backup_res.backup_file.name().to_string())
-                    .await;
+            let backup_meta = get_cluster_backup_meta_async(
+                dfs.as_ref(),
+                backup_res.backup_file.name().to_string(),
+            )
+            .await;
             info!(
                 "instant backup success, keyspace {}, res {:?}, backup_meta {:?}",
                 keyspace_id, backup_res, backup_meta,
@@ -179,12 +190,14 @@ pub(crate) fn spawn_restore_keyspace(
     mut client: ClusterKeyspaceClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
-    s3fs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     _enable_oss_chaos: bool,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
     timeout: Duration,
+    rfengine_cache: Option<RfEngineCache>,
 ) -> JoinHandle<()> {
-    let s3fs = s3fs.clone();
+    let dfs = dfs.clone();
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -205,6 +218,9 @@ pub(crate) fn spawn_restore_keyspace(
                     continue;
                 }
             };
+            if let Some(rf_cache) = &rfengine_cache {
+                rf_cache.register_keyspace(backup.keyspace_id, backup.backup_ts);
+            }
 
             let source_keyspace = backup.keyspace_id;
             let branching = source_keyspace > 0 && rng.gen_bool(0.5);
@@ -212,7 +228,7 @@ pub(crate) fn spawn_restore_keyspace(
                 let (new_keyspace, lock_guard) = runtime.block_on(create_new_keyspace(
                     &pd_client,
                     &keyspace_manager,
-                    &s3fs,
+                    dfs.as_ref(),
                     0,
                     0.0,
                     true,
@@ -227,7 +243,7 @@ pub(crate) fn spawn_restore_keyspace(
                 (source_keyspace, None)
             };
             let backup_name = backup.backup_name().to_string();
-            let backup_meta = get_cluster_backup_meta(&s3fs, backup_name.clone());
+            let backup_meta = get_cluster_backup_meta(dfs.as_ref(), backup_name.clone());
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
@@ -268,9 +284,11 @@ pub(crate) fn spawn_restore_keyspace(
                     source_keyspace,
                     target_keyspace,
                     &backup_name,
-                    Some(backup.backup_ts),
+                    backup.backup_ts,
                     reporter.clone(),
                     object_cache.clone(),
+                    limiter.clone(),
+                    rfengine_cache.clone(),
                 ) {
                     Ok(res) => Some(res),
                     Err(Error::BackupEmptyForKeyspace(_)) => {

@@ -5,24 +5,24 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use futures::executor::block_on;
-use kvengine::{dfs::S3Fs, table::BIT_DELETE, WRITE_CF};
+use kvengine::{WRITE_CF, dfs::new_dfs_from_config, table::BIT_DELETE};
 use kvproto::metapb;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::{load_raft_engine_meta, ApplyContext, RAFT_INIT_LOG_INDEX};
+use rfstore::store::{ApplyContext, RAFT_INIT_LOG_INDEX, load_raft_engine_meta};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
+    ServerCluster,
     client::{RefStore, RequestOptions},
     oss::prepare_dfs,
-    ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
 use tikv_util::{
     codec::bytes::encode_bytes,
-    config::{env_or_default, ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, env_or_default},
 };
 use tokio::runtime::Runtime;
 
@@ -70,7 +70,7 @@ fn test_merged_engine_once() {
         None,
     )
     .unwrap();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf));
+    let s3fs = new_dfs_from_config(dfs_conf);
     let ctx = MergedEngineContext {
         pd: pd_client.clone(),
         fs: s3fs,
@@ -139,13 +139,13 @@ fn test_merged_engine_once() {
                 // Regions out of the keyspace may have no change (when all peers split fast
                 // enough). Then truncated index will not be updated.
                 assert!(
-                    truncated_index == progress.truncated_index()
+                    truncated_index == progress.data_persisted_log_index()
                         || truncated_index == RAFT_INIT_LOG_INDEX
                 );
                 continue;
             }
 
-            if progress.truncated_index() != truncated_index {
+            if progress.data_persisted_log_index() != truncated_index {
                 if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
                     // When the shard has parent/dependents, raft logs are not truncated to
                     // `progress.truncated_index`.
@@ -202,13 +202,13 @@ fn test_merged_engine_once() {
 
             if progress.keyspace_id != keyspace_id {
                 assert!(
-                    truncated_index == progress.truncated_index()
+                    truncated_index == progress.data_persisted_log_index()
                         || truncated_index == RAFT_INIT_LOG_INDEX
                 );
                 continue;
             }
 
-            assert_eq!(progress.truncated_index(), truncated_index);
+            assert_eq!(progress.data_persisted_log_index(), truncated_index);
         }
     }
     cluster.stop();
@@ -241,6 +241,7 @@ fn update_merged_engine_for_store(
     let store_progress = merged_engine.get_store_progress(store_id).unwrap();
     let mut epoch = store_progress.epoch;
     let mut start_off = store_progress.offset;
+    let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     loop {
         let uri = security_mgr
             .build_uri(format!(
@@ -255,7 +256,7 @@ fn update_merged_engine_for_store(
             .block_on(send_request_to_store(
                 req,
                 store,
-                security_mgr,
+                &http_client,
                 Duration::from_secs(10),
             ))
             .unwrap();

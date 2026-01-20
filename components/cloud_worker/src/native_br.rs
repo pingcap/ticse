@@ -9,17 +9,17 @@ use std::{
     ops::Deref,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use http::{request::Parts, Method, StatusCode};
+use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::Dfs;
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -28,29 +28,31 @@ use native_br::{
     common::get_all_incremental_backups,
     restore, restore_keyspace,
     restore_keyspace::{
-        restore_keyspace_with_cfg, ObjectCache, ReportRestoreStepTrait, RestoreStep,
-        RestoredKeyspace,
+        ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg,
     },
+    rfengine_cache::RfEngineCache,
 };
-use pd_client::PdClient;
+use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
+    HandyRwLock,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     debug, error,
     errors::Context as _,
     info,
     sys::SysQuota,
     time::Instant,
-    warn, HandyRwLock,
+    warn,
 };
 use tokio::runtime::Runtime;
 
 use crate::{
+    Config,
     common::{get_param, make_json_response, make_response},
     error::{Error, Result},
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
-    Config,
 };
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
@@ -75,7 +77,6 @@ const RESTORE_TASK_WORKING_PATH_PREFIX: &str = "r";
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
-
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManager>,
     req: hyper::Request<hyper::Body>,
@@ -247,22 +248,33 @@ pub(crate) async fn handle_restore_keyspace(
         }
     };
 
-    let target_keyspace = query_pairs.get("keyspace");
-    if target_keyspace.is_none() {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Keyspace name is none",
-        ));
-    }
-    let mut source_keyspace = query_pairs.get("source_keyspace");
-    let inplace_restore = source_keyspace.is_none();
-    if inplace_restore {
-        // treat source as target
-        source_keyspace = target_keyspace;
-    }
+    let target_keyspace = match query_pairs.get("keyspace") {
+        Some(ks) if !ks.is_empty() => ks.to_string(),
+        Some(_) => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Keyspace name is empty",
+            ));
+        }
+        None => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Keyspace name is none",
+            ));
+        }
+    };
 
-    let source_keyspace = source_keyspace.unwrap().to_string();
-    let target_keyspace = target_keyspace.unwrap().to_string();
+    // It's inplace restore for "keyspace" when "source_keyspace" is not specified.
+    let source_keyspace = match query_pairs.get("source_keyspace") {
+        Some(ks) if !ks.is_empty() => ks.to_string(),
+        Some(_) => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Source keyspace name is empty",
+            ));
+        }
+        None => target_keyspace.clone(),
+    };
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
 
@@ -701,6 +713,7 @@ impl RestoreProgressReporter {
             RestoreStep::SplitRegions => (55, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
+            RestoreStep::RestoreSnapshotsFinished => (85, "restore snapshots finished"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
@@ -733,13 +746,15 @@ type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
-    pub s3fs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
+    rfengine_cache: Option<RfEngineCache>,
 }
 
 impl BrContext {
@@ -845,6 +860,10 @@ impl BrContext {
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
     ) -> Result<RestoredKeyspace> {
+        // We need to register rfengine cache first, so when the instant backup is done
+        // and we fill the cache, the registered keyspace id can be used to load
+        // related rfengines to the cache.
+        self.register_rfengine_cache(&config, keyspace_name, &restore_source)?;
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
@@ -878,20 +897,73 @@ impl BrContext {
                 get_truncate_ts(Some(utc_time), restore_type),
             ),
         };
-
+        let rfengien_cache_may_hit = match truncate_ts {
+            Some(ts) => instant_backup.safe_ts <= ts && ts <= instant_backup.backup_ts,
+            None => false,
+        };
+        let rfengine_cache = if rfengien_cache_may_hit {
+            self.fill_rfengine_cache(instant_backup.backup_file.name(), instant_backup.backup_ts);
+            self.rfengine_cache.clone()
+        } else {
+            None
+        };
+        let restore_config = config.to_restore_config();
         Ok(restore_keyspace_with_cfg(
-            config.to_restore_config(),
+            restore_config,
             keyspace_name,
             target_keyspace_name,
             backup_file.name(),
             Some(working_path),
-            self.s3fs.clone(),
+            self.dfs.clone(),
             self.pd_client.clone(),
             &self.runtime,
             truncate_ts,
             progress_reporter,
             self.object_cache.clone(),
+            self.limiter.clone(),
+            rfengine_cache,
         )?)
+    }
+
+    fn register_rfengine_cache(
+        &self,
+        config: &Config,
+        keyspace_name: &str,
+        restore_source: &RestoreSource,
+    ) -> Result<()> {
+        let Some(rfengine_cache) = self.rfengine_cache.as_ref() else {
+            return Ok(());
+        };
+        let utc_time = match restore_source {
+            RestoreSource::ExistFile(_, utc_time_opt) => {
+                let Some(utc_time) = utc_time_opt else {
+                    // Only fill cache for PiTR restore.
+                    return Ok(());
+                };
+                utc_time
+            }
+            RestoreSource::InstantBackup(utc_time) => utc_time,
+        };
+        let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
+        let mut pd_control = PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
+        pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
+        let keyspace = self
+            .runtime
+            .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+        assert_eq!(keyspace_name, keyspace.name);
+        rfengine_cache.register_keyspace(keyspace.id, truncate_ts);
+        Ok(())
+    }
+
+    fn fill_rfengine_cache(&self, backup_name: &str, backup_ts: u64) {
+        let Some(rfengine_cache) = self.rfengine_cache.as_ref() else {
+            return;
+        };
+        if let Err(err) =
+            rfengine_cache.fill_cache(backup_name, backup_ts, self.object_cache.clone())
+        {
+            warn!("fail to fill rfengine cache: {:?}", err; "backup_name" => backup_name);
+        }
     }
 
     fn restore_keyspace(
@@ -1060,6 +1132,7 @@ pub struct NativeBrConfig {
     pub restore_timeout_wait_flush: ReadableDuration,
     /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub restore_timeout_restore_snapshot: ReadableDuration,
+    pub restore_snapshot_concurrency: usize,
     /// The timeout for fetching the latest wal chunk from store.
     pub restore_timeout_fetch_wal: ReadableDuration,
     pub restore_timeout_pd_control: ReadableDuration,
@@ -1088,6 +1161,8 @@ pub struct NativeBrConfig {
     /// Whether to tolerate unavailability of no more than one store when
     /// restore.
     pub restore_tolerate_err: bool,
+    /// Whether to use rfengine cache on restore.
+    pub retore_use_rfengine_cache: bool,
 
     pub restore_store_concurrency: usize,
     pub restore_concurrency_per_core: f64,
@@ -1097,6 +1172,8 @@ pub struct NativeBrConfig {
 
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
+
+    pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
 impl Default for NativeBrConfig {
@@ -1105,13 +1182,14 @@ impl Default for NativeBrConfig {
             restore_task_ttl: ReadableDuration::minutes(60),
             restore_timeout_wait_flush: restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
             restore_timeout_restore_snapshot: restore::DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+            restore_snapshot_concurrency: restore::DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,
             restore_timeout_fetch_wal: restore::DEFAULT_TIMEOUT_FETCH_WAL,
             restore_timeout_pd_control: restore::DEFAULT_TIMEOUT_PD_CONTROL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
-            backup_batch_interval: ReadableDuration::secs(5),
+            backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
@@ -1119,12 +1197,14 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            retore_use_rfengine_cache: false,
             restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
             restore_concurrency_per_core: 1.0,
             restore_object_cache_capacity: 0.into(),
             restore_cache_for_decompressed_wal_chunks: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             lower_memory: false,
+            restore_rate_limit: native_br::limiter::RateLimitConfig::default(),
         }
     }
 }
@@ -1148,7 +1228,7 @@ impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         pd_client: Arc<dyn PdClient>,
-        s3fs: Arc<S3Fs>,
+        dfs: Arc<dyn Dfs>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -1178,9 +1258,32 @@ impl NativeBrManager {
                 config.native_br.object_cache_average_item_size(),
             )
         });
+        let limiter = if config.native_br.restore_rate_limit.enable {
+            Some(Arc::new(
+                native_br::limiter::ThroughputLimiter::new(
+                    &config.native_br.restore_rate_limit,
+                    pd_client.clone(),
+                    runtime.handle().clone(),
+                )
+                .expect("create restore rate limiter failed"),
+            ))
+        } else {
+            None
+        };
+        let rfengine_cache_dir = data_dir.join("rfengine_cache");
+        let rfengine_cache = if config.native_br.retore_use_rfengine_cache {
+            Some(RfEngineCache::new(
+                rfengine_cache_dir,
+                config.to_restore_config(),
+                dfs.clone(),
+                pd_client.clone(),
+            ))
+        } else {
+            None
+        };
         let mut context = BrContext {
             pd_client,
-            s3fs,
+            dfs,
             data_dir,
             runtime,
             restore_tasks: Default::default(),
@@ -1188,6 +1291,8 @@ impl NativeBrManager {
             backup_worker,
             restore_concurrency,
             object_cache,
+            limiter,
+            rfengine_cache,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1215,7 +1320,7 @@ impl NativeBrManager {
         max_count: usize,
     ) -> Result<(Vec<IncrementalBackupFile>, bool)> {
         let (backups, has_more) = get_all_incremental_backups(
-            &self.context.s3fs,
+            self.context.dfs.as_ref(),
             &start_backup_time.date_naive(),
             Some(&start_backup_time.time()),
             max_count,
@@ -1396,10 +1501,9 @@ pub mod test_utils {
 
     use chrono::{DateTime, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
-    use tikv_util::box_try;
 
     use crate::native_br::{
-        BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
+        BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -1419,7 +1523,7 @@ pub mod test_utils {
         ) -> HttpResult<Self> {
             Ok(Self {
                 cluster_id,
-                inner: box_try!(RestfulClient::new("native_br_cli", endpoints, security_mgr)),
+                inner: RestfulClient::new("native_br_cli", endpoints, security_mgr)?,
             })
         }
 
@@ -1436,33 +1540,33 @@ pub mod test_utils {
                     ),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner.get(format!("api/v1/backups?{query}")).await
-            ))
+            self.inner.get(format!("api/v1/backups?{query}")).await
         }
 
         pub async fn restore_keyspace_to_backup(
             &self,
             restore_id: u64,
             keyspace: String,
+            source_keyspace: Option<String>,
             backup: &BackupItem,
         ) -> HttpResult<RestoreProgressResponse> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("cluster_id", self.cluster_id.to_string()),
-                    ("keyspace", keyspace),
-                    ("backup_id", backup.id.to_string()),
-                    ("backup_name", backup.name.clone()),
-                ])
-                .finish();
-            Ok(box_try!(
-                self.inner
-                    .put(
-                        format!("api/v1/restore_keyspace/{restore_id}?{query}"),
-                        &DummyRequest {}
-                    )
-                    .await
-            ))
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.extend_pairs([
+                ("cluster_id", self.cluster_id.to_string()),
+                ("keyspace", keyspace),
+                ("backup_id", backup.id.to_string()),
+                ("backup_name", backup.name.clone()),
+            ]);
+            if let Some(source_keyspace) = source_keyspace {
+                serializer.append_pair("source_keyspace", &source_keyspace);
+            }
+            let query = serializer.finish();
+            self.inner
+                .put(
+                    format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
         }
 
         pub async fn restore_keyspace_to_point_in_time(
@@ -1481,14 +1585,12 @@ pub mod test_utils {
                     ),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner
-                    .put(
-                        format!("api/v1/restore_keyspace/{restore_id}?{query}"),
-                        &DummyRequest {}
-                    )
-                    .await
-            ))
+            self.inner
+                .put(
+                    format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
         }
 
         pub async fn get_restore_progress(
@@ -1502,11 +1604,9 @@ pub mod test_utils {
                     ("keyspace", keyspace),
                 ])
                 .finish();
-            Ok(box_try!(
-                self.inner
-                    .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
-                    .await
-            ))
+            self.inner
+                .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
+                .await
         }
     }
 }
@@ -1709,14 +1809,14 @@ mod tests {
         );
 
         let file_data = "abcdefgh".to_string().into_bytes();
-        let s3fs = Arc::new(new_test_s3fs(&file_data));
+        let dfs = Arc::new(new_test_s3fs(&file_data));
         let temp_dir = tempfile::tempdir().unwrap();
 
         (
             NativeBrManager::new(
                 thread_pool,
                 Arc::new(MockPdClient {}),
-                s3fs,
+                dfs,
                 temp_dir.path().to_path_buf(),
                 Config {
                     native_br: NativeBrConfig {

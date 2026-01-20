@@ -11,14 +11,16 @@ use std::{
 use clap::Args;
 use futures::future::join_all;
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
+    IoContext,
+    dfs::{DFSConfig, FileType},
     table::{
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},
     },
-    IoContext,
 };
+
+use crate::common::get_file_data_from_dfs;
 
 #[derive(Args)]
 pub struct ShowSstArgs {
@@ -48,14 +50,6 @@ pub(crate) fn get_file_data_from_local(local: &Path) -> bytes::Bytes {
         panic!("failed to read local file from {:?}: {:?}", local, err);
     });
     bytes::Bytes::from(data)
-}
-
-fn get_file_data_from_dfs(id: u64, config: ShowSstConfig) -> bytes::Bytes {
-    let s3fs = S3Fs::new_from_config(config.dfs);
-    let runtime = s3fs.get_runtime();
-    runtime
-        .block_on(s3fs.read_file(id, Options::default().with_type(FileType::Sst)))
-        .expect("failed to read file from dfs")
 }
 
 #[derive(Debug)]
@@ -104,7 +98,7 @@ pub fn execute_show_sst(args: ShowSstArgs) {
 
     let data = match args.local {
         Some(local) => get_file_data_from_local(&local),
-        None => get_file_data_from_dfs(args.id, config),
+        None => get_file_data_from_dfs(args.id, FileType::Sst, &config.dfs),
     };
     let file = Arc::new(InMemFile::new(args.id, data));
     let sst_type = detect_sst_type(file.as_ref());
@@ -243,7 +237,7 @@ fn iterate_dir(path: &Path, rt: &tokio::runtime::Runtime) -> Vec<tokio::task::Jo
 }
 
 fn handle_table_file(path: &Path) {
-    if !path.extension().is_some_and(|ext| ext == OsStr::new("sst")) {
+    if path.extension().is_none_or(|ext| ext != OsStr::new("sst")) {
         // TODO: support other file types
         return;
     }

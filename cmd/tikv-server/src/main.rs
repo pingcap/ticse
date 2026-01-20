@@ -4,11 +4,14 @@
 
 use std::{path::Path, process};
 
-use clap::{crate_authors, App, Arg};
-use cloud_server::{signal_handler, TikvServer};
+use clap::{App, Arg, crate_authors};
+use cloud_server::{
+    TikvServer,
+    setup::{ensure_no_unrecognized_config, validate_and_persist_config},
+    signal_handler,
+};
 use serde_json::{Map, Value};
-use server::setup::{ensure_no_unrecognized_config, validate_and_persist_config};
-use tikv::config::{to_flatten_config_info, TikvConfig};
+use tikv::config::{TikvConfig, to_flatten_config_info};
 
 fn main() {
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
@@ -208,7 +211,7 @@ fn main() {
             })
         });
 
-    server::setup::overwrite_config_with_cmd_args(&mut config, &matches);
+    cloud_server::setup::overwrite_config_with_cmd_args(&mut config, &matches);
     config.logger_compatible_adjust();
 
     if is_config_check {

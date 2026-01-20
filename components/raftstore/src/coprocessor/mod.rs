@@ -3,8 +3,8 @@
 use std::{
     fmt::{self, Debug, Formatter},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     vec::IntoIter,
 };
@@ -12,42 +12,32 @@ use std::{
 use engine_traits::{CfName, SstMetaInfo};
 use kvproto::{
     metapb::Region,
-    pdpb::CheckPolicy,
     raft_cmdpb::{AdminRequest, AdminResponse, RaftCmdRequest, RaftCmdResponse, Request},
     raft_serverpb::RaftApplyState,
 };
 use pd_client::BucketMeta;
-use raft::{eraftpb, StateRole};
+use raft::{StateRole, eraftpb};
 
 pub mod config;
-mod consistency_check;
 pub mod dispatcher;
 mod error;
 pub mod metrics;
 pub mod region_info_accessor;
-mod split_check;
 pub mod split_observer;
 
 pub use self::{
     config::{Config, ConsistencyCheckMethod},
-    consistency_check::{ConsistencyCheckObserver, Raw as RawConsistencyCheckObserver},
     dispatcher::{
-        BoxAdminObserver, BoxApplySnapshotObserver, BoxCmdObserver, BoxConsistencyCheckObserver,
-        BoxPdTaskObserver, BoxQueryObserver, BoxRegionChangeObserver, BoxRoleObserver,
-        BoxSplitCheckObserver, BoxUpdateSafeTsObserver, CoprocessorHost, Registry,
+        BoxAdminObserver, BoxApplySnapshotObserver, BoxCmdObserver, BoxPdTaskObserver,
+        BoxQueryObserver, BoxRegionChangeObserver, BoxRoleObserver, BoxUpdateSafeTsObserver,
+        CoprocessorHost, Registry,
     },
     error::{Error, Result},
     region_info_accessor::{
         Callback as RegionInfoCallback, RangeKey, RegionCollector, RegionInfo, RegionInfoAccessor,
         RegionInfoProvider, SeekRegionCallback,
     },
-    split_check::{
-        get_region_approximate_keys, get_region_approximate_middle, get_region_approximate_size,
-        HalfCheckObserver, Host as SplitCheckerHost, KeysCheckObserver, SizeCheckObserver,
-        TableCheckObserver,
-    },
 };
-pub use crate::store::{Bucket, KeyEntry};
 
 /// Coprocessor is used to provide a convenient way to inject code to
 /// KV processing.
@@ -63,7 +53,7 @@ pub struct ObserverContext<'a> {
     pub bypass: bool,
 }
 
-impl<'a> ObserverContext<'a> {
+impl ObserverContext<'_> {
     pub fn new(region: &Region) -> ObserverContext<'_> {
         ObserverContext {
             region,
@@ -209,39 +199,6 @@ pub trait ApplySnapshotObserver: Coprocessor {
     fn should_pre_apply_snapshot(&self) -> bool {
         false
     }
-}
-
-/// SplitChecker is invoked during a split check scan, and decides to use
-/// which keys to split a region.
-pub trait SplitChecker<E> {
-    /// Hook to call for every kv scanned during split.
-    ///
-    /// Return true to abort scan early.
-    fn on_kv(&mut self, _: &mut ObserverContext<'_>, _: &KeyEntry) -> bool {
-        false
-    }
-
-    /// Get the desired split keys.
-    fn split_keys(&mut self) -> Vec<Vec<u8>>;
-
-    /// Get approximate split keys without scan.
-    fn approximate_split_keys(&mut self, _: &Region, _: &E) -> Result<Vec<Vec<u8>>> {
-        Ok(vec![])
-    }
-
-    /// Get split policy.
-    fn policy(&self) -> CheckPolicy;
-}
-
-pub trait SplitCheckObserver<E>: Coprocessor {
-    /// Add a checker for a split scan.
-    fn add_checker(
-        &self,
-        _: &mut ObserverContext<'_>,
-        _: &mut SplitCheckerHost<'_, E>,
-        _: &E,
-        policy: CheckPolicy,
-    );
 }
 
 /// Describes size information about all stores.
@@ -534,14 +491,9 @@ impl CmdBatch {
     }
 }
 
-pub trait CmdObserver<E>: Coprocessor {
+pub trait CmdObserver: Coprocessor {
     /// Hook to call after flushing writes to db.
-    fn on_flush_applied_cmd_batch(
-        &self,
-        max_level: ObserveLevel,
-        cmd_batches: &mut Vec<CmdBatch>,
-        engine: &E,
-    );
+    fn on_flush_applied_cmd_batch(&self, max_level: ObserveLevel, cmd_batches: &mut Vec<CmdBatch>);
     // TODO: maybe should move `on_applied_current_term` to a separated
     // `Coprocessor`
     /// Hook to call at the first time the leader applied on its term

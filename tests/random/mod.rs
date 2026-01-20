@@ -20,11 +20,11 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    thread::{sleep, JoinHandle},
+    thread::{JoinHandle, sleep},
     time::Duration,
 };
 
@@ -36,10 +36,10 @@ use futures::executor::block_on;
 use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
-    dfs::{self, Dfs, FileType, S3Fs},
+    dfs::{self, Dfs, FileType},
     table::{
         file::InMemFile,
-        schema_file::{build_schema_file, SchemaFile},
+        schema_file::{SchemaFile, build_schema_file},
     },
 };
 use kvproto::metapb::Store;
@@ -47,9 +47,10 @@ use native_br::{common::send_request_to_store_with_retry, error::Error::HttpErro
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
+use rfengine::set_dfs_worker_failpoint_target_store_id;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
-pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
+    ServerCluster,
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
     must_wait_result,
@@ -58,8 +59,8 @@ use test_cloud_server::{
     tidb::TidbCluster,
     try_wait_result,
     util::broadcast_schema_file_request_and_check,
-    ServerCluster,
 };
+pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_pd_client::TestPdClient;
 use tidb_query_datatype::{
     codec::row::v2::encoder_for_test::{Column, RowEncoder},
@@ -67,7 +68,7 @@ use tidb_query_datatype::{
 };
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt;
-use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, time::Instant, warn};
+use tikv_util::{box_err, codec::bytes::encode_bytes, error, info, mpsc, time::Instant, warn};
 use tokio::sync::{OwnedRwLockWriteGuard, Semaphore};
 use txn_types::Key;
 
@@ -104,6 +105,7 @@ lazy_static::lazy_static! {
     pub static ref ALTER_TABLE_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref ALTER_TABLE_AUTO_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref ASYNC_SHARD_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref DFS_UNHEALTHY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
@@ -455,10 +457,82 @@ pub(crate) fn spawn_oss_chaos(
     })
 }
 
+pub(crate) fn spawn_dfs_unhealthy_chaos(
+    store_id: u64,
+    interval: Duration,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let put_wal_chunk_error_fp = "dfs_worker_put_wal_chunk_error";
+        let unhealthy_fp = "dfs_worker_set_unhealthy";
+        let healthy_fp = "dfs_worker_recover_healthy";
+
+        let (unhealthy_tx, unhealthy_rx) = mpsc::unbounded();
+        let (healthy_tx, healthy_rx) = mpsc::unbounded();
+
+        set_dfs_worker_failpoint_target_store_id(store_id);
+
+        fail::cfg_callback(unhealthy_fp, move || {
+            let _ = unhealthy_tx.send(());
+        })
+        .unwrap();
+        fail::cfg_callback(healthy_fp, move || {
+            let _ = healthy_tx.send(());
+        })
+        .unwrap();
+
+        let mut rng = thread_rng();
+        let max_ms = interval.as_millis().max(1) as u64;
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
+            let wait_ms = rng.gen_range(1..=max_ms);
+            sleep(Duration::from_millis(wait_ms));
+
+            fail::cfg(put_wal_chunk_error_fp, "1*return").unwrap();
+
+            match unhealthy_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) => {
+                    let count = DFS_UNHEALTHY_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
+                    info!(
+                        "spawn_dfs_unhealthy_chaos: store {} unhealthy triggered {}",
+                        store_id, count
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "spawn_dfs_unhealthy_chaos: unhealthy wait timeout: {:?}",
+                        err
+                    );
+                    continue;
+                }
+            }
+
+            match healthy_rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(()) => {
+                    info!(
+                        "spawn_dfs_unhealthy_chaos: store {} recovered healthy",
+                        store_id
+                    );
+                }
+                Err(err) => {
+                    warn!("spawn_dfs_unhealthy_chaos: healthy wait timeout: {:?}", err);
+                }
+            }
+        }
+
+        fail::remove(put_wal_chunk_error_fp);
+        fail::remove(unhealthy_fp);
+        fail::remove(healthy_fp);
+        set_dfs_worker_failpoint_target_store_id(0);
+
+        info!("spawn_dfs_unhealthy_chaos thread exit");
+    })
+}
+
 pub fn spawn_create_keyspace(
     pd_client: Arc<TestPdClient>,
     keyspace_manager: KeyspaceManager,
-    fs: &S3Fs,
+    fs: Arc<dyn Dfs>,
     initial_table_count: usize,
     schema_enable_ratio: f64,
     timeout: Duration,
@@ -473,7 +547,7 @@ pub fn spawn_create_keyspace(
             let _ = fs.get_runtime().block_on(create_new_keyspace(
                 &pd_client,
                 &keyspace_manager,
-                &fs,
+                fs.as_ref(),
                 initial_table_count,
                 schema_enable_ratio,
                 false,
@@ -486,7 +560,7 @@ pub fn spawn_create_keyspace(
 async fn create_new_keyspace(
     pd_client: &Arc<TestPdClient>,
     keyspace_manager: &KeyspaceManager,
-    fs: &S3Fs,
+    fs: &dyn Dfs,
     initial_table_count: usize,
     schema_enable_ratio: f64,
     locked: bool,
@@ -570,7 +644,7 @@ async fn must_split_region_for_keyspace(
     keyspace_id: u32,
     enable_encryption: bool,
 ) {
-    let keys = vec![
+    let keys = [
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
@@ -858,9 +932,9 @@ fn get_log_level_from_rust_log() -> slog::Level {
     if let Ok(log_env) = std::env::var("RUST_LOG") {
         // E.g., "info,raft=debug"
         for part in log_env.split(',') {
-            let level = part.split('=').last().unwrap_or(part);
+            let level = part.split('=').next_back().unwrap_or(part);
             if let Ok(level) = level.parse::<slog::Level>() {
-                if max_level.map_or(true, |x| x < level) {
+                if max_level.is_none_or(|x| x < level) {
                     max_level = Some(level);
                 }
             }

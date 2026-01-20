@@ -28,27 +28,22 @@ pub use self::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
         cleanup::{cleanup, cleanup_async},
         commit::{commit, commit_async},
-        flashback_to_version::{
-            flashback_to_version_read_lock, flashback_to_version_read_write,
-            flashback_to_version_write, rollback_locks, FLASHBACK_BATCH_SIZE,
-        },
-        gc::gc,
-        prewrite::{prewrite, prewrite_async, CommitKind, TransactionKind, TransactionProperties},
+        prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async},
     },
-    cloud_store::{check_locks, CloudStore, CloudStoreScanner},
+    cloud_store::{CloudStore, CloudStoreScanner, check_locks},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},
     latch::{Latches, Lock},
     region_latch::GlobalLatches,
     scheduler::Scheduler,
     store::{
-        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, SnapshotStore, Store, TxnEntry,
-        TxnEntryScanner, TxnEntryStore,
+        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, Store, TxnEntry, TxnEntryScanner,
+        TxnEntryStore,
     },
 };
 use crate::storage::{
+    Error as StorageError, Result as StorageResult,
     mvcc::Error as MvccError,
     types::{MvccInfo, PessimisticLockResults, PrewriteResult, SecondaryLocksStatus, TxnStatus},
-    Error as StorageError, Result as StorageResult,
 };
 
 /// Process result of a command.
@@ -254,7 +249,6 @@ pub mod tests {
             must_err as must_commit_err, must_succeed as must_commit,
             must_succeed_on_region as must_commit_on_region,
         },
-        gc::tests::must_succeed as must_gc,
         prewrite::tests::{
             try_pessimistic_prewrite_check_not_exists, try_prewrite_check_not_exists,
             try_prewrite_insert,

@@ -10,8 +10,8 @@ use std::{
 };
 
 use api_version::{
-    api_v2::{is_whole_keyspace_range, DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
     ApiV2,
+    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
 };
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
@@ -20,26 +20,26 @@ use futures::future::join_all;
 use http::Request;
 use hyper::Body;
 use kvengine::{
-    dfs::{self, Dfs, S3Fs},
+    IdAllocator, ShardStatsLite,
+    dfs::{self, Dfs},
     table::{
+        ChecksumType, NO_COMPRESSION,
         columnar::{
-            new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            ColumnarMetaCache, VectorIndexDef,
+            ColumnarMetaCache, VectorIndexDef, new_common_handle_column_info,
+            new_int_handle_column_info, new_version_column_info,
         },
         file::{File, LocalFile},
         schema_file,
         schema_file::{Schema, SchemaBufBuilder, SchemaFile},
-        ChecksumType, NO_COMPRESSION,
     },
-    IdAllocator, ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClassSpec, TableInfo,
-    VectorIndexInfo,
+    ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -403,7 +403,7 @@ impl Default for SchemaManagerConfig {
 }
 
 pub struct SchemaMgrContext {
-    pub s3fs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub pd: Arc<dyn PdClient>,
     pub columnar_meta_cache: ColumnarMetaCache,
 }
@@ -411,7 +411,7 @@ pub struct SchemaMgrContext {
 impl From<Arc<Context>> for SchemaMgrContext {
     fn from(ctx: Arc<Context>) -> Self {
         Self {
-            s3fs: ctx.s3fs.clone(),
+            dfs: ctx.dfs.clone(),
             pd: ctx.pd.clone(),
             columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         }
@@ -439,7 +439,7 @@ impl SchemaManager {
         config: SchemaManagerConfig,
         endpoints: &[String],
     ) -> Self {
-        let runtime = ctx.s3fs.get_runtime();
+        let runtime = ctx.dfs.get_runtime();
         let mut client_config = tikv_client::Config::default()
             .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
@@ -946,7 +946,7 @@ impl SchemaManager {
             .first()
             .unwrap();
 
-        let dfs = self.ctx.s3fs.clone();
+        let dfs = self.ctx.dfs.clone();
         let tx_clone = tx.clone();
         let self_clone = self.clone();
         let stores = stores.to_vec();
@@ -1112,7 +1112,7 @@ impl SchemaManager {
         stores: &[Store],
     ) -> Result<()> {
         let (tx, rx) = tikv_util::mpsc::unbounded::<Result<(u32, u64, i64)>>();
-        let runtime = self.ctx.s3fs.get_runtime();
+        let runtime = self.ctx.dfs.get_runtime();
         let mut spawn_task_count = 0;
 
         for (&keyspace_id, keyspace_shard_stats) in keyspace_stats {
@@ -1536,6 +1536,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             new_int_handle_column_info()
         };
         let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
+        let fulltext_indexes = parse_fulltext_indexes(ti_cols, ti.index_info.as_ref());
 
         builder.columns(
             handle_column,
@@ -1544,6 +1545,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             pk_col_ids,
             ti.max_col_id,
             vector_indexes,
+            fulltext_indexes,
         );
     }
 
@@ -1589,7 +1591,7 @@ impl SchemaManagerCore {
             });
         let meta_file_path = config.dir.join(META_FILE_NAME);
         let meta_file = if meta_file_path.exists() {
-            MetaFile::open(LocalFile::open(0, meta_file_path, None, false).unwrap()).unwrap()
+            MetaFile::open(LocalFile::open(0, meta_file_path).unwrap()).unwrap()
         } else {
             MetaFile::new()
         };
@@ -1628,7 +1630,7 @@ impl SchemaManagerCore {
     fn in_blacklist(&self, keyspace_id: u32) -> bool {
         self.blacklist_keyspaces
             .as_ref()
-            .map_or(false, |blacklist| blacklist.contains(&keyspace_id))
+            .is_some_and(|blacklist| blacklist.contains(&keyspace_id))
     }
 
     pub fn get_tikv_stores(&self) -> (Vec<Store>, Vec<Store> /* stores_not_match */) {
@@ -1770,6 +1772,28 @@ fn parse_vector_indexes(
         }
     }
     vec_idxes
+}
+
+fn parse_fulltext_indexes(
+    ti_cols: &[ColumnInfo],
+    idx_infos: Option<&Vec<IndexInfo>>,
+) -> Vec<kvenginepb::fts::FullTextIndexDef> {
+    let mut idxes = vec![];
+    if let Some(idx_infos) = idx_infos {
+        for idx_info in idx_infos {
+            if let Some(fts_info) = &idx_info.full_text_index {
+                let column_offset = idx_info.idx_cols[0].offset as usize;
+                let col_id = ti_cols[column_offset].id; // TODO (wenxuan): Support multi-column
+                idxes.push(kvenginepb::fts::FullTextIndexDef {
+                    index_id: idx_info.id,
+                    col_id,
+                    parser_type: fts_info.parser_type.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    idxes
 }
 
 fn new_vec_idx_def(info: &VectorIndexInfo, index_id: i64, col_id: i64) -> VectorIndexDef {
@@ -1998,12 +2022,12 @@ mod tests {
 
     use bytes::Bytes;
     use kvengine::{
+        ShardStatsLite,
         table::{
             columnar::{new_int_handle_column_info, new_version_column_info},
             file::LocalFile,
-            schema_file::{build_schema_file, SchemaBuf},
+            schema_file::{SchemaBuf, build_schema_file},
         },
-        ShardStatsLite,
     };
     use schema::schema::StorageClassSpec;
     use tikv_util::info;
@@ -2043,6 +2067,7 @@ mod tests {
                 vec![],
                 0,
                 vec![],
+                vec![],
                 StorageClassSpec::default(),
                 None,
             );
@@ -2058,6 +2083,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 0,
+                vec![],
                 vec![],
                 StorageClassSpec::default(),
                 None,
@@ -2099,7 +2125,7 @@ mod tests {
         let data = meta.write();
         write_meta_file_to_local(&dir, Bytes::from(data)).unwrap();
         let meta_file_path = dir.as_ref().join(META_FILE_NAME);
-        let meta_file = LocalFile::open(0, meta_file_path, None, false).unwrap();
+        let meta_file = LocalFile::open(0, meta_file_path).unwrap();
         let read_meta = MetaFile::open(meta_file).unwrap();
         for i in 1..100 {
             let (file_id, schema_version) = read_meta.get_latest_file(i).unwrap();
@@ -2170,6 +2196,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 0,
+                vec![],
                 vec![],
                 StorageClassSpec::default(),
                 None,

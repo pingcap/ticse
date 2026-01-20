@@ -3,10 +3,8 @@
 use std::{fmt::Display, io::Read};
 
 use encryption::{EncrypterReader, Iv};
-use engine_traits::{
-    CfName, ExternalSstFileInfo, KvEngine, SstCompressionType, SstWriter, SstWriterBuilder,
-    CF_DEFAULT, CF_WRITE,
-};
+use engine_rocks::{RocksSstWriter, RocksSstWriterBuilder};
+use engine_traits::{CF_DEFAULT, CF_WRITE, CfName, SstCompressionType};
 use external_storage_export::{ExternalStorage, UnpinReader};
 use file_system::Sha256Reader;
 use futures_util::io::AllowStdIo;
@@ -16,12 +14,11 @@ use kvproto::{
 };
 use tikv::{coprocessor::checksum_crc64_xor, storage::txn::TxnEntry};
 use tikv_util::{
-    self, box_err, error,
+    self, box_err,
     time::{Instant, Limiter},
 };
-use txn_types::KvPair;
 
-use crate::{backup_file_name, metrics::*, utils::KeyValueCodec, Error, Result};
+use crate::{Error, Result, backup_file_name, metrics::*};
 
 #[derive(Debug, Clone, Copy)]
 /// CfNameWrap wraps the CfName type.
@@ -48,16 +45,16 @@ impl From<CfNameWrap> for CfName {
     }
 }
 
-struct Writer<E: KvEngine> {
-    writer: E::SstWriter,
+struct Writer {
+    writer: RocksSstWriter,
     total_kvs: u64,
     total_bytes: u64,
     checksum: u64,
     digest: crc64fast::Digest,
 }
 
-impl<E: KvEngine> Writer<E> {
-    fn new(writer: E::SstWriter) -> Self {
+impl Writer {
+    fn new(writer: RocksSstWriter) -> Self {
         Writer {
             writer,
             total_kvs: 0,
@@ -88,18 +85,9 @@ impl<E: KvEngine> Writer<E> {
         Ok(())
     }
 
-    fn update_raw_with(&mut self, key: &[u8], value: &[u8], need_checksum: bool) -> Result<()> {
-        self.total_kvs += 1;
-        self.total_bytes += (key.len() + value.len()) as u64;
-        if need_checksum {
-            self.checksum = checksum_crc64_xor(self.checksum, self.digest.clone(), key, value);
-        }
-        Ok(())
-    }
-
     // FIXME: we cannot get sst_info in [save_and_build_file], which may cause the
     // !Send type [RocksEnternalSstFileInfo] sent between threads.
-    fn finish_read(writer: E::SstWriter) -> Result<(u64, impl Read)> {
+    fn finish_read(writer: RocksSstWriter) -> Result<(u64, impl Read)> {
         let (sst_info, sst_reader) = writer.finish_read()?;
         Ok((sst_info.file_size(), sst_reader))
     }
@@ -162,33 +150,30 @@ impl<E: KvEngine> Writer<E> {
     }
 }
 
-pub struct BackupWriterBuilder<E: KvEngine> {
+pub struct BackupWriterBuilder {
     store_id: u64,
     limiter: Limiter,
     region: Region,
-    engine: E,
     compression_type: Option<SstCompressionType>,
     compression_level: i32,
     sst_max_size: u64,
     cipher: CipherInfo,
 }
 
-impl<E: KvEngine> BackupWriterBuilder<E> {
+impl BackupWriterBuilder {
     pub fn new(
         store_id: u64,
         limiter: Limiter,
         region: Region,
-        engine: E,
         compression_type: Option<SstCompressionType>,
         compression_level: i32,
         sst_max_size: u64,
         cipher: CipherInfo,
-    ) -> BackupWriterBuilder<E> {
+    ) -> BackupWriterBuilder {
         Self {
             store_id,
             limiter,
             region,
-            engine,
             compression_type,
             compression_level,
             sst_max_size,
@@ -196,12 +181,11 @@ impl<E: KvEngine> BackupWriterBuilder<E> {
         }
     }
 
-    pub fn build(&self, start_key: Vec<u8>, storage_name: &str) -> Result<BackupWriter<E>> {
+    pub fn build(&self, start_key: Vec<u8>, storage_name: &str) -> Result<BackupWriter> {
         let key = file_system::sha256(&start_key).ok().map(hex::encode);
         let store_id = self.store_id;
         let name = backup_file_name(store_id, &self.region, key, storage_name);
         BackupWriter::new(
-            self.engine.clone(),
             &name,
             self.compression_type,
             self.compression_level,
@@ -213,37 +197,34 @@ impl<E: KvEngine> BackupWriterBuilder<E> {
 }
 
 /// A writer writes txn entries into SST files.
-pub struct BackupWriter<E: KvEngine> {
+pub struct BackupWriter {
     name: String,
-    default: Writer<E>,
-    write: Writer<E>,
+    default: Writer,
+    write: Writer,
     limiter: Limiter,
     sst_max_size: u64,
     cipher: CipherInfo,
 }
 
-impl<E: KvEngine> BackupWriter<E> {
+impl BackupWriter {
     /// Create a new BackupWriter.
     pub fn new(
-        engine: E,
         name: &str,
         compression_type: Option<SstCompressionType>,
         compression_level: i32,
         limiter: Limiter,
         sst_max_size: u64,
         cipher: CipherInfo,
-    ) -> Result<BackupWriter<E>> {
-        let default = E::SstWriterBuilder::new()
+    ) -> Result<BackupWriter> {
+        let default = RocksSstWriterBuilder::new()
             .set_in_memory(true)
             .set_cf(CF_DEFAULT)
-            .set_db(&engine)
             .set_compression_type(compression_type)
             .set_compression_level(compression_level)
             .build(name)?;
-        let write = E::SstWriterBuilder::new()
+        let write = RocksSstWriterBuilder::new()
             .set_in_memory(true)
             .set_cf(CF_WRITE)
-            .set_db(&engine)
             .set_compression_type(compression_type)
             .set_compression_level(compression_level)
             .build(name)?;
@@ -336,98 +317,10 @@ impl<E: KvEngine> BackupWriter<E> {
     }
 }
 
-/// A writer writes Raw kv into SST files.
-pub struct BackupRawKvWriter<E: KvEngine> {
-    name: String,
-    cf: CfName,
-    writer: Writer<E>,
-    limiter: Limiter,
-    cipher: CipherInfo,
-    codec: KeyValueCodec,
-}
-
-impl<E: KvEngine> BackupRawKvWriter<E> {
-    /// Create a new BackupRawKvWriter.
-    pub fn new(
-        engine: E,
-        name: &str,
-        cf: CfNameWrap,
-        limiter: Limiter,
-        compression_type: Option<SstCompressionType>,
-        compression_level: i32,
-        cipher: CipherInfo,
-        codec: KeyValueCodec,
-    ) -> Result<BackupRawKvWriter<E>> {
-        let writer = <E>::SstWriterBuilder::new()
-            .set_in_memory(true)
-            .set_cf(cf.into())
-            .set_db(&engine)
-            .set_compression_type(compression_type)
-            .set_compression_level(compression_level)
-            .build(name)?;
-        Ok(BackupRawKvWriter {
-            name: name.to_owned(),
-            cf: cf.into(),
-            writer: Writer::new(writer),
-            limiter,
-            cipher,
-            codec,
-        })
-    }
-
-    /// Write Kv_pair to buffered SST files.
-    pub fn write<I>(&mut self, kv_pairs: I, need_checksum: bool) -> Result<()>
-    where
-        I: Iterator<Item = Result<KvPair>>,
-    {
-        for kv_pair in kv_pairs {
-            let (k, v) = match kv_pair {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("write raw kv"; "error" => ?e);
-                    return Err(Error::Other("occur an error when written raw kv".into()));
-                }
-            };
-
-            self.writer.write(&k, &v)?;
-            self.writer.update_raw_with(
-                &self.codec.decode_dst_encoded_key(&k)?,
-                self.codec.decode_dst_encoded_value(&v)?,
-                need_checksum,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Save buffered SST files to the given external storage.
-    pub async fn save(self, storage: &dyn ExternalStorage) -> Result<Vec<File>> {
-        let start = Instant::now();
-        let mut files = Vec::with_capacity(1);
-        if !self.writer.is_empty() {
-            let file = self
-                .writer
-                .save_and_build_file(
-                    &self.name,
-                    self.cf.into(),
-                    self.limiter.clone(),
-                    storage,
-                    &self.cipher,
-                )
-                .await?;
-            files.push(file);
-        }
-        BACKUP_RANGE_HISTOGRAM_VEC
-            .with_label_values(&["save_raw"])
-            .observe(start.saturating_elapsed().as_secs_f64());
-        Ok(files)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, path::Path};
 
-    use engine_traits::Iterable;
     use kvproto::encryptionpb;
     use tempfile::TempDir;
     use tikv::storage::TestEngineBuilder;
@@ -468,8 +361,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(map.len(), kv.len(), "{} {:?} {:?}", cf, map, kv);
-            for (k, v) in *kv {
-                assert_eq!(&v.to_vec(), map.get(&k.to_vec()).unwrap());
+            for &(k, v) in *kv {
+                assert_eq!(v, map.get(k).unwrap().as_slice());
             }
         }
     }
@@ -477,16 +370,6 @@ mod tests {
     #[tokio::test]
     async fn test_writer() {
         let temp = TempDir::new().unwrap();
-        let rocks = TestEngineBuilder::new()
-            .path(temp.path())
-            .cfs([
-                engine_traits::CF_DEFAULT,
-                engine_traits::CF_LOCK,
-                engine_traits::CF_WRITE,
-            ])
-            .build()
-            .unwrap();
-        let db = rocks.get_rocksdb();
         let backend = external_storage_export::make_local_backend(temp.path());
         let storage =
             external_storage_export::create_storage(&backend, Default::default()).unwrap();
@@ -496,7 +379,6 @@ mod tests {
         r.set_id(1);
         r.mut_peers().push(new_peer(1, 1));
         let mut writer = BackupWriter::new(
-            db.clone(),
             "foo",
             None,
             0,
@@ -514,7 +396,6 @@ mod tests {
 
         // Test write only txn.
         let mut writer = BackupWriter::new(
-            db.clone(),
             "foo1",
             None,
             0,
@@ -545,15 +426,11 @@ mod tests {
                 engine_traits::CF_WRITE,
                 &temp.path().join(files[0].get_name()),
             )],
-            &[(
-                engine_traits::CF_WRITE,
-                &[(&keys::data_key(&[b'a']), &[b'a'])],
-            )],
+            &[(engine_traits::CF_WRITE, &[(&keys::data_key(b"a"), b"a")])],
         );
 
         // Test write and default.
         let mut writer = BackupWriter::new(
-            db,
             "foo2",
             None,
             0,
@@ -598,16 +475,10 @@ mod tests {
                 ),
             ],
             &[
-                (
-                    engine_traits::CF_DEFAULT,
-                    &[(&keys::data_key(&[b'a']), &[b'a'])],
-                ),
+                (engine_traits::CF_DEFAULT, &[(&keys::data_key(b"a"), b"a")]),
                 (
                     engine_traits::CF_WRITE,
-                    &[
-                        (&keys::data_key(&[b'a']), &[b'a']),
-                        (&keys::data_key(&[b'b']), &[]),
-                    ],
+                    &[(&keys::data_key(b"a"), b"a"), (&keys::data_key(b"b"), &[])],
                 ),
             ],
         );

@@ -1,9 +1,8 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, marker::PhantomData};
+use std::marker::PhantomData;
 
-use ::tracker::{get_tls_tracker_token, with_tls_tracker};
-use engine_traits::{PerfContext, PerfContextExt, PerfContextKind};
+use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
 use protobuf::Message;
@@ -167,7 +166,6 @@ impl<E: Engine> Tracker<E> {
             _ => unreachable!(),
         }
 
-        self.with_perf_context(|perf_context| perf_context.start_observe());
         self.current_stage = TrackerState::ItemBegan(now);
     }
 
@@ -179,9 +177,6 @@ impl<E: Engine> Tracker<E> {
             if let Some(storage_stats) = some_storage_stats {
                 self.total_storage_stats.add(&storage_stats);
             }
-            self.with_perf_context(|perf_context| {
-                perf_context.report_metrics(&[get_tls_tracker_token()])
-            });
             self.current_stage = TrackerState::ItemFinished(now);
         } else {
             unreachable!()
@@ -360,11 +355,7 @@ impl<E: Engine> Tracker<E> {
         let region_id = self.req_ctx.context.get_region_id();
         let start_key = Key::from_raw(&self.req_ctx.lower_bound);
         let end_key = Key::from_raw(&self.req_ctx.upper_bound);
-        let reverse_scan = if let Some(reverse_scan) = self.req_ctx.is_desc_scan {
-            reverse_scan
-        } else {
-            false
-        };
+        let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
 
         tls_collect_query(
             region_id,
@@ -381,42 +372,6 @@ impl<E: Engine> Tracker<E> {
             self.buckets.as_ref(),
         );
         self.current_stage = TrackerState::Tracked;
-    }
-
-    fn with_perf_context<F, T>(&self, f: F) -> T
-    where
-        F: FnOnce(&mut Box<dyn PerfContext>) -> T,
-    {
-        thread_local! {
-            static SELECT: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static INDEX: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static ANALYZE_TABLE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static ANALYZE_INDEX: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static ANALYZE_FULL_SAMPLING: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static CHECKSUM_TABLE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static CHECKSUM_INDEX: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-            static TEST: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        }
-        let tls_cell = match self.req_tag {
-            ReqTag::select => &SELECT,
-            ReqTag::index => &INDEX,
-            ReqTag::analyze_table => &ANALYZE_TABLE,
-            ReqTag::analyze_index => &ANALYZE_INDEX,
-            ReqTag::analyze_full_sampling => &ANALYZE_FULL_SAMPLING,
-            ReqTag::checksum_table => &CHECKSUM_TABLE,
-            ReqTag::checksum_index => &CHECKSUM_INDEX,
-            ReqTag::test => &TEST,
-        };
-        tls_cell.with(|c| {
-            let mut c = c.borrow_mut();
-            let perf_context = c.get_or_insert_with(|| {
-                Box::new(E::Local::get_perf_context(
-                    PerfLevel::Uninitialized,
-                    PerfContextKind::Coprocessor(self.req_tag.get_str()),
-                )) as Box<dyn PerfContext>
-            });
-            f(perf_context)
-        })
     }
 }
 
@@ -457,7 +412,7 @@ mod tests {
     use pd_client::BucketMeta;
     use tikv_kv::RocksEngine;
 
-    use super::{PerfLevel, ReqContext, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
+    use super::{ReqContext, ReqTag, TLS_COP_METRICS, TimeStamp, Tracker};
     use crate::{coprocessor::ReqContextInner, storage::Statistics};
 
     #[test]
@@ -474,7 +429,6 @@ mod tests {
                 None,
                 TimeStamp::max(),
                 None,
-                PerfLevel::EnableCount,
                 None,
             );
             inner.lower_bound = vec![

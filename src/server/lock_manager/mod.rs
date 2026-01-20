@@ -8,13 +8,12 @@ pub mod waiter_manager;
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
 };
 
-use engine_traits::KvEngine;
 use kvproto::metapb::RegionEpoch;
 use pd_client::PdClient;
 use raftstore::coprocessor::CoprocessorHost;
@@ -33,14 +32,14 @@ use self::{
 };
 use crate::{
     server::{
-        lock_manager::deadlock::RoleChangeNotifier, resolve::StoreAddrResolver, Error, Result,
+        Error, Result, lock_manager::deadlock::RoleChangeNotifier, resolve::StoreAddrResolver,
     },
     storage::{
+        DynamicConfigs as StorageDynamicConfigs,
         lock_manager::{
             CancellationCallback, DiagnosticContext, KeyLockWaitInfo,
             LockManager as LockManagerTrait, LockWaitToken, UpdateWaitForEvent, WaitTimeout,
         },
-        DynamicConfigs as StorageDynamicConfigs,
     },
 };
 
@@ -195,10 +194,7 @@ impl LockManager {
     /// Creates a `RoleChangeNotifier` of the deadlock detector worker and
     /// registers it to the `CoprocessorHost` to observe the role change
     /// events of the leader region.
-    pub fn register_detector_role_change_observer(
-        &self,
-        host: &mut CoprocessorHost<impl KvEngine>,
-    ) {
+    pub fn register_detector_role_change_observer(&self, host: &mut CoprocessorHost) {
         let role_change_notifier = RoleChangeNotifier::new(self.detector_scheduler.clone());
         role_change_notifier.register(host);
     }
@@ -304,14 +300,13 @@ impl LockManagerTrait for LockManager {
 mod tests {
     use std::{thread, time::Duration};
 
-    use engine_test::kv::KvTestEngine;
     use futures::executor::block_on;
     use kvproto::metapb::{Peer, Region};
     use raft::StateRole;
     use raftstore::coprocessor::RegionChangeEvent;
     use security::SecurityConfig;
     use tikv_util::config::ReadableDuration;
-    use tracker::{TrackerToken, INVALID_TRACKER_TOKEN};
+    use tracker::{INVALID_TRACKER_TOKEN, TrackerToken};
     use txn_types::Key;
 
     use self::{deadlock::tests::*, metrics::*, waiter_manager::tests::*};
@@ -319,7 +314,7 @@ mod tests {
     use crate::storage::lock_manager::LockDigest;
 
     fn start_lock_manager() -> LockManager {
-        let mut coprocessor_host = CoprocessorHost::<KvTestEngine>::default();
+        let mut coprocessor_host = CoprocessorHost::default();
 
         let cfg = Config {
             wait_for_lock_timeout: ReadableDuration::millis(3000),

@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{hash_map::Entry, HashMap as StdHashMap},
+    collections::{HashMap as StdHashMap, hash_map::Entry},
     fs, mem,
     net::SocketAddr,
     ops,
@@ -14,22 +14,22 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cdc::{metrics::*, CdcEvent, Conn, ConnId};
+use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
-use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::{http, StatusCode};
+use grpcio_health::{HealthService, ServingStatus, create_health};
+use hyper::{StatusCode, http};
 use kvengine::{
-    dfs::S3Fs,
-    table::{InnerKey, SnapVersion},
-    Engine, IdVer, ShardMeta, ShardTag, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
+    Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
+    dfs::Dfs,
+    table::{InnerKey, SnapVersion, tiny_meta},
 };
 use kvproto::{
     cdcpb,
     cdcpb::{
-        create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
-        ResolvedTs,
+        ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType, ResolvedTs,
+        create_change_data,
     },
     metapb, pdpb,
     pdpb::StoreStats,
@@ -38,20 +38,21 @@ use kvproto::{
 };
 use log_wrappers::Value as LogValue;
 use merged_engine::{
-    peer_is_skippable, ForceStop, MergedEngine, MergedEngineContext, StoreProgress,
+    ForceStop, MergedEngine, MergedEngineContext, StoreProgress, peer_is_skippable,
 };
 use native_br::{
-    common::{assemble_wal_chunks, collect_wal_chunks_with_retry, CollectWalChunksContext},
+    common::{CollectWalChunksContext, assemble_wal_chunks, collect_wal_chunks_with_retry},
+    error::Error as BrError,
     wal::AssembledWalData,
 };
 use pd_client::{
-    util::{check_resp_header, get_all_stores_except_tiflash},
     PdClient, RegionStat,
+    util::{check_resp_header, get_all_stores_except_tiflash},
 };
-use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
+use rfengine::{MIN_EPOCH_ROTATE_LEN, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tikv_util::{
     box_err, box_try, codec, debug, error,
     future::paired_future_callback,
@@ -65,7 +66,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
+    CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
+    ReplicationService, ReplicationWorkerConfig, Result,
+    apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
     },
@@ -76,15 +79,13 @@ use crate::{
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
-        build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc,
-        send_request_to_store, ArcTimeStamp, ResolvedTsStats, DISPATCH_CDC_TIMEOUT,
+        ArcTimeStamp, DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
+        keyspace_prefix_len, post_to_ticdc, send_request_to_store,
     },
     wal::{
-        StoreTargetAndLag, StoreWalProgresses, UpdateWalResult, WalCache, WalProgressFetcher,
-        WalProgressTargets,
+        StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
+        WalProgressFetcher, WalProgressTargets,
     },
-    CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
-    ReplicationService, ReplicationWorkerConfig, Result,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
@@ -170,7 +171,7 @@ impl Drop for ReplicationWorker {
 impl ReplicationWorker {
     pub fn new(
         pd: Arc<dyn PdClient>,
-        fs: Arc<S3Fs>,
+        fs: Arc<dyn Dfs>,
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
@@ -355,6 +356,7 @@ impl ReplicationWorker {
             sp_mgr.shutdown();
         }
         self.shutdown_report_region_loops();
+        self.merged_engine.close();
     }
 
     fn shutdown_report_region_loops(&mut self) {
@@ -489,8 +491,12 @@ impl ReplicationWorker {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
             }
-            CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
-                self.handle_remove_keyspace_service(keyspace_id, cb);
+            CdcMsg::RemoveKeyspace {
+                keyspace_id,
+                force,
+                cb,
+            } => {
+                self.handle_remove_keyspace_service(keyspace_id, force, cb);
             }
             CdcMsg::NewTask {
                 keyspace_id,
@@ -975,8 +981,7 @@ impl ReplicationWorker {
         for pending_event in pending_events {
             trace!(
                 "{} handle_register_result: send pending event {:?}",
-                tag,
-                pending_event
+                tag, pending_event
             );
             sink.unbounded_send(CdcEvent::Event(pending_event), false)
                 .map_err(|e| cdc::Error::from(e))?;
@@ -1200,6 +1205,15 @@ impl ReplicationWorker {
 
         let merged_store_id = self.merged_store_id();
         info!("send_resolved_ts"; "last_update_ts" => self.last_update_ts, "store" => merged_store_id);
+
+        if self.region_delegates.is_empty() {
+            self.resolved_ts_stats = Some(ResolvedTsStats {
+                min_ts: self.last_update_ts,
+                ..Default::default()
+            });
+            return Ok(());
+        }
+
         self.resolved_regions.clear();
         let mut stats = ResolvedTsStats::default();
         for (&region_id, delegate) in &mut self.region_delegates {
@@ -1207,7 +1221,7 @@ impl ReplicationWorker {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
 
-            let Some(region_is_synced) = self.merged_engine.region_is_synced(region_id) else {
+            let Some(region_progress) = self.merged_engine.mut_region_progress(region_id) else {
                 // The region is newly inserted but not start to sync yet.
                 warn!(
                     "{} send_resolved_ts: region not in merged_engine, skip",
@@ -1216,9 +1230,9 @@ impl ReplicationWorker {
                 stats.record_unresolved_region(region_id);
                 continue;
             };
-            if !region_is_synced {
+            if !region_progress.is_synced() {
                 info!("{} send_resolved_ts: region is not synced, skip", tag;
-                    "progress" => ?self.merged_engine.get_region_progress(region_id));
+                    "progress" => ?region_progress);
                 if let Some(ts) = delegate.resolved_ts() {
                     stats.record_resolved_region(region_id, ts);
                 } else {
@@ -1227,10 +1241,11 @@ impl ReplicationWorker {
                 continue;
             }
 
+            let safe_target_ts = region_progress.update_safe_target_ts(tag, self.last_update_ts);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(self.last_update_ts))
+                .and_then(|r| r.resolve(self.last_update_ts.min(safe_target_ts)))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
@@ -1324,8 +1339,42 @@ impl ReplicationWorker {
         let update_stores_res =
             self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
         debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
+
+        // Handle errors on finished for easy.
+        // Errors happen during not finished will be retried in next loop.
         let synced_target_ts = match update_stores_res {
-            UpdateWalResult::Finished { .. } => Some(target_ts),
+            UpdateWalResult::Finished { errors, .. }
+                if errors.len() <= self.tolerate_store_err() =>
+            {
+                for err in errors {
+                    if let Some(target) = err.target {
+                        let store_id_str = target.store_id.to_string();
+                        REP_UPDATE_STORE_COUNTER
+                            .with_label_values(&[&store_id_str, "on_error_advance_target"])
+                            .inc();
+                        warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
+                                "err" => ?err.err, "store" => self.merged_store_id());
+                        self.merged_engine.update_store_progress(
+                            target.store_id,
+                            target.epoch,
+                            target.offset,
+                        );
+                    }
+                }
+                Some(target_ts)
+            }
+            UpdateWalResult::Finished { errors, .. } => {
+                if errors
+                    .iter()
+                    .any(|err| matches!(err.err, Error::StoreUnhealthy { .. }))
+                {
+                    let target = self.wal_progress_targets.pop_front();
+                    debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
+                }
+                return Err(Error::UpdateStores(
+                    errors.into_iter().map(|e| e.err).collect(),
+                ));
+            }
             UpdateWalResult::NotFinished { wal_size } => {
                 info!("maybe_update_merged_engine: update_stores not finished";
                     "store" => self.merged_store_id(), "wal_size" => wal_size,
@@ -1488,7 +1537,10 @@ impl ReplicationWorker {
             debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
             let target = target_and_lag.target;
             let Some(target) = target else {
-                errors.push(box_err!("target store not ready: {}", store_id));
+                errors.push(UpdateWalError {
+                    err: Error::StoreUnhealthy { store_id },
+                    target: None,
+                });
                 continue;
             };
             let store_id_str = format!("{store_id}");
@@ -1504,19 +1556,29 @@ impl ReplicationWorker {
                         .with_label_values(&[&store_id_str, x.metric_label()])
                         .inc();
                     match x {
-                        UpdateWalResult::Finished { wal_size } => total_wal_size += wal_size,
+                        UpdateWalResult::Finished { wal_size, .. } => total_wal_size += wal_size,
                         UpdateWalResult::NotFinished { wal_size } => {
                             total_wal_size += wal_size;
                             finished = false;
                         }
                     }
                 }
+                Err(err @ Error::BrError(BrError::WalChunkIntegrityError(_))) => {
+                    REP_UPDATE_STORE_COUNTER
+                        .with_label_values(&[&store_id_str, "wal_integrity_error"])
+                        .inc();
+                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
+                    errors.push(UpdateWalError {
+                        err,
+                        target: Some(target),
+                    });
+                }
                 Err(err) => {
                     REP_UPDATE_STORE_COUNTER
                         .with_label_values(&[&store_id_str, "error"])
                         .inc();
                     warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(err);
+                    errors.push(UpdateWalError { err, target: None });
                 }
             }
             REP_UPDATE_STORE_DURATION
@@ -1528,19 +1590,23 @@ impl ReplicationWorker {
                 break;
             }
         }
-        if errors.len() <= self.tolerate_store_err() {
-            let res = if finished {
-                UpdateWalResult::Finished {
-                    wal_size: total_wal_size,
-                }
-            } else {
-                UpdateWalResult::NotFinished {
-                    wal_size: total_wal_size,
-                }
-            };
-            return Ok(res);
-        }
-        Err(errors.pop().unwrap())
+        let res = if finished {
+            UpdateWalResult::Finished {
+                wal_size: total_wal_size,
+                errors,
+            }
+        } else {
+            // The `errors` are dropped.
+            // As the progress of stores with errors are not advanced,
+            // they will be retried in next round.
+            if !errors.is_empty() {
+                info!("update_stores: not finished with errors"; "errors" => ?errors);
+            }
+            UpdateWalResult::NotFinished {
+                wal_size: total_wal_size,
+            }
+        };
+        Ok(res)
     }
 
     fn get_decreasing_stores_lag(
@@ -1586,7 +1652,10 @@ impl ReplicationWorker {
             "store" => store_id, "current" => %store_progress, "target" => %target);
         if store_progress >= target {
             debug!("update_store_wal: store is up-to-date"; "store" => store_id);
-            return Ok(UpdateWalResult::Finished { wal_size: 0 });
+            return Ok(UpdateWalResult::Finished {
+                wal_size: 0,
+                errors: vec![],
+            });
         }
 
         let get_end_off = |epoch: u32| {
@@ -1677,6 +1746,7 @@ impl ReplicationWorker {
         }
         Ok(UpdateWalResult::Finished {
             wal_size: total_wal_size,
+            errors: vec![],
         })
     }
 
@@ -1859,6 +1929,9 @@ impl ReplicationWorker {
         let runtime = self.runtime.handle().clone();
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
+        // Pause meta pack compaction during prepare shards. Otherwise, the prepared
+        // files may be compacted before load shards into kvengine.
+        let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
         let http_client = self.http_client.clone();
         tokio::spawn(tikv_util::init_task_local(async move {
             let start_time = Instant::now_coarse();
@@ -1879,6 +1952,8 @@ impl ReplicationWorker {
             // Note that the rfengine will update at the same time. So during load shards,
             // we will prepare again.
             let prepare_time = Instant::now_coarse();
+            let compact_guard: Option<tiny_meta::CompactPauseGuard> =
+                meta_pack_compact_keeper.map(|x| x.pause());
             {
                 let scheduler = scheduler.clone();
                 let kv = kv.clone();
@@ -1914,6 +1989,8 @@ impl ReplicationWorker {
             // Load shards.
             let load_shards_time = Instant::now_coarse();
             let cb_with_log = move |res: Result<()>| {
+                drop(compact_guard);
+
                 let end_time = Instant::now_coarse();
                 info!("add_keyspace: {:?}", &res;
                     "keyspace" => keyspace_id,
@@ -2033,9 +2110,13 @@ impl ReplicationWorker {
             .map_err(Into::into)
     }
 
+    // Use force with caution: it should only be used after confirming TiCDC has
+    // no changefeeds for this keyspace. This is a workaround for states becoming
+    // inconsistent between replication worker and TiCDC.
     fn handle_remove_keyspace_service(
         &mut self,
         keyspace_id: u32,
+        force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
@@ -2049,8 +2130,17 @@ impl ReplicationWorker {
             HashMapEntry::Occupied(e) => {
                 let svc = &e.get().service;
                 if !svc.get_states().feeds.is_empty() {
-                    cb(Err(Error::OtherError("changefeeds not empty".into())));
-                    return;
+                    let feed_keys: Vec<String> = svc.get_states().feeds.keys().cloned().collect();
+                    warn!(
+                        "remove_keyspace: changefeeds not empty";
+                        "keyspace" => keyspace_id,
+                        "feeds" => ?feed_keys
+                    );
+
+                    if !force {
+                        cb(Err(Error::OtherError("changefeeds not empty".into())));
+                        return;
+                    }
                 }
                 e.remove()
             }
@@ -2062,7 +2152,6 @@ impl ReplicationWorker {
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
-            self.merged_engine.remove_shard(region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
         self.runtime.spawn(async move {

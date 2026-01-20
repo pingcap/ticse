@@ -15,31 +15,30 @@ use kvproto::kvrpcpb::{
 };
 use tikv_kv::SnapshotExt;
 use txn_types::{
-    insert_old_value_if_resolved, Key, Mutation, OldValue, OldValues, ReqType, TimeStamp, TxnExtra,
-    Write, WriteType,
+    Key, Mutation, OldValue, OldValues, ReqType, TimeStamp, TxnExtra, Write, WriteType,
+    insert_old_value_if_resolved,
 };
 
 use super::ReaderWithStats;
 use crate::storage::{
+    Context, Error as StorageError, ProcessResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{
-        has_data_in_range, has_data_in_range_async, Error as MvccError,
-        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
-        TxnCommitRecord,
+        Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult,
+        SnapshotReader, TxnCommitRecord, has_data_in_range, has_data_in_range_async,
     },
     txn::{
+        Error, ErrorInner, Result,
         actions::prewrite::{
-            prewrite, prewrite_async, CommitKind, TransactionKind, TransactionProperties,
+            CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async,
         },
         commands::{
             Command, CommandExt, ReleasedLocks, ResponsePolicy, TypedCommand, WriteCommand,
             WriteContext, WriteResult,
         },
-        Error, ErrorInner, Result,
     },
     types::PrewriteResult,
-    Context, Error as StorageError, ProcessResult, Snapshot,
 };
 
 pub(crate) const FORWARD_MIN_MUTATIONS_NUM: usize = 12;
@@ -916,15 +915,16 @@ pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
 #[cfg(test)]
 mod tests {
     use concurrency_manager::ConcurrencyManager;
-    use engine_rocks::ReadPerfInstant;
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::{Assertion, Context, ExtraOp};
     use txn_types::{Key, Mutation, TimeStamp};
 
     use super::*;
     use crate::storage::{
-        mvcc::{tests::*, Error as MvccError, ErrorInner as MvccErrorInner},
+        Engine, MockLockManager, Snapshot, Statistics, TestEngineBuilder,
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, tests::*},
         txn::{
+            Error, ErrorInner,
             actions::{
                 acquire_pessimistic_lock::tests::must_pessimistic_locked,
                 tests::{
@@ -936,17 +936,15 @@ mod tests {
                 check_txn_status::tests::must_success as must_check_txn_status,
                 test_util::{
                     commit, pessimistic_prewrite_with_cm, prewrite, prewrite_command,
-                    prewrite_with_cm, rollback,
+                    prewrite_with_cm,
                 },
             },
             tests::{
                 must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_err, must_commit,
                 must_prewrite_put_err_impl, must_prewrite_put_impl, must_rollback,
             },
-            Error, ErrorInner,
         },
         types::TxnStatus,
-        Engine, MockLockManager, Snapshot, Statistics, TestEngineBuilder,
     };
 
     fn inner_test_prewrite_skip_constraint_check(pri_key_number: u8, write_num: usize) {
@@ -1065,57 +1063,6 @@ mod tests {
             FORWARD_MIN_MUTATIONS_NUM as u8,
             FORWARD_MIN_MUTATIONS_NUM + 1,
         );
-    }
-
-    #[test]
-    fn test_prewrite_skip_too_many_tombstone() {
-        use engine_rocks::{set_perf_level, PerfLevel};
-
-        use crate::server::gc_worker::gc_by_compact;
-        let mut mutations = Vec::default();
-        let pri_key_number = 0;
-        let pri_key = &[pri_key_number];
-        for i in 0..40 {
-            mutations.push(Mutation::make_insert(
-                Key::from_raw(&[b'z', i as u8]),
-                b"100".to_vec(),
-            ));
-        }
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let keys: Vec<Key> = mutations.iter().map(|m| m.key().clone()).collect();
-        let mut statistic = Statistics::default();
-        prewrite(
-            &mut engine,
-            &mut statistic,
-            mutations.clone(),
-            pri_key.to_vec(),
-            100,
-            None,
-        )
-        .unwrap();
-        // Rollback to make tombstones in lock-cf.
-        rollback(&mut engine, &mut statistic, keys, 100).unwrap();
-        // Gc rollback flags store in write-cf to make sure the next prewrite operation
-        // will skip seek write cf.
-        gc_by_compact(&mut engine, pri_key, 101);
-        set_perf_level(PerfLevel::EnableTimeExceptForMutex);
-        let perf = ReadPerfInstant::new();
-        let mut statistic = Statistics::default();
-        while mutations.len() > FORWARD_MIN_MUTATIONS_NUM + 1 {
-            mutations.pop();
-        }
-        prewrite(
-            &mut engine,
-            &mut statistic,
-            mutations,
-            pri_key.to_vec(),
-            110,
-            None,
-        )
-        .unwrap();
-        let d = perf.delta();
-        assert_eq!(1, statistic.write.seek);
-        assert_eq!(d.internal_delete_skipped_count, 0);
     }
 
     #[test]
@@ -1547,7 +1494,7 @@ mod tests {
         use engine_traits::{IterOptions, ReadOptions};
         use kvproto::kvrpcpb::ExtraOp;
 
-        use crate::storage::{kv::Result, CfName, ConcurrencyManager, MockLockManager, Value};
+        use crate::storage::{CfName, ConcurrencyManager, MockLockManager, Value, kv::Result};
         #[derive(Clone)]
         struct MockSnapshot;
 
@@ -1588,7 +1535,6 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
-                    raw_ext: None,
                 }
             };
         }
@@ -1657,7 +1603,7 @@ mod tests {
             async_apply_prewrite: bool,
         }
 
-        let cases = vec![
+        let cases = [
             Case {
                 // basic case
                 expected: ResponsePolicy::OnApplied,
@@ -1759,7 +1705,6 @@ mod tests {
                 extra_op: ExtraOp::Noop,
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
-                raw_ext: None,
             };
             let mut engine = TestEngineBuilder::new().build().unwrap();
             let snap = engine.snapshot(Default::default()).unwrap();
@@ -1870,7 +1815,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1898,7 +1842,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1980,7 +1923,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -2012,7 +1954,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -2282,7 +2223,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2306,7 +2246,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2513,7 +2452,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let res = prewrite_cmd.cmd.process_write(snap, context).unwrap();

@@ -12,9 +12,8 @@ use std::{
 };
 
 use collections::HashMap;
-use engine_panic::PanicEngine;
-use engine_traits::{CfName, IterOptions, ReadOptions, CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{future, stream, Future, Stream};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
+use futures::{Future, Stream, future, stream};
 use kvproto::kvrpcpb::Context;
 use txn_types::{Key, Value};
 
@@ -77,9 +76,9 @@ impl Default for BTreeEngine {
 
 impl Engine for BTreeEngine {
     type Snap = BTreeEngineSnapshot;
-    type Local = PanicEngine;
+    type Local = BTreeEngine;
 
-    fn kv_engine(&self) -> Option<PanicEngine> {
+    fn kv_engine(&self) -> Option<BTreeEngine> {
         unimplemented!();
     }
 
@@ -300,7 +299,7 @@ pub mod tests {
     use engine_traits::IterOptions;
 
     use super::{
-        super::{tests::*, CfStatistics, TEST_ENGINE_CFS},
+        super::{CfStatistics, TEST_ENGINE_CFS, tests::*},
         *,
     };
     use crate::{Cursor, ScanMode};

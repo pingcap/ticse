@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 #![feature(let_chains)]
-#![feature(extract_if)]
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
@@ -31,7 +30,6 @@ pub use metrics::{
 };
 pub mod peers;
 pub mod service_worker;
-pub mod traits;
 pub mod utils;
 mod write_batch;
 pub mod writer;
@@ -46,7 +44,6 @@ pub use log_batch::RaftLogOp;
 use metrics::*;
 use thiserror::Error as ThisError;
 use tikv_util::errors::IoError;
-pub use traits::*;
 pub use utils::*;
 pub use write_batch::WriteBatch;
 pub use writer::*;
@@ -87,6 +84,8 @@ pub enum Error {
     AsyncWriterDisabled,
     #[error("max batch size exceeded")]
     MaxBatchSizeExceeded,
+    #[error("compact worker force stopped")]
+    CompactWorkerForceStop,
     #[error("Other error: {0}")]
     Other(String),
     #[error("dfs error: {0}")]

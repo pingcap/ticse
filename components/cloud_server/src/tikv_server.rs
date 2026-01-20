@@ -20,11 +20,11 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
-    thread, u64,
+    sync::{Arc, Once},
+    thread,
 };
 
-use api_version::{dispatch_api_version, KvFormat};
+use api_version::{KvFormat, dispatch_api_version};
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
@@ -36,9 +36,10 @@ use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use kvengine::{
-    dfs::Dfs,
-    limiter::{LimiterOptions, StoreLimiter},
     IoContext,
+    dfs::Dfs,
+    ia::util::IaConfig,
+    limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
@@ -46,28 +47,22 @@ use kvproto::{
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl, PdClient, RpcClient, INVALID_ID,
+    INVALID_ID, PdClient, RpcClient, metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{
-    coprocessor::{
-        BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
-        RawConsistencyCheckObserver,
-    },
-    RegionInfoAccessor,
-};
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
     TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
-    store::{
-        load_raft_engine_meta, BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator,
-        RaftBatchSystem, StoreMeta, StoreMsg, PENDING_MSG_CAP,
-    },
     RaftRouter,
+    store::{
+        BlackList, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator,
+        RaftBatchSystem, StoreMeta, StoreMsg, load_raft_engine_meta,
+    },
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -76,27 +71,24 @@ use tikv::{
     coprocessor,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
-        config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
-        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
+        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, config::Config as ServerConfig,
+        lock_manager::LockManager,
     },
     storage::{
-        mvcc::MvccConsistencyCheckObserver,
-        txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
+        txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
 };
-use tikv_kv::Engine;
 use tikv_util::{
-    check_environment_variables,
-    config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
+    PANIC_REGION_FILE_PREFIX, check_environment_variables,
+    config::{ReadableDuration, ReadableSize, VersionTrack, ensure_dir_exist},
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
+    sys::{SysQuota, register_memory_usage_high_water, thread::ThreadBuildWrapper},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
-    PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
 
@@ -104,7 +96,7 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
-    server::Server,
+    server::{GRPC_THREAD_PREFIX, Server},
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
@@ -137,7 +129,7 @@ pub struct TikvServer {
     raft_kv: Option<RaftKv>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
-    coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    coprocessor_host: Option<CoprocessorHost>,
     to_stop: Vec<Box<dyn Stop>>,
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
@@ -228,14 +220,20 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-        {
-            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-            Arc::new(builtin_dfs)
-        } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFs::new())
-        } else {
-            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
+        let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
+            "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
+            _ => {
+                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
+                    info!("disable IA because builtin DFS is used");
+                    config.kvengine.ia = IaConfig::disabled();
+                    let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+                    Arc::new(builtin_dfs)
+                } else if dfs_conf.s3_endpoint == "memory" {
+                    Arc::new(kvengine::dfs::InMemFs::new())
+                } else {
+                    kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
+                }
+            }
         };
 
         (security_mgr, env, pd_client, dfs)
@@ -438,13 +436,10 @@ impl TikvServer {
         if !config.rocksdb.wal_dir.is_empty() {
             ensure_dir_exist(&config.rocksdb.wal_dir).unwrap();
         }
-        if config.raft_engine.enable {
-            ensure_dir_exist(&config.raft_engine.config().dir).unwrap();
-        } else {
-            ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
-            if !config.raftdb.wal_dir.is_empty() {
-                ensure_dir_exist(&config.raftdb.wal_dir).unwrap();
-            }
+
+        ensure_dir_exist(&config.raft_store.raftdb_path).unwrap();
+        if !config.raftdb.wal_dir.is_empty() {
+            ensure_dir_exist(&config.raftdb.wal_dir).unwrap();
         }
 
         check_system_config(&config);
@@ -795,22 +790,6 @@ impl TikvServer {
         }
         let importer = Arc::new(importer);
 
-        // `ConsistencyCheckObserver` must be registered before `Node::start`.
-        let safe_point = Arc::new(AtomicU64::new(0));
-        let observer = match self.config.coprocessor.consistency_check_method {
-            ConsistencyCheckMethod::Mvcc => {
-                BoxConsistencyCheckObserver::new(MvccConsistencyCheckObserver::new(safe_point))
-            }
-            ConsistencyCheckMethod::Raw => {
-                BoxConsistencyCheckObserver::new(RawConsistencyCheckObserver::default())
-            }
-        };
-        self.coprocessor_host
-            .as_mut()
-            .unwrap()
-            .registry
-            .register_consistency_check_observer(100, observer);
-
         node.start(
             self.raw_engines.clone(),
             Box::new(server.transport()),
@@ -845,7 +824,6 @@ impl TikvServer {
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
-            raft_kv.kv_engine().unwrap(),
             servers.importer.clone(),
         );
         if servers
@@ -881,7 +859,7 @@ impl TikvServer {
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
         let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        let backup_service = backup::Service::new(backup_scheduler);
         if servers
             .server
             .register_service(create_backup(backup_service))
@@ -894,11 +872,9 @@ impl TikvServer {
             servers.node.id(),
             raft_kv.clone(),
             self.region_info_accessor.clone(),
-            raft_kv.kv_engine().unwrap(),
             self.config.backup.clone(),
             self.concurrency_manager.clone(),
             self.config.storage.api_version(),
-            None,
         );
         self.cfg_controller.as_mut().unwrap().register(
             tikv::config::Module::Backup,
@@ -1157,10 +1133,12 @@ impl TikvServer {
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
+        kv_opts.set_build_fts_index(conf.kvengine.build_fts_index);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
+        kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
         kv_opts.low_space_threshold = conf
             .storage
@@ -1193,6 +1171,7 @@ impl TikvServer {
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
+            true,
         )?;
         Ok((kv_engine, sender, receiver))
     }

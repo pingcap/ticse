@@ -1,27 +1,28 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(any(test, feature = "testexport"))]
+use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     fmt::{Display, Formatter},
     fs,
-    fs::{create_dir_all, File, OpenOptions},
+    fs::{File, OpenOptions, create_dir_all},
     mem,
     ops::{Deref, DerefMut},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use engine_traits::ObjectStorage;
-use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
-use kvengine::dfs::{Dfs, S3Fs};
+use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
+use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -39,7 +40,7 @@ use tikv_util::{
 use crate::{
     config::Config,
     log_batch::{RaftLogBlock, RaftLogs},
-    manifest::{manifest_path, persist_change_set, Manifest},
+    manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
     service_worker::{ServiceTask, ServiceWorker, WalProgress},
@@ -55,53 +56,6 @@ pub const MAX_EPOCH_BACKWARD: u32 = 64;
 pub const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
-/// It stores part of raft logs and states(key/value pair) in memory and
-/// persists them to disk.
-///
-/// A typical directory structure is:
-///   .
-///   ├── {epoch}.wal
-///   ├── {epoch}.states
-///   ├── {epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog
-///   ├── {epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog
-///   ├── ...
-///   └── recycle
-///       └── {epoch}.wal
-///       └── {epoch}.wal
-///       └── ...
-///
-/// # Memory Layout
-///
-/// `RfEngine` contains all raft group states and non-truncated logs in memory,
-/// so that it can get raft logs quickly.
-///
-/// # WAL
-///
-/// `RfEngine` writes all raft groups' logs and states to a WAL file
-/// sequentially. When the WAL file size exceeds the threshold, it triggers
-/// rotation and switching to a new WAL file. The name of a WAL file is
-/// `{epoch}.wal`. Epoch increases when rotating.
-///
-/// ## Rotation
-///
-/// Rotation splits the data of a WAL file to several files:
-///   - `{epoch}.states`: Contains **all** raft groups states, not just states
-///     in the corresponding WAL file.
-///   The old states file will be removed after rewriting.
-///
-///   - `{epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog`: Contains
-///     logs in
-///   [first_log_index, last_log_index) of a single raft group.
-///
-/// After splitting, the WAL file is moved to the `recycle` directory for later
-/// use. `RfEngine` recycles old WAL files for better I/O performance. To
-/// distinguish between old data and new data, the data format of WAL contains
-/// epoch, i.e., valid data's epoch equals the epoch in the WAL file name.
-///
-/// # Garbage Collection
-///
-/// Raft logs that has been applied and persisted to FSM can be truncated. All
-/// in-memory logs and `rlog` files before the truncated index will be removed.
 #[derive(Clone)]
 pub struct RfEngine {
     core: Arc<RfEngineCore>,
@@ -161,6 +115,9 @@ pub struct RfEngineCore {
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 
     _lock: fslock::LockFile, // hold lock to avoid release
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) compact_force_stop: Arc<AtomicBool>,
 }
 
 impl Deref for RfEngineCore {
@@ -230,6 +187,8 @@ impl RfEngineCore {
             )?)
         };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
+        #[cfg(any(test, feature = "testexport"))]
+        let compact_force_stop = Arc::new(AtomicBool::new(false));
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
@@ -245,13 +204,17 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             _lock: lock,
+            #[cfg(any(test, feature = "testexport"))]
+            compact_force_stop: compact_force_stop.clone(),
         };
-        let (async_epoch_id, async_offset) = en.load(&manifest)?;
+        let async_epoch_offset = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
         }
         {
-            let async_wal_writer = if en.is_async_wal_enabled() {
+            let async_wal_writer = if let Some((async_epoch_id, async_offset)) = async_epoch_offset
+            {
+                debug_assert!(en.is_async_wal_enabled());
                 let mut async_wal_writer =
                     WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
                 async_wal_writer.open_file(async_epoch_id, async_offset)?;
@@ -260,16 +223,11 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<S3Fs>)> = if cfg
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if cfg
                 .lightweight_backup
                 && dfs.is_some()
             {
-                let s3fs = dfs.unwrap().get_s3fs();
-                if s3fs.is_none() {
-                    warn!("lightweight backup is enabled, but dfs is not configured for S3");
-                    None
-                } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
-                {
+                if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
                     en.dfs_worker_healthy.set_unhealthy();
                     error!(
@@ -286,7 +244,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                     );
-                    Some((cfg, s3fs.unwrap()))
+                    Some((cfg, dfs.unwrap()))
                 }
             } else {
                 None
@@ -302,7 +260,6 @@ impl RfEngineCore {
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
                 cfg,
-                async_epoch_id,
                 async_wal_writer,
                 service_rx,
                 manifest,
@@ -310,6 +267,8 @@ impl RfEngineCore {
                 lightweight_backup_args,
                 dfs_worker_healthy,
                 compact_rate_limiter,
+                #[cfg(any(test, feature = "testexport"))]
+                compact_force_stop,
             );
             let join_handle = thread::spawn(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
@@ -365,6 +324,10 @@ impl RfEngineCore {
     }
 
     pub fn stop_worker(&self, force: bool) {
+        #[cfg(any(test, feature = "testexport"))]
+        if force {
+            self.compact_force_stop.store(true, Ordering::SeqCst);
+        }
         let mut handle = self.service_worker_handle.lock().unwrap();
         if let Some(h) = handle.take() {
             self.try_send_task(ServiceTask::Close { force });
@@ -439,7 +402,7 @@ impl RfEngineCore {
         let dependants = self.dependants.pin();
         dependants
             .get(&region_id)
-            .map_or(false, |hs| !hs.read().unwrap().is_empty())
+            .is_some_and(|hs| !hs.read().unwrap().is_empty())
     }
 
     pub fn pending_compaction_wals(&self) -> u8 {
@@ -558,6 +521,19 @@ impl RfEngineCore {
             }
         }
     }
+
+    pub fn clone_for_keyspace(
+        &self,
+        keyspace_id: u32,
+        target_dir: &Path,
+        cfg: &Config,
+    ) -> Result<RfEngine> {
+        let mut new_engine = Self::open(target_dir, cfg, None, None)?;
+        new_engine.peers = self.peers.clone_keyspace(keyspace_id);
+        Ok(RfEngine {
+            core: Arc::new(new_engine),
+        })
+    }
 }
 
 pub(crate) fn get_delayed_to_epoch_id(manifest: &ChangeSet) -> u32 {
@@ -575,7 +551,7 @@ fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Co
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
-    keyspace_id: Option<u32>,
+    keyspace_ids: Option<&[u32]>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
@@ -601,9 +577,11 @@ fn restore_all_raft_logs_with_snap_rlog_file(
         Ok(())
     };
 
-    if let Some(keyspace_id) = keyspace_id {
-        if let Some(keyspace_meta) = raft_meta.raft_logs.get(&keyspace_id) {
-            handle_keyspace(keyspace_meta)?;
+    if let Some(keyspace_ids) = keyspace_ids {
+        for keyspace_id in keyspace_ids {
+            if let Some(keyspace_meta) = raft_meta.raft_logs.get(keyspace_id) {
+                handle_keyspace(keyspace_meta)?;
+            }
         }
     } else {
         for (_, keyspace_meta) in raft_meta.raft_logs {
@@ -614,7 +592,7 @@ fn restore_all_raft_logs_with_snap_rlog_file(
 }
 
 pub fn find_latest_snapshot(
-    object_storage: Arc<dyn ObjectStorage>,
+    dfs: Arc<dyn Dfs>,
     prefix: &str,
     store_id: u64,
     epoch_id: u32,
@@ -626,7 +604,7 @@ pub fn find_latest_snapshot(
     };
 
     // Find the latest snapshot smaller than cluster_backup epoch.
-    let snapshot = match object_storage.list_objects(
+    let snapshot = match dfs.list_objects(
         &snapshot_rlog_key_suffix(start_epoch - 1),
         Some(&snapshot_rlog_key_prefix(store_id)),
         Some(MAX_EPOCH_BACKWARD),
@@ -660,7 +638,7 @@ pub fn find_latest_snapshot(
 // to epoch of the backup.
 pub fn lightweight_restore(
     store_id: u64,
-    keyspace_id: Option<u32>,
+    keyspace_ids: Option<Vec<u32>>,
     dir: &Path,
     snap_epoch: u32,
     snap_meta: Bytes,
@@ -675,22 +653,27 @@ pub fn lightweight_restore(
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
+        restore_all_raft_logs_with_snap_rlog_file(
+            keyspace_ids.as_deref(),
+            &snap_store_meta,
+            dir,
+            &snap_rlog,
+        )?;
     }
     let dur_restore_rlogs = start_time.saturating_elapsed();
 
-    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_id);
+    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_ids);
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(manifest_path(dir))
         .ctx("open manifest")?;
-    if let Some(keyspace_id) = keyspace_id {
+    if let Some(keyspace_ids) = keyspace_ids {
         let before = snap_store_meta.get_manifest().peers.len();
-        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
+        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), &keyspace_ids);
         let after = snap_store_meta.get_manifest().peers.len();
-        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => ?keyspace_ids);
     }
     persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
         .ctx("persist change set")?;
@@ -701,14 +684,15 @@ pub fn lightweight_restore(
     Ok(snap_store_meta.get_manifest().epoch_id)
 }
 
-fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
+fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_ids: &[u32]) {
+    let keyspace_ids_set = keyspace_ids.iter().cloned().collect::<HashSet<u32>>();
     let peers = cs.take_peers();
     peers
         .into_iter()
         .filter(|peer| {
             peer.region_id == 0
                 || peer.peer_id == 0
-                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
+                || get_keyspace_id_from_peer(peer).is_some_and(|x| keyspace_ids_set.contains(&x))
         })
         .for_each(|peer| cs.mut_peers().push(peer));
 }
@@ -1058,7 +1042,9 @@ mod tests {
     use super::*;
     use crate::{
         log_batch::RaftLogOp,
-        test_util::{init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry},
+        test_util::{
+            init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry, try_wait,
+        },
     };
 
     #[test]
@@ -1104,7 +1090,7 @@ mod tests {
                     .unwrap()
                     .path()
                     .extension()
-                    .map_or(false, |e| e == "wal")
+                    .is_some_and(|e| e == "wal")
             })
             .count();
         assert_eq!(wal_cnt, 4);
@@ -1407,6 +1393,8 @@ mod tests {
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
         let cfg = Config::new(wal_size);
+        let mut check_cfg = cfg.clone();
+        check_cfg.disable_compaction = true;
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
@@ -1429,7 +1417,7 @@ mod tests {
         assert_eq!(engine.peers.peers.len(), 10);
         engine.stop_worker(true);
         for _ in 0..2 {
-            let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+            let engine = RfEngine::open(dir_path, &check_cfg, None, None).unwrap();
             assert_eq!(engine.peers.peers.len(), 10);
             engine.stop_worker(true);
         }
@@ -1486,7 +1474,7 @@ mod tests {
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
-                        let open_engine = RfEngine::open(dir_path, &cfg, None, None);
+                        let open_engine = RfEngine::open(dir_path, &check_cfg, None, None);
                         // RfEngine can auto recover from corruption for the last epoch wal
                         // corruption.
                         assert!(if ep == current_epoch {
@@ -1613,6 +1601,108 @@ mod tests {
         )
         .unwrap();
         assert!(wal_secondary_dir.exists());
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case::wal_sync(true)]
+    fn test_rfengine_compact_force_restart(#[case] with_wal_sync: bool) {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_sync_dir = tmp_dir.path().join("wal_sync");
+        let mut cfg = Config::new(16 * 1024);
+        if with_wal_sync {
+            cfg.wal_sync_dir = wal_sync_dir.to_str().unwrap().to_owned();
+        }
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+
+        let peer_id = 1;
+        let region_id = 2;
+        let keyspace_id = 1;
+        let (key1, val1) = make_state_kv(b'a', 1);
+        let key1_vec = key1.clone().freeze().to_vec();
+        let val1_vec = val1.clone().freeze().to_vec();
+        let mut wb = WriteBatch::new();
+        wb.set_state(peer_id, region_id, keyspace_id, key1.chunk(), val1.chunk());
+        engine.write(wb).unwrap();
+
+        // Force stop before WAL rotate for stable interruption.
+        engine.compact_force_stop.store(true, Ordering::SeqCst);
+
+        let mut log_index = 1;
+        let entry_size = (cfg.target_file_size.0 as usize / 2).max(1024);
+        let start_epoch = engine.writer.lock().unwrap().get_epoch_id();
+        while engine.writer.lock().unwrap().get_epoch_id() == start_epoch {
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &make_log_data(log_index, entry_size),
+            );
+            engine.write(wb).unwrap();
+            log_index += 1;
+        }
+
+        let (key2, val2) = make_state_kv(b'b', 2);
+        let key2_vec = key2.clone().freeze().to_vec();
+        let val2_vec = val2.clone().freeze().to_vec();
+        let mut wb = WriteBatch::new();
+        wb.set_state(peer_id, region_id, keyspace_id, key2.chunk(), val2.chunk());
+        engine.write(wb).unwrap();
+
+        engine.stop_worker(true);
+        drop(engine);
+
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        let epoch_after_restart = engine.writer.lock().unwrap().get_epoch_id();
+        assert_eq!(epoch_after_restart, start_epoch + 1);
+
+        while engine.writer.lock().unwrap().get_epoch_id() == epoch_after_restart {
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(
+                peer_id,
+                region_id,
+                keyspace_id,
+                &make_log_data(log_index, entry_size),
+            );
+            engine.write(wb).unwrap();
+            log_index += 1;
+        }
+
+        let (key3, val3) = make_state_kv(b'c', 3);
+        let key3_vec = key3.clone().freeze().to_vec();
+        let val3_vec = val3.clone().freeze().to_vec();
+        let mut wb = WriteBatch::new();
+        wb.set_state(peer_id, region_id, keyspace_id, key3.chunk(), val3.chunk());
+        engine.write(wb).unwrap();
+
+        assert!(
+            try_wait(
+                || engine.compacted_epoch.load(Ordering::SeqCst) >= epoch_after_restart,
+                10
+            ),
+            "compact epoch {} not finished",
+            epoch_after_restart
+        );
+
+        engine.stop_worker(false);
+        drop(engine);
+
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        assert_eq!(
+            val1_vec.as_slice(),
+            engine.get_state(peer_id, &key1_vec).unwrap().as_ref()
+        );
+        assert_eq!(
+            val2_vec.as_slice(),
+            engine.get_state(peer_id, &key2_vec).unwrap().as_ref()
+        );
+        assert_eq!(
+            val3_vec.as_slice(),
+            engine.get_state(peer_id, &key3_vec).unwrap().as_ref()
+        );
+        engine.stop_worker(true);
     }
 
     fn wait_for_rlogs_truncated(en: &RfEngine, peer_id: u64, seconds: usize) {

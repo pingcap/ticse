@@ -19,6 +19,8 @@ KEEP_TMP_ON_ERROR=0
 LOG_PATH="/random"
 MEMORY_PROFILE=0
 
+TEST_DURATION=120 # seconds
+
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
 USE_REMOTE_COP=1
@@ -48,6 +50,7 @@ ENABLE_TIFLASH_WRITE_NODE=0
 ENABLE_COLUMNAR_NORMAL_WORKLOAD=1
 ENABLE_COLUMNAR_DYNAMIC_WORKLOAD=1
 ENABLE_COLUMNAR_PARTITION_WORKLOAD=1
+ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
 
 TIDB_NEXT_GEN=0
 REP_LOG_LEVEL="info"
@@ -63,6 +66,10 @@ while [ $# -gt 0 ]; do
         ;;
     --memory-profile)
         MEMORY_PROFILE=1
+        ;;
+    --test-duration)
+        TEST_DURATION="$2"
+        shift
         ;;
     --no-tiflash)
         USE_TIFLASH=0
@@ -137,6 +144,9 @@ while [ $# -gt 0 ]; do
     --disable-columnar-partition-workload)
         ENABLE_COLUMNAR_PARTITION_WORKLOAD=0
         ;;
+    --disable-columnar-fulltext-workload)
+        ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=0
+        ;;
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
         ;;
@@ -175,6 +185,7 @@ export ASYNC_COMMIT_RATIO
 export TXN_CHECK_BACKUP_TS
 export OSS_CHAOS_RATIO
 
+export TEST_DURATION
 export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
@@ -185,7 +196,7 @@ export ENABLE_TIFLASH_WRITE_NODE
 export ENABLE_COLUMNAR_NORMAL_WORKLOAD
 export ENABLE_COLUMNAR_DYNAMIC_WORKLOAD
 export ENABLE_COLUMNAR_PARTITION_WORKLOAD
-
+export ENABLE_COLUMNAR_FULLTEXT_WORKLOAD
 export TIDB_NEXT_GEN
 export REP_LOG_LEVEL
 
@@ -215,6 +226,7 @@ for i in $(seq -w 1 100000); do
         pkill -9 -f "/go-tpc" || true
         pkill -9 -f "minio" || true
         pkill -9 -f "/cdc" || true
+        pkill -9 -f "/rep-pd-server" || true
     fi
 
     sync -d "$LOG"

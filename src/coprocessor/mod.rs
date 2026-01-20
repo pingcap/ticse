@@ -42,13 +42,12 @@ pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
     make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
 };
-use engine_traits::PerfLevel;
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use tidb_query_common::execute_stats::ExecSummary;
-use tikv_alloc::{mem_trace, Id, MemoryTrace, MemoryTraceGuard};
+use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
 use tikv_util::{deadline::Deadline, time::Duration};
 use txn_types::TsSet;
 
@@ -56,7 +55,7 @@ pub use self::{
     endpoint::Endpoint,
     error::{Error, Result},
 };
-use crate::storage::{mvcc::TimeStamp, Statistics};
+use crate::storage::{Statistics, mvcc::TimeStamp};
 
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
@@ -145,9 +144,6 @@ pub struct ReqContextInner {
     /// The upper bound key in ranges of the request
     pub upper_bound: Vec<u8>,
 
-    /// Perf level
-    pub perf_level: PerfLevel,
-
     /// pattern for lazy remote execution based on actual execution cost.
     pub lazy_remote_pattern: Option<String>,
 }
@@ -162,7 +158,6 @@ impl ReqContextInner {
         is_desc_scan: Option<bool>,
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
-        perf_level: PerfLevel,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
         let mut deadline_duration = max_handle_duration;
@@ -193,7 +188,6 @@ impl ReqContextInner {
             cache_match_version,
             lower_bound,
             upper_bound,
-            perf_level,
             lazy_remote_pattern,
         }
     }
@@ -208,7 +202,6 @@ impl ReqContextInner {
             None,
             TimeStamp::max(),
             None,
-            PerfLevel::EnableCount,
             None,
         )
     }
@@ -258,7 +251,6 @@ impl ReqContext {
         is_desc_scan: Option<bool>,
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
-        perf_level: PerfLevel,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
         ReqContextInner::new(
@@ -269,7 +261,6 @@ impl ReqContext {
             is_desc_scan,
             txn_start_ts,
             cache_match_version,
-            perf_level,
             lazy_remote_pattern,
         )
         .into()
@@ -282,8 +273,8 @@ impl ReqContext {
 
     pub fn build_task_id(&self) -> u64 {
         const ID_SHIFT: u32 = 16;
-        const MASK: u64 = u64::max_value() >> ID_SHIFT;
-        const MAX_TS: u64 = u64::max_value();
+        const MASK: u64 = u64::MAX >> ID_SHIFT;
+        const MAX_TS: u64 = u64::MAX;
         let base = match self.txn_start_ts.into_inner() {
             0 | MAX_TS => thread_rng().next_u64(),
             start_ts => start_ts,
@@ -324,7 +315,6 @@ mod tests {
             None,
             TimeStamp::max(),
             None,
-            PerfLevel::EnableCount,
             None,
         )
     }
@@ -382,7 +372,6 @@ mod tests {
         let is_desc_scan = Some(true);
         let txn_start_ts = TimeStamp::new(9898);
         let cache_match_version = Some(42);
-        let perf_level = PerfLevel::EnableCount;
 
         let mut inner = ReqContextInner::new(
             pb_ctx.clone(),
@@ -392,7 +381,6 @@ mod tests {
             is_desc_scan,
             txn_start_ts,
             cache_match_version,
-            perf_level,
             None,
         );
 
@@ -404,7 +392,6 @@ mod tests {
             is_desc_scan,
             txn_start_ts,
             cache_match_version,
-            perf_level,
             None,
         );
 

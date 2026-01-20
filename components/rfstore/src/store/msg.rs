@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::{table::schema_file::SchemaFile, FilePrepareType};
+use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -528,6 +528,7 @@ pub enum CasualMessage {
     ClearColumnar {
         restore_version: Option<u64>,
     },
+    ClearFtsIndex,
     TriggerRefreshShardStates,
     ForceSwitchMemTable {
         current_size: u64,
@@ -591,6 +592,9 @@ impl fmt::Debug for CasualMessage {
                     "clear columnar, restore_version: {:?}",
                     restore_version
                 )
+            }
+            CasualMessage::ClearFtsIndex => {
+                write!(fmt, "clear fts index")
             }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")

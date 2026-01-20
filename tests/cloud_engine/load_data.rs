@@ -16,12 +16,12 @@ use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{
+    ServerCluster,
     client::{RefStore, RequestOptions},
     load_data::{
-        build, cleanup, init_task, put_chunks, Error as LoadDataError, Result as LoadDataResult,
+        Error as LoadDataError, Result as LoadDataResult, build, cleanup, init_task, put_chunks,
     },
     oss::ObjectStorageService,
-    ServerCluster,
 };
 use tidb_query_datatype::codec::table;
 use tikv::config::TikvConfig;
@@ -101,7 +101,7 @@ fn test_load_data() {
         checksum_type: ChecksumType::Crc32,
     };
 
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf));
+    let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
     let master_key = cluster.get_kvengine(node_ids[0]).get_master_key();
     let load_data_dir = base_dir.path().join("load_data");
     fs::create_dir_all(&load_data_dir).unwrap();
@@ -256,7 +256,7 @@ fn test_load_data_overlap() {
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
     };
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf));
+    let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
     let master_key = cluster.get_kvengine(node_ids[0]).get_master_key();
 
     let do_load_data = || -> LoadDataResult<RefStore> {

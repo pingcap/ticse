@@ -1,9 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::RwLock,
-};
+use std::{collections::HashMap, sync::RwLock};
 
 use bytes::Bytes;
 use kvproto::raft_serverpb;
@@ -12,10 +9,11 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::time::Instant;
 
 use crate::{
+    PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
     engine::PeerData,
     log_batch::RaftLogBlock,
     metrics::{ENGINE_APPLY_DURATION_HISTOGRAM, ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM},
-    region_state_key, PeerStats, WriteBatch, TRUNCATE_ALL_INDEX,
+    region_state_key,
 };
 
 #[derive(Default)]
@@ -270,7 +268,7 @@ impl RaftPeers {
                 .ok_or(engine_traits::Error::EntriesUnavailable)?;
             total_size += entry.compute_size() as usize;
             buf.push(entry);
-            if max_size.map_or(false, |s| total_size >= s) {
+            if max_size.is_some_and(|s| total_size >= s) {
                 // At least return one entry regardless of size limit.
                 break;
             }
@@ -291,15 +289,13 @@ impl RaftPeers {
         Some(region_state)
     }
 
-    /// clone_regions creates a new RaftPeers instance containing only the peers
-    /// whose region IDs are in the given `region_ids` set.
-    pub fn clone_regions(&self, region_ids: &HashSet<u64>) -> RaftPeers {
+    pub fn clone_keyspace(&self, keyspace_id: u32) -> RaftPeers {
         let new_peers = RaftPeers::default();
         let new_peers_guard = new_peers.peers.pin();
         let peers = self.peers.pin();
         for (&peer_id, peer_data) in peers.iter() {
             let peer_data = peer_data.read().unwrap();
-            if !region_ids.contains(&peer_data.region_id) {
+            if peer_data.keyspace_id != keyspace_id {
                 continue;
             }
             new_peers_guard.insert(peer_id, RwLock::new(peer_data.clone()));

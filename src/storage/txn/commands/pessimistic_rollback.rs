@@ -6,17 +6,17 @@ use std::mem;
 use txn_types::{Key, LockType, ReqType, TimeStamp};
 
 use crate::storage::{
+    ProcessResult, Result as StorageResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{MvccTxn, Result as MvccResult, SnapshotReader},
     txn::{
+        Result,
         commands::{
             Command, CommandExt, PessimisticRollbackReadPhase, ReaderWithStats, ReleasedLocks,
             ResponsePolicy, TypedCommand, WriteCommand, WriteContext, WriteResult,
         },
-        Result,
     },
-    ProcessResult, Result as StorageResult, Snapshot,
 };
 
 command! {
@@ -131,6 +131,7 @@ pub mod tests {
 
     use super::*;
     use crate::storage::{
+        TestEngineBuilder,
         kv::Engine,
         lock_manager::MockLockManager,
         mvcc::tests::*,
@@ -139,7 +140,6 @@ pub mod tests {
             scheduler::DEFAULT_EXECUTION_DURATION_LIMIT,
             tests::*,
         },
-        TestEngineBuilder,
     };
 
     pub fn must_success<E: Engine>(
@@ -168,7 +168,6 @@ pub mod tests {
             extra_op: Default::default(),
             statistics: &mut Default::default(),
             async_apply_prewrite: false,
-            raw_ext: None,
         };
         let result = command.process_write(snapshot, write_context).unwrap();
         write(engine, &ctx, result.to_be_write.modifies);

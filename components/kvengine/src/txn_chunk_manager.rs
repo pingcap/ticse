@@ -6,15 +6,15 @@ use std::{
     ops::Deref,
     path::PathBuf,
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::{DashMap, mapref::entry::Entry};
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
@@ -26,18 +26,17 @@ use tikv_util::{
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    dfs,
+    Error, Result, dfs,
     dfs::{Dfs, FileType},
     error::IoContext,
     table,
     table::{
+        TxnCtx, TxnFile, TxnFileId,
         file::{FdCache, InMemFile, LocalFile},
         get_local_dir,
         sstable::BlockCache,
         txn_file::TxnChunk,
-        TxnCtx, TxnFile, TxnFileId,
     },
-    Error, Result,
 };
 
 const READ_DFS_CONCURRENCY: usize = 4;
@@ -344,7 +343,7 @@ impl TxnChunkManagerCore {
         path: PathBuf,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
-        let file = LocalFile::open(txn_chunk_id, path, self.fd_cache.clone(), false)?;
+        let file = LocalFile::open_ext(txn_chunk_id, path, None, self.fd_cache.clone(), false)?;
         let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
         Ok(txn_chunk)
     }
@@ -364,13 +363,19 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
-    pub fn read_local_chunk(&self, chunk_id: u64) -> Result<Bytes> {
+    pub fn read_local_chunk(&self, chunk_id: u64, check_exists_only: bool) -> Result<Bytes> {
         if self.local_paths.is_empty() {
             return Err(Error::Other(box_err!("local_dirs is empty")));
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
-        let data = fs::read(local_file_path).table_ctx(chunk_id, "read_local_chunk")?;
-        Ok(data.into())
+        if check_exists_only {
+            let _ =
+                fs::metadata(local_file_path).table_ctx(chunk_id, "read_local_chunk.metadata")?;
+            Ok(Bytes::new())
+        } else {
+            let data = fs::read(local_file_path).table_ctx(chunk_id, "read_local_chunk.read")?;
+            Ok(data.into())
+        }
     }
 
     pub fn all_chunks_exists(&self, chunk_ids: &[u64]) -> bool {
@@ -616,7 +621,7 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{sstable::BlockCacheType, InnerKey, TxnChunkBuilder, OP_PUT},
+        table::{InnerKey, OP_PUT, TxnChunkBuilder, sstable::BlockCacheType},
     };
 
     #[rstest]

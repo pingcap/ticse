@@ -15,29 +15,33 @@ use bytes::{Buf, BufMut};
 use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
-    dfs::{DFSConfig, Dfs, S3Fs},
-    table::{columnar::ColumnarMetaCache, sstable::BlockCache},
-    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    dfs::{DFSConfig, Dfs, new_dfs_from_config},
+    table::{
+        columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
+        sstable::BlockCache,
+    },
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use native_br::{
     common::create_pd_client,
     lock::LockResolver,
-    restore::{get_cluster_backup_meta, RestoreConfig},
+    restore::{RestoreConfig, get_cluster_backup_meta},
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::{DbInfo, TableInfo, STATE_PUBLIC};
+use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::{
     datum,
     datum::INT_FLAG,
     table::{
-        encode_index_seek_key, encode_row_key, ID_LEN, INDEX_VALUE_COMMON_HANDLE_FLAG,
-        INDEX_VALUE_VERSION_FLAG, MAX_OLD_ENCODED_VALUE_LEN, PREFIX_LEN,
+        ID_LEN, INDEX_VALUE_COMMON_HANDLE_FLAG, INDEX_VALUE_VERSION_FLAG,
+        MAX_OLD_ENCODED_VALUE_LEN, PREFIX_LEN, encode_index_seek_key, encode_row_key,
     },
 };
 use tikv_util::{
@@ -79,19 +83,17 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_cfg));
-    let master_key = s3fs
-        .get_runtime()
-        .block_on(config.security.new_master_key());
+    let dfs = new_dfs_from_config(dfs_cfg);
+    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
-        s3fs.clone(),
+        dfs.clone(),
         BlockCache::None,
         None,
         with_pool_size(TXN_CHUNK_WORKER_POOL_SIZE),
         TxnChunkManagerConfig::default(),
     );
-    let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
+    let cluster_backup = get_cluster_backup_meta(dfs.as_ref(), config.backup_name.clone());
     let mut keyspace_ids = if config.all {
         if cluster_backup.keyspace_meta.is_empty() {
             panic!("check table: No keyspace meta in backup");
@@ -109,7 +111,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
                     && !skip_keyspace_ids.contains(&keyspace_meta.id)
                     && params
                         .starts_from_keyspace_id
-                        .map_or(true, |id| keyspace_meta.id >= id)
+                        .is_none_or(|id| keyspace_meta.id >= id)
                 {
                     all_keyspace_ids.push(keyspace_meta.id);
                 }
@@ -129,7 +131,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         &cluster_backup,
         PathBuf::from(&config.data_dir),
         pd_client,
-        s3fs.clone(),
+        dfs.clone(),
         restore_conf,
         keyspace_id,
         keyspace_id,
@@ -137,6 +139,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         false,
         None,
         true,
+        None,
         None,
     )
     .unwrap();
@@ -179,7 +182,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             check_table_ts,
             kv,
             shards,
-            s3fs.clone(),
+            dfs.clone(),
             master_key.clone(),
             txn_chunk_manager.clone(),
         ));
@@ -513,16 +516,18 @@ impl BackupReader {
         ts: u64,
         kv: Engine,
         metas: Vec<ShardMeta>,
-        s3fs: Arc<S3Fs>,
+        dfs: Arc<dyn Dfs>,
         master_key: MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let snap_ctx = SnapCtx {
-            dfs: s3fs as _,
+            dfs,
             master_key,
             block_cache: BlockCache::None,
             vector_index_cache: None,
             columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
@@ -671,6 +676,7 @@ impl BackupReader {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct NoopRecoverHandler {}
 
 impl kvengine::RecoverHandler for NoopRecoverHandler {

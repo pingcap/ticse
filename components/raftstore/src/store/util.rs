@@ -8,14 +8,12 @@ use std::{
     fmt::Display,
     option::Option,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
-    u64,
 };
 
 use collections::HashSet;
-use engine_traits::KvEngine;
 use kvproto::{
     kvrpcpb::{self, KeyRange, LeaderInfo},
     metapb::{self, Peer, PeerRole, Region, RegionEpoch},
@@ -24,21 +22,20 @@ use kvproto::{
 };
 use protobuf::{self, Message};
 use raft::{
+    Changer, INVALID_INDEX, RawNode,
     eraftpb::{self, ConfChangeType, ConfState, MessageType, Snapshot},
-    Changer, RawNode, INVALID_INDEX,
 };
 use raft_proto::ConfChangeI;
 use tikv_util::{
-    box_err, debug, info,
+    Either, box_err, debug, info,
     store::{find_peer_by_id, region},
     time::monotonic_raw_now,
-    Either,
 };
 use time::{Duration, Timespec};
 use txn_types::{TimeStamp, WriteBatchFlags};
 
-use super::{metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage, Config};
-use crate::{coprocessor::CoprocessorHost, store::snap::SNAPSHOT_VERSION, Error, Result};
+use super::{Config, metrics::PEER_ADMIN_CMD_COUNTER_VEC, peer_storage};
+use crate::{Error, Result, coprocessor::CoprocessorHost, store::snap::SNAPSHOT_VERSION};
 
 const INVALID_TIMESTAMP: u64 = u64::MAX;
 
@@ -834,7 +831,7 @@ pub trait ChangePeerI {
     fn to_confchange(&self, _: Vec<u8>) -> Self::CC;
 }
 
-impl<'a> ChangePeerI for &'a ChangePeerRequest {
+impl ChangePeerI for &ChangePeerRequest {
     type CC = eraftpb::ConfChange;
     type CP = Vec<ChangePeerRequest>;
 
@@ -947,7 +944,7 @@ pub fn check_conf_change(
             .get_peers()
             .iter()
             .find(|p| p.get_id() == peer.get_id())
-            .map_or(false, |p| p.get_is_witness() != peer.get_is_witness())
+            .is_some_and(|p| p.get_is_witness() != peer.get_is_witness())
         {
             return Err(box_err!(
                 "invalid conf change request: {:?}, can not switch witness in conf change",
@@ -1094,10 +1091,10 @@ impl RegionReadProgressRegistry {
 
     // Update `safe_ts` with the provided `LeaderInfo` and return the regions that
     // have the same `LeaderInfo`
-    pub fn handle_check_leaders<E: KvEngine>(
+    pub fn handle_check_leaders(
         &self,
         leaders: Vec<LeaderInfo>,
-        coprocessor: &CoprocessorHost<E>,
+        coprocessor: &CoprocessorHost,
     ) -> Vec<u64> {
         let mut regions = Vec::with_capacity(leaders.len());
         let registry = self.registry.lock().unwrap();
@@ -1179,7 +1176,7 @@ impl RegionReadProgress {
         }
     }
 
-    pub fn update_applied<E: KvEngine>(&self, applied: u64, coprocessor: &CoprocessorHost<E>) {
+    pub fn update_applied(&self, applied: u64, coprocessor: &CoprocessorHost) {
         let mut core = self.core.lock().unwrap();
         if let Some(ts) = core.update_applied(applied) {
             if !core.pause {
@@ -1219,11 +1216,11 @@ impl RegionReadProgress {
         }
     }
 
-    pub fn merge_safe_ts<E: KvEngine>(
+    pub fn merge_safe_ts(
         &self,
         source_safe_ts: u64,
         merge_index: u64,
-        coprocessor: &CoprocessorHost<E>,
+        coprocessor: &CoprocessorHost,
     ) {
         let mut core = self.core.lock().unwrap();
         if let Some(ts) = core.merge_safe_ts(source_safe_ts, merge_index) {
@@ -1242,10 +1239,10 @@ impl RegionReadProgress {
 
     // Consume the provided `LeaderInfo` to update `safe_ts` and return whether the
     // provided `LeaderInfo` is same as ours
-    pub fn consume_leader_info<E: KvEngine>(
+    pub fn consume_leader_info(
         &self,
         leader_info: &LeaderInfo,
-        coprocessor: &CoprocessorHost<E>,
+        coprocessor: &CoprocessorHost,
     ) -> bool {
         let mut core = self.core.lock().unwrap();
         if leader_info.has_read_state() {
@@ -1412,7 +1409,7 @@ impl RegionReadProgressCore {
         peer_id: u64,
     ) -> RegionReadProgressCore {
         // forbids stale read for witness
-        let is_witness = find_peer_by_id(region, peer_id).map_or(false, |p| p.is_witness);
+        let is_witness = find_peer_by_id(region, peer_id).is_some_and(|p| p.is_witness);
         RegionReadProgressCore {
             peer_id,
             region_id: region.get_id(),
@@ -1617,7 +1614,6 @@ impl LatencyInspector {
 mod tests {
     use std::thread;
 
-    use engine_test::kv::KvTestEngine;
     use kvproto::{
         metapb::{self, RegionEpoch},
         raft_cmdpb::AdminRequest,
@@ -2162,7 +2158,7 @@ mod tests {
         assert_eq!(rrp.safe_ts(), 10);
         assert_eq!(pending_items_num(&rrp), 10);
 
-        let coprocessor_host = CoprocessorHost::<KvTestEngine>::default();
+        let coprocessor_host = CoprocessorHost::default();
         rrp.update_applied(20, &coprocessor_host);
         assert_eq!(rrp.safe_ts(), 20);
         assert_eq!(pending_items_num(&rrp), 0);

@@ -3,23 +3,23 @@
 use std::{
     cell::{RefCell, RefMut},
     cmp::min,
-    collections::{vec_deque, HashMap, VecDeque},
+    collections::{HashMap, VecDeque, vec_deque},
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
-    sync::{atomic::AtomicU64, Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
     vec::Drain,
 };
 
-use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
+use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WriteBatch,
     encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
-    ChangeSet, Engine, FilePrepareType, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, EXTRA_CF,
-    LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -31,12 +31,12 @@ use kvproto::{
     },
 };
 use log_wrappers::Value;
-use pd_client::{new_bucket_write_stats, BucketStat};
+use pd_client::{BucketStat, new_bucket_write_stats};
 use prometheus::local::LocalHistogram;
 use protobuf::{Message, RepeatedField};
 use raft::{
-    eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
     StateRole,
+    eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
 };
 use raft_proto::eraftpb;
 use raftstore::store::{
@@ -49,7 +49,7 @@ use rand::Rng;
 use tikv_util::{
     box_err, debug, error, info,
     store::{find_peer, find_peer_mut, remove_peer},
-    time::{duration_to_sec, Instant},
+    time::{Instant, duration_to_sec},
     warn,
 };
 use time::Timespec;
@@ -57,13 +57,15 @@ use txn_types::LockType;
 
 use super::*;
 use crate::{
+    RaftRouter, RaftStoreRouter,
     errors::*,
     store::{
         cmd_resp::{bind_term, err_resp},
         metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
     },
-    RaftRouter, RaftStoreRouter,
 };
+
+const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -657,6 +659,10 @@ impl Applier {
                     }
                 }
             }
+
+            if txn_file_um.is_commit() {
+                self.record_write_stat_txn_file(&lock_txn_file);
+            }
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
@@ -714,6 +720,14 @@ impl Applier {
         if let Some(s) = self.buckets.as_mut() {
             s.write_key(k, v.len() as u64);
         }
+    }
+
+    fn record_write_stat_txn_file(&mut self, txn_file: &kvengine::table::TxnFile) {
+        let size = txn_file.size();
+        // Txn file does not have easy way to get keys count, so we estimate it here.
+        let estimated_keys = (size / TXN_FILE_AVERAGE_ENTRY_SIZE).max(1);
+        self.metrics.written_keys += estimated_keys as u64;
+        self.metrics.written_bytes += size as u64;
     }
 
     pub(crate) fn exec_custom_log(
@@ -834,11 +848,12 @@ impl Applier {
     ///
     /// An apply operation can fail in the following situations:
     ///   1. it encounters an error that will occur on all stores, it can
-    /// continue applying next entry safely, like epoch not match for
-    /// example;   2. it encounters an error that may not occur on all
-    /// stores, in this case we should try to apply the entry again or
-    /// panic. Considering that this usually due to disk operation fail,
-    /// which is rare, so just panic is ok.
+    ///      continue applying next entry safely, like epoch not match for
+    ///      example;
+    ///   2. it encounters an error that may not occur on all stores, in this
+    ///      case we should try to apply the entry again or panic. Considering
+    ///      that this usually due to disk operation fail, which is rare, so
+    ///      just panic is ok.
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
@@ -893,7 +908,7 @@ impl Applier {
                     self.region = regions.last().unwrap().clone();
                 }
                 ExecResult::DeleteRange { .. } => {}
-                ExecResult::UnsafeDestroy { .. } => {}
+                ExecResult::UnsafeDestroy => {}
                 ExecResult::PrepareMerge { region } => {
                     self.region = region.clone();
                 }
@@ -1596,11 +1611,13 @@ impl Applier {
             tikv_util::set_current_region(id);
             let res = engine.prepare_change_set(
                 cs,
-                !is_leader,
-                prepare_type,
-                reload_snap,
-                None,
-                encryption_key,
+                PrepareOpts {
+                    use_direct_io: !is_leader,
+                    prepare_type,
+                    reload_snap,
+                    encryption_key,
+                    ..Default::default()
+                },
             );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
@@ -1675,11 +1692,12 @@ impl Applier {
             tikv_util::set_current_region(source.shard_id);
             let res = engine.prepare_change_set(
                 source,
-                !is_leader,
-                FilePrepareType::Local, // reset by snapshot
-                None,
-                None,
-                encryption_key,
+                PrepareOpts {
+                    use_direct_io: !is_leader,
+                    prepare_type: FilePrepareType::Local, // reset by snapshot
+                    encryption_key,
+                    ..Default::default()
+                },
             );
             router.send(
                 region_id,
@@ -1956,7 +1974,7 @@ impl Applier {
     ///
     /// 1. Preprocess restore shard
     /// 2. Prepare restore shard, pause applying of custom logs (until seq of
-    /// restore shard)
+    ///    restore shard)
     /// 3. Apply custom logs before seq of restore shard
     /// 4. Apply restore shard, resume applying of custom logs
     /// 5. Apply custom logs after seq of restore shard
@@ -2400,9 +2418,6 @@ pub(crate) fn region_apply_conf_change(
     Ok(region)
 }
 
-#[derive(Clone)]
-pub(crate) struct ApplyRouter {}
-
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
@@ -2581,7 +2596,7 @@ impl PausedApplyQueue {
             // Otherwise, this message would block following available entries.
             if front
                 .last_raft_index()
-                .map_or(true, |idx| !Self::index_should_pause(idx, seq))
+                .is_none_or(|idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
             } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {

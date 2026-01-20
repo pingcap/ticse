@@ -23,20 +23,16 @@
 #![feature(proc_macro_hygiene)]
 #![feature(min_specialization)]
 #![feature(box_patterns)]
-#![feature(extract_if)]
 #![feature(deadline_api)]
 #![feature(let_chains)]
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
-#![feature(associated_type_bounds)]
 #![feature(assert_matches)]
 
 #[macro_use(fail_point)]
 extern crate fail;
 #[macro_use]
 extern crate lazy_static;
-#[macro_use]
-extern crate more_asserts;
 #[macro_use]
 extern crate serde_derive;
 #[cfg(test)]

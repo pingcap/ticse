@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicUsize, Arc},
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
@@ -16,17 +16,18 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
-    dfs::{DFSConfig, Dfs, S3Fs},
+    ShardStatsLite, SnapAccess,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    dfs::{DFSConfig, Dfs, new_dfs_from_config},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{Block, ColumnarFilterReader, ColumnarMetaCache, GLOBAL_COMMON_HANDLE_END},
         file::FdCache,
+        fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaFile},
         sstable::BlockCache,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
-    ShardStatsLite, SnapAccess,
 };
 use kvproto::{coprocessor::DelegateResponse, metapb::Store};
 use native_br::common::{create_pd_client, send_request_to_store};
@@ -97,7 +98,7 @@ pub(crate) fn execute_check_columnar(args: CheckColumnarArgs) {
     let config = CheckColumnarConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_cfg));
+    let dfs = new_dfs_from_config(dfs_cfg);
 
     // Use more worker threads for better parallelism
     let worker_threads = std::cmp::max(4, args.max_concurrency);
@@ -109,7 +110,7 @@ pub(crate) fn execute_check_columnar(args: CheckColumnarArgs) {
     let columnar_meta_cache = ColumnarMetaCache::default();
 
     let ctx = Arc::new(SchemaMgrContext {
-        s3fs: s3fs.clone(),
+        dfs: dfs.clone(),
         pd: pd_client,
         columnar_meta_cache,
     });
@@ -203,10 +204,10 @@ async fn check_columnar(
     let master_key = config.security.new_master_key().await;
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
-        ctx.s3fs.clone(),
+        ctx.dfs.clone(),
         BlockCache::None,
         None,
-        WorkerPool::Handle(ctx.s3fs.get_runtime().handle().clone()),
+        WorkerPool::Handle(ctx.dfs.get_runtime().handle().clone()),
         TxnChunkManagerConfig::default(),
     );
     let ia_config = IaConfig {
@@ -215,8 +216,8 @@ async fn check_columnar(
         ..Default::default()
     };
     let ia_mgr = build_ia_mgr(
-        ctx.s3fs.clone(),
-        ctx.s3fs.get_runtime(),
+        ctx.dfs.clone(),
+        ctx.dfs.get_runtime(),
         &config.working_dir,
         &ia_config,
     );
@@ -383,8 +384,11 @@ async fn request_snapshot_from_shard(
         ))
         .unwrap();
     let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
+    let client = security_mgr
+        .http_client(hyper::Client::builder())
+        .map_err(|e| format!("create http client failed: {:?}", e))?;
     let Ok((resp_code, resp)) =
-        send_request_to_store(req, store, security_mgr.as_ref(), Duration::from_secs(10)).await
+        send_request_to_store(req, store, &client, Duration::from_secs(10)).await
     else {
         return Err(format!(
             "get snapshot failed for shard {}:{}",
@@ -425,11 +429,13 @@ async fn request_snapshot_from_shard(
         PrepareType::ColumnarOnly
     };
     let snap_ctx = SnapCtx {
-        dfs: ctx.s3fs.clone(),
+        dfs: ctx.dfs.clone(),
         master_key: master_key.clone(),
         block_cache: BlockCache::None,
         vector_index_cache: None,
         columnar_file_cache: None,
+        fts_cache: FtsCache::disabled(),
+        fts_delta_cache: FtsDeltaCache::disabled(),
         meta_file_cache: new_meta_file_cache(0),
         schema_files: None,
         txn_chunk_manager,

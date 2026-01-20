@@ -2,8 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ops,
-    path::Path,
+    fs, ops,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -12,24 +12,23 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
-use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
+use cloud_server::{TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use hyper::{http, Body, Request};
+use hyper::{Body, Request, http};
 use kvengine::{
-    dfs,
+    ShardStats, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
         file::InMemFile,
-        schema_file::{build_schema_file, SchemaFile},
+        schema_file::{SchemaFile, build_schema_file},
         sstable::BlockCacheType,
     },
     txn_chunk_manager::TxnChunkManagerConfig,
-    ShardStats,
 };
 use kvproto::{
     kvrpcpb::{Mutation, Op},
@@ -38,23 +37,24 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
-use pd_client::{check_regions_boundary, pd_control, PdClient};
+use native_br::limiter::{RateLimitConfig, ThroughputLimiter};
+use pd_client::{PdClient, check_regions_boundary, pd_control};
 use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
-    store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
+    store::{Callback, CustomBuilder, cmd_resp::message_error},
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
-use test_raftstore::find_peer;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
+    store::find_peer,
     sys::SysQuota,
     thd_name,
     thread_group::GroupProperties,
@@ -66,7 +66,7 @@ use crate::{
     alloc_node_id_vec,
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
-    oss::{prepare_dfs, ObjectStorageService},
+    oss::{ObjectStorageService, prepare_dfs},
     scheduler::Scheduler,
     tikv_bin::wait_tikv_worker_healthy,
     txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
@@ -185,18 +185,26 @@ impl ServerCluster {
 
     fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
-        if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-            || dfs_conf.s3_endpoint == "local"
-        {
-            info!("prepare_dfs: use builtin dfs");
-            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-            Arc::new(builtin_dfs)
-        } else if dfs_conf.s3_endpoint == "memory" {
-            info!("prepare_dfs: use memory");
-            Arc::new(kvengine::dfs::InMemFs::new())
-        } else {
-            info!("prepare_dfs: use S3Fs");
-            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
+        match dfs_conf.backend.to_ascii_lowercase().as_str() {
+            "azure" => {
+                info!("prepare_dfs: use Azure");
+                kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
+            }
+            _ => {
+                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+                    || dfs_conf.s3_endpoint == "local"
+                {
+                    info!("prepare_dfs: use builtin dfs");
+                    let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+                    Arc::new(builtin_dfs)
+                } else if dfs_conf.s3_endpoint == "memory" {
+                    info!("prepare_dfs: use memory");
+                    Arc::new(kvengine::dfs::InMemFs::new())
+                } else {
+                    info!("prepare_dfs: use S3Fs");
+                    kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
+                }
+            }
         }
     }
 
@@ -542,8 +550,10 @@ impl ServerCluster {
     }
 
     pub fn wait_pd_region_min_count(&self, min_count: usize) {
+        let start_time = Instant::now_coarse();
+        let timeout = Duration::from_secs(5);
         let mut region_count = 0;
-        for _ in 0..10 {
+        while start_time.saturating_elapsed() < timeout {
             region_count = self.pd_client.get_regions_number();
             if region_count >= min_count {
                 return;
@@ -1240,6 +1250,48 @@ impl ServerCluster {
             )
         })
     }
+
+    pub fn create_restore_limiter_randomly(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Option<Arc<ThroughputLimiter>> {
+        use rand::prelude::*;
+        let max_throughput_mb = *[0u64, 4, 32].choose(&mut thread_rng()).unwrap();
+        (max_throughput_mb > 0).then(|| {
+            let max_throughput = ReadableSize::mb(max_throughput_mb);
+            let config = RateLimitConfig {
+                enable: true,
+                max_throughput,
+                calibrate_restore_size_threshold: ReadableSize(max_throughput.0 / 16),
+                store_req_timeout: ReadableDuration::secs(3), /* Small timeout to cover error
+                                                               * tolerance. */
+                store_cache_ttl: ReadableDuration::secs(5),
+            };
+            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
+                .expect("create ThroughputLimiter failed");
+            Arc::new(limiter)
+        })
+    }
+
+    fn region_panic_mark_path(&self, node_id: u16, region_id: u64) -> PathBuf {
+        Path::new(&self.get_node_config(node_id).storage.data_dir)
+            .join(format!("panic_region_{}", region_id))
+    }
+
+    pub fn create_region_panic_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.region_panic_mark_path(node_id, region_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, "10").unwrap();
+    }
+
+    pub fn remove_region_panic_mark(&self, node_id: u16, region_id: u64) {
+        let path = self.region_panic_mark_path(node_id, region_id);
+        if let Err(e) = fs::remove_file(&path) {
+            warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
+        }
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1391,7 +1443,6 @@ pub fn new_test_config(
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.peer_long_check_interval = ReadableDuration::secs(2);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
-    config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     config.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE_DEF);
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
@@ -1411,6 +1462,7 @@ pub fn new_test_config(
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
+    config.kvengine.value_cache_double_check = rng.gen_bool(0.5);
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1888,7 +1940,7 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = (shard_level_size + bucket_size - 1) / bucket_size;
+                let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
