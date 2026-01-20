@@ -5227,9 +5227,20 @@ async fn major_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
-    ret.mut_old_blob_tables()
-        .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    // If we are not rebuilding blob tables (`bt_config` is None), `compact_for_cf`
+    // will keep blob references unchanged. In that case, we must not delete
+    // existing blob tables.
+    // TODO: should we garantee the blob feature is both enabled or disabled for
+    // source and target keyspaces in keyspace restoration? Adding this check can
+    // tolerate the target keyspace has blob tables for exsiting data when blob
+    // feature is disabled.
+    let blob_tables = if major_compaction.bt_config.is_some() {
+        ret.mut_old_blob_tables()
+            .extend_from_slice(&major_compaction.blob_tables);
+        load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?
+    } else {
+        HashMap::new()
+    };
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
