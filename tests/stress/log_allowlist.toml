@@ -35,6 +35,7 @@ warnings = [
     "check merge source not initial flushed",
     # Merge failures - regions not sibling (random merge target selection)
     "are not sibling, skip proposing",
+    "should be sibling",
     # SST persist channel closed (race during shutdown or compaction abort)
     "persist_sst: SendError",
     # Disk latency inspector file cleanup
