@@ -12,21 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, bail};
 use tantivy::{
-    directory::{Directory, MmapDirectory, RamDirectory},
+    directory::{Directory, RamDirectory},
     schema::Schema,
 };
 
-use crate::{MergedFileFromDirectory, TrackedDirectory};
-
-static INDEX_IMMEDIATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::TrackedDirectory;
 
 pub struct TantivyIndexWriter<D: Directory> {
     index_writer: tantivy::SingleSegmentIndexWriter,
@@ -106,160 +98,6 @@ pub fn index_for_test(docs: &[&str]) -> Result<TantivyIndexWriter<TrackedDirecto
         }
     }
     Ok(writer)
-}
-
-pub struct IndexWriterOnDisk {
-    index_path: PathBuf,
-    index_immediate_path: PathBuf,
-    merging_directory: Option<crate::MergedFileFromMmapDirectory>,
-    internal_writer: Option<TantivyIndexWriter<TrackedDirectory<MmapDirectory>>>,
-}
-
-impl IndexWriterOnDisk {
-    /// Creates a new `IndexWriterOnDisk` for on-disk index.
-    /// If the index file already exists, it will be overwritten.
-    /// Immediate index files will be all stored on disk before merging into a
-    /// single file.
-    pub fn new(tokenizer_name: &str, index_path: &str) -> Result<Self> {
-        let immediate_path = PathBuf::from(format!(
-            "{}-immediate-{}-{}-{}",
-            index_path,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-            INDEX_IMMEDIATE_COUNTER.fetch_add(1, Ordering::SeqCst),
-            std::iter::repeat_with(fastrand::alphanumeric)
-                .take(10)
-                .collect::<String>()
-        ));
-        if immediate_path.exists() {
-            // This shall not happen.
-            bail!(
-                "Failed to create immediate directory {}: already exists",
-                immediate_path.display()
-            );
-        }
-
-        let merging_dir = crate::MergedFileFromMmapDirectory::new(&immediate_path)?;
-        let dir = merging_dir.tracked_directory().clone();
-        Ok(Self {
-            index_path: PathBuf::from(index_path),
-            index_immediate_path: immediate_path,
-            merging_directory: Some(merging_dir),
-            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir)?),
-        })
-    }
-
-    /// Adds a document to the index.
-    /// The first document will have ID = 0, the second will have ID = 1, and so
-    /// on. Parameters use simple primitive types for FFI compatibility.
-    pub fn add_document(&mut self, body: &str) -> Result<()> {
-        self.internal_writer
-            .as_mut()
-            .ok_or_else(|| anyhow!("IndexWriterOnDisk is already finalized"))?
-            .add_document(body)
-    }
-
-    /// Adds a null document to the index, which will also occupy an ID.
-    pub fn add_null(&mut self) -> Result<()> {
-        self.internal_writer
-            .as_mut()
-            .ok_or_else(|| anyhow!("IndexWriterOnDisk is already finalized"))?
-            .add_null()
-    }
-
-    /// Finalizes the index. If this function is not called before drop, the
-    /// index will be discarded and index file will not be actually created.
-    pub fn finalize(&mut self) -> Result<()> {
-        if self.internal_writer.is_none() || self.merging_directory.is_none() {
-            bail!("IndexWriterOnDisk is already finalized");
-        }
-
-        self.internal_writer.take().unwrap().finalize()?;
-
-        let file = fs::File::create(&self.index_path)?;
-        self.merging_directory
-            .take()
-            .unwrap()
-            .merge_files(file)
-            .with_context(|| {
-                format!(
-                    "Failed to merge immediate index {} to index file {}",
-                    self.index_immediate_path.display(),
-                    self.index_path.display()
-                )
-            })?;
-
-        Ok(())
-    }
-}
-
-impl Drop for IndexWriterOnDisk {
-    fn drop(&mut self) {
-        drop(self.internal_writer.take());
-        drop(self.merging_directory.take());
-    }
-}
-
-pub struct IndexWriterInMemory {
-    merging_directory: Option<crate::MergedFileFromRamDirectory>,
-    internal_writer: Option<TantivyIndexWriter<TrackedDirectory<RamDirectory>>>,
-}
-
-impl IndexWriterInMemory {
-    /// Creates a new `IndexWriterInMemory` for in-memory index. The index will
-    /// be stored in memory and will not be persisted to disk.
-    pub fn new(tokenizer_name: &str) -> Result<Self> {
-        let merging_dir = crate::MergedFileFromRamDirectory::new();
-        let dir = merging_dir.tracked_directory().clone();
-        Ok(Self {
-            merging_directory: Some(merging_dir),
-            internal_writer: Some(TantivyIndexWriter::new(tokenizer_name, dir)?),
-        })
-    }
-
-    /// Adds a document to the index.
-    /// The first document will have ID = 0, the second will have ID = 1, and so
-    /// on. Parameters use simple primitive types for FFI compatibility.
-    pub fn add_document(&mut self, body: &str) -> Result<()> {
-        if self.internal_writer.is_none() {
-            bail!("IndexWriterInMemory is already finalized");
-        }
-        self.internal_writer.as_mut().unwrap().add_document(body)
-    }
-
-    /// Adds a null document to the index, which will also occupy an ID.
-    pub fn add_null(&mut self) -> Result<()> {
-        if self.internal_writer.is_none() {
-            bail!("IndexWriterInMemory is already finalized");
-        }
-        self.internal_writer.as_mut().unwrap().add_null()
-    }
-
-    /// Finalizes the index. If this function is not called before drop, the
-    /// index will be discarded and index file will not be actually created.
-    pub fn finalize(&mut self) -> Result<Vec<u8>> {
-        if self.internal_writer.is_none() || self.merging_directory.is_none() {
-            bail!("IndexWriterInMemory is already finalized");
-        }
-
-        self.internal_writer.take().unwrap().finalize()?;
-
-        let buffer = self
-            .merging_directory
-            .take()
-            .unwrap()
-            .merge_files_to_buffer()?;
-
-        Ok(buffer)
-    }
-}
-
-impl Drop for IndexWriterInMemory {
-    fn drop(&mut self) {
-        drop(self.internal_writer.take());
-        drop(self.merging_directory.take());
-    }
 }
 
 // Unit tests are placed in index_reader.rs

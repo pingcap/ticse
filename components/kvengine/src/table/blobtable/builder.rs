@@ -233,7 +233,6 @@ impl BlobTableBuilder {
         inner_key: InnerKey<'_>,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
-        need_encrypt: bool,
     ) -> BlobRef {
         let key = inner_key.deref();
         assert!(blob.len() <= ValueLength::MAX as usize);
@@ -281,11 +280,7 @@ impl BlobTableBuilder {
             }
         };
         if let Some(encryption_key) = &self.encryption_key {
-            if need_encrypt {
-                encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
-            } else {
-                self.buf.extend_from_slice(compressed_blob);
-            }
+            encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
         } else {
             self.buf.extend_from_slice(compressed_blob);
         }
@@ -307,7 +302,7 @@ impl BlobTableBuilder {
     }
 
     pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> BlobRef {
-        self.add_blob(key, value.get_value(), None, true)
+        self.add_blob(key, value.get_value(), None)
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {

@@ -140,7 +140,12 @@ impl VectorIndexes {
                 snap_version
             );
             index.set_snap_version(snap_version);
+            return;
         }
+
+        let mut index = VectorIndex::new(table_id, index_id, col_id);
+        index.set_snap_version(snap_version);
+        self.indexes.push(index);
     }
 
     pub fn sort(&mut self) {
@@ -1509,6 +1514,15 @@ mod tests {
     };
 
     const TEST_DIMENSION: usize = 3;
+
+    #[test]
+    fn test_update_snap_version_create_empty_index() {
+        let mut indexes = super::VectorIndexes::default();
+        indexes.update_snap_version(1, 2, 3, 42.into());
+        let index = indexes.get(1, 2, 3).unwrap();
+        assert!(index.files.is_empty());
+        assert_eq!(index.snap_version(), 42.into());
+    }
 
     #[test]
     fn test_vector_index_file() {

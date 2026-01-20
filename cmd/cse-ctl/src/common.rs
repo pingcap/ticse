@@ -2,7 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
+use kvengine::dfs::{DFSConfig, Dfs, FileType, Options, new_dfs_from_config};
 use kvproto::metapb::Store;
 use pd_client::util::get_all_stores_except_tiflash;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
@@ -69,4 +69,12 @@ impl CtlContext {
         stores.retain(|store| !excludes.contains(&store.get_id()));
         stores
     }
+}
+
+pub fn get_file_data_from_dfs(id: u64, file_type: FileType, config: &DFSConfig) -> bytes::Bytes {
+    let dfs = new_dfs_from_config(config.clone());
+    let runtime = dfs.get_runtime();
+    runtime
+        .block_on(dfs.read_file(id, Options::default().with_type(file_type)))
+        .expect("failed to read file from dfs")
 }

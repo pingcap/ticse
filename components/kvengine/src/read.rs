@@ -44,7 +44,7 @@ use crate::{
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
-    metrics::{COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM, COLUMNAR_PREFETCH_HISTOGRAM},
+    metrics::*,
     table::{
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
@@ -543,6 +543,8 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        let _t = ENGINE_GET_DURATION.start_timer();
+
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -569,6 +571,8 @@ impl SnapAccessCore {
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
+        let _t = ENGINE_GET_DURATION.start_timer();
+
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -1262,6 +1266,8 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        let _t = ENGINE_GET_DURATION.start_timer();
+
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -1917,6 +1923,9 @@ impl SnapAccessCore {
         let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
             return Ok(None);
         };
+        if vector_index.files.is_empty() {
+            return Ok(None);
+        }
         let enable_distance_proj = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
 
@@ -2250,6 +2259,8 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
+        let _t = ENGINE_SEEK_DURATION.next.start_timer();
+
         if self.all_versions
             && self.valid()
             && next_version!(self.inner).await
@@ -2294,6 +2305,8 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
+        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
         } else {
@@ -2308,6 +2321,8 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
+        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+
         self.inner.rewind().await;
         if self.inner.valid() {
             if self.reversed {
@@ -3320,6 +3335,7 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
+    use schema::schema::StorageClassSpec;
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
@@ -3333,17 +3349,79 @@ mod tests {
         table::{
             self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
             TxnFileId,
-            columnar::ColumnarMetaCache,
+            columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
             memtable::CfTable,
+            schema_file::{Schema, SchemaBuf},
             sstable::{BlockCache, test_util::build_test_table_with_kvs},
+            vector_index::VectorIndexes,
         },
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
         util::test_util::KeyBuilder,
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    #[test]
+    fn test_vector_index_reader_empty_index_fallback() {
+        let mut opts = crate::options::Options::default();
+        opts.read_columnar = true;
+        let opt = Arc::new(opts);
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+        );
+
+        let mut vector_indexes = VectorIndexes::default();
+        vector_indexes.update_snap_version(130, 2, 8, 904705.into());
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_vector_indexes(vector_indexes);
+        shard.set_data(builder.build());
+
+        let snap_access = SnapAccess::new(&shard);
+        assert!(snap_access.read_columnar);
+
+        let mut vec_col = tipb::ColumnInfo::new();
+        vec_col.set_column_id(8);
+        let schema = Schema::new(SchemaBuf::new(
+            130,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![vec_col],
+            vec![],
+            8,
+            vec![],
+            vec![],
+            StorageClassSpec::default(),
+            None,
+        ));
+
+        let ann_query = Arc::new(tipb::AnnQueryInfo::default());
+        let reader = snap_access
+            .new_vector_index_reader(
+                130,
+                2,
+                8,
+                &[0.0, 0.0, 0.0],
+                10,
+                schema,
+                u64::MAX,
+                None,
+                None,
+                ann_query,
+            )
+            .unwrap();
+        assert!(reader.is_none());
+    }
 
     #[test]
     fn test_estimated_range_blocks_size() {
