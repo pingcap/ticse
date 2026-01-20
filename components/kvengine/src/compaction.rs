@@ -3472,7 +3472,7 @@ async fn load_blob_tables(
     for &id in blob_table_ids {
         let afs = fs.clone();
         let task = fs.get_runtime().spawn(async move {
-            afs.read_file(id, opts)
+            afs.read_file(id, opts.with_type(FileType::Blob))
                 .await
                 .map(|data| (id, data))
                 .map_err(|e| Error::DfsError(e))
@@ -5029,10 +5029,15 @@ async fn compact_for_cf(
                     if !need_recompress_blob
                         || blob_or_compressed_blob.len() >= bt_config.min_blob_size as usize
                     {
+                        let already_compressed = if need_recompress_blob {
+                            None
+                        } else {
+                            Some(blob_ref.original_len)
+                        };
                         let new_blob_ref = bt_builder.add_blob(
                             key,
                             blob_or_compressed_blob,
-                            Some(blob_ref.original_len),
+                            already_compressed,
                             need_re_encrypt,
                         );
                         sst_builder.add(key, &val, Some(new_blob_ref));
@@ -5468,9 +5473,7 @@ async fn columnar_major_compact_for_add_tables(
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
-    let opts = dfs::Options::default()
-        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
-        .with_type(FileType::Blob);
+    let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(

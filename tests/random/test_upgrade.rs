@@ -268,6 +268,7 @@ fn prepare_cluster(
         nodes_count,
         &tikv_worker_nodes,
         switches,
+        initial_keyspace_count,
     );
     let update_conf_fn_override = |node_id: u16, conf: &mut TikvConfig| {
         update_conf_fn(node_id, conf);
