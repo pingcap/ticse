@@ -515,9 +515,9 @@ impl StressCluster {
     }
 
     /// Batch split regions using multiple split keys.
-    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
+    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
         if split_keys.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let guard = self.inner.lock().unwrap();
@@ -534,7 +534,6 @@ impl StressCluster {
 
         runtime
             .block_on(pd_client.split_regions_with_retry(keys, Duration::from_secs(60)))
-            .map(|_| ()) // Discard the returned region IDs
             .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))
     }
 
@@ -542,7 +541,7 @@ impl StressCluster {
     ///
     /// The regions containing source_key and target_key will be merged
     /// if they are adjacent (left.end_key == right.start_key).
-    pub fn merge_regions(&self, source_key: &[u8], target_key: &[u8]) -> Result<()> {
+    pub fn merge_regions(&self, source_key: &[u8], target_key: &[u8]) -> Result<bool> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
 
@@ -555,11 +554,11 @@ impl StressCluster {
             info!("Merge completed";
                   "source_key" => ?String::from_utf8_lossy(source_key),
                   "target_key" => ?String::from_utf8_lossy(target_key));
-            Ok(())
+            Ok(true)
         } else {
             // Merge not performed (regions not adjacent or other reason)
             debug!("Merge not performed (regions not adjacent or merge condition not met)");
-            Ok(())
+            Ok(false)
         }
     }
 
