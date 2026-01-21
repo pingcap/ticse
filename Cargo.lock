@@ -9602,6 +9602,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
+ "cse-ctl",
  "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
