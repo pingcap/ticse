@@ -151,6 +151,12 @@ lazy_static! {
     .unwrap();
     pub static ref COPR_SCAN_DETAILS_STATIC: CoprScanDetails =
         auto_flush_from!(COPR_SCAN_DETAILS, CoprScanDetails);
+    pub static ref COPR_SCAN_ITERATOR_OPS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_scan_iterator_ops_total",
+        "Total scan work in coprocessor (approx, write_cf iterator ops + processed_versions + processed_bytes)",
+        &["req"]
+    )
+    .unwrap();
     pub static ref COPR_DAG_REQ_COUNT: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_dag_request_count",
         "Total number of DAG requests",

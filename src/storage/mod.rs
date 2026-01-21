@@ -615,6 +615,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                 };
                 metrics::tls_collect_scan_details(CMD, &statistics);
+                
+                // Collect aggregated workload metrics for CPU billing
+                metrics::KV_COMMAND_PROCESSED_VERSIONS
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.write.processed_keys as u64);
+                if result.is_ok() {
+                    metrics::KV_COMMAND_PROCESSED_KEYS
+                        .with_label_values(&["get"])
+                        .inc_by(1); // 1 key per get request
+                }
+                metrics::KV_COMMAND_PROCESSED_BYTES
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.processed_size as u64);
+                metrics::KV_COMMAND_LOCK_CHECKS
+                    .with_label_values(&["get"])
+                    .inc_by(statistics.lock.processed_keys as u64);
+                
                 metrics::tls_collect_read_flow(
                     ctx.get_region_id(),
                     Some(key.as_encoded()),
@@ -978,6 +995,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         (result, stats)
                     };
                     metrics::tls_collect_scan_details(CMD, &stats);
+                    
+                    // Collect aggregated workload metrics for CPU billing
+                    metrics::KV_COMMAND_PROCESSED_VERSIONS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.write.processed_keys as u64);
+                    if result.is_ok() {
+                        let key_count = result.as_ref().unwrap().len();
+                        metrics::KV_COMMAND_PROCESSED_KEYS
+                            .with_label_values(&["batch_get"])
+                            .inc_by(key_count as u64);
+                    }
+                    metrics::KV_COMMAND_PROCESSED_BYTES
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.processed_size as u64);
+                    metrics::KV_COMMAND_LOCK_CHECKS
+                        .with_label_values(&["batch_get"])
+                        .inc_by(stats.lock.processed_keys as u64);
+                    
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                         .get(CMD)

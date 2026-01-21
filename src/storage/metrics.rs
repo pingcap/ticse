@@ -606,4 +606,33 @@ lazy_static! {
         "Number of running tasks in the scheduler background pool"
     )
     .unwrap();
+
+    // Aggregated workload metrics for CPU billing models
+    pub static ref KV_COMMAND_PROCESSED_VERSIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_processed_versions_total",
+        "Total MVCC versions processed by storage commands",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref KV_COMMAND_PROCESSED_KEYS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_processed_keys_total",
+        "Total user keys processed by storage commands",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref KV_COMMAND_PROCESSED_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_processed_bytes_total",
+        "Total bytes processed by storage commands",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref KV_COMMAND_LOCK_CHECKS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_lock_checks_total",
+        "Total lock checks performed by storage commands",
+        &["type"]
+    )
+    .unwrap();
 }
