@@ -1015,11 +1015,7 @@ fn response_batch_commands_request<F, T>(
 {
     let task = async move {
         if let Ok(resp) = resp.await {
-            let measure = GrpcRequestDuration {
-                begin,
-                label,
-                source,
-            };
+            let measure = GrpcRequestDuration::new(begin, label, source);
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
                 error!("KvService response batch commands fail"; "err" => ?e);
@@ -1162,7 +1158,6 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
 
 fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
     use BatchCommandsResponse_Response_oneof_cmd::*;
-    let now = Instant::now();
     for (resp, measure) in measures
         .batch_resp
         .mut_responses()
@@ -1173,8 +1168,10 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             label,
             begin,
             source,
+            sent,
         } = measure;
-        let elapsed = now.saturating_duration_since(begin);
+        let elapsed = begin.saturating_elapsed();
+        let wait = sent.saturating_elapsed();
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
@@ -1199,6 +1196,9 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             exec_details
                 .mut_time_detail_v2()
                 .set_total_rpc_wall_time_ns(elapsed.as_nanos() as u64);
+            exec_details
+                .mut_time_detail_v2()
+                .set_kv_grpc_wait_time_ns(wait.as_nanos() as u64);
         }
     }
 }
@@ -2117,13 +2117,19 @@ pub struct GrpcRequestDuration {
     pub begin: Instant,
     pub label: GrpcTypeKind,
     pub source: String,
+    pub sent: Instant,
 }
 impl GrpcRequestDuration {
     pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
+        let sent = match begin {
+            Instant::Monotonic(_) => Instant::now(),
+            Instant::MonotonicCoarse(_) => Instant::now_coarse(),
+        };
         GrpcRequestDuration {
             begin,
             label,
             source,
+            sent,
         }
     }
 }
@@ -2245,5 +2251,21 @@ mod tests {
         };
         poll_future_notify(task);
         assert_eq!(block_on(rx1).unwrap(), 200);
+    }
+
+    #[test]
+    fn test_handle_measures_with_coarse_begin() {
+        let mut measures = MeasuredBatchResponse::default();
+        measures.batch_resp.mut_request_ids().push(1);
+        measures
+            .batch_resp
+            .mut_responses()
+            .push(batch_commands_response::Response::default());
+        measures.measures.push(GrpcRequestDuration::new(
+            Instant::now_coarse(),
+            GrpcTypeKind::invalid,
+            String::default(),
+        ));
+        handle_measures_for_batch_commands(&mut measures);
     }
 }

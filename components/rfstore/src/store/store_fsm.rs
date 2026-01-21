@@ -35,7 +35,10 @@ use kvproto::{
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
 use pd_client::{
-    metrics::{STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC, STORE_SIZE_GAUGE_VEC},
+    metrics::{
+        STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
+        STORE_SIZE_GAUGE_VEC,
+    },
     PdClient,
 };
 use protobuf::Message;
@@ -46,7 +49,7 @@ use raftstore::{
         RegionChangeReason,
     },
     store::{
-        local_metrics::RaftMetrics,
+        local_metrics::{RaftMetrics, TimeTracker},
         metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
         RegionReadProgressRegistry,
@@ -340,6 +343,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
+            ctx.cfg.value().waterfall_metrics,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -567,7 +571,7 @@ impl RaftBatchSystem {
                     engines.kv.opts.max_mem_table_size,
                 );
                 let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
-                engines.kv.notify_memtables_size(kv_engine_stats.mem_tables_size);
+                engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
                 if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
                     mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
                 }
@@ -604,6 +608,8 @@ impl RaftBatchSystem {
                         .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
                         .set(level_size.iter().sum::<u64>() as i64);
                 }
+
+                STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
                 STORE_ENGINE_MEM_SIZE_GAUGE_VEC
                     .with_label_values(&["kv", "memtable"])
                     .set(kv_engine_stats.mem_tables_size as i64);
@@ -947,6 +953,7 @@ pub(crate) struct RaftContext {
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
+    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1021,9 +1028,10 @@ impl RaftContext {
             apply_msgs: ApplyMsgs { msgs: vec![] },
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
+            raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,
-            raft_metrics: RaftMetrics::new(false),
+            raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
             cfg_tracker,
         }

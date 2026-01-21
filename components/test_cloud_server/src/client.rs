@@ -773,7 +773,7 @@ impl ClusterClient {
                     );
                 }
             }
-            debug!("{} prewrite {:?}", tag, prewrite_req);
+            info!("{} prewrite {:?}", tag, prewrite_req);
             let result = kv_client.kv_prewrite(&prewrite_req);
             if let Err(err) = result {
                 errors.push((tag, err.into()));
@@ -782,6 +782,7 @@ impl ClusterClient {
                 continue;
             }
             let mut resp = result.unwrap();
+            info!("{} prewrite resp {:?}", tag, resp);
             if resp.has_region_error() {
                 let region_err = resp.take_region_error();
                 if self.handle_retryable_error(&tag, &region_err) {

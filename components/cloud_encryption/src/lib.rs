@@ -46,6 +46,9 @@ pub const KEY_TYPE_AES_256_CTR: u8 = 2;
 const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 
+// Next-gen key type that suggests no encryption is used.
+pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
+
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
 #[derive(Debug, Error)]
@@ -119,6 +122,19 @@ impl EncryptionKey {
         }
     }
 
+    pub fn new_unencrypted_key() -> Self {
+        Self {
+            core: Arc::new(EncryptionKeyCore {
+                keyspace_id: None,
+                key_id: [0; 3],
+                key_type: KEY_TYPE_UNENCRYPTED,
+                cipher_text: vec![],
+                plain_text: vec![],
+                key_manager: None,
+            }),
+        }
+    }
+
     pub fn with_keyspace_id(&self, keyspace_id: u32) -> Self {
         EncryptionKey {
             core: Arc::new(self.core.with_keyspace_id(keyspace_id)),
@@ -181,6 +197,10 @@ pub struct EncryptionKeyCore {
 
 impl EncryptionKeyCore {
     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        if self.key_type == KEY_TYPE_UNENCRYPTED {
+            buf.extend_from_slice(data);
+            return;
+        }
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -196,6 +216,10 @@ impl EncryptionKeyCore {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        if self.key_type == KEY_TYPE_UNENCRYPTED {
+            buf.extend_from_slice(ciphertext);
+            return;
+        }
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -226,8 +250,15 @@ impl EncryptionKeyCore {
                 data.extend_from_slice(&self.cipher_text);
                 data
             }
+            KEY_TYPE_UNENCRYPTED => vec![KEY_TYPE_UNENCRYPTED],
             _ => unreachable!(),
         }
+    }
+
+    /// Returns true if this key performs no encryption and passes data
+    /// through unchanged.
+    pub fn is_noop(&self) -> bool {
+        self.key_type == KEY_TYPE_UNENCRYPTED
     }
 
     // Transforms a legacy 64-byte encryption key into a 32-byte data key using
@@ -281,6 +312,7 @@ impl EncryptionKeyCore {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => ENCRYPTION_DATA_FORMAT_LEGACY as u32,
             KEY_TYPE_AES_256_CTR => ((ENCRYPTION_DATA_FORMAT as u32) << 24) | self.get_key_id(),
+            KEY_TYPE_UNENCRYPTED => 0,
             _ => unreachable!(),
         }
     }
@@ -488,11 +520,17 @@ impl MasterKeyCore {
         let expected_len = match key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
             KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
+            KEY_TYPE_UNENCRYPTED => 1,
             _ => return Err(EncryptionKeyError::InvalidKeyType(key_type)),
         };
         if expected_len != key_len {
             return Err(EncryptionKeyError::InvalidKeyLength { key_len, key_type });
         }
+
+        if key_type == KEY_TYPE_UNENCRYPTED {
+            return Ok(EncryptionKey::new_unencrypted_key());
+        }
+
         if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
             let key_ver = exported.get_u32();
             assert!(key_ver == 0);
@@ -522,6 +560,7 @@ use protobuf::Message;
 struct EncryptionKeyRef {
     keyspace_id: u32,
     data_key_id: u32,
+    unencrypted: bool,
 }
 
 /// Extracts the current data key from serialized `EncryptionMeta` bytes.
@@ -610,6 +649,7 @@ impl EncryptionKeyManager {
         let key_ref = EncryptionKeyRef {
             keyspace_id,
             data_key_id: k.get_key_id(),
+            unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
         };
         self.shard_to_current_key.insert(shard_id, key_ref);
         self.update_encryption_stats();
@@ -623,6 +663,9 @@ impl EncryptionKeyManager {
             .shard_to_current_key
             .get(&shard_id)
             .ok_or_else(|| EncryptionKeyError::NoDataKeyForShard(shard_id))?;
+        if key_ref.unencrypted {
+            return Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(key_ref.keyspace_id));
+        }
         let entry = self
             .keyspace_to_encryption_entry
             .get(&key_ref.keyspace_id)
@@ -655,6 +698,9 @@ impl EncryptionKeyManager {
         keyspace_id: u32,
         encryption_header: u32,
     ) -> Result<EncryptionKey> {
+        if encryption_header == 0 {
+            return Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(keyspace_id));
+        }
         let encryption_format = (encryption_header >> 24) as u8;
         match encryption_format {
             ENCRYPTION_DATA_FORMAT_LEGACY => {
@@ -925,5 +971,17 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::NoDataKeyForShard(_))
         ));
+    }
+
+    #[test]
+    fn test_unencrypted_key() {
+        let encryption_key = EncryptionKey::new_unencrypted_key();
+        let mut encrypted = vec![];
+        encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
+        assert_eq!(encrypted, b"hello");
+
+        let mut decrypted = vec![];
+        encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
+        assert_eq!(decrypted, b"hello");
     }
 }

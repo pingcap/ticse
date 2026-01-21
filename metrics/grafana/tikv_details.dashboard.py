@@ -1972,12 +1972,6 @@ def RaftWaterfall() -> RowPanel:
     layout.row(
         [
             graph_panel_histogram_quantiles(
-                title="Store write kv db end duration",
-                description="Time from request scheduling to when the batch's snapshot state is written to KV DB",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
-            ),
-            graph_panel_histogram_quantiles(
                 title="Store before write duration",
                 description="Time from request scheduling to just before it is written to Raft Engine",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
@@ -2082,55 +2076,6 @@ def RaftIO() -> RowPanel:
             yaxis_format=UNITS.SECONDS,
             metric="tikv_raftstore_apply_log_duration_seconds",
         )
-    )
-    layout.row(
-        heatmap_panel_graph_panel_histogram_quantile_pairs(
-            heatmap_title="Raft Client Wait Connection Ready Duration",
-            heatmap_description="The time consumed for Raft Client wait connection ready",
-            graph_title="99% Raft Client Wait Connection Ready Duration",
-            graph_description="The time consumed for Raft Client wait connection ready per TiKV instance",
-            yaxis_format=UNITS.SECONDS,
-            metric="tikv_server_raft_client_wait_ready_duration",
-            graph_by_labels=["to"],
-        )
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Store io task reschedule",
-                description="The throughput of disk write per IO type",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_region_total",
-                        ),
-                        legend_format="rechedule-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_pending_tasks_total",
-                        ),
-                        legend_format="pending-task-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Write task block duration per server " + OPTIONAL_QUANTILE_INPUT,
-                description="The time consumed when store write task block on each TiKV instance",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
-                            by_labels=["instance"],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="{{instance}}-" + OPTIONAL_QUANTILE_INPUT,
-                    ),
-                ],
-            ),
-        ]
     )
     return layout.row_panel
 
@@ -3281,48 +3226,6 @@ def Storage() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Process Stat Cpu Usage",
-                description="CPU usage measured over a 30 second window",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_storage_process_stat_cpu_usage",
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction duration seconds",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel_histogram_quantiles(
-                title="Full compaction pause duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_pause_duration_seconds",
-                hide_count=True,
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction per-increment duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_increment_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Concurrency manager max-ts",
                 description="The max_ts in the concurrency manager",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
@@ -3399,39 +3302,10 @@ def FlowControl() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Scheduler discard ratio",
-                description="",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_scheduler_discard_ratio",
-                            by_labels=["type"],
-                        ).extra(" / 10000000"),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
             heatmap_panel(
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
-            ),
-            graph_panel(
-                title="Scheduler throttled CF",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_simple(
-                            "tikv_scheduler_throttle_cf",
-                        ).extra(" != 0"),
-                        legend_format="{{instance}}-{{cf}}",
-                    ),
-                ],
             ),
         ]
     )
@@ -5296,11 +5170,20 @@ def KvEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_avg(
+                        expr=expr_max(
                             "kv_engine_mem_size_bytes",
                             label_selectors=['db="kv"'],  # only select `kv` db
                             by_labels=["type"],
                         ),
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_mem_size_quota_bytes",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        hide=True,
+                        legend_format="memtable-quota",
                         additional_groupby=True,
                     ),
                     target(
@@ -6062,37 +5945,6 @@ def KvEngine() -> RowPanel:
                             by_labels=[],  # override default by instance.
                         ),
                         legend_format="total ingestion rate",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Ingest compaction events",
-                description="Ingest-related compaction metrics",
-                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_ingest_trigger_compaction_total",
-                            by_labels=[],  # override default by instance.
-                        ),
-                        legend_format="trigger_compaction",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_ingest_wait_compaction_total",
-                            by_labels=[],  # override default by instance.
-                        ),
-                        legend_format="wait_compaction",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_ingest_compaction_proposal_failed_total",
-                            by_labels=[],  # override default by instance.
-                        ),
-                        legend_format="proposal_failed",
                         additional_groupby=True,
                     ),
                 ],
@@ -9009,7 +8861,8 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
-        InMemoryEngine(),
+        # Not supported.
+        # InMemoryEngine(),
         CloudWorkerService(),
         LocalFileGC(),
         # Scheduler and Read Pools
