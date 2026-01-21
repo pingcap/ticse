@@ -543,7 +543,7 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
+        let _t = ENGINE_GET_DURATION.start_coarse_timer();
 
         let mut version = version;
         if version == 0 {
@@ -571,7 +571,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
+        let _t = ENGINE_GET_DURATION.start_coarse_timer();
 
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
@@ -1266,7 +1266,7 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_timer();
+        let _t = ENGINE_GET_DURATION.start_coarse_timer();
 
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
@@ -2259,7 +2259,7 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.next.start_timer();
+        let _t = ENGINE_SEEK_DURATION.next.start_coarse_timer();
 
         if self.all_versions
             && self.valid()
@@ -2305,7 +2305,7 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+        let _t = ENGINE_SEEK_DURATION.seek.start_coarse_timer();
 
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
@@ -2321,7 +2321,7 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_timer();
+        let _t = ENGINE_SEEK_DURATION.seek.start_coarse_timer();
 
         self.inner.rewind().await;
         if self.inner.valid() {
