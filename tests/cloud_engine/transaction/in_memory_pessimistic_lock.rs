@@ -1761,3 +1761,65 @@ fn test_lock_table_check_epoch() {
     fail::remove("acquire_pessimistic_lock");
     cluster.stop();
 }
+
+#[test]
+fn test_pessimistic_lock_check_valid() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    let region_id = client.get_region_id(&key);
+
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    assert!(txn_ext.pessimistic_locks.read().is_empty());
+
+    let (fp_tx, fp_rx) = sync_channel(0);
+    fail::cfg_callback("acquire_pessimistic_lock", move || {
+        fp_tx.send(()).unwrap();
+        fp_tx.send(()).unwrap();
+    })
+    .unwrap();
+
+    let store_id = leader.get_store_id();
+    let kv_client = client.get_kv_client(store_id);
+    let ctx = client
+        .new_rpc_ctx(region_id, &key)
+        .expect("failed to create context");
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::PessimisticLock);
+    mutation.set_key(key.clone());
+    let mut req = kvrpcpb::PessimisticLockRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_start_version(10);
+    req.set_for_update_ts(10);
+    req.set_primary_lock(key.clone());
+
+    let lock_resp = thread::spawn(move || kv_client.kv_pessimistic_lock(&req).unwrap());
+
+    fp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    txn_ext.pessimistic_locks.write().status = LocksStatus::TransferringLeader;
+    fp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let resp = lock_resp.join().unwrap();
+    assert!(!resp.has_region_error());
+    // The lock should not be written to the in-memory pessimistic lock table.
+    assert!(txn_ext.pessimistic_locks.read().is_empty());
+
+    fail::remove("acquire_pessimistic_lock");
+    cluster.stop();
+}
