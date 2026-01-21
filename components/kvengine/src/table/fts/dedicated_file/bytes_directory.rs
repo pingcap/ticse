@@ -120,7 +120,13 @@ impl BytesDirRO {
 }
 
 #[derive(Clone)]
-struct BytesStableDeref(Bytes);
+pub struct BytesStableDeref(Bytes);
+
+impl BytesStableDeref {
+    pub fn new(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
 
 impl Deref for BytesStableDeref {
     type Target = [u8];

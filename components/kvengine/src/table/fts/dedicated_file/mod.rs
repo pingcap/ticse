@@ -24,7 +24,7 @@ use crate::{
 
 mod builder;
 mod bytes_directory;
-pub use bytes_directory::BytesDirRO;
+pub use bytes_directory::{BytesDirRO, BytesStableDeref};
 mod iter;
 
 #[cfg(any(test, feature = "testexport"))]

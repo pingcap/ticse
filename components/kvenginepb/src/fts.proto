@@ -165,11 +165,9 @@ message DedFilePropBlock {
   // Location information of all Tantivy index files within the Data Block.
   TantivyIndexLayout tantivy_layout = 30;
 
-  // IA segment size used when generating term-aligned offsets.
-  uint64 ia_segment_size = 31;
   // Term-aligned segment offsets relative to .idx start (includes 0).
-  repeated uint64 idx_segment_offsets = 32;
+  repeated uint64 idx_segment_offsets = 31;
   // Term-aligned segment offsets relative to .pos start (includes 0).
-  repeated uint64 pos_segment_offsets = 33;
+  repeated uint64 pos_segment_offsets = 32;
 }
 // ----------------- DedicatedFile -----------------

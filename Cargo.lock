@@ -5594,7 +5594,7 @@ dependencies = [
 [[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -8607,7 +8607,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.22.1"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "aho-corasick",
  "arc-swap 1.7.1",
@@ -8657,7 +8657,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "bitpacking",
 ]
@@ -8665,7 +8665,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -8680,7 +8680,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -8703,7 +8703,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "nom 7.1.3",
 ]
@@ -8711,7 +8711,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "tantivy-bitpacker",
  "tantivy-common",
@@ -8722,7 +8722,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -8732,7 +8732,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
+source = "git+https://github.com/EricZequan/tikv-tantivy.git?branch=zequan%2Fadd_parse_api#a3d530ed4baa9ea141e81d2cd163571be2e876a5"
 dependencies = [
  "serde",
 ]

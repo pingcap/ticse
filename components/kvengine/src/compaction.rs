@@ -753,9 +753,6 @@ pub struct FtsAddIndexUpdate {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FtsCompactL0Update {
     build_options: FtsBuildOptions,
-    /// Options for building DedicatedFiles when promoting to L2.
-    #[serde(default)]
-    dedicated_build_opts: DedicatedFileBuilderOptions,
     /// Active tracked indexes; LPs outside this set are dropped during merge.
     tracked_indexes: Vec<(i64, i64)>,
 
@@ -776,9 +773,6 @@ pub struct FtsCompactL2Update {
     l2_file_ids: Vec<u64>,
     /// Build options snapshot (includes L2 merge knobs).
     build_options: FtsBuildOptions,
-    /// Options for rebuilding DedicatedFiles during L2 compaction.
-    #[serde(default)]
-    dedicated_build_opts: DedicatedFileBuilderOptions,
 }
 
 /// Request payload for removing obsolete L1/L2 files that no longer correspond
@@ -1107,12 +1101,6 @@ impl Engine {
         }
     }
 
-    fn fts_dedicated_builder_options(&self) -> DedicatedFileBuilderOptions {
-        let mut opts = DedicatedFileBuilderOptions::default();
-        opts.ia_segment_size = self.opts.ia.segment_size_u64();
-        opts
-    }
-
     async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
@@ -1234,7 +1222,7 @@ impl Engine {
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 fts_tasks: fts_pending.tasks.clone(),
                 fts_packed_build_opts: PackedFileBuilderOptions::default(),
-                fts_dedicated_build_opts: self.fts_dedicated_builder_options(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: in_place_compaction_type,
             };
             req.input_size = total_size;
@@ -1334,7 +1322,7 @@ impl Engine {
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 fts_tasks: fts_pending.tasks.clone(),
                 fts_packed_build_opts: PackedFileBuilderOptions::default(),
-                fts_dedicated_build_opts: self.fts_dedicated_builder_options(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: in_place_compaction,
             };
             req.input_size = total_size;
@@ -1452,7 +1440,7 @@ impl Engine {
                 columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 fts_tasks: fts_pending.tasks.clone(),
                 fts_packed_build_opts: PackedFileBuilderOptions::default(),
-                fts_dedicated_build_opts: self.fts_dedicated_builder_options(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -1551,7 +1539,7 @@ impl Engine {
                 columnar_table_ids,
                 fts_tasks: Vec::new(),
                 fts_packed_build_opts: PackedFileBuilderOptions::default(),
-                fts_dedicated_build_opts: self.fts_dedicated_builder_options(),
+                fts_dedicated_build_opts: DedicatedFileBuilderOptions::default(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -2513,7 +2501,6 @@ impl Engine {
 
         let plan = FtsCompactL0Update {
             build_options: self.opts.fts_build_options,
-            dedicated_build_opts: self.fts_dedicated_builder_options(),
             tracked_indexes,
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
             l1_file_ids: l1_file_ids.into_iter().collect(),
@@ -2579,7 +2566,6 @@ impl Engine {
             lp_key,
             l2_file_ids: file_ids.clone(),
             build_options: self.opts.fts_build_options,
-            dedicated_build_opts: self.fts_dedicated_builder_options(),
         };
 
         let mut req = self.new_compact_request_with_shard(shard);
@@ -6658,7 +6644,7 @@ async fn fts_l0_compact(
         max_pack_file_size: build_opts.l1_file_max_size.0,
         min_l2_lp_size: build_opts.min_l2_lp_size.0,
         pack_opt: PackedFileBuilderOptions::default(),
-        ded_opt: req.dedicated_build_opts,
+        ded_opt: DedicatedFileBuilderOptions::default(),
     };
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
@@ -6742,7 +6728,7 @@ async fn fts_l2_compact(
     let merged = merge_fts_l2_files(
         dedicated_files.as_slice(),
         ctx.req.safe_ts,
-        req.dedicated_build_opts,
+        DedicatedFileBuilderOptions::default(),
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge dedicated files: {}", e) })?;

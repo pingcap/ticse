@@ -915,7 +915,7 @@ mod ia_segment_tests {
         let mut buffer = Vec::new();
         let mut options = builder::DedicatedFileBuilderOptions::default();
         options.handle_block_size = 1024; // set to 1 KB size
-        options.ia_segment_size = 16; // set ia segment size to 2B size
+        options.tantivy_file_divide_size = 16; // set ia segment size to 2B size
         let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
             builder::DedicatedFileBuilder::new(
                 Cursor::new(&mut buffer),
@@ -950,7 +950,7 @@ mod ia_segment_tests {
 
         let segments = DedicatedFile::generate_ia_segment_boundaries(
             dedicated_file.file().as_ref(),
-            options.ia_segment_size,
+            options.tantivy_file_divide_size,
         )?;
         assert!(!segments.is_empty(), "segment offsets should not be empty");
         assert_eq!(segments[0], 0, "segment offsets must start at 0");
