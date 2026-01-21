@@ -3,7 +3,6 @@
 use std::{convert::TryInto, sync::Mutex, time::Duration};
 
 use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
-use futures::executor::block_on;
 use kvengine::{
     dfs,
     dfs::FileType,
@@ -233,7 +232,7 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
                 None,
             )
             .unwrap();
-        block_on(async {
+        dfs.get_runtime().block_on(async {
             reader.set_int_handle_range(0, Some(10)).await.unwrap();
             reader.read_all().await
         })
@@ -271,7 +270,7 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
                 None,
             )
             .unwrap();
-        block_on(async {
+        dfs.get_runtime().block_on(async {
             reader.set_int_handle_range(0, Some(10)).await.unwrap();
             reader.read_all().await
         })

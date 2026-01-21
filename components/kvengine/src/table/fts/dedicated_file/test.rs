@@ -841,6 +841,22 @@ mod ia_segment_tests {
     }
 
     #[test]
+    fn test_generate_ia_segment_boundaries_offsets_must_start_at_zero() {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(vec![1, 64], Vec::new(), 0, 128, 128, 0);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let err =
+            generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
+        assert!(err.to_string().contains("segment offsets must start at 0"));
+    }
+
+    #[test]
     fn test_generate_ia_segment_boundaries_non_monotonic_offsets() {
         let mut iblock = ftspb::DedFileIBlock::new();
         iblock.hblock_offsets = vec![0, 200];
@@ -983,6 +999,7 @@ mod ia_segment_tests {
         let segments = DedicatedFile::generate_ia_segment_boundaries(
             dedicated_file.file().as_ref(),
             options.tantivy_file_divide_size,
+            true,
         )?;
         assert!(!segments.is_empty(), "segment offsets should not be empty");
         assert_eq!(segments[0], 0, "segment offsets must start at 0");
@@ -1006,6 +1023,76 @@ mod ia_segment_tests {
             segments.last().copied(),
             Some(data_block_end),
             "segment offsets must end at data block end"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_generate_ia_segments_mismatched_segment_size() -> Result<()> {
+        use std::io::Cursor;
+
+        let mut buffer = Vec::new();
+        let mut options = builder::DedicatedFileBuilderOptions::default();
+        options.handle_block_size = 1024;
+        options.tantivy_file_divide_size = 16;
+        let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
+            builder::DedicatedFileBuilder::new(
+                Cursor::new(&mut buffer),
+                options,
+                1,
+                0,
+                b"test_lp",
+            )?;
+
+        for i in 0..4 {
+            builder.add_pk(i, 1000, false)?;
+        }
+
+        let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec![
+            "hello world",
+            "tantivy is fast",
+            "rust search engine",
+            "engine system",
+        ]))?;
+
+        let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+        let dedicated_file = dedicated_file.as_int().unwrap();
+        let data_block_end = dedicated_file.footer().iblock_offset;
+
+        let segments_build = DedicatedFile::generate_ia_segment_boundaries(
+            dedicated_file.file().as_ref(),
+            options.tantivy_file_divide_size,
+            true,
+        )?;
+        let segments_runtime = DedicatedFile::generate_ia_segment_boundaries(
+            dedicated_file.file().as_ref(),
+            128,
+            true,
+        )?;
+
+        fn assert_segments(segments: &[u64], data_block_end: u64) {
+            assert!(!segments.is_empty(), "segment offsets should not be empty");
+            assert_eq!(segments[0], 0, "segment offsets must start at 0");
+            for window in segments.windows(2) {
+                assert!(
+                    window[0] < window[1],
+                    "segment offsets not strictly increasing: {:?}",
+                    segments
+                );
+            }
+            assert_eq!(
+                segments.last().copied(),
+                Some(data_block_end),
+                "segment offsets must end at data block end"
+            );
+        }
+
+        assert_segments(&segments_build, data_block_end);
+        assert_segments(&segments_runtime, data_block_end);
+        assert!(
+            segments_build.len() >= segments_runtime.len(),
+            "larger segment size should not increase boundaries"
         );
 
         Ok(())

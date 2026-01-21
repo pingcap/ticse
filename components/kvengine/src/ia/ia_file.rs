@@ -361,13 +361,13 @@ impl IaFile {
         // correctly.
 
         let segments =
-            DedicatedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
+            DedicatedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64, false)
                 .map_err(|e| {
-                    Error::IaMgr(format!(
-                        "{} failed to generate ia segment boundaries: {}",
-                        id, e
-                    ))
-                })?;
+                Error::IaMgr(format!(
+                    "{} failed to generate ia segment boundaries: {}",
+                    id, e
+                ))
+            })?;
         f.segment_offsets = segments;
 
         debug!("{} ia open for fts dedicated: {:?}", id, f);
