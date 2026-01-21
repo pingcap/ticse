@@ -41,6 +41,10 @@ pub fn setup_for_ci() {
         .spawn_wrapper(::backtrace::Backtrace::new)
         .unwrap();
 
+    if env::var("LOG_FILE").is_ok() {
+        logging::init_log_for_test();
+    }
+
     if env::var("CI").is_ok() {
         // HACK! Use `epollex` as the polling engine for gRPC when running CI tests on
         // Linux and it hasn't been set before.
@@ -51,10 +55,6 @@ pub fn setup_for_ci() {
             if env::var("GRPC_POLL_STRATEGY").is_err() {
                 env::set_var("GRPC_POLL_STRATEGY", "epollex");
             }
-        }
-
-        if env::var("LOG_FILE").is_ok() {
-            logging::init_log_for_test();
         }
     }
 

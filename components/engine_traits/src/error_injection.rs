@@ -3,12 +3,23 @@
 //! Deterministic failpoint gating for stress tests.
 //!
 //! When enabled, threads use deterministic RNGs to decide failpoint injection.
-//! Threads that call `init_thread` use explicit seeds, while other threads lazily
-//! initialize from the global seed to cover background work.
+//!
+//! ## Thread Initialization
+//!
+//! - **Workload threads**: Call `init_thread(seed + 1000 + thread_id, error_rate)`
+//!   with explicit per-thread seeds.
+//!
+//! - **Background threads** (compaction, flush, GC, etc.): Automatically initialized
+//!   via a thread-start hook registered by `enable_deterministic_with_seed()`. Each
+//!   thread gets a unique seed derived from `hash(base_seed, thread_name)`.
+//!
+//! - **Fallback**: Threads not using `spawn_wrapper()` will lazily initialize on
+//!   first `should_inject()` call using `BACKGROUND_THREAD_FALLBACK_SEED`.
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{hash_map::DefaultHasher, BTreeMap},
+    hash::{Hash, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, OnceLock,
@@ -16,11 +27,17 @@ use std::{
 };
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use tikv_util::sys::thread::hook_thread_start;
 
 static DETERMINISTIC_ENABLED: AtomicBool = AtomicBool::new(false);
-static GLOBAL_CONFIGURED: AtomicBool = AtomicBool::new(false);
-static GLOBAL_SEED: AtomicU64 = AtomicU64::new(0);
-static GLOBAL_ERROR_RATE_BITS: AtomicU64 = AtomicU64::new(0);
+
+// Background thread config. Set once by enable_deterministic_with_seed().
+// - Hook-based init: thread-start hook uses these to initialize each thread with unique seed.
+// - Fallback lazy init: threads not using spawn_wrapper() read these on first should_inject().
+static BACKGROUND_THREAD_CONFIGURED: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_THREAD_FALLBACK_SEED: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_THREAD_ERROR_RATE_BITS: AtomicU64 = AtomicU64::new(0);
+
 static FAILPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 static FAILPOINT_HITS_BY_NAME: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
 
@@ -38,11 +55,45 @@ pub fn enable_deterministic() {
     DETERMINISTIC_ENABLED.store(true, Ordering::SeqCst);
 }
 
-/// Enable deterministic gating with a global seed for background threads.
+/// Compute a unique seed for a thread based on base seed and thread name.
+fn compute_thread_seed(base_seed: u64, thread_name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    base_seed.hash(&mut hasher);
+    thread_name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Enable deterministic gating with a seed for background threads.
+///
+/// This function:
+/// 1. Registers a thread-start hook that initializes each new thread with a unique
+///    seed derived from `hash(seed, thread_name)`.
+/// 2. Stores config for fallback lazy initialization (for threads not using
+///    `spawn_wrapper()`).
 pub fn enable_deterministic_with_seed(seed: u64, error_rate: f64) {
-    GLOBAL_SEED.store(seed, Ordering::SeqCst);
-    GLOBAL_ERROR_RATE_BITS.store(error_rate.to_bits(), Ordering::SeqCst);
-    GLOBAL_CONFIGURED.store(true, Ordering::SeqCst);
+    // Store config for fallback lazy initialization.
+    BACKGROUND_THREAD_FALLBACK_SEED.store(seed, Ordering::SeqCst);
+    BACKGROUND_THREAD_ERROR_RATE_BITS.store(error_rate.to_bits(), Ordering::SeqCst);
+    BACKGROUND_THREAD_CONFIGURED.store(true, Ordering::SeqCst);
+
+    // Register thread-start hook for background threads.
+    // Each thread gets a unique seed based on its name.
+    hook_thread_start(Box::new(move || {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+
+        // Skip workload threads - they call init_thread() explicitly with their own seed.
+        // Workload threads are named "workload-N" where N is the thread index.
+        if thread_name.starts_with("workload-") {
+            return;
+        }
+
+        let thread_seed = compute_thread_seed(seed, &thread_name);
+        init_thread(thread_seed, error_rate);
+    }));
+
     enable_deterministic();
 }
 
@@ -98,15 +149,21 @@ pub fn should_inject(name: &str) -> bool {
     THREAD_STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.is_none() {
-            if !GLOBAL_CONFIGURED.load(Ordering::Relaxed) {
+            // Fallback lazy initialization for threads not using spawn_wrapper().
+            // Most background threads are already initialized via thread-start hook,
+            // but this covers edge cases like threads spawned by third-party libraries.
+            if !BACKGROUND_THREAD_CONFIGURED.load(Ordering::Relaxed) {
                 return false;
             }
-            let error_rate = f64::from_bits(GLOBAL_ERROR_RATE_BITS.load(Ordering::Relaxed));
+            let error_rate =
+                f64::from_bits(BACKGROUND_THREAD_ERROR_RATE_BITS.load(Ordering::Relaxed));
             if error_rate <= 0.0 {
                 return false;
             }
+            // Use fallback seed directly (no thread-name hashing) for simplicity.
+            // This is rare - most threads go through the hook path.
             *state = Some(ThreadState {
-                rng: StdRng::seed_from_u64(GLOBAL_SEED.load(Ordering::Relaxed)),
+                rng: StdRng::seed_from_u64(BACKGROUND_THREAD_FALLBACK_SEED.load(Ordering::Relaxed)),
                 error_rate,
             });
         }

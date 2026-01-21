@@ -41,11 +41,7 @@ fn parse_error_body(body: &[u8]) -> (Option<errorpb::Error>, String) {
     (None, format!("{:?}", body))
 }
 
-fn ingest_should_retry(
-    status: StatusCode,
-    errpb: Option<&errorpb::Error>,
-    message: &str,
-) -> bool {
+fn ingest_should_retry(status: StatusCode, errpb: Option<&errorpb::Error>, message: &str) -> bool {
     if status == StatusCode::NOT_FOUND {
         return true;
     }
@@ -206,7 +202,5 @@ pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]
         ));
     }
 
-    Err(anyhow::anyhow!(
-        "ingest_s3 failed: retry limit reached"
-    ))
+    Err(anyhow::anyhow!("ingest_s3 failed: retry limit reached"))
 }

@@ -96,10 +96,10 @@
 //!
 //! 4. **Why Replay Is NOT Deterministic**:
 //!    - Per-thread RNG sequences ARE deterministic (same seed → same sequence)
-//!    - But server background threads are triggered non-deterministically:
-//!      a. Memtable size thresholds (deterministic given same writes)
-//!      b. Thread scheduling by OS (NON-deterministic)
-//!      c. Auto-compaction triggers (partially non-deterministic)
+//!    - But server background threads are triggered non-deterministically: a.
+//!      Memtable size thresholds (deterministic given same writes) b. Thread
+//!      scheduling by OS (NON-deterministic) c. Auto-compaction triggers
+//!      (partially non-deterministic)
 //!    - Same thread hits same RNG sequence, but which thread runs first varies
 //!
 //! 5. **Compared to RocksDB db_stress**:
@@ -156,15 +156,53 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rand::Rng;
 use cluster::StressCluster;
 use config::StressConfig;
 use pending::clear_pending_dir;
+use rand::Rng;
 use refstore::RefStore;
 use report::{dir_size_bytes, read_perf_report, write_test_report, DiskUsageStats};
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
+
+/// Statistics tracked across crash iterations.
+struct StressTestStats {
+    crash_count: u32,
+    max_region_count: u64,
+    final_region_count: Option<u64>,
+    max_disk_bytes: u64,
+    final_disk_bytes: Option<u64>,
+}
+
+impl StressTestStats {
+    fn new() -> Self {
+        Self {
+            crash_count: 0,
+            max_region_count: 0,
+            final_region_count: None,
+            max_disk_bytes: 0,
+            final_disk_bytes: None,
+        }
+    }
+
+    fn record_iteration(&mut self, region_count: u64, disk_bytes: Option<u64>) {
+        self.crash_count += 1;
+        self.max_region_count = self.max_region_count.max(region_count);
+        self.final_region_count = Some(region_count);
+        if let Some(bytes) = disk_bytes {
+            self.max_disk_bytes = self.max_disk_bytes.max(bytes);
+            self.final_disk_bytes = Some(bytes);
+        }
+    }
+
+    fn disk_usage(&self) -> Option<DiskUsageStats> {
+        self.final_disk_bytes.map(|bytes| DiskUsageStats {
+            final_bytes: bytes,
+            max_bytes: self.max_disk_bytes,
+        })
+    }
+}
 
 /// Run the stress test main loop (control process).
 ///
@@ -177,12 +215,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     }
 
     let start = Instant::now();
-    let mut crash_count = 0;
+    let mut stats = StressTestStats::new();
     let mut rng = rand::thread_rng();
-    let mut max_region_count = 0u64;
-    let mut final_region_count = None;
-    let mut max_disk_bytes = 0u64;
-    let mut final_disk_bytes = None;
     info!(
         "Stress test started";
         "duration" => ?config.duration,
@@ -201,8 +235,9 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         // Spawn worker subprocess with passthrough args
         let mut worker = spawn_worker(args, &config.data_dir)?;
         let worker_pid = worker.id();
+        let mut sigkill_sent = false;
 
-        info!("Worker spawned"; "pid" => worker_pid, "crash_count" => crash_count);
+        info!("Worker spawned"; "pid" => worker_pid, "crash_count" => stats.crash_count);
 
         // Black-box: Send SIGKILL after random interval
         if config.fault_mode.is_blackbox() {
@@ -210,7 +245,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                 info!("Worker exited before crash injection"; "status" => ?status);
             } else {
                 let interval_ms = rng.gen_range(
-                    config.min_blackbox_interval.as_millis()..=config.max_blackbox_interval.as_millis(),
+                    config.min_blackbox_interval.as_millis()
+                        ..=config.max_blackbox_interval.as_millis(),
                 ) as u64;
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 if let Some(status) = worker.try_wait()? {
@@ -226,6 +262,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                             anyhow::bail!("failed to send SIGKILL: {:?}", err);
                         }
                     } else {
+                        sigkill_sent = true;
                         info!("Worker killed with SIGKILL"; "interval_ms" => interval_ms);
                     }
                 }
@@ -233,7 +270,17 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         }
 
         // Wait for worker to exit (SIGKILL or failpoint crash)
-        let _ = worker.wait();
+        let status = worker.wait().context("failed to wait for worker")?;
+        if config.fault_mode.is_blackbox() {
+            if !sigkill_sent && !status.success() {
+                anyhow::bail!(
+                    "worker exited before crash injection with non-zero status: {:?}",
+                    status
+                );
+            }
+        } else if !status.success() {
+            anyhow::bail!("worker exited with non-zero status: {:?}", status);
+        }
 
         // Restart cluster for verification
         // PD is marked as bootstrapped so TiKV recovers regions from local storage
@@ -256,29 +303,24 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         )?;
 
         // Query region count after validation to track region splits
-        let region_count = cluster.get_region_ids()?.len();
-        max_region_count = max_region_count.max(region_count as u64);
-        final_region_count = Some(region_count as u64);
-
-        match dir_size_bytes(&config.data_dir) {
-            Ok(size) => {
-                max_disk_bytes = max_disk_bytes.max(size);
-                final_disk_bytes = Some(size);
-            }
+        let region_count = cluster.get_region_ids()?.len() as u64;
+        let disk_bytes = match dir_size_bytes(&config.data_dir) {
+            Ok(size) => Some(size),
             Err(err) => {
                 warn!("Failed to compute disk usage"; "error" => ?err);
+                None
             }
-        }
+        };
+        stats.record_iteration(region_count, disk_bytes);
 
         // Stop the verification cluster before the next iteration to avoid port reuse
         // conflicts.
         cluster.stop();
         std::thread::sleep(Duration::from_millis(200));
 
-        crash_count += 1;
         info!(
             "Crash verification completed";
-            "crash_count" => crash_count,
+            "crash_count" => stats.crash_count,
             "region_count" => region_count,
             "elapsed" => ?start.elapsed()
         );
@@ -286,16 +328,13 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
 
     info!(
         "Stress test completed successfully";
-        "crash_count" => crash_count
+        "crash_count" => stats.crash_count
     );
     write_test_report(
         &config,
-        final_region_count,
-        final_region_count.map(|_| max_region_count),
-        final_disk_bytes.map(|bytes| DiskUsageStats {
-            final_bytes: bytes,
-            max_bytes: max_disk_bytes,
-        }),
+        stats.final_region_count,
+        stats.final_region_count.map(|_| stats.max_region_count),
+        stats.disk_usage(),
         read_perf_report(&config.data_dir),
     )?;
     Ok(())
@@ -363,9 +402,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
 ///
 /// Returns key=value pairs that should be passed through to worker subprocess.
 fn collect_stress_args() -> Vec<String> {
-    std::env::args()
-        .filter(|arg| arg.contains('='))
-        .collect()
+    std::env::args().filter(|arg| arg.contains('=')).collect()
 }
 
 /// Check if whitebox mode is requested in arguments.
@@ -388,10 +425,11 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
         cmd.env("FAIL_POINT", "1");
     }
 
-    // Worker process logs to tikv.log (TiKV runtime logs for validation)
-    let tikv_log = data_dir.join("tikv.log");
-    cmd.env("LOG_FILE", &tikv_log);
+    // Worker process logs to worker.log; TiKV runtime logs stay in tikv.log.
+    let worker_log = data_dir.join("worker.log");
+    cmd.env("LOG_FILE", &worker_log);
     cmd.env("LOG_APPEND", "1");
+    cmd.env("RFENGINE_LOCK_DIAG", "1");
 
     // Test harness arguments
     cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
@@ -399,9 +437,20 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     // Passthrough original arguments
     cmd.args(args);
 
-    // Suppress worker stdout/stderr - logs go to tikv.log file
-    cmd.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    // Capture worker stdout/stderr for debugging unexpected exits.
+    let worker_stdout = data_dir.join("worker.stdout");
+    let worker_stderr = data_dir.join("worker.stderr");
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&worker_stdout)
+        .context("failed to open worker stdout log")?;
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&worker_stderr)
+        .context("failed to open worker stderr log")?;
+    cmd.stdout(stdout_file).stderr(stderr_file);
 
     let child = cmd.spawn().context("failed to spawn worker subprocess")?;
 

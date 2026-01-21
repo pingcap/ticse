@@ -14,8 +14,8 @@ use futures::executor::block_on;
 use kvengine::{config::PerKeyspaceConfig, dfs::DFSConfig};
 use pd_client::{Config as PdConfig, PdClient};
 use rfengine::RfEngine;
-use serde::Serialize;
 use security::SecurityConfig;
+use serde::Serialize;
 use test_cloud_server::{
     alloc_node_id_vec,
     client::{ClusterClient, ClusterTxnClient},
@@ -26,7 +26,10 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, config::ReadableSize};
+use tikv_util::{
+    codec::bytes::encode_bytes,
+    config::{ReadableDuration, ReadableSize},
+};
 
 use crate::{config::StressConfig, ingest_helper};
 
@@ -534,8 +537,12 @@ impl StressCluster {
         info!("GC trigger requested"; "keyspace_id" => keyspace_id);
         let (txn_safe_point, gc_safe_point) = block_on(async {
             let target = pd_client.get_tso().await?;
-            let (_, new_txn) = pd_client.advance_txn_safe_point(keyspace_id, target).await?;
-            let (_, new_gc) = pd_client.advance_gc_safe_point(keyspace_id, new_txn).await?;
+            let (_, new_txn) = pd_client
+                .advance_txn_safe_point(keyspace_id, target)
+                .await?;
+            let (_, new_gc) = pd_client
+                .advance_gc_safe_point(keyspace_id, new_txn)
+                .await?;
             cluster_ext
                 .update_gc_states_immediately()
                 .await

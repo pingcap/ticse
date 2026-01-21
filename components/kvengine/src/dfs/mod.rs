@@ -25,8 +25,8 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use engine_traits::error_injection;
 pub use config::Config as DFSConfig;
+use engine_traits::error_injection;
 use fail::fail_point;
 use file_system;
 use metrics::*;

@@ -95,7 +95,6 @@ impl KeyDistribution {
     }
 }
 
-
 /// Configuration for stress test.
 #[derive(Clone)]
 pub struct StressConfig {
@@ -162,7 +161,8 @@ pub struct StressConfig {
     /// DFS GC start time safe interval.
     pub dfs_gc_start_time_safe_interval: Duration,
 
-    /// DFS GC lifetime for permanently removing deleted files (None = disabled).
+    /// DFS GC lifetime for permanently removing deleted files (None =
+    /// disabled).
     pub dfs_gc_lifetime: Option<Duration>,
 
     /// Directory for cluster data.
@@ -237,7 +237,8 @@ pub struct StressConfig {
     /// Number of split keys per BatchSplit operation.
     pub batch_split_size: usize,
 
-    /// Generate only write operations (Put/Delete), skip reads and background ops.
+    /// Generate only write operations (Put/Delete), skip reads and background
+    /// ops.
     pub write_only: bool,
 
     /// Operation mix percentages (sum must be 100).
@@ -390,10 +391,7 @@ impl StressConfig {
             + self.op_mix_scan_pct
             + self.op_mix_batch_get_pct;
         if op_mix_sum != 100 {
-            anyhow::bail!(
-                "op_mix percentages must sum to 100: sum={}",
-                op_mix_sum
-            );
+            anyhow::bail!("op_mix percentages must sum to 100: sum={}", op_mix_sum);
         }
         if self.write_only && self.op_mix_put_pct + self.op_mix_delete_pct == 0 {
             anyhow::bail!("write_only requires put/delete mix to be > 0");
@@ -408,10 +406,7 @@ impl StressConfig {
                     );
                 }
                 if self.hot_op_percent == 0 || self.hot_op_percent > 100 {
-                    anyhow::bail!(
-                        "hot_op_percent must be in 1..=100: {}",
-                        self.hot_op_percent
-                    );
+                    anyhow::bail!("hot_op_percent must be in 1..=100: {}", self.hot_op_percent);
                 }
             }
             KeyDistribution::Zipf => {
@@ -435,11 +430,13 @@ impl StressConfig {
     /// - `config=<path>`: Load config from TOML file
     /// - `duration=<secs>`: Total test duration (default: 30)
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
-    /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 = disabled)
+    /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 =
+    ///   disabled)
     /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
     /// - `local_file_gc_interval_secs=<secs>`: Local file GC tick interval
     /// - `local_file_gc_timeout_secs=<secs>`: Local file GC timeout
-    /// - `dfs_gc_start_time_safe_interval_secs=<secs>`: DFS GC start time safe interval
+    /// - `dfs_gc_start_time_safe_interval_secs=<secs>`: DFS GC start time safe
+    ///   interval
     /// - `dfs_gc_lifetime_secs=<secs>`: DFS GC lifetime (0 = disabled)
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
@@ -531,8 +528,10 @@ impl StressConfig {
                     }
                     "crash_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
-                            config.min_blackbox_interval = Duration::from_secs(secs.saturating_sub(5));
-                            config.max_blackbox_interval = Duration::from_secs(secs.saturating_add(5));
+                            config.min_blackbox_interval =
+                                Duration::from_secs(secs.saturating_sub(5));
+                            config.max_blackbox_interval =
+                                Duration::from_secs(secs.saturating_add(5));
                         }
                     }
                     "gc_interval_secs" | "gc_interval" => {
@@ -555,8 +554,7 @@ impl StressConfig {
                             config.local_file_gc_timeout = Duration::from_secs(secs);
                         }
                     }
-                    "dfs_gc_start_time_safe_interval_secs"
-                    | "dfs_gc_start_time_safe_interval" => {
+                    "dfs_gc_start_time_safe_interval_secs" | "dfs_gc_start_time_safe_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.dfs_gc_start_time_safe_interval = Duration::from_secs(secs);
                         }
@@ -1030,10 +1028,7 @@ impl From<StressConfig> for TomlStressConfig {
                 dfs_gc_start_time_safe_interval_secs: config
                     .dfs_gc_start_time_safe_interval
                     .as_secs(),
-                dfs_gc_lifetime_secs: config
-                    .dfs_gc_lifetime
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
+                dfs_gc_lifetime_secs: config.dfs_gc_lifetime.map(|d| d.as_secs()).unwrap_or(0),
                 threads: config.threads,
                 key_range: config.key_range,
                 value_size: config.value_size_max,

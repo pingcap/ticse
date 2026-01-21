@@ -96,7 +96,7 @@ impl RefStore {
     }
 
     /// Iterate over all key-value pairs in the RefStore.
-    pub fn iter(&self) -> RefStoreIterator {
+    pub fn iter(&self) -> RefStoreIterator<'_> {
         let mut iter = self.db.iter();
         let _ = iter.seek(SeekKey::Start);
         RefStoreIterator { inner: iter }
@@ -141,7 +141,8 @@ impl RefStore {
         Ok(result)
     }
 
-    /// Scan keys in range [start_key, end_key) in reverse order, up to limit entries.
+    /// Scan keys in range [start_key, end_key) in reverse order, up to limit
+    /// entries.
     pub fn scan_range_reverse(
         &self,
         start_key: &[u8],

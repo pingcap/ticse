@@ -46,6 +46,51 @@ pub struct LogAllowList {
     pub warnings: Vec<String>,
 }
 
+impl LogAllowList {
+    /// Default allowlist for known benign errors during stress testing.
+    fn default_with_stress_patterns() -> Self {
+        Self {
+            errors: vec![
+                // Failpoint injection errors (expected during whitebox testing)
+                "injected sst write error".to_string(),
+                "injected sst sync error".to_string(),
+                "injected sst read error".to_string(),
+                "injected file rename error".to_string(),
+                "injected file delete error".to_string(),
+                "injected states write error".to_string(),
+                "injected rlog write error".to_string(),
+                "injected manifest update error".to_string(),
+                "injected wal read error".to_string(),
+                "injected wal write error".to_string(),
+                "injected wal sync error".to_string(),
+                "failpoint triggered".to_string(),
+                // Region operations that may fail transiently
+                "region not found".to_string(),
+                "not leader".to_string(),
+                "epoch not match".to_string(),
+                "stale command".to_string(),
+                // Transient network/RPC errors
+                "connection refused".to_string(),
+                "broken pipe".to_string(),
+            ],
+            warnings: vec![
+                // Common transient warnings
+                "retry send message".to_string(),
+                "raft message dropped".to_string(),
+                "snapshot is stale".to_string(),
+                "region is merging".to_string(),
+                "peer not found".to_string(),
+            ],
+        }
+    }
+
+    /// Merge patterns from another allowlist.
+    fn merge(&mut self, other: Self) {
+        self.errors.extend(other.errors);
+        self.warnings.extend(other.warnings);
+    }
+}
+
 /// Result of log validation.
 #[derive(Debug)]
 pub struct LogValidationResult {
@@ -54,43 +99,6 @@ pub struct LogValidationResult {
     pub warnings_found: usize,
     pub allowlisted: usize,
     pub unexpected_errors: Vec<String>,
-}
-
-/// Default allowlist for known benign errors during stress testing.
-fn default_allowlist() -> LogAllowList {
-    LogAllowList {
-        errors: vec![
-            // Failpoint injection errors (expected during whitebox testing)
-            "injected sst write error".to_string(),
-            "injected sst sync error".to_string(),
-            "injected sst read error".to_string(),
-            "injected file rename error".to_string(),
-            "injected file delete error".to_string(),
-            "injected states write error".to_string(),
-            "injected rlog write error".to_string(),
-            "injected manifest update error".to_string(),
-            "injected wal read error".to_string(),
-            "injected wal write error".to_string(),
-            "injected wal sync error".to_string(),
-            "failpoint triggered".to_string(),
-            // Region operations that may fail transiently
-            "region not found".to_string(),
-            "not leader".to_string(),
-            "epoch not match".to_string(),
-            "stale command".to_string(),
-            // Transient network/RPC errors
-            "connection refused".to_string(),
-            "broken pipe".to_string(),
-        ],
-        warnings: vec![
-            // Common transient warnings
-            "retry send message".to_string(),
-            "raft message dropped".to_string(),
-            "snapshot is stale".to_string(),
-            "region is merging".to_string(),
-            "peer not found".to_string(),
-        ],
-    }
 }
 
 /// Validate TiKV logs against allowlist.
@@ -163,10 +171,7 @@ fn load_allowlist_with_defaults(allowlist_path: Option<&Path>) -> Result<LogAllo
     } else {
         LogAllowList::default()
     };
-
-    let defaults = default_allowlist();
-    allowlist.errors.extend(defaults.errors);
-    allowlist.warnings.extend(defaults.warnings);
+    allowlist.merge(LogAllowList::default_with_stress_patterns());
     Ok(allowlist)
 }
 
@@ -257,7 +262,10 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
 }
 
 fn lowercased_patterns(patterns: &[String]) -> HashSet<String> {
-    patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
+    patterns
+        .iter()
+        .map(|pattern| pattern.to_lowercase())
+        .collect()
 }
 
 #[cfg(test)]
@@ -272,7 +280,7 @@ mod tests {
 2026/01/18 12:00:02.789 peer.rs:200: [ERROR] unexpected error; msg => something bad
 "#;
 
-        let allowlist = default_allowlist();
+        let allowlist = LogAllowList::default_with_stress_patterns();
         let result = parse_and_validate(log, &allowlist).unwrap_err();
 
         // Should fail because "something bad" is not allowlisted
@@ -287,7 +295,7 @@ mod tests {
 2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
 "#;
 
-        let allowlist = default_allowlist();
+        let allowlist = LogAllowList::default_with_stress_patterns();
         let result = parse_and_validate(log, &allowlist).unwrap();
 
         assert_eq!(result.errors_found, 1);

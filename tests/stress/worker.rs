@@ -8,6 +8,7 @@
 use std::{
     any::Any,
     collections::BTreeMap,
+    env,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex, RwLock},
@@ -21,7 +22,7 @@ use cse_ctl::dfsgc::{execute_dfsgc, DfsGcArgs};
 use engine_traits::error_injection as engine_error_injection;
 use kvproto::kvrpcpb::Op;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
-use tikv_util::config::ReadableDuration;
+use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     cluster::StressCluster,
@@ -78,16 +79,13 @@ impl SyncCoordinator {
                 // Only clear the calling thread's pending file.
                 //
                 // Why not clear all threads' pending files?
-                // - Avoids false positives in Delete/tombstone scenarios:
-                //   If Thread 1's pending is cleared by Thread 0's sync,
-                //   and Thread 1's delete creates a tombstone in kvengine
-                //   but hasn't deleted from RefStore yet, validation would
-                //   see RefStore has key but kvengine returns None (tombstone)
-                //   → false positive.
-                // - Preserves pending semantics: pending files indicate
-                //   in-flight operations that may be in inconsistent state.
-                //   Only the thread that completed its sync should clear
-                //   its own pending.
+                // - Avoids false positives in Delete/tombstone scenarios: If Thread 1's pending
+                //   is cleared by Thread 0's sync, and Thread 1's delete creates a tombstone in
+                //   kvengine but hasn't deleted from RefStore yet, validation would see
+                //   RefStore has key but kvengine returns None (tombstone) → false positive.
+                // - Preserves pending semantics: pending files indicate in-flight operations
+                //   that may be in inconsistent state. Only the thread that completed its sync
+                //   should clear its own pending.
                 //
                 // Trade-off: Slightly larger blind spot for keys that were
                 // synced by this thread but belong to other threads.
@@ -245,11 +243,12 @@ impl KeyLock {
 
     fn write_keys(&self, keys: &[Vec<u8>]) -> KeyLockWriteGuard<'_> {
         if keys.is_empty() {
-            return KeyLockWriteGuard { _guards: Vec::new() };
+            return KeyLockWriteGuard {
+                _guards: Vec::new(),
+            };
         }
 
-        let mut shard_ids: Vec<usize> =
-            keys.iter().map(|key| self.shard_for_key(key)).collect();
+        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
         shard_ids.sort_unstable();
         shard_ids.dedup();
 
@@ -273,11 +272,12 @@ impl KeyLock {
 
     fn read_keys(&self, keys: &[Vec<u8>]) -> KeyLockReadGuard<'_> {
         if keys.is_empty() {
-            return KeyLockReadGuard { _guards: Vec::new() };
+            return KeyLockReadGuard {
+                _guards: Vec::new(),
+            };
         }
 
-        let mut shard_ids: Vec<usize> =
-            keys.iter().map(|key| self.shard_for_key(key)).collect();
+        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
         shard_ids.sort_unstable();
         shard_ids.dedup();
 
@@ -300,7 +300,9 @@ impl KeyLock {
         let end_num = parse_user_key_num(end_key).unwrap_or(start_num + 1);
 
         if end_num <= start_num {
-            return KeyLockReadGuard { _guards: Vec::new() };
+            return KeyLockReadGuard {
+                _guards: Vec::new(),
+            };
         }
 
         let range_size = end_num - start_num;
@@ -768,9 +770,9 @@ enum OpCategory {
 
 fn op_category(op: &Operation) -> OpCategory {
     match op {
-        Operation::Put { .. }
-        | Operation::Delete { .. }
-        | Operation::Ingest { .. } => OpCategory::Write,
+        Operation::Put { .. } | Operation::Delete { .. } | Operation::Ingest { .. } => {
+            OpCategory::Write
+        }
         Operation::Get { .. } | Operation::BatchGet { .. } | Operation::Scan { .. } => {
             OpCategory::Read
         }
@@ -946,8 +948,16 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     lines.push("write_keys_by_op (wall_clock):".to_string());
     for (name, ops, keys) in [
         ("put", totals.counters.put, totals.write_key_counters.put),
-        ("delete", totals.counters.delete, totals.write_key_counters.delete),
-        ("ingest", totals.counters.ingest, totals.write_key_counters.ingest),
+        (
+            "delete",
+            totals.counters.delete,
+            totals.write_key_counters.delete,
+        ),
+        (
+            "ingest",
+            totals.counters.ingest,
+            totals.write_key_counters.ingest,
+        ),
     ] {
         lines.push(format!(
             "  - {}: ops={}, keys={}, keys/s={:.1}, keys/op={:.1}",
@@ -966,7 +976,11 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     for (name, ms, duration) in [
         ("pending_flush", pending_flush_ms, totals.pending_flush_time),
         ("kv_write", kv_write_ms, totals.kv_write_time),
-        ("refstore_write", refstore_write_ms, totals.refstore_write_time),
+        (
+            "refstore_write",
+            refstore_write_ms,
+            totals.refstore_write_time,
+        ),
         ("refstore_sync", refstore_sync_ms, totals.refstore_sync_time),
         ("pending_clear", pending_clear_ms, totals.pending_clear_time),
     ] {
@@ -1009,7 +1023,10 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     lines.push(format!("  - write_batch_max: {}", config.write_batch_max));
     lines.push(format!("  - op_mix_put_pct: {}", config.op_mix_put_pct));
     lines.push(format!("  - op_mix_get_pct: {}", config.op_mix_get_pct));
-    lines.push(format!("  - op_mix_delete_pct: {}", config.op_mix_delete_pct));
+    lines.push(format!(
+        "  - op_mix_delete_pct: {}",
+        config.op_mix_delete_pct
+    ));
     lines.push(format!("  - op_mix_scan_pct: {}", config.op_mix_scan_pct));
     lines.push(format!(
         "  - op_mix_batch_get_pct: {}",
@@ -1052,9 +1069,21 @@ fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
         .unwrap_or_else(|| vec![0xFFu8; 32])
 }
 
+fn init_worker_log(config: &StressConfig) -> Result<()> {
+    if env::var("LOG_FILE").is_err() {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let worker_log = config.data_dir.join("worker.log");
+        env::set_var("LOG_FILE", &worker_log);
+        env::set_var("LOG_APPEND", "1");
+    }
+    test_util::init_log_for_test();
+    Ok(())
+}
+
 /// Run the worker subprocess.
 pub fn run_worker() -> Result<()> {
     let mut config = StressConfig::from_args();
+    init_worker_log(&config)?;
     config.validate()?;
 
     let has_existing_data = config.data_dir.join("db").exists();
@@ -1224,7 +1253,7 @@ fn spawn_workload_threads(
 
         let handle = std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     run_workload_thread(
                         thread_id,
@@ -1705,8 +1734,6 @@ impl OpExecutor {
 
 /// Entry point for worker subprocess.
 pub fn worker_main() {
-    test_util::init_log_for_test();
-
     if let Err(e) = run_worker() {
         error!("Worker failed"; "error" => ?e);
         std::process::exit(1);

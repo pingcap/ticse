@@ -292,7 +292,9 @@ impl RaftWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            persist_states(&mut self.ctx, &self.io_sender);
+            if !persist_states(&mut self.ctx, &self.io_sender) {
+                return;
+            }
             batch_end(&mut self.ctx, loop_start.saturating_elapsed());
             self.update_active_aux_count();
         }
@@ -652,16 +654,19 @@ impl RaftAuxWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            persist_states(&mut self.ctx, &self.io_sender);
+            if !persist_states(&mut self.ctx, &self.io_sender) {
+                let _ = self.result_tx.send(());
+                return;
+            }
             self.result_tx.send(()).unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }
     }
 }
 
-fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
+fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) -> bool {
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
-        return;
+        return true;
     }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
@@ -675,7 +680,16 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         raft_wb_entry_trackers,
         send_time: Instant::now(),
     };
-    io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+    if let Err(err) = io_sender.send(Some(IoWorkerTask::IoTask(io_task))) {
+        error!(
+            "raft io worker channel closed, stopping store";
+            "store_id" => ctx.store_id(),
+            "error" => ?err,
+        );
+        ctx.global.router.send_store(StoreMsg::Stop);
+        return false;
+    }
+    true
 }
 
 fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {

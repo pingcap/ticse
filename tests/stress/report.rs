@@ -10,15 +10,14 @@
 //! - Log validation results
 //! - Performance report
 
-use std::{
-    ffi::OsStr,
-    fs,
-    path::Path,
-};
+use std::{ffi::OsStr, fs, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::{config::StressConfig, log_validator::{self, LogValidationResult}};
+use crate::{
+    config::StressConfig,
+    log_validator::{self, LogValidationResult},
+};
 
 const TEST_REPORT_NAME: &str = "test_report.txt";
 
@@ -36,10 +35,54 @@ struct GcLogStats {
     dfs_gc_deleted_files: u64,
 }
 
+impl GcLogStats {
+    fn parse(content: &str) -> Self {
+        let mut stats = Self::default();
+        for line in content.lines() {
+            if line.contains("local file gc triggered") {
+                stats.local_file_gc_triggers += 1;
+                continue;
+            }
+            if line.contains("local file GC remove file")
+                || line.contains("local file GC remove txn chunk")
+                || line.contains("gc runner delete sst uuid")
+            {
+                stats.local_file_gc_deleted_files += 1;
+                continue;
+            }
+            if line.contains("Triggering dfs-gc") {
+                stats.dfs_gc_triggers += 1;
+                continue;
+            }
+            if line.contains(" is permanently removed") {
+                if line.contains(".sst") {
+                    stats.dfs_gc_deleted_files += 1;
+                }
+                continue;
+            }
+            if line.contains(" is removed") && line.contains(".sst") {
+                stats.dfs_gc_deleted_files += 1;
+            }
+        }
+        stats
+    }
+}
+
 pub fn read_perf_report(data_dir: &Path) -> Option<String> {
     let report_path = data_dir.join("perf_report.txt");
     match fs::read_to_string(&report_path) {
-        Ok(contents) => Some(contents),
+        Ok(contents) => {
+            if let Err(err) = fs::remove_file(&report_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "Failed to remove performance report";
+                        "path" => ?report_path,
+                        "error" => ?err
+                    );
+                }
+            }
+            Some(contents)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             warn!(
@@ -80,37 +123,6 @@ fn parse_log_stats(
             None
         }
     }
-}
-
-fn parse_gc_log_stats(content: &str) -> GcLogStats {
-    let mut stats = GcLogStats::default();
-    for line in content.lines() {
-        if line.contains("local file gc triggered") {
-            stats.local_file_gc_triggers += 1;
-            continue;
-        }
-        if line.contains("local file GC remove file")
-            || line.contains("local file GC remove txn chunk")
-            || line.contains("gc runner delete sst uuid")
-        {
-            stats.local_file_gc_deleted_files += 1;
-            continue;
-        }
-        if line.contains("Triggering dfs-gc") {
-            stats.dfs_gc_triggers += 1;
-            continue;
-        }
-        if line.contains(" is permanently removed") {
-            if line.contains(".sst") {
-                stats.dfs_gc_deleted_files += 1;
-            }
-            continue;
-        }
-        if line.contains(" is removed") && line.contains(".sst") {
-            stats.dfs_gc_deleted_files += 1;
-        }
-    }
-    stats
 }
 
 fn count_dfs_sst_files(data_dir: &Path) -> Option<u64> {
@@ -225,9 +237,7 @@ fn append_region_stats(
             lines.push(format!("  - max: {}", max_count));
             lines.push(format!("  - multi_region_covered: {}", max_count >= 2));
             if max_count < 2 {
-                lines.push(
-                    "multi_region_hint: increase split/batch_split frequency".to_string(),
-                );
+                lines.push("multi_region_hint: increase split/batch_split frequency".to_string());
             }
         }
         _ => {
@@ -289,10 +299,7 @@ fn append_log_stats(lines: &mut Vec<String>, log_stats: Option<LogValidationResu
         lines.push(format!("  - errors_found: {}", stats.errors_found));
         lines.push(format!("  - warnings_found: {}", stats.warnings_found));
         lines.push(format!("  - allowlisted: {}", stats.allowlisted));
-        lines.push(format!(
-            "  - unexpected: {}",
-            stats.unexpected_errors.len()
-        ));
+        lines.push(format!("  - unexpected: {}", stats.unexpected_errors.len()));
     } else {
         lines.push("  - total_lines: unknown".to_string());
         lines.push("  - errors_found: unknown".to_string());
@@ -343,11 +350,8 @@ pub fn write_test_report(
     perf_report: Option<String>,
 ) -> Result<()> {
     let log_content = read_log_content(&config.data_dir);
-    let log_stats = parse_log_stats(
-        log_content.as_deref(),
-        config.log_allowlist_path.as_deref(),
-    );
-    let gc_stats = log_content.as_deref().map(parse_gc_log_stats);
+    let log_stats = parse_log_stats(log_content.as_deref(), config.log_allowlist_path.as_deref());
+    let gc_stats = log_content.as_deref().map(GcLogStats::parse);
     let dfs_sst_files = count_dfs_sst_files(&config.data_dir);
     let report = format_test_report(
         config,
