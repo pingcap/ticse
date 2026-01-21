@@ -812,7 +812,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
+    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir_with_document;
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -1030,7 +1030,7 @@ mod tests {
         builder.add_pk(2, 8, true)?;
         builder.add_pk(3, 7, false)?;
 
-        let summary = builder.finish(&dummy_tantivy_dir())?;
+        let summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
         assert_eq!(summary.props.pk_total, 4);
         assert_eq!(summary.props.pk_live_unique, 2);
         Ok(())

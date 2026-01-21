@@ -102,7 +102,7 @@ async fn test_finish_handle_block() -> Result<()> {
         builder.add_pk(i, 1000, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
@@ -212,7 +212,7 @@ async fn test_handle_rank() -> Result<()> {
         builder.add_pk(i * 5, 100, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
     let iblock = dedicated_file.get_iblock()?;
@@ -263,7 +263,7 @@ async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
         builder.add_pk(i, 100, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
 
@@ -291,7 +291,7 @@ async fn test_docid_accessors() -> Result<()> {
         builder.add_pk(i, 100 - i as u64, i % 2 == 1)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
@@ -328,7 +328,7 @@ async fn test_handle_block_flush_does_not_split_pk_versions() -> Result<()> {
     builder.add_pk(3, 99, false)?;
     builder.add_pk(4, 100, false)?;
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
@@ -364,7 +364,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
         builder.add_pk(100, 50 - i as u64, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
@@ -391,7 +391,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
         builder.add_pk(handle.as_bytes(), 50 - i as u64, false)?; // version=100, delete_mark=false
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
@@ -424,7 +424,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         builder.add_pk(i, 100, false)?; // Mark every 1000th PK as deleted
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
 
@@ -483,7 +483,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
         builder.add_pk(i, 10000 - i as u64, i % 50 == 0)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     // Test Case 1: Handle Block Corruption
     {
@@ -566,7 +566,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
         builder.add_pk(i, 200, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
@@ -633,7 +633,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
         builder.add_pk(pk_str.as_bytes(), 200, false)?;
     }
 
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     // Create IaFile from buffer using the same pattern as other tests
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
@@ -681,7 +681,7 @@ fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
         b"test_lp",
     )?;
     builder.add_pk(1, 10, false)?;
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
     let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
@@ -713,7 +713,7 @@ fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
         b"test_lp",
     )?;
     builder.add_pk(1, 10, false)?;
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
     let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
@@ -745,7 +745,7 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
         b"test_lp",
     )?;
     builder.add_pk(1, 10, false)?;
-    let _summary = builder.finish(&dummy_tantivy_dir())?;
+    let _summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
 
     let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
     let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
