@@ -21,6 +21,7 @@ use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
     keyspace::CreateKeyspaceOptions,
     oss::ObjectStorageService,
+    txn::lock_resolver::LockResolver,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
@@ -280,6 +281,13 @@ impl StressCluster {
         Ok(cluster_ext.new_client())
     }
 
+    /// Get a lock resolver for resolving leftover locks during validation.
+    pub fn new_lock_resolver(&self) -> Result<LockResolver> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        Ok(cluster_ext.new_lock_resolver())
+    }
+
     /// Get a new transaction client for advanced operations.
     ///
     /// ClusterTxnClient provides async methods like kv_unsafe_destroy_range
@@ -315,13 +323,15 @@ impl StressCluster {
         Ok(cluster_ext.get_rfengine(NODE_ID))
     }
 
-    /// Write dfsgc config for cse-ctl.
+    /// Write dfsgc config for dfs-gc runs.
     pub fn write_dfsgc_config(&self, path: &Path) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         let tikv_config = cluster_ext.get_node_config(NODE_ID).clone();
-        let mut pd_config = PdConfig::default();
-        pd_config.endpoints = cluster_ext.pd_endpoints().to_vec();
+        let pd_config = PdConfig {
+            endpoints: cluster_ext.pd_endpoints().to_vec(),
+            ..Default::default()
+        };
 
         let config = DfsGcConfigToml {
             data_dir: self.config.data_dir.to_string_lossy().to_string(),
@@ -331,50 +341,6 @@ impl StressCluster {
         };
         let content = toml::to_string_pretty(&config)?;
         fs::write(path, content)?;
-        Ok(())
-    }
-
-    /// Put a key-value pair using transactions.
-    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        use test_cloud_server::client::MutateOptions;
-        let mut client = self.new_client()?;
-        let key = key.to_vec();
-        let value = value.to_vec();
-        client
-            .try_put_kv(
-                0..1,
-                |_| key.clone(),
-                |_| value.clone(),
-                MutateOptions::default(),
-            )
-            .context("put_kv failed")?;
-        Ok(())
-    }
-
-    /// Get a value by key.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut client = self.new_client()?;
-        let ts = client.get_ts();
-        let result = client.kv_get(key, ts.into_inner());
-        match result {
-            Ok(value) => Ok(value),
-            Err(e) => {
-                // Key not found is not an error
-                if e.to_string().contains("not found") {
-                    Ok(None)
-                } else {
-                    Err(anyhow::anyhow!("get failed: {}", e))
-                }
-            }
-        }
-    }
-
-    /// Delete a key.
-    #[allow(dead_code)]
-    pub fn delete(&self, key: &[u8]) -> Result<()> {
-        let mut client = self.new_client()?;
-        let key = key.to_vec();
-        client.del_kv(0..1, |_| key.clone());
         Ok(())
     }
 

@@ -170,7 +170,7 @@ use config::StressConfig;
 use log_validator::LogValidationResult;
 use pending::clear_pending_dir;
 use refstore::RefStore;
-use validator::validate_all;
+use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 const TEST_REPORT_NAME: &str = "test_report.txt";
@@ -259,11 +259,15 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         let refstore = RefStore::reopen(&config.refstore_path)?;
 
         // Run all validations: test oracle + LSM structure + log validation
+        let validation_options = ValidationOptions {
+            allow_locked_skips: config.fault_mode.is_whitebox(),
+        };
         validate_all(
             &refstore,
             &cluster,
             &config.pending_dir,
             config.log_allowlist_path.as_deref(),
+            &validation_options,
         )?;
 
         // Query region count after validation to track region splits
@@ -330,11 +334,15 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     cluster.start_for_restart()?;
 
     let refstore = RefStore::reopen(&config.refstore_path)?;
+    let validation_options = ValidationOptions {
+        allow_locked_skips: false,
+    };
     validate_all(
         &refstore,
         &cluster,
         &config.pending_dir,
         config.log_allowlist_path.as_deref(),
+        &validation_options,
     )?;
 
     let region_count = cluster.get_region_ids()?.len() as u64;

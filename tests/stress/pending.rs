@@ -66,7 +66,7 @@ impl PendingTracker {
     /// Syncs all buffered pending keys. Call this after a batch of set()
     /// operations.
     pub fn flush(&self) {
-        let mut file = self.file.borrow_mut();
+        let file = self.file.borrow_mut();
         file.sync_data().expect("failed to sync pending file");
     }
 
