@@ -220,6 +220,13 @@ fn build_term_aligned_offsets_from_term_file(
         None
     };
 
+    // Note: `term_composite.entries()` iterates over a hashmap and does not
+    // guarantee the order of entries. The offsets calculation for the
+    // `.idx/.pos` files must match the order of the entries. In the current
+    // implementation, the default tantivy index has only one entry (entries = 1),
+    // so out-of-order entries will not occur.
+
+    // TODO: Support multiple entries() case.
     for (field, idx, term_range) in term_composite.entries() {
         let idx_range = idx_composite.file_range(field, idx).ok_or_else(|| {
             anyhow!(

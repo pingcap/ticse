@@ -508,6 +508,7 @@ fn append_term_segment_offsets(
     file_start: u64,
     file_size: u64,
     data_block_end: u64,
+    segment_size: u64,
     offsets: &[u64],
 ) -> Result<()> {
     if offsets.is_empty() {
@@ -526,6 +527,7 @@ fn append_term_segment_offsets(
     }
 
     let mut prev = None;
+    let mut last_kept = None;
     for &offset in offsets {
         if let Some(prev) = prev {
             if offset <= prev {
@@ -556,7 +558,17 @@ fn append_term_segment_offsets(
                 data_block_end
             );
         }
-        segment_offsets.push(abs_offset);
+        // During the build process of the dedicated file, we use a default size of 1MB
+        // for offsets in .idx/.pos. Here, smaller offset ranges are merged
+        // based on segment_size.
+        let keep = match last_kept {
+            None => true,
+            Some(last) => offset - last >= segment_size,
+        };
+        if keep {
+            segment_offsets.push(abs_offset);
+            last_kept = Some(offset);
+        }
         prev = Some(offset);
     }
 
@@ -626,6 +638,7 @@ fn generate_ia_segment_boundaries_from_meta(
             idx_start,
             idx_size,
             data_block_end,
+            segment_size,
             props.get_idx_segment_offsets(),
         )?;
     }
@@ -643,6 +656,7 @@ fn generate_ia_segment_boundaries_from_meta(
             pos_start,
             pos_size,
             data_block_end,
+            segment_size,
             props.get_pos_segment_offsets(),
         )?;
     }

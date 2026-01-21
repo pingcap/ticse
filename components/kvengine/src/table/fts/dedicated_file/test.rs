@@ -820,7 +820,7 @@ mod ia_segment_tests {
         footer.iblock_offset = 1100;
 
         let offsets = generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 150)?;
-        assert_eq!(offsets, vec![0, 200, 400, 528, 656, 900, 964, 1100]);
+        assert_eq!(offsets, vec![0, 200, 400, 656, 900, 1100]);
         Ok(())
     }
 
