@@ -125,6 +125,14 @@ fn find_cse_ctl() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for path in std::env::split_paths(&paths) {
+            let candidate = path.join("cse-ctl");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
             let candidate = debug_dir.join("cse-ctl");
@@ -206,12 +214,7 @@ fn spawn_gc_background(
         None
     };
 
-    let cse_ctl = dfsgc_config_path
-        .as_ref()
-        .and_then(|_| find_cse_ctl());
-    if dfsgc_config_path.is_some() && cse_ctl.is_none() {
-        warn!("cse-ctl not found; dfs-gc disabled");
-    }
+    let cse_ctl = dfsgc_config_path.as_ref().and_then(|_| find_cse_ctl());
 
     Some(thread::spawn(move || {
         let mut last_gc = Instant::now();
@@ -1152,7 +1155,9 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
 
     // Enable deterministic failpoint gating for stress threads AFTER warm-up.
     if config.fault_mode.is_whitebox() {
-        engine_error_injection::enable_deterministic();
+        let seed = config.seed.unwrap_or(0);
+        engine_error_injection::reset_failpoint_hits();
+        engine_error_injection::enable_deterministic_with_seed(seed, config.failpoint_error_rate);
         error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
         info!(
             "Deterministic failpoints configured after warm-up";

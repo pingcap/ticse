@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, Result};
+use bytes::Bytes;
 use kvengine::dfs::{self, FileType};
 
 use crate::cluster::StressCluster;
@@ -184,7 +185,7 @@ pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationRe
 }
 
 fn check_level_overlaps(
-    files: &[(u64, Vec<u8>, Vec<u8>)],
+    files: &[(u64, Bytes, Bytes)],
     shard_id: u64,
     cf_name: &str,
     level_idx: usize,
@@ -208,9 +209,9 @@ fn check_level_overlaps(
                 cf_name,
                 level_idx,
                 file_id_i,
-                String::from_utf8_lossy(biggest_i),
+                String::from_utf8_lossy(biggest_i.as_ref()),
                 file_id_i1,
-                String::from_utf8_lossy(smallest_i1),
+                String::from_utf8_lossy(smallest_i1.as_ref()),
             );
             error!("{}", error);
             result.errors.push(error);
