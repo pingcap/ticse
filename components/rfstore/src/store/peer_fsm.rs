@@ -30,6 +30,7 @@ use kvproto::{
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
+use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
@@ -695,21 +696,22 @@ impl<'a> PeerMsgHandler<'a> {
         let mut builder = CustomBuilder::new();
         builder.set_type(CustomRaftLogType::PessimisticLock);
         let mut lock_count = 0;
-        for (key, (lock, deleted)) in &*pessimistic_locks {
-            if *deleted {
-                // Skip locks marked as deleted. The corresponding writes are already
-                // in the raft pipeline and will be proposed. See PeerPessimisticLocks
-                // comments for the safety argument.
-                continue;
+        {
+            let pessimistic_locks = RwLockWriteGuard::downgrade(pessimistic_locks);
+            for (key, (lock, deleted)) in &*pessimistic_locks {
+                if *deleted {
+                    // Skip locks marked as deleted. The corresponding writes are already
+                    // in the raft pipeline and will be proposed. See PeerPessimisticLocks
+                    // comments for the safety argument.
+                    continue;
+                }
+                // Note: append_lock expects raw key (not encoded key).
+                // Key::to_raw() decodes the key from its internal encoded form.
+                let raw_key = key.to_raw().unwrap();
+                builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
+                lock_count += 1;
             }
-            // Note: append_lock expects raw key (not encoded key).
-            // Key::to_raw() decodes the key from its internal encoded form.
-            let raw_key = key.to_raw().unwrap();
-            builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
-            lock_count += 1;
         }
-        // Release the lock early.
-        drop(pessimistic_locks);
 
         if lock_count == 0 {
             // All locks were marked as deleted. Propose a TransferLeader command to

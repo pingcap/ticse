@@ -11,11 +11,30 @@ use kvproto::kvrpcpb::{self, Op};
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
 use test_cloud_server::{client::TxnMutations, ServerCluster};
+use test_cloud_server::util::RawRegion;
 use test_pd_client::PdClientExt;
-use txn_types::{LockType, WriteType};
+use tikv::storage::mvcc::CloudReader;
+use tikv_kv::{Engine, SnapContext, Snapshot};
+use txn_types::{Key, Lock, LockType, WriteType};
 
 use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
+
+fn scan_locks_from_storage(cluster: &mut ServerCluster, region: &RawRegion, start_key: Option<&[u8]>, end_key: Option<&[u8]>, limit:  usize) -> (Vec<(Key, Lock)>, bool) {
+    let mut raftkv = cluster.get_raft_kv(cluster.get_server_node_id(region.peers[region.leader_idx].store_id).unwrap()).unwrap();
+    let snap_ctx = SnapContext {
+        pb_ctx: &kvrpcpb::Context{
+            region_id: region.id,
+            region_epoch: Some(region.epoch.clone()).into(),
+            peer: Some(region.peers[region.leader_idx].clone()).into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let snapshot = raftkv.snapshot(snap_ctx).unwrap();
+    let mut reader = CloudReader::new(snapshot.get_kvengine_snap().unwrap().clone(), false);
+    reader.scan_locks_from_storage(start_key.map(Key::from_raw).as_ref(), end_key.map(Key::from_raw).as_ref(), |_| true, limit).unwrap()
+}
 
 /// Test basic in-memory pessimistic lock functionality.
 ///
@@ -57,8 +76,24 @@ fn test_basic_in_memory_pessimistic_lock() {
         .expect("pessimistic lock should succeed");
     assert!(key_errors.is_empty(), "No key errors expected");
 
-    // Wait for pipelined lock to stabilize
-    thread::sleep(Duration::from_millis(200));
+    // Check the state of the in-memory pessimistic locks
+    let region = client.get_region_by_key(&i_to_key(1));
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+        assert!(!has_remain);
+        assert_eq!(locks.len(), 1);
+        let (key, lock) = &locks[0];
+        assert_eq!(key, &Key::from_raw(&i_to_key(1)));
+        assert_eq!(lock.ts, start_ts);
+        assert_eq!(lock.for_update_ts, for_update_ts);
+        assert_eq!(lock.primary, i_to_key(1));
+    }
+
+    let (storage_locks, has_remain) = scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.is_empty());
 
     // Step 2: Prewrite and commit should work
     let mutations = vec![new_put_mutation(key.clone(), value.clone())];
