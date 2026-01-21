@@ -404,6 +404,7 @@ impl BlobPrefetcher {
                 )
             });
             // No prefetch for IA files to avoid read excess segment boundary.
+            // TODO: Support read up to segment boundary for better prefetching.
             let prefetch_size = self.prefetch_size * file.is_sync() as usize;
             let len = cmp::min(
                 cmp::max(prefetch_size, data_size),
