@@ -202,8 +202,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         "Stress test started";
         "duration" => ?config.duration,
         "threads" => config.threads,
-        "min_crash_interval" => ?config.min_crash_interval,
-        "max_crash_interval" => ?config.max_crash_interval,
+        "min_blackbox_interval" => ?config.min_blackbox_interval,
+        "max_blackbox_interval" => ?config.max_blackbox_interval,
         "gc_interval" => ?config.gc_interval,
         "dfs_gc_interval" => ?config.dfs_gc_interval,
         "local_file_gc_interval" => ?config.local_file_gc_interval,
@@ -225,7 +225,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                 info!("Worker exited before crash injection"; "status" => ?status);
             } else {
                 let interval_ms = rng.gen_range(
-                    config.min_crash_interval.as_millis()..=config.max_crash_interval.as_millis(),
+                    config.min_blackbox_interval.as_millis()..=config.max_blackbox_interval.as_millis(),
                 ) as u64;
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 if let Some(status) = worker.try_wait()? {
