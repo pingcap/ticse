@@ -487,7 +487,10 @@ fn test_ingest_to_l0_triggers_compaction() {
     // T3: Third ingest to L1 (overlaps with L2). L1 can ingest normally,
     //       no compaction triggered. This step ensures L1 has files so next
     //       ingest will trigger L0.
-    let sst_2_5 = write_sst(cluster, &data, 201);
+    // NOTE: Each SST must use a unique version to avoid triggering the
+    //       debug_assert in MergeIterator::fix(). See #3985 for details.
+    // TODO: Add a test case for same-version ingest after #3985 is resolved.
+    let sst_2_5 = write_sst(cluster, &data, 202);
     ingest_sst(cluster, nodes, &sst_2_5, target_key);
     // Wait for ingest to complete and file to be created.
     thread::sleep(Duration::from_millis(500));
@@ -568,13 +571,13 @@ fn test_concurrent_ingest_trigger_single_compaction() {
     ingest_sst(cluster, nodes, &sst_2, target_key);
     thread::sleep(Duration::from_millis(500));
 
-    let sst_3 = write_sst(cluster, &data, 201);
+    let sst_3 = write_sst(cluster, &data, 202);
     ingest_sst(cluster, nodes, &sst_3, target_key);
     thread::sleep(Duration::from_millis(500));
 
     // T2: Concurrently send multiple ingest requests that all trigger L0
     let cluster_id = pd_client.get_cluster_id().unwrap();
-    let sst_4 = write_sst(cluster, &data, 202);
+    let sst_4 = write_sst(cluster, &data, 203);
     let status_addr = cluster.status_addr(nodes[0]);
     let region = pd_client.get_region(target_key).unwrap();
     let region_id = region.get_id();
@@ -616,7 +619,7 @@ fn test_concurrent_ingest_trigger_single_compaction() {
     //       ServerIsBusy (proving compaction triggered) and subsequent ingests
     //       eventually succeed (proving compaction completed).
     thread::sleep(Duration::from_secs(2));
-    let sst_5 = write_sst(cluster, &data, 203);
+    let sst_5 = write_sst(cluster, &data, 204);
     let (_first_attempt_got_server_is_busy, _total_server_is_busy_count) =
         retry_ingest_until_success(
             cluster,
@@ -662,7 +665,7 @@ fn test_ingest_when_compaction_fails() {
     ingest_sst(cluster, nodes, &sst_2, target_key);
     thread::sleep(Duration::from_millis(500));
 
-    let sst_3 = write_sst(cluster, &data, 201);
+    let sst_3 = write_sst(cluster, &data, 202);
     ingest_sst(cluster, nodes, &sst_3, target_key);
     thread::sleep(Duration::from_millis(500));
 
@@ -670,7 +673,7 @@ fn test_ingest_when_compaction_fails() {
     fail::cfg("kvengine_compact", "return").unwrap();
 
     // T3: Trigger ingest that would go to L0 → compaction triggered but fails
-    let sst_4 = write_sst(cluster, &data, 202);
+    let sst_4 = write_sst(cluster, &data, 203);
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let (status, resp_text) = send_ingest_request(
         cluster,
