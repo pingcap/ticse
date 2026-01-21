@@ -292,10 +292,10 @@ impl Default for StressConfig {
             min_blackbox_interval: Duration::from_secs(5),
             max_blackbox_interval: Duration::from_secs(15),
             gc_interval: Duration::from_secs(600),
-            dfs_gc_interval: Duration::from_secs(600),
-            local_file_gc_interval: Duration::from_secs(600),
-            local_file_gc_timeout: Duration::from_secs(1800),
-            dfs_gc_start_time_safe_interval: Duration::from_secs(3600),
+            dfs_gc_interval: Duration::from_secs(300),
+            local_file_gc_interval: Duration::from_secs(60),
+            local_file_gc_timeout: Duration::from_secs(300),
+            dfs_gc_start_time_safe_interval: Duration::from_secs(300),
             dfs_gc_lifetime: None,
             data_dir: PathBuf::from("/tmp/stress_test_data"),
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
@@ -1107,19 +1107,19 @@ fn default_gc_interval_secs() -> u64 {
 }
 
 fn default_dfs_gc_interval_secs() -> u64 {
-    600
+    300
 }
 
 fn default_local_file_gc_interval_secs() -> u64 {
-    600
+    60
 }
 
 fn default_local_file_gc_timeout_secs() -> u64 {
-    1800
+    300
 }
 
 fn default_dfs_gc_start_time_safe_interval_secs() -> u64 {
-    3600
+    300
 }
 
 fn default_hot_key_percent() -> u32 {

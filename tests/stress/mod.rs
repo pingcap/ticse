@@ -151,14 +151,13 @@ mod ingest_helper;
 mod log_validator;
 mod pending;
 mod refstore;
+mod report;
 mod state_validator;
 mod validator;
 mod worker;
 mod workload;
 
 use std::{
-    fs,
-    path::Path,
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -167,19 +166,12 @@ use anyhow::{Context, Result};
 use rand::Rng;
 use cluster::StressCluster;
 use config::StressConfig;
-use log_validator::LogValidationResult;
 use pending::clear_pending_dir;
 use refstore::RefStore;
+use report::{dir_size_bytes, read_perf_report, write_test_report, DiskUsageStats};
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
-const TEST_REPORT_NAME: &str = "test_report.txt";
-
-#[derive(Clone, Copy)]
-struct DiskUsageStats {
-    final_bytes: u64,
-    max_bytes: u64,
-}
 
 /// Run the stress test main loop (control process).
 ///
@@ -387,199 +379,6 @@ fn collect_stress_args() -> Vec<String> {
 fn is_whitebox_mode(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=combined")
-}
-
-fn read_perf_report(data_dir: &std::path::Path) -> Option<String> {
-    let report_path = data_dir.join("perf_report.txt");
-    match fs::read_to_string(&report_path) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            warn!(
-                "Failed to read performance report";
-                "path" => ?report_path,
-                "error" => ?err
-            );
-            None
-        }
-    }
-}
-
-fn load_log_stats(
-    data_dir: &Path,
-    allowlist_path: Option<&Path>,
-) -> Option<LogValidationResult> {
-    let log_path = data_dir.join("tikv.log");
-    let content = match fs::read_to_string(&log_path) {
-        Ok(content) => content,
-        Err(err) => {
-            debug!("Log file not found"; "path" => ?log_path, "error" => ?err);
-            return None;
-        }
-    };
-    match log_validator::validate_log_content(&content, allowlist_path) {
-        Ok(stats) => Some(stats),
-        Err(err) => {
-            warn!("Log validation failed while collecting stats"; "error" => ?err);
-            None
-        }
-    }
-}
-
-fn dir_size_bytes(path: &Path) -> Result<u64> {
-    let metadata = fs::symlink_metadata(path).context("stat failed")?;
-    if metadata.is_file() {
-        return Ok(metadata.len());
-    }
-    if !metadata.is_dir() {
-        return Ok(0);
-    }
-    let mut total = 0u64;
-    for entry in fs::read_dir(path).context("read_dir failed")? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                warn!("read_dir entry failed"; "path" => ?path, "error" => ?err);
-                continue;
-            }
-        };
-        match dir_size_bytes(&entry.path()) {
-            Ok(size) => {
-                total = total.saturating_add(size);
-            }
-            Err(err) => {
-                warn!("dir size scan failed"; "path" => ?entry.path(), "error" => ?err);
-            }
-        }
-    }
-    Ok(total)
-}
-
-fn fault_mode_name(config: &StressConfig) -> &'static str {
-    if config.fault_mode.is_blackbox() && config.fault_mode.is_whitebox() {
-        return "combined";
-    }
-    if config.fault_mode.is_whitebox_only() {
-        return "whitebox";
-    }
-    if config.fault_mode.is_blackbox_only() {
-        return "blackbox";
-    }
-    "none"
-}
-
-fn append_summary(lines: &mut Vec<String>, config: &StressConfig) {
-    lines.push("summary:".to_string());
-    lines.push(format!("  - duration_s: {}", config.duration.as_secs()));
-    lines.push(format!("  - threads: {}", config.threads));
-    lines.push(format!("  - fault_mode: {}", fault_mode_name(config)));
-}
-
-fn append_region_stats(
-    lines: &mut Vec<String>,
-    final_region_count: Option<u64>,
-    max_region_count: Option<u64>,
-) {
-    lines.push("regions:".to_string());
-    match (final_region_count, max_region_count) {
-        (Some(final_count), Some(max_count)) => {
-            lines.push(format!("  - final: {}", final_count));
-            lines.push(format!("  - max: {}", max_count));
-            lines.push(format!("  - multi_region_covered: {}", max_count >= 2));
-            if max_count < 2 {
-                lines.push(
-                    "multi_region_hint: increase split/batch_split frequency".to_string(),
-                );
-            }
-        }
-        _ => {
-            lines.push("  - final: unknown".to_string());
-            lines.push("  - max: unknown".to_string());
-            lines.push("  - multi_region_covered: unknown".to_string());
-        }
-    }
-}
-
-fn append_disk_usage(lines: &mut Vec<String>, disk_usage: Option<DiskUsageStats>) {
-    lines.push("disk_usage_bytes:".to_string());
-    if let Some(usage) = disk_usage {
-        lines.push(format!("  - final: {}", usage.final_bytes));
-        lines.push(format!("  - max: {}", usage.max_bytes));
-    } else {
-        lines.push("  - final: unknown".to_string());
-        lines.push("  - max: unknown".to_string());
-    }
-}
-
-fn append_log_stats(lines: &mut Vec<String>, log_stats: Option<LogValidationResult>) {
-    lines.push("log_validation:".to_string());
-    if let Some(stats) = log_stats {
-        lines.push(format!("  - total_lines: {}", stats.total_lines));
-        lines.push(format!("  - errors_found: {}", stats.errors_found));
-        lines.push(format!("  - warnings_found: {}", stats.warnings_found));
-        lines.push(format!("  - allowlisted: {}", stats.allowlisted));
-        lines.push(format!(
-            "  - unexpected: {}",
-            stats.unexpected_errors.len()
-        ));
-    } else {
-        lines.push("  - total_lines: unknown".to_string());
-        lines.push("  - errors_found: unknown".to_string());
-        lines.push("  - warnings_found: unknown".to_string());
-        lines.push("  - allowlisted: unknown".to_string());
-        lines.push("  - unexpected: unknown".to_string());
-    }
-}
-
-fn append_perf_report(lines: &mut Vec<String>, perf_report: Option<String>) {
-    if let Some(report) = perf_report {
-        lines.push("perf_report:".to_string());
-        for line in report.lines() {
-            lines.push(format!("  {}", line));
-        }
-    } else {
-        lines.push("perf_report: unavailable".to_string());
-    }
-}
-
-fn format_test_report(
-    config: &StressConfig,
-    max_region_count: Option<u64>,
-    final_region_count: Option<u64>,
-    disk_usage: Option<DiskUsageStats>,
-    log_stats: Option<LogValidationResult>,
-    perf_report: Option<String>,
-) -> String {
-    let mut lines = Vec::new();
-    lines.push("stress_test_report".to_string());
-    append_summary(&mut lines, config);
-    append_region_stats(&mut lines, final_region_count, max_region_count);
-    append_disk_usage(&mut lines, disk_usage);
-    append_log_stats(&mut lines, log_stats);
-    append_perf_report(&mut lines, perf_report);
-    lines.join("\n")
-}
-
-fn write_test_report(
-    config: &StressConfig,
-    final_region_count: Option<u64>,
-    max_region_count: Option<u64>,
-    disk_usage: Option<DiskUsageStats>,
-    perf_report: Option<String>,
-) -> Result<()> {
-    let log_stats = load_log_stats(&config.data_dir, config.log_allowlist_path.as_deref());
-    let report = format_test_report(
-        config,
-        max_region_count,
-        final_region_count,
-        disk_usage,
-        log_stats,
-        perf_report,
-    );
-    let report_path = config.data_dir.join(TEST_REPORT_NAME);
-    fs::write(&report_path, report.as_bytes()).context("write test report failed")?;
-    info!("Test report written"; "path" => ?report_path);
-    Ok(())
 }
 
 /// Spawn worker subprocess with arguments passed through directly.
