@@ -380,7 +380,7 @@ grpcio-health = { version = "0.10.4", default-features = false, features = ["pro
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { version = "0.4.0", git = "https://github.com/tikv/client-rust.git", rev = "c2e2216fc929268691ba6383746a98f8fd5de798" }
+tikv-client = { version = "0.4.0", git = "https://github.com/tikv/client-rust.git", rev = "c2e2216fc929268691ba6383746a98f8fd5de798", default-features = false }
 kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "438649d89ee7940cacfefef830ad8222e0c5dfac" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
