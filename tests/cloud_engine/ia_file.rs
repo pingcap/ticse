@@ -1149,7 +1149,9 @@ fn make_blob_table_with_kvs(
         let mut v = Value::decode(value_buf.as_slice());
         v.set_blob_ref();
         let blob_ref = blob_builder.add(InnerKey::from_inner_buf(k.as_bytes()), &v);
-        sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref));
+        sst_builder
+            .add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref))
+            .unwrap();
     }
 
     let mut buf = Vec::with_capacity(sst_builder.estimated_size());

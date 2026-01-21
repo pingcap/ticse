@@ -2774,7 +2774,7 @@ impl StatusServer {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
-                                let res = if path.starts_with("/kvengine/snapshot/") {
+                                if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx)
@@ -2784,35 +2784,29 @@ impl StatusServer {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
                                     Self::dump_kvengine_stats(req, &ctx.kvengine).await
-                                };
-                                res
+                                }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
-                                    let res = Self::rfengine_wal_chunk(req, &ctx.rfengine).await;
-                                    res
+                                    Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await
                                 }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
-                                let res = Self::backup_rfengine(req, &ctx).await;
-                                res
+                                Self::backup_rfengine(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
-                                let res = Self::rfengine_track_wal_progress(req, &ctx.rfengine).await;
-                                res
+                                Self::rfengine_track_wal_progress(req, &ctx.rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                let res = Self::restore_shard(req, &ctx).await;
-                                res
+                                Self::restore_shard(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                let res = Self::ingest_files(req, &ctx).await;
-                                res
+                                Self::ingest_files(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
@@ -2824,8 +2818,7 @@ impl StatusServer {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
-                                let res = Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await;
-                                res
+                                Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
                                 Self::handle_clear_columnar(req, &ctx.router).await
