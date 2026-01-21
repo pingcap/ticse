@@ -329,8 +329,13 @@ impl CloudHelper {
             };
             let mut properties = ingest_files.get_properties().clone();
             if let Some(encryption_key) = encryption_key {
-                properties.keys.push(kvengine::ENCRYPTION_KEY.to_string());
-                properties.values.push(encryption_key.export());
+                if let Some(meta) = encryption_key.get_encryption_meta() {
+                    properties.keys.push(kvengine::ENCRYPTION_META_KEY.to_string());
+                    properties.values.push(meta);
+                } else {
+                    properties.keys.push(kvengine::ENCRYPTION_KEY.to_string());
+                    properties.values.push(encryption_key.export());
+                }
             }
             // Set to 4 when the region belongs to a keyspace, otherwise set to 0.
             let inner_key_off = if keyspace_id == 0 { 0 } else { 4 };

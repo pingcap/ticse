@@ -1237,14 +1237,28 @@ where
                 "encryption_key is not found for region: {}",
                 region_id
             ));
-            let key_ver = data.get_u32();
+            let timer = Instant::now_coarse();
+            let encryption_header = data.get_u32();
             self.decryption_buf.truncate(0);
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(encryption_header)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to switch encryption key for region {} entry {} header {}: {:?}",
+                        region_id, entry.index, encryption_header, e
+                    )
+                });
             encryption_key.decrypt(
                 data,
                 region_id,
                 entry.index as u32,
                 &mut self.decryption_buf,
             );
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .decrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             util::parse_data_at(
                 &self.decryption_buf,
                 index,

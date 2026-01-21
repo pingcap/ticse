@@ -95,8 +95,17 @@ make_auto_flush_static_metric! {
         skip_partition,
     }
 
+    pub label_enum RaftEntryCryptType {
+        encrypt,
+        decrypt,
+    }
+
     pub struct RaftEntryFetches : LocalIntCounter {
         "type" => RaftEntryType
+    }
+
+    pub struct RaftEntryCryptDurationHistogram : LocalHistogram {
+        "type" => RaftEntryCryptType,
     }
 
     pub struct WarmUpEntryCacheCounter : LocalIntCounter {
@@ -626,6 +635,15 @@ lazy_static! {
         ).unwrap();
     pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
         auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
+
+    pub static ref RAFT_ENTRY_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_raftstore_raft_entry_crypt_duration_seconds",
+        "Bucketed histogram of raft entry encryption/decryption duration.",
+        &["type"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
+    pub static ref RAFT_ENTRY_CRYPT_DURATION: RaftEntryCryptDurationHistogram =
+        auto_flush_from!(RAFT_ENTRY_CRYPT_DURATION_VEC, RaftEntryCryptDurationHistogram);
 
     // The max task duration can be a few minutes.
     pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =

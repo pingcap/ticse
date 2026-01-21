@@ -216,7 +216,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
         // Will call TiFlashEngine::init
         let (engines, engines_info) =
-            tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr, master_key);
+            tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr, master_key, nextgen_encryption_key_manager);
         tikv.init_engines(engines.clone());
         {
             if engines.kv.element_engine.is_none() {
@@ -483,6 +483,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         flow_listener: engine_rocks::FlowListener,
         engine_store_server_helper: isize,
         master_key: MasterKey,
+        nextgen_encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> (Engines<TiFlashEngine, CER>, Arc<EnginesResourceInfo>) {
         let block_cache = self.config.storage.block_cache.build_shared_cache();
         let env = self
@@ -535,6 +536,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
             Some(proxy_config_set),
         );
         kv_engine.set_master_key(master_key);
+        kv_engine.set_nextgen_encryption_key_manager(nextgen_encryption_key_manager);
 
         let engines = Engines::new(kv_engine.clone(), raft_engine);
 

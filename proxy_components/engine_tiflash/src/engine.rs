@@ -37,6 +37,8 @@ mod details {
         pub ps_ext: Option<PageStorageExt>,
         pub element_engine: Option<Arc<dyn ElementaryEngine + Sync + Send>>,
         pub master_key: Option<MasterKey>,
+        // next-gen CMEK encryption
+        pub nextgen_encryption_key_manager: Option<Arc<cloud_encryption::EncryptionKeyManager>>,
     }
 }
 
@@ -49,6 +51,7 @@ impl RocksEngine {
             ps_ext: None,
             element_engine: None::<_>,
             master_key: None,
+            nextgen_encryption_key_manager: None,
         }
     }
 
@@ -97,6 +100,7 @@ impl RocksEngine {
             ps_ext: None,
             element_engine: None::<_>,
             master_key: None,
+            nextgen_encryption_key_manager: None,
         }
     }
 
@@ -135,6 +139,14 @@ impl RocksEngine {
     pub fn get_master_key(&self) -> Option<MasterKey> {
         self.master_key.clone()
     }
+
+    pub fn set_nextgen_encryption_key_manager(&mut self, mgr: Arc<cloud_encryption::EncryptionKeyManager>) {
+        self.nextgen_encryption_key_manager = Some(mgr);
+    }
+
+    pub fn get_nextgen_encryption_key_manager(&self) -> Option<Arc<cloud_encryption::EncryptionKeyManager>> {
+        self.nextgen_encryption_key_manager.clone()
+    }
 }
 
 impl KvEngine for RocksEngine {
@@ -169,6 +181,10 @@ impl KvEngine for RocksEngine {
 
     fn get_master_key(&self) -> Option<MasterKey> {
         self.master_key.clone()
+    }
+
+    fn get_nextgen_encryption_key_manager(&self) -> Option<Arc<cloud_encryption::EncryptionKeyManager>> {
+        self.nextgen_encryption_key_manager.clone()
     }
 }
 

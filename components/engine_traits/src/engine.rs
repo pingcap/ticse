@@ -5,9 +5,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     str,
+    sync::Arc,
 };
 
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use tikv_util::error;
 
 use crate::*;
@@ -85,6 +86,10 @@ pub trait KvEngine:
     }
 
     fn get_master_key(&self) -> Option<MasterKey> {
+        None
+    }
+
+    fn get_nextgen_encryption_key_manager(&self) -> Option<Arc<EncryptionKeyManager>> {
         None
     }
 }
