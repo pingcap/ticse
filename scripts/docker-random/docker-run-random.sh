@@ -35,6 +35,7 @@ show_help() {
 	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
 	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
 	echo "  --memory-profile                       Enable memory profiling"
+	echo "  --test-duration 600                    Set the duration of test in seconds"
 }
 
 PWD=$(pwd)
@@ -54,6 +55,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--test)
 		TESTNAME="$2"
+		shift
+		;;
+	--test-duration)
+		RUN_ARGS+=("--test-duration" "$2")
 		shift
 		;;
 	--tidb-version)
@@ -147,6 +152,9 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--disable-columnar-partition-workload)
 		RUN_ARGS+=("--disable-columnar-partition-workload")
+		;;
+	--enable-blob)
+		RUN_ARGS+=("--enable-blob")
 		;;
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")

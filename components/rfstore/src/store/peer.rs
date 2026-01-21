@@ -2570,7 +2570,9 @@ impl PreprocessRef<'_> {
         }
     }
 
-    pub(crate) fn preprocess_txn_file_ref(
+    // External used by merged engine.
+    #[doc(hidden)]
+    pub fn preprocess_txn_file_ref(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,

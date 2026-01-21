@@ -1540,6 +1540,7 @@ fn new_test_options(
     opts.table_builder_options.flush_split_l0 = true;
     opts.columnar_build_options.max_columnar_table_size = 1024;
     opts.columnar_build_options.pack_max_row_count = 9;
+    opts.set_build_fts_index(true);
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
@@ -1594,7 +1595,7 @@ where
             saved_vals.push(val.clone());
             table::Value::new_with_meta_version(0, version, 0, &val)
         };
-        builder.add(key.as_ref(), &val, None);
+        builder.add(key.as_ref(), &val, None).unwrap();
     }
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);
@@ -1656,11 +1657,11 @@ fn new_l0table_file(
             let key = engine.key_builder.i_to_inner_key(i);
             if del[cf] {
                 let val = table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]);
-                builder.add(cf, key.as_ref(), &val, None);
+                builder.add(cf, key.as_ref(), &val, None).unwrap();
             } else {
                 let val_buf = key.as_ref().repeat(2);
                 let val = table::Value::new_with_meta_version(0, version, 0, &val_buf);
-                builder.add(cf, key.as_ref(), &val, None);
+                builder.add(cf, key.as_ref(), &val, None).unwrap();
             }
         }
     }

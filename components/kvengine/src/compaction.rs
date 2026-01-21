@@ -3042,7 +3042,7 @@ impl Engine {
         // `Shard::get_columnar_snap_version` may not monotonically increase after
         // split, so we need to use the max of the vector index snap version and
         // the columnar snap version to avoid vector snap version rollback.
-        let snap_version = std::cmp::max(
+        let mut snap_version = std::cmp::max(
             shard
                 .get_vector_index(table_id, index_id, col_id)
                 .map(|v| v.snap_version())
@@ -3077,6 +3077,12 @@ impl Engine {
                     remove_file_ids.push(file.file_id());
                 }
             }
+            // Use `snap_version == 0` as a deletion marker so the vector index entry can be
+            // physically removed from metadata when it becomes empty.
+            //
+            // Note: the index is already removed from schema, so we don't need the
+            // watermark.
+            snap_version = SnapVersion::zero();
         } else {
             let old_idx_snap_ver =
                 if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
@@ -3466,7 +3472,7 @@ async fn load_blob_tables(
     for &id in blob_table_ids {
         let afs = fs.clone();
         let task = fs.get_runtime().spawn(async move {
-            afs.read_file(id, opts)
+            afs.read_file(id, opts.with_type(FileType::Blob))
                 .await
                 .map(|data| (id, data))
                 .map_err(|e| Error::DfsError(e))
@@ -3967,7 +3973,7 @@ async fn compact_destroy_range(
                             break;
                         }
                         if !del_prefixes.cover_prefix(key) {
-                            builder.add(cf, key, &iter.value(), None);
+                            builder.add(cf, key, &iter.value(), None)?;
                         }
                         iter.next_all_version();
                     }
@@ -3997,7 +4003,7 @@ async fn compact_destroy_range(
                     break;
                 }
                 if !del_prefixes.cover_prefix(key) {
-                    builder.add(key, &iter.value(), None);
+                    builder.add(key, &iter.value(), None)?;
                 }
                 iter.next_all_version();
             }
@@ -4240,7 +4246,7 @@ async fn compact_truncate_ts(
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
-                            builder.add(cf, key, &value, None);
+                            builder.add(cf, key, &value, None)?;
                         }
                         iter.next_all_version();
                     }
@@ -4270,7 +4276,7 @@ async fn compact_truncate_ts(
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    builder.add(key, &value, None);
+                    builder.add(key, &value, None)?;
                 }
                 iter.next_all_version();
             }
@@ -4496,7 +4502,7 @@ async fn compact_trim_over_bound(
                         if key >= req.inner_end() {
                             break;
                         }
-                        builder.add(cf, key, &iter.value(), None);
+                        builder.add(cf, key, &iter.value(), None)?;
                         iter.next_all_version();
                     }
                 }
@@ -4524,7 +4530,7 @@ async fn compact_trim_over_bound(
                 if key >= req.inner_end() {
                     break;
                 }
-                builder.add(key, &iter.value(), None);
+                builder.add(key, &iter.value(), None)?;
                 iter.next_all_version();
             }
             if builder.is_empty() {
@@ -4963,7 +4969,11 @@ async fn compact_for_cf(
                     let um = UserMeta::from_slice(user_meta);
                     if cf == WRITE_CF && um.commit_ts < safe_ts && val.is_value_empty() {
                         if keep_latest_obsolete_tombstone {
-                            sst_builder.add(key, &table::Value::new_tombstone(val.version), None);
+                            sst_builder.add(
+                                key,
+                                &table::Value::new_tombstone(val.version),
+                                None,
+                            )?;
                         }
                         iter.next_all_version();
                         continue;
@@ -4979,7 +4989,7 @@ async fn compact_for_cf(
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
                 if blob_tables.is_empty() {
-                    sst_builder.add(key, &val, None);
+                    sst_builder.add(key, &val, None)?;
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
@@ -4990,13 +5000,6 @@ async fn compact_for_cf(
                             shard_id, blob_ref.fid, key,
                         )
                     });
-                    // If the encryption ver is changed, we should decrypt the blob value and
-                    // encrypt with the new encryption ver.
-                    let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
-                        blob_table.encryption_ver != encryption_key.current_ver
-                    } else {
-                        false
-                    };
                     if blob_table.compression_tp() != bt_config.compression_type
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
@@ -5008,7 +5011,6 @@ async fn compact_for_cf(
                         .get_from_preloaded(
                             &blob_ref,
                             need_recompress_blob,
-                            need_re_encrypt,
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
@@ -5023,28 +5025,50 @@ async fn compact_for_cf(
                     if !need_recompress_blob
                         || blob_or_compressed_blob.len() >= bt_config.min_blob_size as usize
                     {
-                        let new_blob_ref = bt_builder.add_blob(
-                            key,
-                            blob_or_compressed_blob,
-                            Some(blob_ref.original_len),
-                            need_re_encrypt,
-                        );
-                        sst_builder.add(key, &val, Some(new_blob_ref));
+                        let already_compressed = if need_recompress_blob {
+                            None
+                        } else {
+                            Some(blob_ref.original_len)
+                        };
+                        let new_blob_ref =
+                            bt_builder.add_blob(key, blob_or_compressed_blob, already_compressed);
+                        sst_builder.add(key, &val, Some(new_blob_ref))?;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
-                        sst_builder.add(key, &val, None);
+                        sst_builder.add(key, &val, None)?;
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
                 let blob_ref = bt_builder.add(key, &val);
                 val.set_blob_ref();
-                sst_builder.add(key, &val, Some(blob_ref));
+                sst_builder.add(key, &val, Some(blob_ref))?;
             } else {
-                sst_builder.add(key, &val, None);
+                sst_builder.add(key, &val, None)?;
             }
         } else {
-            // If we are not building blob tables, we can write to the SST blindly.
-            sst_builder.add(key, &val, None);
+            // If we are not building blob tables, we can still convert blob refs to inline
+            // values when the caller provides the referenced blob tables (e.g.
+            // blob enabled -> disabled).
+            if val.is_blob_ref() && !blob_tables.is_empty() {
+                let blob_ref = val.get_blob_ref();
+                let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                    panic!(
+                        "[{}] blob table {} not found for key {:?}",
+                        shard_id, blob_ref.fid, key,
+                    )
+                });
+                let blob = blob_table
+                    .get_from_preloaded(
+                        &blob_ref,
+                        true,
+                        &mut decompressed_blob_buf,
+                        &mut decryption_buf,
+                        ctx.encryption_key.clone(),
+                    )
+                    .unwrap();
+                val.fill_in_blob(blob);
+            }
+            sst_builder.add(key, &val, None)?;
         }
         iter.next_all_version();
     }
@@ -5234,6 +5258,10 @@ async fn major_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
+    // Always load existing blob tables so we can dereference blob refs during
+    // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
+    // will expand BlobRef into inline values, so it's safe to delete old blob
+    // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
     let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
@@ -5462,9 +5490,7 @@ async fn columnar_major_compact_for_add_tables(
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
-    let opts = dfs::Options::default()
-        .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
-        .with_type(FileType::Blob);
+    let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
@@ -6392,6 +6418,20 @@ async fn update_vector_index(
             build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
                 .await?;
         vector_index_files.push(vec_idx_file);
+    }
+    // TODO: remove this after servers upgraded.
+    // Read env `ALLOW_EMPTY_VECTOR_INDEX` to decide whether to allow empty vector
+    // index files. value "true", allow; other values or unset, deny.
+    let allow_empty_vector_index =
+        std::env::var("ALLOW_EMPTY_VECTOR_INDEX").unwrap_or_default() == "true";
+    if !allow_empty_vector_index && vector_index_files.is_empty() {
+        info!(
+            "update vector index denied due to no files created {:?}",
+            ret
+        );
+        return Err(CompactionNotRetryable(
+            "no vector index files created".to_string(),
+        ));
     }
     ret.set_added(vector_index_files.into());
     info!("update vector index result {:?}", ret);

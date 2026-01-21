@@ -21,6 +21,7 @@ pub trait ReadLiteralExt: io::Read {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn read_as_i16(&mut self) -> Result<i16> {
         ReadBytesExt::read_i16::<NativeEndian>(self)
     }
@@ -51,6 +52,7 @@ pub trait ReadLiteralExt: io::Read {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn read_as_bool(&mut self) -> Result<bool> {
         let v = self.read_as_u8()?;
         Ok(v % 2 == 0)

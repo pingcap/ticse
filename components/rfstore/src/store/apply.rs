@@ -47,8 +47,9 @@ use raftstore::store::{
 };
 use rand::Rng;
 use tikv_util::{
-    box_err, debug, error, info,
+    box_err, debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
+    sys::thread::StdThreadBuildWrapper,
     time::{Instant, duration_to_sec},
     warn,
 };
@@ -835,7 +836,9 @@ impl Applier {
         let (mem_table_size, unpersisted_props_size) = writable_mem_tbl_state.unwrap_or_default();
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
-        ctx.apply_time.observe(timer.saturating_elapsed_secs());
+        let elapsed = timer.saturating_elapsed_secs();
+        ctx.apply_time.observe(elapsed); // waterfall
+        STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
         let mut resp = RaftCmdResponse::default();
@@ -1606,7 +1609,7 @@ impl Applier {
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
         let peer_id = self.id();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
             let res = engine.prepare_change_set(
@@ -1688,7 +1691,7 @@ impl Applier {
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
         let encryption_key = self.encryption_key.clone();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
             let res = engine.prepare_change_set(
                 source,

@@ -2,12 +2,13 @@
 
 use std::{cmp, collections::HashMap, iter::Iterator};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
 
 use crate::{
+    metrics::*,
     table::{self, InnerKey, SnapVersion, TxnFile, memtable},
     util::TxnFileRefPropertyHelper,
     *,
@@ -17,7 +18,7 @@ use crate::{
 pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
-    properties: HashMap<String, BytesMut>,
+    properties: HashMap<String, Bytes>,
     sequence: u64,
     switch_mem_table: bool,
 }
@@ -90,10 +91,11 @@ impl WriteBatch {
     }
 
     pub fn set_property(&mut self, key: &str, val: &[u8]) {
-        self.properties.insert(key.to_string(), BytesMut::from(val));
+        self.properties
+            .insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
-    pub fn get_property(&self, key: &str) -> Option<&BytesMut> {
+    pub fn get_property(&self, key: &str) -> Option<&Bytes> {
         self.properties.get(key)
     }
 
@@ -111,6 +113,14 @@ impl WriteBatch {
             num += wb.len();
         }
         num
+    }
+
+    pub fn size(&self) -> usize {
+        let mut size = 0;
+        for wb in &self.cf_batches {
+            size += wb.size();
+        }
+        size
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
@@ -183,6 +193,10 @@ impl Engine {
         u64,   // mem_tbl_size
         usize, // unpersisted_props_size
     )> {
+        let _t = ENGINE_WRITE_DURATION.start_timer();
+        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
+        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
+
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -206,7 +220,8 @@ impl Engine {
         // be inconsistent.
         let is_property_duplicated = wb.sequence <= shard.get_meta_sequence();
 
-        for (k, v) in std::mem::take(&mut wb.properties) {
+        let properties = std::mem::take(&mut wb.properties);
+        for (k, v) in &properties {
             match k.as_str() {
                 DEL_PREFIXES_KEY => {
                     // Use property value, other than merged del_prefixes, to make switch mem-table
@@ -268,6 +283,7 @@ impl Engine {
                 mem_tbl.add_unpersisted_props_size(k.len() + v.len());
             }
         }
+        wb.properties = properties; // restore properties for apply observer.
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }

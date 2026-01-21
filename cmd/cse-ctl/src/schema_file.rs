@@ -7,9 +7,11 @@ use std::{
 
 use clap::Args;
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
+    dfs::{DFSConfig, FileType},
     table::{file::InMemFile, schema_file::SchemaFile},
 };
+
+use crate::common::get_file_data_from_dfs;
 
 #[derive(Args)]
 pub struct ShowSchemaArgs {
@@ -52,14 +54,6 @@ pub(crate) fn get_file_data_from_local(local: &Path) -> bytes::Bytes {
     bytes::Bytes::from(data)
 }
 
-fn get_file_data_from_dfs(id: u64, config: ShowSchemaConfig) -> bytes::Bytes {
-    let s3fs = S3Fs::new_from_config(config.dfs);
-    let runtime = s3fs.get_runtime();
-    runtime
-        .block_on(s3fs.read_file(id, Options::default().with_type(FileType::Schema)))
-        .expect("failed to read file from dfs")
-}
-
 fn parse_file_id(path: &Path) -> u64 {
     let file_prefix = path.file_prefix().unwrap().to_str().unwrap();
     u64::from_str_radix(file_prefix, 16).unwrap()
@@ -70,7 +64,10 @@ pub(crate) fn execute_show_schema(args: ShowSchemaArgs) {
     let (file_id, schema_file_data) = if let Some(local) = args.local {
         (parse_file_id(&local), get_file_data_from_local(&local))
     } else {
-        (args.id, get_file_data_from_dfs(args.id, config))
+        (
+            args.id,
+            get_file_data_from_dfs(args.id, FileType::Schema, &config.dfs),
+        )
     };
     let file = InMemFile::new(file_id, schema_file_data);
     let schema_file = SchemaFile::open(Arc::new(file)).unwrap();

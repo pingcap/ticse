@@ -102,6 +102,9 @@ To debug integration test failures step by step, you could add debug logs with t
 
 - **Logical partition keys**: Format is `lp_key(table_id, index_id)` - ensure consistency
 - **IndexReader integration**: Test actual search functionality, not just index creation
+
+## Style / API reminders
+
 - **Query object creation**: Use proper `FtsQueryInfo` setup for different query types
 - **Search validation**: Verify both document presence and absence in search results
 - **Multi-index isolation**: Ensure searches in one index don't return results from other indexes

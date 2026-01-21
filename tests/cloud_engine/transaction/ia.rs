@@ -11,8 +11,8 @@ use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
     MajorCompactionTarget, ServerClusterBuilder, ServerClusterExt, TryWaiter, alloc_node_id_vec,
     client::{
-        ApiV2NoPrefixCodec, ClusterClientOptions, CommitAction, Error as ClientError,
-        MutateOptions, TxnMutations, TxnWriteMethod,
+        ClusterClientOptions, CommitAction, Error as ClientError, MutateOptions, TxnMutations,
+        TxnWriteMethod,
     },
     keyspace::{CreateKeyspaceOptions, make_row_key},
     try_wait_result_async,
@@ -272,7 +272,7 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
                             tx.commit().await.unwrap();
                             break;
                         }
-                        Err(err) if is_client_err_retryable(&err, &is_write_conflict) => {
+                        Err(err) if is_write_conflict_err(&err) => {
                             tx.rollback().await.unwrap();
                             continue;
                         }
@@ -650,27 +650,19 @@ fn make_insert(key: Bytes, value: Bytes) -> Mutation {
     }
 }
 
-async fn inc(tx: &mut Transaction<ApiV2NoPrefixCodec>, key: &[u8]) -> tikv_client::Result<()> {
+async fn inc(tx: &mut Transaction, key: &[u8]) -> tikv_client::Result<()> {
     let v = tx.get_for_update(key.to_vec()).await?.unwrap();
     let v = u64::from_be_bytes(v.try_into().unwrap());
     tx.put(key.to_vec(), (v + 1).to_be_bytes().to_vec()).await?;
     Ok(())
 }
 
-fn is_write_conflict(err: &tikv_client::proto::kvrpcpb::KeyError) -> bool {
-    err.conflict.is_some()
-}
-
-fn is_client_err_retryable(
-    err: &tikv_client::Error,
-    f: &dyn Fn(&tikv_client::proto::kvrpcpb::KeyError) -> bool,
-) -> bool {
+// Avoid exposing tikv-client’s private proto types.
+fn is_write_conflict_err(err: &tikv_client::Error) -> bool {
     match err {
-        tikv_client::Error::KeyError(e) => f(e),
-        tikv_client::Error::MultipleKeyErrors(errs) => {
-            errs.iter().all(|e| is_client_err_retryable(e, f))
-        }
-        tikv_client::Error::PessimisticLockError { inner, .. } => is_client_err_retryable(inner, f),
+        tikv_client::Error::KeyError(e) => e.conflict.is_some(),
+        tikv_client::Error::MultipleKeyErrors(errs) => errs.iter().all(is_write_conflict_err),
+        tikv_client::Error::PessimisticLockError { inner, .. } => is_write_conflict_err(inner),
         _ => false,
     }
 }
