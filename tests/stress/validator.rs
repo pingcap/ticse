@@ -59,19 +59,9 @@ pub fn verify_data(
                 // Match
             }
             Some(actual_value) => {
-                mismatches.push(KeyMismatch {
-                    key: key.clone(),
-                    expected: Some(expected_value.clone()),
-                    actual: Some(actual_value),
-                });
+                push_mismatch(&mut mismatches, &key, &expected_value, Some(actual_value))
             }
-            None => {
-                mismatches.push(KeyMismatch {
-                    key: key.clone(),
-                    expected: Some(expected_value.clone()),
-                    actual: None,
-                });
-            }
+            None => push_mismatch(&mut mismatches, &key, &expected_value, None),
         }
         checked += 1;
     }
@@ -102,6 +92,19 @@ pub fn verify_data(
         skipped,
         mismatches,
     })
+}
+
+fn push_mismatch(
+    mismatches: &mut Vec<KeyMismatch>,
+    key: &[u8],
+    expected: &[u8],
+    actual: Option<Vec<u8>>,
+) {
+    mismatches.push(KeyMismatch {
+        key: key.to_vec(),
+        expected: Some(expected.to_vec()),
+        actual,
+    });
 }
 
 /// Run all 3 kinds of validation after crash recovery.

@@ -104,17 +104,7 @@ pub fn validate_logs(
     cluster: &StressCluster,
     allowlist_path: Option<&Path>,
 ) -> Result<LogValidationResult> {
-    // Load allowlist (user-provided or default)
-    let mut allowlist = if let Some(path) = allowlist_path {
-        load_allowlist(path).context("failed to load allowlist")?
-    } else {
-        LogAllowList::default()
-    };
-
-    // Merge with default allowlist
-    let defaults = default_allowlist();
-    allowlist.errors.extend(defaults.errors);
-    allowlist.warnings.extend(defaults.warnings);
+    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
 
     // Read TiKV log file (separate from control process stdout)
     let log_path = cluster.tikv_log_path();
@@ -150,15 +140,7 @@ pub fn validate_log_content(
     log_content: &str,
     allowlist_path: Option<&Path>,
 ) -> Result<LogValidationResult> {
-    let mut allowlist = if let Some(path) = allowlist_path {
-        load_allowlist(path).context("failed to load allowlist")?
-    } else {
-        LogAllowList::default()
-    };
-
-    let defaults = default_allowlist();
-    allowlist.errors.extend(defaults.errors);
-    allowlist.warnings.extend(defaults.warnings);
+    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
 
     parse_and_validate(log_content, &allowlist)
 }
@@ -175,6 +157,19 @@ fn load_allowlist(path: &Path) -> Result<LogAllowList> {
     toml::from_str(&content).with_context(|| format!("failed to parse allowlist from {:?}", path))
 }
 
+fn load_allowlist_with_defaults(allowlist_path: Option<&Path>) -> Result<LogAllowList> {
+    let mut allowlist = if let Some(path) = allowlist_path {
+        load_allowlist(path).context("failed to load allowlist")?
+    } else {
+        LogAllowList::default()
+    };
+
+    let defaults = default_allowlist();
+    allowlist.errors.extend(defaults.errors);
+    allowlist.warnings.extend(defaults.warnings);
+    Ok(allowlist)
+}
+
 /// Parse log content and validate against allowlist.
 fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<LogValidationResult> {
     let mut result = LogValidationResult {
@@ -185,11 +180,12 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
         unexpected_errors: Vec::new(),
     };
 
-    let error_patterns: HashSet<&str> = allowlist.errors.iter().map(|s| s.as_str()).collect();
-    let warning_patterns: HashSet<&str> = allowlist.warnings.iter().map(|s| s.as_str()).collect();
+    let error_patterns = lowercased_patterns(&allowlist.errors);
+    let warning_patterns = lowercased_patterns(&allowlist.warnings);
 
     for line in log_content.lines() {
         result.total_lines += 1;
+        let lower_line = line.to_lowercase();
 
         // Check for ERROR level (case-insensitive)
         if line.contains("[ERROR]") || line.contains("[CRIT]") {
@@ -198,7 +194,7 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
             // Check if matches any allowlisted error pattern
             let is_allowed = error_patterns
                 .iter()
-                .any(|pattern| line.to_lowercase().contains(&pattern.to_lowercase()));
+                .any(|pattern| lower_line.contains(pattern));
 
             if is_allowed {
                 result.allowlisted += 1;
@@ -213,7 +209,7 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
 
             let is_allowed = warning_patterns
                 .iter()
-                .any(|pattern| line.to_lowercase().contains(&pattern.to_lowercase()));
+                .any(|pattern| lower_line.contains(pattern));
 
             if is_allowed {
                 result.allowlisted += 1;
@@ -258,6 +254,10 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
     }
 
     Ok(result)
+}
+
+fn lowercased_patterns(patterns: &[String]) -> HashSet<String> {
+    patterns.iter().map(|pattern| pattern.to_lowercase()).collect()
 }
 
 #[cfg(test)]

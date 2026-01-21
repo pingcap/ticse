@@ -73,6 +73,43 @@ unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
 
 impl StressCluster {
+    fn build_cluster(
+        &self,
+        pd_wrapper: PdWrapper,
+        dfs_config: DFSConfig,
+        write_buffer_size: ReadableSize,
+        target_file_size_base: ReadableSize,
+    ) -> ServerCluster {
+        let data_dir = self.config.data_dir.clone();
+        let tikv_log = data_dir.join("tikv.log");
+        let enable_blob = self.config.enable_blob;
+        let local_file_gc_interval = self.config.local_file_gc_interval;
+        let local_file_gc_timeout = self.config.local_file_gc_timeout;
+
+        ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
+            let data_dir_str = data_dir.to_string_lossy().to_string();
+            conf.storage.data_dir = data_dir_str.clone();
+            conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
+            conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
+            conf.rocksdb.writecf.write_buffer_size = write_buffer_size;
+            conf.rocksdb.writecf.target_file_size_base = target_file_size_base;
+            conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
+                keyspace: DEFAULT_KEYSPACE_ID,
+                split_size_factor: 1.0,
+                enable_blob,
+            }];
+            conf.raft_store.local_file_gc_tick_interval =
+                ReadableDuration::secs(local_file_gc_interval.as_secs());
+            conf.raft_store.local_file_gc_timeout =
+                ReadableDuration::secs(local_file_gc_timeout.as_secs());
+            conf.dfs = dfs_config.clone();
+            conf.coprocessor.enable_region_bucket = false;
+            conf.log.file.filename = tikv_log.to_string_lossy().to_string();
+        })
+        .pd(pd_wrapper)
+        .build()
+    }
+
     fn ensure_default_keyspace(cluster: &ServerCluster) {
         let keyspace_manager = cluster.keyspace_manager();
         if keyspace_manager
@@ -147,37 +184,12 @@ impl StressCluster {
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
         let (oss, dfs_config) = self.start_object_store()?;
-        let data_dir = self.config.data_dir.clone();
-        let tikv_log = data_dir.join("tikv.log");
-        let enable_blob = self.config.enable_blob;
-        let local_file_gc_interval = self.config.local_file_gc_interval;
-        let local_file_gc_timeout = self.config.local_file_gc_timeout;
-        let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
-                let data_dir_str = data_dir.to_string_lossy().to_string();
-                // Configure for stress testing - use consistent paths across restarts
-                conf.storage.data_dir = data_dir_str.clone();
-                conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
-                conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
-                // Use larger values for higher throughput
-                conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(128);
-                conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(64);
-                conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
-                    keyspace: DEFAULT_KEYSPACE_ID,
-                    split_size_factor: 1.0,
-                    enable_blob,
-                }];
-                conf.raft_store.local_file_gc_tick_interval =
-                    ReadableDuration::secs(local_file_gc_interval.as_secs());
-                conf.raft_store.local_file_gc_timeout =
-                    ReadableDuration::secs(local_file_gc_timeout.as_secs());
-                conf.dfs = dfs_config.clone();
-                // Disable region buckets to avoid PD report_buckets in test PD mock.
-                conf.coprocessor.enable_region_bucket = false;
-                // Configure TiKV to write logs to tikv.log for Log Validation
-                conf.log.file.filename = tikv_log.to_string_lossy().to_string();
-            })
-            .pd(pd_wrapper)
-            .build();
+        let mut cluster = self.build_cluster(
+            pd_wrapper,
+            dfs_config,
+            ReadableSize::mb(128),
+            ReadableSize::mb(64),
+        );
 
         if TIKV_WORKER_CNT > 0 {
             cluster.start_tikv_workers(
@@ -224,41 +236,18 @@ impl StressCluster {
         // Use fixed cluster_id=1 to ensure consistency across restarts
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
-        // Mark PD as bootstrapped - TiKV will skip bootstrap and recover regions
+        // Mark PD as bootstrapped - TiKV will skip bootstrap and recovers regions
         if let Some(test_client) = pd_wrapper.test_client() {
             test_client.set_bootstrap(true);
         }
 
         let (oss, dfs_config) = self.start_object_store()?;
-        let data_dir = self.config.data_dir.clone();
-        let tikv_log = data_dir.join("tikv.log");
-        let enable_blob = self.config.enable_blob;
-        let local_file_gc_interval = self.config.local_file_gc_interval;
-        let local_file_gc_timeout = self.config.local_file_gc_timeout;
-        let mut cluster = ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
-                let data_dir_str = data_dir.to_string_lossy().to_string();
-                conf.storage.data_dir = data_dir_str.clone();
-                conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
-                conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
-                conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(64);
-                conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(64);
-                conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
-                    keyspace: DEFAULT_KEYSPACE_ID,
-                    split_size_factor: 1.0,
-                    enable_blob,
-                }];
-                conf.raft_store.local_file_gc_tick_interval =
-                    ReadableDuration::secs(local_file_gc_interval.as_secs());
-                conf.raft_store.local_file_gc_timeout =
-                    ReadableDuration::secs(local_file_gc_timeout.as_secs());
-                conf.dfs = dfs_config.clone();
-                // Disable region buckets to avoid PD report_buckets in test PD mock.
-                conf.coprocessor.enable_region_bucket = false;
-                // Configure TiKV to write logs to tikv.log for Log Validation
-                conf.log.file.filename = tikv_log.to_string_lossy().to_string();
-            })
-            .pd(pd_wrapper)
-            .build();
+        let mut cluster = self.build_cluster(
+            pd_wrapper,
+            dfs_config,
+            ReadableSize::kb(64),
+            ReadableSize::kb(64),
+        );
 
         if TIKV_WORKER_CNT > 0 {
             cluster.start_tikv_workers(
@@ -515,9 +504,9 @@ impl StressCluster {
     }
 
     /// Batch split regions using multiple split keys.
-    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
+    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
         if split_keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let guard = self.inner.lock().unwrap();
@@ -534,6 +523,7 @@ impl StressCluster {
 
         runtime
             .block_on(pd_client.split_regions_with_retry(keys, Duration::from_secs(60)))
+            .map(|_| ())
             .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))
     }
 
@@ -541,7 +531,7 @@ impl StressCluster {
     ///
     /// The regions containing source_key and target_key will be merged
     /// if they are adjacent (left.end_key == right.start_key).
-    pub fn merge_regions(&self, source_key: &[u8], target_key: &[u8]) -> Result<bool> {
+    pub fn merge_regions(&self, source_key: &[u8], target_key: &[u8]) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
 
@@ -554,11 +544,11 @@ impl StressCluster {
             info!("Merge completed";
                   "source_key" => ?String::from_utf8_lossy(source_key),
                   "target_key" => ?String::from_utf8_lossy(target_key));
-            Ok(true)
+            Ok(())
         } else {
-            // Merge not performed (regions not adjacent or other reason)
+            // Merge not performed (regions not adjacent or merge condition not met)
             debug!("Merge not performed (regions not adjacent or merge condition not met)");
-            Ok(false)
+            Ok(())
         }
     }
 

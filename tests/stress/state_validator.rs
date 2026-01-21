@@ -33,15 +33,6 @@ const CF_LEVELS: [usize; 3] = [3, 2, 1];
 /// CF names for logging.
 const CF_NAMES: [&str; 3] = ["write", "lock", "extra"];
 
-/// SST file counts per CF.
-#[derive(Default, Clone, Copy)]
-pub struct SstCounts {
-    pub write: u64,
-    pub lock: u64,
-    pub extra: u64,
-    pub total: u64,
-}
-
 /// Result of state validation.
 pub struct LsmValidationResult {
     /// Number of level checks passed (one per CF per level per shard).
@@ -108,29 +99,7 @@ pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationRe
                     continue;
                 }
 
-                // Check for overlaps between adjacent files
-                for i in 0..(files.len() - 1) {
-                    let (file_id_i, _, biggest_i) = &files[i];
-                    let (file_id_i1, smallest_i1, _) = &files[i + 1];
-
-                    // In a properly sorted level, biggest_key of file[i] should be
-                    // strictly less than smallest_key of file[i+1]
-                    if biggest_i >= smallest_i1 {
-                        let error = format!(
-                            "LSM overlap detected: shard={} cf={} level={} \
-                             file[{}].biggest_key({:?}) >= file[{}].smallest_key({:?})",
-                            shard_id,
-                            CF_NAMES[cf],
-                            level_idx,
-                            file_id_i,
-                            String::from_utf8_lossy(biggest_i),
-                            file_id_i1,
-                            String::from_utf8_lossy(smallest_i1),
-                        );
-                        error!("{}", error);
-                        result.errors.push(error);
-                    }
-                }
+                check_level_overlaps(files, shard_id, CF_NAMES[cf], level_idx, &mut result);
 
                 result.checks_passed += 1;
             }
@@ -214,33 +183,39 @@ pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationRe
     Ok(result)
 }
 
-/// Collect SST file counts per CF for reporting.
-pub fn collect_sst_counts(cluster: &StressCluster) -> Result<SstCounts> {
-    let kvengine = cluster.get_kvengine()?;
-    let mut counts = SstCounts::default();
-
-    for shard in kvengine.shards() {
-        if !shard.is_active() {
-            continue;
-        }
-        let shard_id = shard.id;
-        for cf in [WRITE_CF, LOCK_CF, EXTRA_CF] {
-            let levels_files = kvengine.get_cf_levels_files(shard_id, cf);
-            let mut cf_count = 0u64;
-            for files in levels_files {
-                cf_count += files.len() as u64;
-            }
-            match cf {
-                WRITE_CF => counts.write += cf_count,
-                LOCK_CF => counts.lock += cf_count,
-                EXTRA_CF => counts.extra += cf_count,
-                _ => {}
-            }
-        }
+fn check_level_overlaps(
+    files: &[(u64, Vec<u8>, Vec<u8>)],
+    shard_id: u64,
+    cf_name: &str,
+    level_idx: usize,
+    result: &mut LsmValidationResult,
+) {
+    if files.len() < 2 {
+        return;
     }
 
-    counts.total = counts.write + counts.lock + counts.extra;
-    Ok(counts)
+    for i in 0..(files.len() - 1) {
+        let (file_id_i, _, biggest_i) = &files[i];
+        let (file_id_i1, smallest_i1, _) = &files[i + 1];
+
+        // In a properly sorted level, biggest_key of file[i] should be
+        // strictly less than smallest_key of file[i+1]
+        if biggest_i >= smallest_i1 {
+            let error = format!(
+                "LSM overlap detected: shard={} cf={} level={} \
+                 file[{}].biggest_key({:?}) >= file[{}].smallest_key({:?})",
+                shard_id,
+                cf_name,
+                level_idx,
+                file_id_i,
+                String::from_utf8_lossy(biggest_i),
+                file_id_i1,
+                String::from_utf8_lossy(smallest_i1),
+            );
+            error!("{}", error);
+            result.errors.push(error);
+        }
+    }
 }
 
 #[cfg(test)]
