@@ -25,6 +25,7 @@ use schema::schema::StorageClassSpec;
 use tikv_client::TimestampExt;
 use tikv_util::info;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use txn_types::TimeStamp;
 
 use crate::{
     client::{ClusterTxnClient, RefStore, Result},
@@ -586,7 +587,7 @@ impl ClusterKeyspaceClient {
         rng: Range<usize>,
         gen_user_key: F,
         gen_val: G,
-    ) -> Result<()>
+    ) -> Result<Option<TimeStamp /* commit_ts */>>
     where
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
@@ -599,13 +600,14 @@ impl ClusterKeyspaceClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
+        let commit_ts = self
+            .kv_mutate(mutations.clone(), Duration::from_secs(30))
             .await?;
 
         self.keyspace_manager
             .ref_stores()
             .keyspace_put_kv(keyspace_id, mutations);
-        Ok(())
+        Ok(commit_ts)
     }
 
     pub async fn keyspace_del_kv<F>(
@@ -614,7 +616,7 @@ impl ClusterKeyspaceClient {
         table_id: i64,
         rng: Range<usize>,
         gen_user_key: F,
-    ) -> Result<()>
+    ) -> Result<Option<TimeStamp /* commit_ts */>>
     where
         F: Fn(usize) -> Vec<u8>,
     {
@@ -625,13 +627,14 @@ impl ClusterKeyspaceClient {
             m.set_key(make_row_key(keyspace_id, table_id, &gen_user_key(i)));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
+        let commit_ts = self
+            .kv_mutate(mutations.clone(), Duration::from_secs(30))
             .await?;
 
         self.keyspace_manager
             .ref_stores()
             .keyspace_del_kv(keyspace_id, mutations);
-        Ok(())
+        Ok(commit_ts)
     }
 
     pub async fn verify_keyspace(&mut self, keyspace_id: u32) -> Result<usize> {

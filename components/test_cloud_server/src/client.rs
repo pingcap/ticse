@@ -42,9 +42,9 @@ use pd_client::{
 use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client;
-use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
-    CheckLevel, IntoOwnedRange, TransactionOptions, proto::kvrpcpb::Mutation as KvMutation,
+    CheckLevel, IntoOwnedRange, TimestampExt, TransactionOptions,
+    proto::kvrpcpb::Mutation as KvMutation,
 };
 use tikv_util::{
     box_err,
@@ -53,6 +53,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use txn_types::TimeStamp;
 
 use crate::{
     must_wait_result, try_wait, try_wait_result,
@@ -2487,17 +2488,21 @@ impl ClusterTxnClient {
         txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
         muts: Vec<KvMutation>,
         started_commit: &mut bool,
-    ) -> std::result::Result<(), tikv_client::Error> {
+    ) -> std::result::Result<Option<TimeStamp /* commit_ts */>, tikv_client::Error> {
         if !*started_commit {
             txn.batch_mutate(muts).await?;
         }
 
         *started_commit = true;
-        let _ = txn.commit().await?;
-        Ok(())
+        let commit_ts = txn.commit().await?.map(|ts| TimeStamp::new(ts.version()));
+        Ok(commit_ts)
     }
 
-    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(
+        &self,
+        muts: Vec<Mutation>,
+        timeout: Duration,
+    ) -> Result<Option<TimeStamp /* commit_ts */>> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
         let muts: Vec<KvMutation> = muts
@@ -2524,7 +2529,7 @@ impl ClusterTxnClient {
                 .kv_mutate_inner(&mut txn, muts.clone(), &mut started_commit)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(commit_ts) => return Ok(commit_ts),
                 Err(err) if Self::is_kv_error_retryable(&tag, &err) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
