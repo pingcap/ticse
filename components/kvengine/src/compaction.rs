@@ -5046,7 +5046,28 @@ async fn compact_for_cf(
                 sst_builder.add(key, &val, None)?;
             }
         } else {
-            // If we are not building blob tables, we can write to the SST blindly.
+            // If we are not building blob tables, we can still convert blob refs to inline
+            // values when the caller provides the referenced blob tables (e.g.
+            // blob enabled -> disabled).
+            if val.is_blob_ref() && !blob_tables.is_empty() {
+                let blob_ref = val.get_blob_ref();
+                let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                    panic!(
+                        "[{}] blob table {} not found for key {:?}",
+                        shard_id, blob_ref.fid, key,
+                    )
+                });
+                let blob = blob_table
+                    .get_from_preloaded(
+                        &blob_ref,
+                        true,
+                        &mut decompressed_blob_buf,
+                        &mut decryption_buf,
+                        ctx.encryption_key.clone(),
+                    )
+                    .unwrap();
+                val.fill_in_blob(blob);
+            }
             sst_builder.add(key, &val, None)?;
         }
         iter.next_all_version();
@@ -5237,6 +5258,10 @@ async fn major_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
+    // Always load existing blob tables so we can dereference blob refs during
+    // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
+    // will expand BlobRef into inline values, so it's safe to delete old blob
+    // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
     let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
