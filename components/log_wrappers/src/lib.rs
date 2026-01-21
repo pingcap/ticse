@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use protobuf::atomic_flags::{set_redact_level as proto_set_redact_level, RedactLevel};
+use protobuf::atomic_flags::{RedactLevel, set_redact_level as proto_set_redact_level};
 
 pub use crate::hex::*;
 
