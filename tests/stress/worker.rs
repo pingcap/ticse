@@ -113,8 +113,8 @@ impl SyncCoordinator {
 const KEY_LOCK_SHARDS: usize = 1024;
 const OPS_STATS_DIR_NAME: &str = "ops_stats";
 const STATS_FLUSH_INTERVAL_OPS: u64 = 1000;
+const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const EFFECT_SAMPLE_LIMIT: u64 = 3;
-const WORKER_READY_NAME: &str = "worker_ready";
 const GC_STATS_FILE_NAME: &str = "gc_stats.json";
 
 /// Key-level locking to keep shared-keyspace operations ordered per key.
@@ -684,6 +684,7 @@ struct WorkloadStats {
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
     start_time: std::time::Instant,
+    last_stats_flush: std::time::Instant,
     batch_split_region_hist: BTreeMap<u64, u64>,
 }
 
@@ -710,6 +711,7 @@ impl WorkloadStats {
             refstore_sync_time: Duration::ZERO,
             pending_clear_time: Duration::ZERO,
             start_time: std::time::Instant::now(),
+            last_stats_flush: std::time::Instant::now(),
             batch_split_region_hist: BTreeMap::new(),
         }
     }
@@ -838,7 +840,17 @@ impl WorkloadStats {
     }
 
     fn should_persist_stats(&self) -> bool {
-        self.attempts_total > 0 && self.attempts_total % STATS_FLUSH_INTERVAL_OPS == 0
+        if self.attempts_total == 0 {
+            return false;
+        }
+        if self.attempts_total % STATS_FLUSH_INTERVAL_OPS == 0 {
+            return true;
+        }
+        self.last_stats_flush.elapsed() >= STATS_FLUSH_INTERVAL
+    }
+
+    fn mark_stats_flushed(&mut self) {
+        self.last_stats_flush = std::time::Instant::now();
     }
 
     fn log_progress(&self, thread_id: u32) {
@@ -1249,12 +1261,6 @@ fn write_gc_stats_snapshot(data_dir: &Path, snapshot: &GcStatsSnapshot) -> Resul
     Ok(())
 }
 
-fn write_worker_ready(data_dir: &Path) -> Result<()> {
-    let path = data_dir.join(WORKER_READY_NAME);
-    fs::write(&path, b"ready").context("write worker_ready failed")?;
-    Ok(())
-}
-
 fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
     parse_user_key_num(start_key)
         .map(|start_num| make_user_key(start_num.saturating_add(limit as u64)))
@@ -1465,12 +1471,6 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         handles.push(handle);
     }
 
-    if let Err(err) = write_worker_ready(&config.data_dir) {
-        warn!("Failed to write worker_ready marker"; "error" => ?err);
-    } else {
-        info!("Worker ready marker written"; "path" => ?config.data_dir.join(WORKER_READY_NAME));
-    }
-
     drop(panic_tx);
     if use_stats {
         drop(stats_tx);
@@ -1571,6 +1571,8 @@ fn run_workload_thread(
             let snapshot = OpStatsSnapshot::from_stats(thread_id, &stats);
             if let Err(err) = write_ops_stats_snapshot(&config.data_dir, &snapshot) {
                 warn!("Failed to persist ops stats"; "error" => ?err);
+            } else {
+                stats.mark_stats_flushed();
             }
         }
 

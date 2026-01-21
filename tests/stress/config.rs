@@ -151,6 +151,11 @@ pub struct StressConfig {
     /// Maximum interval between crashes.
     pub max_crash_interval: Duration,
 
+    /// Grace period after worker spawn before crash timers start.
+    ///
+    /// This avoids killing the process before workload operations begin.
+    pub startup_grace: Duration,
+
     /// Interval between explicit GC triggers (0 = disabled).
     pub gc_interval: Duration,
 
@@ -297,6 +302,7 @@ impl Default for StressConfig {
             value_size_max: 1024,
             min_crash_interval: Duration::from_secs(5),
             max_crash_interval: Duration::from_secs(15),
+            startup_grace: Duration::from_secs(1),
             gc_interval: Duration::from_secs(600),
             dfs_gc_interval: Duration::from_secs(600),
             local_file_gc_interval: Duration::from_secs(600),
@@ -355,6 +361,13 @@ impl StressConfig {
                 "write_batch_min must be <= write_batch_max: min={}, max={}",
                 self.write_batch_min,
                 self.write_batch_max
+            );
+        }
+        if self.min_crash_interval > self.max_crash_interval {
+            anyhow::bail!(
+                "min_crash_interval must be <= max_crash_interval: min={:?}, max={:?}",
+                self.min_crash_interval,
+                self.max_crash_interval
             );
         }
         if self.value_size_min == 0 || self.value_size_max == 0 {
@@ -445,6 +458,8 @@ impl StressConfig {
     /// - `config=<path>`: Load config from TOML file
     /// - `duration=<secs>`: Total test duration (default: 30)
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
+    /// - `startup_grace_secs=<secs>`: Grace period before crash timers start
+    /// - `startup_grace_ms=<ms>`: Grace period before crash timers start
     /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 = disabled)
     /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
     /// - `local_file_gc_interval_secs=<secs>`: Local file GC tick interval
@@ -546,6 +561,16 @@ impl StressConfig {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_crash_interval = Duration::from_secs(secs.saturating_sub(5));
                             config.max_crash_interval = Duration::from_secs(secs.saturating_add(5));
+                        }
+                    }
+                    "startup_grace_secs" | "startup_grace" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.startup_grace = Duration::from_secs(secs);
+                        }
+                    }
+                    "startup_grace_ms" => {
+                        if let Ok(ms) = value.parse::<u64>() {
+                            config.startup_grace = Duration::from_millis(ms);
                         }
                     }
                     "gc_interval_secs" | "gc_interval" => {
@@ -898,6 +923,8 @@ struct TomlStressConfig {
 #[derive(Debug, Serialize, Deserialize)]
 struct TomlTestConfig {
     duration_secs: u64,
+    #[serde(default = "default_startup_grace_secs")]
+    startup_grace_secs: u64,
     #[serde(default = "default_gc_interval_secs")]
     gc_interval_secs: u64,
     #[serde(default = "default_dfs_gc_interval_secs")]
@@ -1013,6 +1040,7 @@ impl From<TomlStressConfig> for StressConfig {
 
         Self {
             duration: Duration::from_secs(toml.test.duration_secs),
+            startup_grace: Duration::from_secs(toml.test.startup_grace_secs),
             gc_interval: Duration::from_secs(toml.test.gc_interval_secs),
             dfs_gc_interval: Duration::from_secs(toml.test.dfs_gc_interval_secs),
             local_file_gc_interval: Duration::from_secs(toml.test.local_file_gc_interval_secs),
@@ -1087,6 +1115,7 @@ impl From<StressConfig> for TomlStressConfig {
         Self {
             test: TomlTestConfig {
                 duration_secs: config.duration.as_secs(),
+                startup_grace_secs: config.startup_grace.as_secs(),
                 gc_interval_secs: config.gc_interval.as_secs(),
                 dfs_gc_interval_secs: config.dfs_gc_interval.as_secs(),
                 local_file_gc_interval_secs: config.local_file_gc_interval.as_secs(),
@@ -1170,6 +1199,10 @@ fn default_key_distribution() -> String {
 
 fn default_gc_interval_secs() -> u64 {
     600
+}
+
+fn default_startup_grace_secs() -> u64 {
+    1
 }
 
 fn default_dfs_gc_interval_secs() -> u64 {
