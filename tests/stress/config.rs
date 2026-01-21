@@ -68,8 +68,9 @@ impl FaultMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyDistribution {
+    #[default]
     Uniform,
     Hot,
     Zipf,
@@ -94,11 +95,6 @@ impl KeyDistribution {
     }
 }
 
-impl Default for KeyDistribution {
-    fn default() -> Self {
-        KeyDistribution::Uniform
-    }
-}
 
 /// Configuration for stress test.
 #[derive(Clone)]
@@ -154,7 +150,7 @@ pub struct StressConfig {
     /// Interval between explicit GC triggers (0 = disabled).
     pub gc_interval: Duration,
 
-    /// Interval between DFS GC triggers via cse-ctl (0 = disabled).
+    /// Interval between DFS GC triggers (0 = disabled).
     pub dfs_gc_interval: Duration,
 
     /// Interval between local file GC ticks.
@@ -372,11 +368,6 @@ impl StressConfig {
                 "local_file_gc_timeout must be >= local_file_gc_interval: timeout={:?}, interval={:?}",
                 self.local_file_gc_timeout,
                 self.local_file_gc_interval
-            );
-        }
-        if self.dfs_gc_interval > Duration::ZERO && find_cse_ctl().is_none() {
-            anyhow::bail!(
-                "dfs_gc_interval is set but cse-ctl not found; ensure cse-ctl is in PATH"
             );
         }
         if self.fault_mode.is_whitebox()
@@ -1144,32 +1135,6 @@ fn default_op_mix_scan_pct() -> u32 {
 
 fn default_op_mix_batch_get_pct() -> u32 {
     0
-}
-
-fn find_cse_ctl() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_cse-ctl") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&paths) {
-            let candidate = path.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = debug_dir.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 fn parse_bool_arg(value: &str) -> Option<bool> {

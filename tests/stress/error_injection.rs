@@ -40,10 +40,3 @@ pub fn configure_deterministic_failpoints(error_rate: f64) {
         "count" => FAILPOINTS.len()
     );
 }
-
-/// Clean up all failpoint configurations.
-pub fn cleanup_all_failpoints() {
-    for &fp_name in FAILPOINTS {
-        fail::remove(fp_name);
-    }
-}

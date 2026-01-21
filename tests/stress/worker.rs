@@ -6,10 +6,10 @@
 //! cluster, RefStore, and runs workload operations until killed by SIGKILL.
 
 use std::{
+    any::Any,
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -17,9 +17,11 @@ use std::{
 
 use anyhow::{bail, Error, Result};
 use bytes::Bytes;
+use cse_ctl::dfsgc::{execute_dfsgc, DfsGcArgs};
 use engine_traits::error_injection as engine_error_injection;
 use kvproto::kvrpcpb::Op;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
+use tikv_util::config::ReadableDuration;
 
 use crate::{
     cluster::StressCluster,
@@ -118,77 +120,43 @@ struct KeyLockGuard<'a> {
     _guards: Vec<std::sync::MutexGuard<'a, ()>>,
 }
 
-fn find_cse_ctl() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_cse-ctl") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&paths) {
-            let candidate = path.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = debug_dir.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn format_readable_duration(duration: Duration) -> String {
-    format!("{}s", duration.as_secs())
-}
-
-fn append_dfs_gc_args(cmd: &mut Command, config_path: &PathBuf, config: &StressConfig) {
-    cmd.arg("--config").arg(config_path);
-    cmd.arg("--start-time-safe-interval")
-        .arg(format_readable_duration(
-            config.dfs_gc_start_time_safe_interval,
-        ));
-    if let Some(lifetime) = config.dfs_gc_lifetime {
-        cmd.arg("--gc-lifetime")
-            .arg(format_readable_duration(lifetime));
+fn format_panic(panic: Box<dyn Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(message) => *message,
+        Err(panic) => match panic.downcast::<&str>() {
+            Ok(message) => (*message).to_string(),
+            Err(_) => "unknown panic".to_string(),
+        },
     }
 }
 
-fn run_dfs_gc(ctl_path: &PathBuf, config_path: &PathBuf, config: &StressConfig) -> Result<()> {
-    let mut cmd = Command::new(ctl_path);
-    cmd.arg("dfs-gc");
-    append_dfs_gc_args(&mut cmd, config_path, config);
-    let status = cmd.status();
-    match status {
-        Ok(status) if status.success() => return Ok(()),
-        Ok(status) => {
-            warn!(
-                "dfs-gc failed with dfs-gc subcommand";
-                "status" => ?status
-            );
-        }
-        Err(err) => {
-            warn!(
-                "dfs-gc failed to spawn dfs-gc subcommand";
-                "error" => ?err
-            );
-        }
+fn build_dfs_gc_args(config_path: &Path, config: &StressConfig) -> DfsGcArgs {
+    DfsGcArgs {
+        config: config_path.to_path_buf(),
+        start: None,
+        gc_lifetime: config
+            .dfs_gc_lifetime
+            .map(|duration| ReadableDuration::secs(duration.as_secs())),
+        interval: None,
+        concurrency: 50,
+        start_time_safe_interval: ReadableDuration::secs(
+            config.dfs_gc_start_time_safe_interval.as_secs(),
+        ),
+        file_types_whitelist: vec!["sst".to_string()],
+        pd: String::new(),
+        cacert: PathBuf::new(),
+        cert: PathBuf::new(),
+        key: PathBuf::new(),
+        removed_files_to_ia: false,
     }
+}
 
-    let mut cmd = Command::new(ctl_path);
-    cmd.arg("dfsgc");
-    append_dfs_gc_args(&mut cmd, config_path, config);
-    let status = cmd.status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => anyhow::bail!("dfsgc failed with status {:?}", status),
-        Err(err) => Err(err.into()),
+fn run_dfs_gc(config_path: &Path, config: &StressConfig) -> Result<()> {
+    let args = build_dfs_gc_args(config_path, config);
+    let result = catch_unwind(AssertUnwindSafe(|| execute_dfsgc(args)));
+    match result {
+        Ok(()) => Ok(()),
+        Err(panic) => bail!("dfs-gc panicked: {}", format_panic(panic)),
     }
 }
 
@@ -214,8 +182,6 @@ fn spawn_gc_background(
         None
     };
 
-    let cse_ctl = dfsgc_config_path.as_ref().and_then(|_| find_cse_ctl());
-
     Some(thread::spawn(move || {
         let mut last_gc = Instant::now();
         let mut last_dfs_gc = Instant::now();
@@ -236,14 +202,10 @@ fn spawn_gc_background(
                 }
             }
 
-            if let (Some(config_path), Some(ctl_path)) =
-                (dfsgc_config_path.as_ref(), cse_ctl.as_ref())
-            {
-                if config.dfs_gc_interval > Duration::ZERO
-                    && last_dfs_gc.elapsed() >= config.dfs_gc_interval
-                {
-                    info!("Triggering dfs-gc via cse-ctl");
-                    match run_dfs_gc(ctl_path, config_path, &config) {
+            if let Some(config_path) = dfsgc_config_path.as_ref() {
+                if last_dfs_gc.elapsed() >= config.dfs_gc_interval {
+                    info!("Triggering dfs-gc");
+                    match run_dfs_gc(config_path, &config) {
                         Ok(()) => {
                             info!("dfs-gc completed");
                             last_dfs_gc = Instant::now();
@@ -1080,12 +1042,12 @@ fn run_warmup_phase(cluster: &StressCluster, refstore: &RefStore, config: &Stres
     let seed = config.seed.unwrap_or(0);
     let mut generator = WorkloadGenerator::new(0, config, seed);
     let mut apply_mutation = |op: Op, key: Vec<u8>, value: Option<Vec<u8>>| -> Result<()> {
-        let mut mutation = Mutation::default();
-        mutation.op = op;
-        mutation.key = Bytes::from(key.clone());
-        if let Some(value) = value.as_ref() {
-            mutation.value = Bytes::from(value.clone());
-        }
+        let mutation = Mutation {
+            op,
+            key: Bytes::from(key.clone()),
+            value: value.as_ref().map(|v| Bytes::from(v.clone())).unwrap_or_default(),
+            ..Default::default()
+        };
 
         client.kv_mutate(vec![mutation])?;
         match (op, value) {
@@ -1270,7 +1232,7 @@ fn spawn_workload_threads(
         let thread_key_lock = key_lock.clone();
         let panic_tx = panic_tx.clone();
         let thread_stop_at = stop_at;
-        let thread_stats_tx = stats_tx.as_ref().map(|tx| tx.clone());
+        let thread_stats_tx = stats_tx.clone();
         let thread_name = format!("stress-worker-{}", thread_id);
 
         let handle = std::thread::Builder::new()
@@ -1512,7 +1474,7 @@ impl OpExecutor {
         key_lock.as_ref().map(|lock| lock.lock_keys(keys))
     }
 
-    fn lock_all<'a>(key_lock: &'a Option<Arc<KeyLock>>) -> Option<KeyLockGuard<'a>> {
+    fn lock_all(key_lock: &Option<Arc<KeyLock>>) -> Option<KeyLockGuard<'_>> {
         key_lock.as_ref().map(|lock| lock.lock_all())
     }
 
@@ -1539,17 +1501,14 @@ impl OpExecutor {
     }
 
     fn build_mutations(keys: &[Vec<u8>], op: Op, value: Option<&[u8]>) -> Vec<Mutation> {
-        let mut mutations = Vec::with_capacity(keys.len());
-        for key in keys {
-            let mut mutation = Mutation::default();
-            mutation.op = op;
-            mutation.key = Bytes::from(key.clone());
-            if let Some(value) = value {
-                mutation.value = Bytes::from(value.to_vec());
-            }
-            mutations.push(mutation);
-        }
-        mutations
+        keys.iter()
+            .map(|key| Mutation {
+                op,
+                key: Bytes::from(key.clone()),
+                value: value.map(|v| Bytes::from(v.to_vec())).unwrap_or_default(),
+                ..Default::default()
+            })
+            .collect()
     }
 
     // -------------------------------------------------------------------------
