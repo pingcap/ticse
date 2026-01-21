@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashSet,
     io::Write as _,
     path::Path,
     sync::{Arc, RwLock, atomic::Ordering},
@@ -14,7 +15,9 @@ use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
     metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
-    table::{ChecksumType, schema_file::build_schema_file},
+    table::{
+        ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
+    },
 };
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
@@ -52,6 +55,7 @@ const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const FLUSH_BATCH_SIZE: usize = 4 * 1024; // 4KiB
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
+const ENABLE_BLOB_RATIO: f64 = 0.4;
 const BIG_REGION_SIZE_KEYSPACE_COUNT: usize = 2;
 const BIG_REGION_SIZE_FACTOR_OPTIONS: &[f64] = &[2.0, 3.0, 4.0];
 const INITIAL_TABLE_COUNT: usize = 3;
@@ -371,17 +375,22 @@ fn prepare_cluster(
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
-    let big_region_size_keyspaces = (0..initial_keyspace_count as u32)
-        .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT);
-    let per_keyspace_configs = big_region_size_keyspaces
+    let big_region_size_keyspaces: HashSet<u32> = (1..=initial_keyspace_count as u32)
+        .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT)
         .into_iter()
+        .collect();
+    let per_keyspace_configs = (1..=initial_keyspace_count as u32)
         .map(|keyspace| kvengine::config::PerKeyspaceConfig {
             keyspace,
-            split_size_factor: *BIG_REGION_SIZE_FACTOR_OPTIONS
-                .iter()
-                .choose(&mut rng)
-                .unwrap(),
-            ..Default::default()
+            split_size_factor: if big_region_size_keyspaces.contains(&keyspace) {
+                *BIG_REGION_SIZE_FACTOR_OPTIONS
+                    .iter()
+                    .choose(&mut rng)
+                    .unwrap()
+            } else {
+                1.0
+            },
+            enable_blob: switches.enable_blob && rng.gen_bool(ENABLE_BLOB_RATIO),
         })
         .collect::<Vec<_>>();
 
@@ -470,6 +479,13 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
+        conf.kvengine.blob_table_build_options = BlobTableBuildOptions {
+            min_blob_size: 16,
+            block_size: 4 * 1024,             // 4KB, same as writecf.block_size
+            max_blob_table_size: 16 * 1024,   // 16KB, same as target_file_size_base
+            target_blob_table_size: 8 * 1024, // 8KB
+            ..Default::default()
+        };
         conf.kvengine.value_cache_capacity = if switches.enable_value_cache {
             ReadableSize::mb(1).into()
         } else {
@@ -671,6 +687,7 @@ pub(crate) struct Switches {
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
     pub enable_rfengine_cache: bool,
+    pub enable_blob: bool,
     pub restore_lower_memory: bool,
 }
 
@@ -682,6 +699,7 @@ impl Switches {
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
+        let enable_blob = env_switch_opt("ENABLE_BLOB", 0);
         let lower_memory = rng.gen_bool(0.5);
 
         Self {
@@ -690,6 +708,7 @@ impl Switches {
             txn_check_backup_ts,
             enable_value_cache,
             enable_rfengine_cache,
+            enable_blob,
             restore_lower_memory: lower_memory,
         }
     }

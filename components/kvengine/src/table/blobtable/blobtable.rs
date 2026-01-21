@@ -173,7 +173,6 @@ impl BlobTable {
         &'a self,
         blob_ref: &BlobRef,
         need_decompress: bool,
-        need_decrypt: bool,
         buf: &'a mut Vec<u8>,
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
@@ -185,19 +184,17 @@ impl BlobTable {
         verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
 
         if let Some(encryption_key) = &encryption_key {
-            if need_decrypt {
-                decryption_buf.clear();
-                encryption_key.decrypt(
-                    data_slice,
-                    // Must use blob_ref.fid instead of self.id(), since self.file is not
-                    // initialized by BlobTable::from_bytes() at preload.
-                    blob_ref.fid,
-                    blob_ref.offset,
-                    self.encryption_ver,
-                    decryption_buf,
-                );
-                data_slice = decryption_buf;
-            }
+            decryption_buf.clear();
+            encryption_key.decrypt(
+                data_slice,
+                // Must use blob_ref.fid instead of self.id(), since self.file is not
+                // initialized by BlobTable::from_bytes() at preload.
+                blob_ref.fid,
+                blob_ref.offset,
+                self.encryption_ver,
+                decryption_buf,
+            );
+            data_slice = decryption_buf;
         }
         if need_decompress
             && self.decompress(
@@ -333,9 +330,9 @@ impl BlobTable {
         };
 
         let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(data_bound);
-        let start_off = self.index.get_block_addr(first_block).curr_off as u64;
+        let start_off = self.index.get_block_addr_for_blob(first_block) as u64;
         let end_off = if exclusive_last_block < self.index.num_blocks() {
-            self.index.get_block_addr(exclusive_last_block).curr_off as u64
+            self.index.get_block_addr_for_blob(exclusive_last_block) as u64
         } else {
             self.meta_offset() as u64
         };
@@ -406,9 +403,12 @@ impl BlobPrefetcher {
                     blob_table.id()
                 )
             });
+            // No prefetch for IA files to avoid read excess segment boundary.
+            // TODO: Support read up to segment boundary for better prefetching.
+            let prefetch_size = self.prefetch_size * file.is_sync() as usize;
             let len = cmp::min(
-                cmp::max(self.prefetch_size, data_size),
-                file.size() as usize - blob_ref.offset as usize,
+                cmp::max(prefetch_size, data_size),
+                blob_table.meta_offset() as usize - blob_ref.offset as usize,
             );
             if len != buffer.len() {
                 buffer.resize(len, 0);
@@ -573,7 +573,6 @@ mod tests {
         let result = table.get_from_preloaded(
             &blob_ref,
             true,
-            true,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key.clone(),
@@ -591,7 +590,6 @@ mod tests {
         // Verify that buffer reuse works by using the same buffers again
         let result2 = table.get_from_preloaded(
             &blob_ref,
-            true,
             true,
             &mut decompress_buf,
             &mut decrypt_buf,
@@ -802,7 +800,6 @@ mod tests {
             let result = table.get_from_preloaded(
                 &blob_ref,
                 compression_type != NO_COMPRESSION,
-                enable_encryption,
                 &mut decompress_buf,
                 &mut decrypt_buf,
                 encryption_key.clone(),
