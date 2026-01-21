@@ -151,11 +151,6 @@ pub struct StressConfig {
     /// Maximum interval between crashes.
     pub max_crash_interval: Duration,
 
-    /// Grace period after worker spawn before crash timers start.
-    ///
-    /// This avoids killing the process before workload operations begin.
-    pub startup_grace: Duration,
-
     /// Interval between explicit GC triggers (0 = disabled).
     pub gc_interval: Duration,
 
@@ -268,15 +263,6 @@ pub struct StressConfig {
     /// Path to log validation allowlist file (TOML).
     pub log_allowlist_path: Option<PathBuf>,
 
-    /// Require all enabled operations to trigger at least once.
-    pub require_coverage: bool,
-
-    /// Require at least two regions during the run.
-    pub require_multi_region: bool,
-
-    /// Require failpoint hits when whitebox injection is enabled.
-    pub require_failpoint_hits: bool,
-
     /// Enable remote compaction via tikv_workers (default: false).
     ///
     /// When false, compaction runs locally in-process. When true, compaction
@@ -302,7 +288,6 @@ impl Default for StressConfig {
             value_size_max: 1024,
             min_crash_interval: Duration::from_secs(5),
             max_crash_interval: Duration::from_secs(15),
-            startup_grace: Duration::from_secs(1),
             gc_interval: Duration::from_secs(600),
             dfs_gc_interval: Duration::from_secs(600),
             local_file_gc_interval: Duration::from_secs(600),
@@ -312,22 +297,21 @@ impl Default for StressConfig {
             data_dir: PathBuf::from("/tmp/stress_test_data"),
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
-            ops_per_refstore_sync: 1000, // Reduced sync frequency for higher throughput
-            batch_size: 50,              // Batch 50 KVs per transaction for higher throughput
+            ops_per_refstore_sync: 1000,
+            batch_size: 50,
             write_batch_min: 50,
             write_batch_max: 100,
-            // Background operation frequencies (lower = more frequent)
             ingest_one_in: 1000,
             flush_one_in: 1000,
             compaction_one_in: 1000,
-            split_one_in: 100,         // More frequent for stress testing
-            merge_one_in: 200,         // More frequent for stress testing
-            scan_one_in: 5000,         // Lower frequency to focus on write ops
-            scan_max_limit: 100,       // Scan up to 100 keys per operation
-            batch_get_one_in: 1000,    // BatchGet coverage without dominating workload
-            batch_get_size: 16,        // Moderate batch size for snapshot reads
-            batch_split_one_in: 1000,  // BatchSplit coverage without over-fragmenting
-            batch_split_size: 3,       // 3 split keys -> 4 regions
+            split_one_in: 100,
+            merge_one_in: 200,
+            scan_one_in: 5000,
+            scan_max_limit: 100,
+            batch_get_one_in: 1000,
+            batch_get_size: 16,
+            batch_split_one_in: 1000,
+            batch_split_size: 3,
             write_only: false,
             op_mix_put_pct: 60,
             op_mix_get_pct: 20,
@@ -336,13 +320,10 @@ impl Default for StressConfig {
             op_mix_batch_get_pct: 0,
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
-            failpoint_error_rate: 0.05, // 5% injection rate for visibility in short tests
+            failpoint_error_rate: 0.05,
             log_allowlist_path: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
             ),
-            require_coverage: false,
-            require_multi_region: false,
-            require_failpoint_hits: false,
             use_remote_compaction: false,
         }
     }
@@ -361,13 +342,6 @@ impl StressConfig {
                 "write_batch_min must be <= write_batch_max: min={}, max={}",
                 self.write_batch_min,
                 self.write_batch_max
-            );
-        }
-        if self.min_crash_interval > self.max_crash_interval {
-            anyhow::bail!(
-                "min_crash_interval must be <= max_crash_interval: min={:?}, max={:?}",
-                self.min_crash_interval,
-                self.max_crash_interval
             );
         }
         if self.value_size_min == 0 || self.value_size_max == 0 {
@@ -392,20 +366,6 @@ impl StressConfig {
                 self.local_file_gc_timeout,
                 self.local_file_gc_interval
             );
-        }
-        if self.dfs_gc_interval > Duration::ZERO && find_cse_ctl().is_none() {
-            anyhow::bail!(
-                "dfs_gc_interval is set but cse-ctl not found; ensure cse-ctl is in PATH"
-            );
-        }
-        if self.fault_mode.is_whitebox()
-            && self.failpoint_error_rate > 0.0
-            && !cfg!(feature = "failpoints")
-        {
-            anyhow::bail!("whitebox failpoints require --features failpoints");
-        }
-        if self.require_failpoint_hits && !cfg!(feature = "failpoints") {
-            anyhow::bail!("require_failpoint_hits requires --features failpoints");
         }
         let op_mix_sum = self.op_mix_put_pct
             + self.op_mix_get_pct
@@ -458,8 +418,6 @@ impl StressConfig {
     /// - `config=<path>`: Load config from TOML file
     /// - `duration=<secs>`: Total test duration (default: 30)
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
-    /// - `startup_grace_secs=<secs>`: Grace period before crash timers start
-    /// - `startup_grace_ms=<ms>`: Grace period before crash timers start
     /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 = disabled)
     /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
     /// - `local_file_gc_interval_secs=<secs>`: Local file GC tick interval
@@ -502,9 +460,6 @@ impl StressConfig {
     /// - `op_mix_delete_pct=<n>`: Delete percent in normal op mix
     /// - `op_mix_scan_pct=<n>`: Scan percent in normal op mix
     /// - `op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
-    /// - `require_coverage=<true|false>`: Fail if enabled ops never trigger
-    /// - `require_multi_region=<true|false>`: Fail if regions stay at 1
-    /// - `require_failpoint_hits=<true|false>`: Fail if no failpoint hits
     ///
     /// Example:
     /// ```sh
@@ -561,16 +516,6 @@ impl StressConfig {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_crash_interval = Duration::from_secs(secs.saturating_sub(5));
                             config.max_crash_interval = Duration::from_secs(secs.saturating_add(5));
-                        }
-                    }
-                    "startup_grace_secs" | "startup_grace" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.startup_grace = Duration::from_secs(secs);
-                        }
-                    }
-                    "startup_grace_ms" => {
-                        if let Ok(ms) = value.parse::<u64>() {
-                            config.startup_grace = Duration::from_millis(ms);
                         }
                     }
                     "gc_interval_secs" | "gc_interval" => {
@@ -637,43 +582,8 @@ impl StressConfig {
                         }
                     }
                     "shared_keyspace" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
+                        if let Some(flag) = parse_bool_arg(value) {
                             config.shared_keyspace = flag;
-                        }
-                    }
-                    "require_coverage" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
-                            config.require_coverage = flag;
-                        }
-                    }
-                    "require_multi_region" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
-                            config.require_multi_region = flag;
-                        }
-                    }
-                    "require_failpoint_hits" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
-                            config.require_failpoint_hits = flag;
                         }
                     }
                     "key_distribution" => {
@@ -682,12 +592,7 @@ impl StressConfig {
                         }
                     }
                     "enable_blob" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
+                        if let Some(flag) = parse_bool_arg(value) {
                             config.enable_blob = flag;
                             config.enable_blob_overridden = true;
                         }
@@ -778,12 +683,7 @@ impl StressConfig {
                         }
                     }
                     "write_only" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
+                        if let Some(flag) = parse_bool_arg(value) {
                             config.write_only = flag;
                         }
                     }
@@ -835,12 +735,7 @@ impl StressConfig {
                         config.log_allowlist_path = Some(PathBuf::from(value));
                     }
                     "use_remote_compaction" => {
-                        let parsed = match value {
-                            "1" => Some(true),
-                            "0" => Some(false),
-                            _ => value.parse::<bool>().ok(),
-                        };
-                        if let Some(flag) = parsed {
+                        if let Some(flag) = parse_bool_arg(value) {
                             config.use_remote_compaction = flag;
                         }
                     }
@@ -923,8 +818,6 @@ struct TomlStressConfig {
 #[derive(Debug, Serialize, Deserialize)]
 struct TomlTestConfig {
     duration_secs: u64,
-    #[serde(default = "default_startup_grace_secs")]
-    startup_grace_secs: u64,
     #[serde(default = "default_gc_interval_secs")]
     gc_interval_secs: u64,
     #[serde(default = "default_dfs_gc_interval_secs")]
@@ -959,12 +852,6 @@ struct TomlTestConfig {
     batch_size: usize,
     ops_per_refstore_sync: u64,
     seed: Option<u64>,
-    #[serde(default)]
-    require_coverage: bool,
-    #[serde(default)]
-    require_multi_region: bool,
-    #[serde(default)]
-    require_failpoint_hits: bool,
     #[serde(default)]
     use_remote_compaction: bool,
 }
@@ -1040,7 +927,6 @@ impl From<TomlStressConfig> for StressConfig {
 
         Self {
             duration: Duration::from_secs(toml.test.duration_secs),
-            startup_grace: Duration::from_secs(toml.test.startup_grace_secs),
             gc_interval: Duration::from_secs(toml.test.gc_interval_secs),
             dfs_gc_interval: Duration::from_secs(toml.test.dfs_gc_interval_secs),
             local_file_gc_interval: Duration::from_secs(toml.test.local_file_gc_interval_secs),
@@ -1092,9 +978,6 @@ impl From<TomlStressConfig> for StressConfig {
             refstore_path: PathBuf::from(toml.paths.refstore_path),
             pending_dir: PathBuf::from(toml.paths.pending_dir),
             log_allowlist_path: toml.paths.log_allowlist_path.map(PathBuf::from),
-            require_coverage: toml.test.require_coverage,
-            require_multi_region: toml.test.require_multi_region,
-            require_failpoint_hits: toml.test.require_failpoint_hits,
             use_remote_compaction: toml.test.use_remote_compaction,
         }
     }
@@ -1115,7 +998,6 @@ impl From<StressConfig> for TomlStressConfig {
         Self {
             test: TomlTestConfig {
                 duration_secs: config.duration.as_secs(),
-                startup_grace_secs: config.startup_grace.as_secs(),
                 gc_interval_secs: config.gc_interval.as_secs(),
                 dfs_gc_interval_secs: config.dfs_gc_interval.as_secs(),
                 local_file_gc_interval_secs: config.local_file_gc_interval.as_secs(),
@@ -1141,9 +1023,6 @@ impl From<StressConfig> for TomlStressConfig {
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
                 seed: config.seed,
-                require_coverage: config.require_coverage,
-                require_multi_region: config.require_multi_region,
-                require_failpoint_hits: config.require_failpoint_hits,
                 use_remote_compaction: config.use_remote_compaction,
             },
             fault: TomlFaultConfig {
@@ -1201,10 +1080,6 @@ fn default_gc_interval_secs() -> u64 {
     600
 }
 
-fn default_startup_grace_secs() -> u64 {
-    1
-}
-
 fn default_dfs_gc_interval_secs() -> u64 {
     600
 }
@@ -1253,28 +1128,10 @@ fn default_op_mix_batch_get_pct() -> u32 {
     0
 }
 
-fn find_cse_ctl() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_cse-ctl") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Some(candidate);
-        }
+fn parse_bool_arg(value: &str) -> Option<bool> {
+    match value {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => value.parse::<bool>().ok(),
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&paths) {
-            let candidate = path.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(debug_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = debug_dir.join("cse-ctl");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }

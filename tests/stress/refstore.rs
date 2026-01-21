@@ -134,6 +134,21 @@ impl RefStore {
         RefStoreIterator { inner: iter }
     }
 
+    fn iter_from(&self, start_key: &[u8]) -> rocksdb::DBIterator<&DB> {
+        let mut iter = self.db.iter();
+        let _ = iter.seek(SeekKey::Key(start_key));
+        iter
+    }
+
+    fn iter_from_end(&self, end_key: &[u8]) -> rocksdb::DBIterator<&DB> {
+        let mut iter = self.db.iter();
+        let _ = iter.seek_for_prev(SeekKey::Key(end_key));
+        if iter.valid().unwrap_or(false) && iter.key() >= end_key {
+            let _ = iter.prev();
+        }
+        iter
+    }
+
     /// Get the number of keys in the RefStore.
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
@@ -146,8 +161,7 @@ impl RefStore {
     pub fn scan(&self, start_key: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut result = Vec::with_capacity(limit);
 
-        let mut iter = self.db.iter();
-        let _ = iter.seek(SeekKey::Key(start_key));
+        let mut iter = self.iter_from(start_key);
 
         while iter.valid().unwrap_or(false) && result.len() < limit {
             let key = iter.key().to_vec();
@@ -168,8 +182,7 @@ impl RefStore {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut result = Vec::with_capacity(limit.min(1024));
 
-        let mut iter = self.db.iter();
-        let _ = iter.seek(SeekKey::Key(start_key));
+        let mut iter = self.iter_from(start_key);
 
         while iter.valid().unwrap_or(false) && result.len() < limit {
             let key = iter.key();
@@ -192,11 +205,7 @@ impl RefStore {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut result = Vec::with_capacity(limit.min(1024));
-        let mut iter = self.db.iter();
-        let _ = iter.seek_for_prev(SeekKey::Key(end_key));
-        if iter.valid().unwrap_or(false) && iter.key() >= end_key {
-            let _ = iter.prev();
-        }
+        let mut iter = self.iter_from_end(end_key);
 
         while iter.valid().unwrap_or(false) && result.len() < limit {
             let key = iter.key();
@@ -215,8 +224,7 @@ impl RefStore {
     pub fn scan_range_keys(&self, start_key: &[u8], end_key: &[u8]) -> Result<Vec<Vec<u8>>> {
         let mut result = Vec::new();
 
-        let mut iter = self.db.iter();
-        let _ = iter.seek(SeekKey::Key(start_key));
+        let mut iter = self.iter_from(start_key);
 
         while iter.valid().unwrap_or(false) {
             let key = iter.key();

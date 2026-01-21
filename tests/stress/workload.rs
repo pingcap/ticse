@@ -313,8 +313,7 @@ impl WorkloadGenerator {
         match self.key_distribution {
             KeyDistribution::Uniform => self.rng.gen_range(0..range),
             KeyDistribution::Hot => {
-                let hot_keys =
-                    ((range * self.hot_key_percent as u64) / 100).max(1);
+                let hot_keys = ((range * self.hot_key_percent as u64) / 100).max(1);
                 let hot_roll = self.rng.gen_range(0..100u32);
                 if hot_roll < self.hot_op_percent {
                     self.rng.gen_range(0..hot_keys)
@@ -413,11 +412,8 @@ impl WorkloadGenerator {
 
     /// Generate a batch split operation with multiple split keys.
     fn generate_batch_split_op(&mut self) -> Operation {
-        let mut split_keys = Vec::with_capacity(self.batch_split_size.max(2));
-
-        while split_keys.len() < self.batch_split_size.max(2) {
-            split_keys.push(self.generate_key());
-        }
+        let target = self.batch_split_size.max(2);
+        let mut split_keys = self.generate_key_list(target);
 
         split_keys.sort();
         split_keys.dedup();
@@ -443,7 +439,6 @@ impl WorkloadGenerator {
             target_key,
         }
     }
-
 
     /// Generate a scan operation.
     ///
@@ -481,14 +476,18 @@ impl WorkloadGenerator {
 
     /// Generate a batch get operation with multiple keys.
     fn generate_batch_get_op(&mut self) -> Operation {
-        let mut keys = Vec::with_capacity(self.batch_get_size.max(2));
         let target = self.batch_get_size.max(2);
+        let keys = self.generate_key_list(target);
 
+        Operation::BatchGet { keys }
+    }
+
+    fn generate_key_list(&mut self, target: usize) -> Vec<Vec<u8>> {
+        let mut keys = Vec::with_capacity(target);
         while keys.len() < target {
             keys.push(self.generate_key());
         }
-
-        Operation::BatchGet { keys }
+        keys
     }
 
     fn next_region_selector(&mut self) -> u64 {
