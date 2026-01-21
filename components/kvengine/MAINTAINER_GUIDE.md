@@ -1,66 +1,67 @@
 # kvengine Maintainer Guide
 
-This document is for maintainers who need to reason about correctness, performance,
-and evolution of the kvengine component in TiKV.
-It focuses on the non-obvious design choices, invariants, and workflows.
-Basic API signatures and simple struct fields are intentionally omitted.
+This doc records non-obvious design choices, invariants, and workflows.
 
-Status: describe current behavior as implemented in `components/kvengine`.
-If you change a design invariant, update this document in the same patch.
+It intentionally:
+
+- Prioritize relatively complex logic, explain why it is designed this way.
+- Skip content that can be easily find in the code.
+- Keep concise, explicit, while readable.
+
+Status: describes current behavior as implemented in `components/kvengine`.
+If you change a design invariant, update this doc in the same patch.
 
 ## Contents
 
-- 1. Scope And Reading Strategy
-- 2. System Context And Responsibility Boundaries
-- 3. Core Concepts And Invariants
-- 4. Key Encoding, Ranges, And Versioning
-- 5. Engine And Shard Model
-- 6. Write Path And Property Semantics
-- 7. MemTable Lifecycle And Flush Scheduling
-- 8. Read Path And Snapshot Semantics
-- 9. Iterators And Multi-Source Merging
-- 10. LSM Layout And File Types
-- 11. Blob Storage Path
-- 12. ChangeSet: Deterministic Metadata Updates
-- 13. Recovery And Startup
-- 14. Flush Implementation Details
-- 15. Compaction Scheduler And Priorities
-- 16. Row-Store Compaction Details
-- 17. Columnar Pipeline And Schema Files
-- 18. Columnar Compaction And Major Compaction
-- 19. Vector Index Pipeline
-- 20. Full-Text Search (FTS) Path
-- 21. TxnFile And Lock Handling
-- 22. Split, Prepare-Merge, Commit-Merge
-- 23. Storage Class And Infrequent-Access (IA) Tier
-- 24. DFS Layer, Local Files, And Caching
-- 25. Resource Control And Flow Throttling
-- 26. Observability And Debug Aids
-- 27. Common Failure Modes And Pitfalls
-- 28. Maintainer Playbook For Changes
-- 29. Glossary
+1. Scope And Reading Strategy
+2. System Context And Responsibility Boundaries
+3. Core Concepts And Invariants
+4. Key Encoding, Ranges, And Versioning
+5. Engine And Shard Model
+6. Write Path And Property Semantics
+7. MemTable Lifecycle And Flush Scheduling
+8. Read Path And Snapshot Semantics
+9. Iterators And Multi-Source Merging
+10. LSM Layout And File Types
+11. Blob Storage Path
+12. ChangeSet: Deterministic Metadata Updates
+13. Recovery And Startup
+14. Flush Implementation Details
+15. Compaction Scheduler And Priorities
+16. Row-Store Compaction Details
+17. Columnar Pipeline And Schema Files
+18. Columnar Compaction And Major Compaction
+19. Vector Index Pipeline
+20. Full-Text Search (FTS) Pipeline
+21. TxnFile And Lock Handling
+22. Split, Prepare-Merge, Commit-Merge
+23. Storage Class And Infrequent-Access (IA) Tier
+24. DFS Layer, Local Files, And Caching
+25. Resource Control And Flow Throttling
+26. Observability And Debug Aids
+27. Common Failure Modes And Pitfalls
+28. Maintainer Playbook For Changes
+29. Glossary
 
 ## 1. Scope And Reading Strategy
 
-- This guide is opinionated toward maintainer work: correctness, performance,
-  production recovery, and feature extension.
-- It explains why the design is shaped as it is, not just what the code does.
-- Use it as a map to find where invariants live and how to avoid regressions.
-- Use source as ground truth for details not covered here.
+- Focus: maintainer work (correctness, performance, recovery, extensions).
+- Explains design intent (why), not just behavior (what).
+- Use it to locate invariants and avoid regressions.
+- Source is ground truth for anything not captured here.
 
 Suggested reading order:
 
-- Read sections 2-5 for architecture and invariants.
-- Read sections 6-9 for data plane flows.
-- Read sections 12-16 for metadata, flush, and compaction behavior.
-- Read sections 17-20 for analytical and vector features.
-- Read sections 22-24 for lifecycle and storage tiering.
+- 2-5: architecture + invariants.
+- 6-9: data plane flows.
+- 12-16: metadata, flush, compaction.
+- 17-20: analytical + vector features.
+- 22-24: lifecycle + tiering.
 
 ## 2. System Context And Responsibility Boundaries
 
-kvengine sits between Raft (rfstore) and storage media (DFS + local cache).
-It is the state machine for committed Raft commands.
-The separation of responsibilities is the core reason for several design choices.
+kvengine sits between Raft (rfstore) and storage (DFS + local cache). It is the
+state machine for committed Raft commands.
 
 Key boundaries:
 
@@ -71,21 +72,21 @@ Key boundaries:
 
 Why this matters:
 
-- kvengine cannot apply background work (flush/compaction) unilaterally.
-- Every change to the LSM tree must be captured as a ChangeSet and applied
-  on all replicas in the same order.
-- This allows heavy work (flush, compaction, conversion) to happen on one node
-  while others just replay the result.
+- Background work (flush/compaction) cannot be applied unilaterally.
+- LSM changes must be captured as ChangeSets and applied on all replicas in the
+  same order.
+- Heavy work (flush/compaction/conversion) can run on one node while others
+  replay the result.
 
 ## 3. Core Concepts And Invariants
 
-The following invariants show up repeatedly in correctness fixes.
-If you violate one, you will see subtle divergence between replicas.
+These invariants recur in correctness fixes. Violating one can cause subtle
+replica divergence.
 
 ### 3.1 Shard As The Unit Of Consistency
 
-- A shard is an independent LSM tree for a key range.
-- A shard corresponds to a Raft region in rfstore.
+- Shard is an independent LSM tree for a key range.
+- Shard corresponds to a Raft region in rfstore.
 - Shard metadata is versioned (shard id + shard ver).
 - Shards can be split or merged, but files must remain range-consistent.
 
@@ -101,18 +102,19 @@ There are multiple version counters that must stay consistent:
 
 - `write_sequence`: applied Raft index for WriteBatch.
 - `meta_seq`: applied Raft index for ChangeSet.
-- `base_version`: base of SnapVersion for memtables.
-- `base_version` is adjusted during split/merge to avoid version regressions.
-- `SnapVersion`: (base_version, data_sequence) pair for file snapshots.
-  - `meta_seq` can lag `write_sequence` because ChangeSets are applied
-    by background workers.
+- `base_version`: SnapVersion offset for memtables; adjusted during split/merge
+  to avoid regressions.
+- `SnapVersion`: `base_version + data_sequence` (a single u64 used as the file
+  watermark).
+  - `meta_seq` can lag `write_sequence` because ChangeSets are applied by
+    background workers.
 - `data_sequence` in ShardMeta tracks the Raft index of data persisted
   in the latest L0 file.
 
 Rules of thumb:
 
-- A memtable snapshot version must monotonically increase per shard.
-- A ChangeSet with sequence <= meta_seq must be treated as duplicate.
+- Memtable snapshot version must monotonically increase per shard.
+- ChangeSet with sequence <= meta_seq must be treated as duplicate.
 - L0 tables created from a memtable must carry the same SnapVersion.
 
 ### 3.4 Properties Are Part Of State
@@ -126,37 +128,36 @@ Rules of thumb:
 
 ### 4.1 Outer Key vs Inner Key
 
-- kvengine stores an `InnerKey` that is derived from the outer key.
-- In API v2 mode, the outer key contains a keyspace prefix.
-- `InnerKey` strips the keyspace prefix for internal ordering.
-- The end key in ranges is exclusive; special handling is required for
-  keyspace boundary end keys.
+- kvengine stores `InnerKey` derived from outer keys.
+- In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
+  internal ordering.
+- Range end keys are exclusive; keyspace-boundary end keys need special
+  handling.
 
 Why:
 
-- Stripping keyspace prefix keeps LSM ordering stable and compatible with
-  TiDB table key encoding.
-- Range boundaries are used for overlap checks and file selection.
+- Keeps LSM ordering stable and compatible with TiDB table key encoding;
+- Range bounds drive overlap checks and file selection.
 
 ### 4.2 Range Representation
 
-- `ShardRange` tracks outer start and outer end (exclusive).
-- The inner key offset is preserved to handle mixed keyspace boundaries.
-- Global end key is represented with a sentinel for empty/end-of-keyspace.
+- `ShardRange` stores outer start and exclusive outer end.
+- `inner_key_off` is preserved to handle mixed keyspace boundaries.
+- Global end key uses a sentinel for empty/end-of-keyspace.
 
 ### 4.3 MVCC Metadata
 
 - kvengine uses three CFs: write, lock, and extra.
-- Managed CFs require non-zero versions; non-managed CF uses 0 or SnapVersion.
+- Managed CFs (write/extra) require non-zero versions; lock CF uses version 0
+  in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- A Value includes meta, user_meta_len, version, user_meta, and value bytes.
+- Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
 
-- This keeps MVCC semantics compatible with TiKV while enabling multi-format
-  storage and remote processing.
-- Lock and write separation allows efficient lock conflict detection.
+- Keeps MVCC semantics compatible with TiKV while enabling multi-format storage and remote processing;
+- Separating lock/write enables efficient lock conflict checks.
 
 ## 5. Engine And Shard Model
 
@@ -171,14 +172,14 @@ Why:
 
 - `Shard` contains range, version, and in-memory state.
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
-  vector indexes, and blob table mapping.
+  vector indexes, FTS levels, and blob table mapping.
 - `ShardMeta` is persisted metadata used at startup and recovery.
 
 Why separate ShardData and ShardMeta:
 
-- ShardData holds live in-memory structures with file handles and caches.
-- ShardMeta is a compact representation used for recovery and snapshots.
-- ChangeSets are applied to ShardData, and ShardMeta is reconstructed as needed.
+- ShardData: live in-memory state (handles, caches).
+- ShardMeta: compact persisted view for recovery/snapshots.
+- Apply ChangeSets to ShardData; reconstruct ShardMeta as needed.
 
 ### 5.3 Active vs Inactive Shards
 
@@ -188,9 +189,9 @@ Why separate ShardData and ShardMeta:
 
 Why:
 
-- Split/merge reuses files across shards; initial flush is required to make
-  each shard self-contained.
-- Pausing background work prevents building files on stale versions.
+- Split/merge reuse files;
+- Initial flush makes each shard self-contained;
+- Pausing background work avoids building files on stale versions.
 
 ### 5.4 Pending Operations And Shard Properties
 
@@ -202,31 +203,32 @@ Why:
 
 Why:
 
-- It decouples Raft apply from background scheduling.
-- It keeps per-shard decision state explicit and persistent across restarts.
+- Decouples Raft apply from background scheduling;
+- Keeps per-shard decision state explicit and restart-persistent.
 
 ## 6. Write Path And Property Semantics
 
 ### 6.1 WriteBatch Semantics
 
-- A WriteBatch contains per-CF write batches and a property map.
-- The write path is called after Raft commit, not before.
-- Each entry has an InnerKey, meta flags, user_meta, and version.
+- WriteBatch contains per-CF write batches and a property map.
+- Write path runs after Raft commit, not before.
+- Each entry has InnerKey, meta flags, user_meta, and version.
 
 Important version rules:
 
-- Managed CFs (write/lock) require non-zero versions.
-- Non-managed CFs use SnapVersion as a synthetic version.
-- The write path updates versions for non-managed CFs when needed.
+- Managed CFs (write/extra) require non-zero versions.
+- Non-managed CF (lock) uses version 0 in WriteBatch and is rewritten to
+  SnapVersion.
+- Write path fills SnapVersion for non-managed entries when needed.
 
 Why:
 
-- This makes MVCC consistency independent of read or compaction order.
-- It lets non-managed CFs participate in the same LSM structure.
+- Makes MVCC consistency independent of read/compaction order;
+- Lets non-managed CF participate in the same LSM structure.
 
 ### 6.2 Property Updates During Write
 
-Some properties directly impact behavior and must be handled specially:
+Some properties affect behavior and need special handling:
 
 - `DEL_PREFIXES_KEY` influences destroy-range behavior.
 - `TRIM_OVER_BOUND` triggers compaction trimming at range boundaries.
@@ -236,85 +238,82 @@ Some properties directly impact behavior and must be handled specially:
 Key behavior:
 
 - Properties can be duplicated during restore or recovery.
-- The write path checks duplication and still executes side effects
-  (for example, switching memtables) to keep replicas deterministic.
+- Write path checks duplicates but still runs deterministic side effects (e.g.
+  memtable switches).
 - Some properties are tracked as "must persist" before advancing sequence.
 
 Why:
 
-- Property side effects must be deterministic across peers.
-- Skipping a duplicated property can diverge memtable switching
-  and cause later version mismatches.
+- Property side effects must be deterministic across peers;
+- Skipping duplicates can diverge memtable switching and cause version mismatches.
 
 ### 6.3 Write Sequence And MemTable Switching
 
-- The write sequence is updated after each WriteBatch.
-- A memtable switch is triggered when:
+- Write sequence updates after each WriteBatch.
+- Memtable switch triggers when:
   - The current memtable exceeds `max_mem_table_size`.
   - A property requires a switch (for example, delete range overlap).
   - Split/merge forces a switch to isolate old data.
 
 Side effects of switching:
 
-- The old memtable becomes immutable.
-- A new writable memtable becomes the first in the list.
-- The shard triggers a flush for the immutable memtable.
+- Old memtable becomes immutable.
+- New writable memtable is pushed to the front.
+- Shard triggers a flush for the immutable one.
 
 ### 6.4 TxnFileRef Handling During Write
 
-- Transaction file references are stored in the `TXN_FILE_REF` property.
-- The write path loads txn files via TxnChunkManager.
-- Locks are merged into shard state; commit entries are added to memtables.
+- Txn file refs are stored in the `TXN_FILE_REF` property.
+- Write path loads txn files via TxnChunkManager.
+- Locks are merged into shard state; commit entries go into memtables.
 
 Why:
 
-- Large lock content is stored outside the main LSM tree.
-- This keeps lock-heavy workloads from bloating memtables and L0 files.
+- Store large lock payloads outside the main LSM;
+- Prevent lock-heavy workloads from bloating memtables/L0 files.
 
 ### 6.5 DeletePrefixes And Destroy Range
 
-- DeletePrefixes represent logical range tombstones by prefix.
+- DeletePrefixes represent prefix range tombstones.
 - They are stored in shard properties and merged across split/merge.
 - When a new delete prefix overlaps the writable memtable, the write path
   forces a memtable switch to isolate old data.
-- Destroy range compaction consumes delete prefixes and materializes the
-  deletion by removing or compacting affected files.
+- Destroy range compaction consumes delete prefixes and materializes deletions
+  by removing/compacting affected files.
 
 Why:
 
-- Prefix tombstones are cheap to replicate through Raft compared to large
-  delete batches.
-- The memtable switch ensures the delete prefix applies deterministically
-  across replicas, even if in-memory state differs.
+- Prefix tombstones are cheap to replicate through Raft vs large delete batches;
+- Memtable switch ensures the delete prefix applies deterministically across replicas, even if in-memory state differs.
 
 ## 7. MemTable Lifecycle And Flush Scheduling
 
 ### 7.1 MemTable List And Snapshot Versions
 
-- A shard maintains a list of memtables, newest first.
+- Shard maintains a list of memtables, newest first.
 - Each memtable has a SnapVersion assigned when it becomes immutable.
-- The snapshot version is used to ensure the flush result matches metadata.
+- SnapVersion ensures flush results match metadata.
 
 Invariant:
 
-- The last (oldest) memtable must match the SnapVersion of L0 tables
-  produced by flushing it.
+- Last (oldest) memtable SnapVersion must match the L0 SnapVersion flushed from it.
 
 ### 7.2 Forced Switch And Initial Flush
 
 - Split and merge require a forced memtable switch, even if empty.
-- This guarantees that the new shard owns a clean boundary of data.
-- Initial flush uses a specific ChangeSet type and sets shard metadata.
+- Ensures the new shard owns a clean data boundary.
+- Initial flush uses a dedicated ChangeSet type and sets shard metadata.
 
 ### 7.3 Flush Scheduling
 
-- A background flush worker consumes FlushMsg events.
+- Background flush worker consumes FlushMsg events.
 - Flush tasks are tagged with shard id/ver and range.
 - Flush uses encryption key from shard state if present.
 
 Why:
 
-- Flush is IO-heavy and should be off the raft apply path.
+- Flush is IO-heavy;
+- Keep it off the raft apply path;
 - A single worker reduces ordering complexity and metadata races.
 
 ## 8. Read Path And Snapshot Semantics
@@ -322,8 +321,8 @@ Why:
 ### 8.1 SnapAccess
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
-- It captures memtable pointers, L0 tables, L1+ tables, and schema files.
-- It can be constructed from a ChangeSet (for remote coprocessor usage).
+- Captures memtables, L0 tables, L1+ tables, and schema files.
+- Can be constructed from a ChangeSet (for remote coprocessor usage).
 
 ### 8.2 Read Timestamp Selection
 
@@ -333,8 +332,7 @@ Why:
 
 Why:
 
-- Non-managed CFs must remain consistent with the same snapshot
-  that produced their data.
+- Non-managed CFs must stay consistent with the snapshot that produced them.
 
 ### 8.3 Point Get Order
 
@@ -345,48 +343,48 @@ The read order is deterministic:
 3. L0 tables (newest to oldest).
 4. L1+ levels (level order, non-overlapping).
 
-This order ensures the latest visible version is returned.
+Ensures the latest visible version is returned.
 
 ### 8.4 Blob Reference Resolution
 
-- Values can be stored as a BlobRef in the main LSM.
-- Blob tables are looked up by file id and offset.
-- Reads can prefetch blob data to reduce tail latency.
+- Values may be stored as BlobRef in the main LSM.
+- Resolve BlobRef via (file id, offset).
+- Reads may prefetch blob data to reduce tail latency.
 
 Why:
 
-- Blob separation reduces write amplification for large values.
-- It also allows different storage classes for large values.
+- Blob separation reduces large-value write amplification;
+- Also allows different storage classes for large values.
 
 ### 8.5 Value Cache
 
 - Optional cache stores latest visible values per (shard, keyspace, key).
 - Cache entries include a valid SnapVersion.
-- On shard change, cached values are validated via a read.
+- On shard change, cache entries are validated via a read.
 
 Why:
 
-- It avoids repeated L0/L1+ traversals for hot keys.
+- Avoids repeated L0/L1+ traversals for hot keys;
 - Validation prevents stale reads after memtable or L0 changes.
 
 ### 8.6 Snapshot Construction For Remote Reads
 
-- Remote reads can build a snapshot from ChangeSet bytes plus memtable data.
-- Memtable data supports multiple formats (V1 and V2) for compatibility.
-- V2 encodes skiplist data plus txn file references for lock visibility.
-- A MemoryLimiter guard is acquired before loading tables to avoid OOM.
-- When IA is enabled, table size estimation is relaxed to avoid double-counting.
+- Remote reads can build a snapshot from ChangeSet bytes + memtable data.
+- Memtable data supports multiple formats (V1/V2) for compatibility.
+- V2 encodes skiplist data + txn file refs for lock visibility.
+- Acquire a MemoryLimiter guard before loading tables to avoid OOM.
+- With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:
 
-- Remote coprocessor requests must be fully self-contained.
+- Remote coprocessor requests must be self-contained;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging
 
 ### 9.1 Iterator Hierarchy
 
-- TableIterator scans a single SSTable (or L0 sub-table).
+- TableIterator scans one SSTable (or L0 sub-table).
 - ConcatIterator stitches files in a level that are already non-overlapping.
 - MergeIterator merges multiple sorted iterators into one stream.
 
@@ -398,19 +396,19 @@ Why:
 
 Why:
 
-- Keeping version iteration explicit avoids accidental skipping of MVCC data.
+- Explicit version iteration avoids accidentally skipping MVCC data;
 - Iterators are reused across row, columnar, and vector pipelines.
 
 ### 9.3 Async vs Sync Iterators
 
 - Some tables are async-backed (IA or remote).
-- The iterator traits provide sync and async variants for seek/next.
+- Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
 
 Why:
 
-- Async is necessary when reads can block on remote fetches.
-- The dual-mode trait allows reusing the same logic in both paths.
+- Async is needed when reads can block on remote fetches;
+- Dual-mode traits reuse the same logic in both paths.
 
 ## 10. LSM Layout And File Types
 
@@ -422,18 +420,18 @@ Why:
 
 Why:
 
-- L0 overlap allows fast flush without immediate reorganization.
+- L0 overlap allows fast flush without immediate reorganization;
 - L1+ non-overlap enables efficient range scans and compaction decisions.
 
 ### 10.2 L0 File Format
 
 - An L0 file can contain multiple CFs in a single physical file.
-- A special L0 format is used for "split L0" where only write CF is present.
+- Special L0 format is used for "split L0" where only write CF is present.
 - L0 footer stores SnapVersion and CF offsets.
 
 Why:
 
-- Multi-CF L0 reduces file count and keeps flush atomic.
+- Multi-CF L0 reduces file count and keeps flush atomic;
 - Split L0 reduces read overhead when only write CF is populated.
 
 ### 10.3 L1+ SSTable Format
@@ -443,12 +441,12 @@ Each SSTable contains:
 - Data blocks (sorted key/value entries).
 - Optional old-version data blocks for MVCC history.
 - Index blocks for data and old data.
-- A BinaryFuse8 filter for key existence checks.
+- BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
 
 Why:
 
-- Separating old-version blocks reduces read amplification for latest reads.
+- Separating old-version blocks reduces read amplification for latest reads;
 - Filter and block cache allow high QPS on read-heavy workloads.
 
 ### 10.4 File Types
@@ -459,20 +457,21 @@ kvengine uses multiple file types with different lifecycles:
 - Blob (large values).
 - Columnar (analytical storage).
 - Vector index (ANN search).
+- FTS (derived fulltext index).
 - Schema file (table schema for columnar/vector).
 - Txn chunk (lock data segments).
 
 Why:
 
-- Separate file types allow independent caching and storage-class policies.
-- It also enables different compaction and GC strategies per format.
+- Separate file types allow independent caching and storage-class policies;
+- Enables different compaction and GC strategies per format.
 
 ## 11. Blob Storage Path
 
 ### 11.1 BlobRef In LSM
 
 - Values above a threshold are stored in BlobTable.
-- The main LSM stores a BlobRef pointing to (file id, offset, length).
+- Main LSM stores a BlobRef pointing to (file id, offset, length).
 - Blob data is fetched on demand during reads.
 
 ### 11.2 Blob Table Build
@@ -483,7 +482,7 @@ Why:
 
 Why:
 
-- Large values dominate compaction cost when embedded in SSTs.
+- Large values dominate compaction cost when embedded in SSTs;
 - Blob tables reduce write amplification and support tiering policies.
 
 ## 12. ChangeSet: Deterministic Metadata Updates
@@ -498,7 +497,7 @@ Examples include:
 - Destroy range or trim over bound.
 - Initial flush after split/merge.
 - Ingest files (bulk import).
-- Columnar compaction or vector index update.
+- Columnar compaction, vector index update, or FTS index update.
 - Schema updates or storage class changes.
 
 ### 12.2 Apply Path Invariants
@@ -511,8 +510,7 @@ Examples include:
 
 Why:
 
-- Applying the same ChangeSet on every replica is the only way
-  to keep LSM metadata consistent in a distributed system.
+- Applying the same ChangeSet on every replica is the only way to keep LSM metadata consistent in a distributed system.
 
 ### 12.3 ChangeSet Materialization
 
@@ -524,13 +522,13 @@ Why:
 
 Why:
 
-- This isolates DFS latency and encryption handling from the apply path.
-- It also allows filtering of files for restore scenarios.
+- Isolates DFS latency/encryption from the apply path;
+- Enables file filtering for restore/partial recovery.
 
 ### 12.4 Ingest And Restore ChangeSets
 
-- IngestFiles ChangeSets introduce externally built tables (bulk import).
-- An ingest id property is used to deduplicate repeated ingestion.
+- IngestFiles introduces externally built tables (bulk import).
+- An ingest id property deduplicates repeated ingestion.
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
@@ -538,7 +536,7 @@ Why:
 
 Why:
 
-- Bulk ingestion must be idempotent under Raft retries.
+- Bulk ingestion must be idempotent under Raft retries;
 - Restore must reset both data and metadata in a single deterministic step.
 
 ## 13. Recovery And Startup
@@ -547,84 +545,83 @@ Why:
 
 - Engine startup reads shard metadata from a MetaIterator.
 - ShardMeta is reconstructed from ChangeSets recorded in meta storage.
-- Files in the blacklist are tracked to avoid reloading broken files.
+- Track blacklisted files to avoid reloading known-bad files.
 
 ### 13.2 Loading Parent Shards
 
 - During recovery, parent shards are loaded if a child references them.
-- Parent shards are only kept long enough to seed child data.
+- Keep parent shards only long enough to seed child data.
 - Parent memtables can be shared to avoid data loss during split recovery.
 
 Why:
 
-- Split recovery needs parent data until children have their own L0 files.
-- This prevents missing data on restart in split-in-progress scenarios.
+- Split recovery needs parent data until children have their own L0 files;
+- Prevents missing data on restart in split-in-progress scenarios.
 
 ### 13.3 Concurrency Controls
 
-- Recovery uses a concurrency token bucket (RECOVERY_CONCURRENCY).
+- Recovery uses a token bucket (RECOVERY_CONCURRENCY).
 - DFS loading is globally limited by DfsLoadLimiter.
 - Each request also has per-request concurrency limits.
 
 Why:
 
-- Recovery can spawn many DFS reads; concurrency limits prevent OOM.
-- Concurrency defaults are scaled by CPU cores for practicality.
+- Recovery can spawn many DFS reads;
+- Concurrency limits prevent OOM;
+- Defaults scale with CPU cores.
 
 ### 13.4 Meta Pack And Tiny Metadata
 
-- The engine can consume a MetaPack that stores \"tiny\" metadata for SST files.
+- Engine can consume a MetaPack that stores "tiny" SST metadata.
 - Tiny metadata includes footer, properties, and optional IA segment offsets.
 - When available, it avoids full footer reads during startup and preparation.
 
 Why:
 
-- DFS round trips dominate startup time when many small files exist.
+- DFS round trips dominate startup with many small files;
 - Tiny metadata keeps recovery fast without loading full table data.
 
 ## 14. Flush Implementation Details
 
 ### 14.1 Normal Flush
 
-- A normal flush converts one immutable memtable into one or more L0 tables.
-- L0 size can be split into multiple files if configured.
-- Flush produces a ChangeSet with L0Create entries and properties.
+- Normal flush converts one immutable memtable into one or more L0 tables.
+- L0 can be split into multiple files if configured.
+- Flush emits a ChangeSet with L0Create entries and properties.
 
 Property handling during flush:
 
-- Only properties marked as "need flush" are carried.
-- TXN_FILE_REF is filtered to remove finished txn files.
-- TERM_KEY is deliberately skipped in initial flush to preserve sequencing.
+- Carry only "need flush" properties.
+- Filter TXN_FILE_REF to remove finished txn files.
+- Skip TERM_KEY in initial flush to preserve sequencing.
 
 ### 14.2 Initial Flush
 
-- Initial flush is used for split and merge.
-- It sets shard range boundaries and base version in metadata.
-- It creates L0 files representing a clean shard snapshot.
+- Initial flush is for split/merge.
+- Sets shard range bounds and base_version in metadata.
+- Creates L0 files representing a clean shard snapshot.
 
 ### 14.3 Apply Flush Consistency Checks
 
-- Apply flush verifies the last memtable SnapVersion matches L0 SnapVersion.
-- Mismatch is treated as fatal to avoid silent divergence.
+- Apply flush verifies last memtable SnapVersion matches L0 SnapVersion.
+- Mismatch is fatal to avoid silent divergence.
 - After apply, the flushed memtable is freed asynchronously.
 
 Why:
 
-- Memtable version mismatch indicates out-of-order ChangeSet application
-  or incorrect memtable switching.
+- Memtable version mismatch implies out-of-order ChangeSet apply or wrong memtable switching.
 
 ## 15. Compaction Scheduler And Priorities
 
 ### 15.1 Compaction Runner
 
-- Compaction is driven by a background runner consuming CompactMsg events.
+- Compaction is driven by a background runner consuming CompactMsg.
 - Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
-- Each shard has a compaction priority tracked in its state.
+- Compaction priority is tracked in shard state.
 
 Why:
 
-- A dedicated runner serializes compaction decisions and avoids
-  conflicting file selections.
+- A dedicated runner serializes decisions and avoids conflicting file selection.
 
 ### 15.2 Priority Types
 
@@ -638,35 +635,36 @@ CompactionPriority includes:
 - L0 to columnar conversion.
 - Columnar L0/L1/major/clear.
 - Vector index update (incremental or rebuild).
+- FTS maintenance (incremental build, new index build, etc).
 
 ### 15.3 Scoring And Ordering
 
 - Each priority has a score used for ordering.
-- Some operations are treated as max priority (destroy range, truncate ts).
-- Columnar and vector priorities can override row priorities.
+- Some operations are treated as max priority (destroy range, truncate_ts).
+- Columnar, vector, and FTS priorities can override row priorities.
 
 Why:
 
-- Overbound data and range cleanup must preempt size-based compaction.
-- Columnar and vector features must stay consistent with row data.
+- Overbound data and range cleanup must preempt size-based compaction;
+- Columnar, vector, and FTS features must stay consistent with row data.
 
 ### 15.4 Safe Point Integration
 
 - Compaction uses GC safe point to drop old versions.
-- API v2 safe points are preferred; fallback to v1 when allowed.
+- Prefer API v2 safe points; fallback to v1 when allowed.
 - Keyspace id is derived from shard range prefix.
 
 Why:
 
-- GC must respect transactional visibility across keyspaces.
-- Safe point is globally coordinated, but applied locally during compaction.
+- GC must respect transactional visibility across keyspaces;
+- Safe point is globally coordinated but applied locally during compaction.
 
 ### 15.5 Remote Compaction
 
 - Compaction can be offloaded to a remote compactor service.
-- The request is JSON-serialized and includes a required protocol version.
-- The request carries exported encryption key material when needed.
-- The response is a ChangeSet applied via the normal Raft path.
+- Request is JSON-serialized and includes a required protocol version.
+- Request carries exported encryption key material when needed.
+- Response is a ChangeSet applied via the normal Raft path.
 
 Fallback behavior:
 
@@ -677,8 +675,8 @@ Fallback behavior:
 
 Why:
 
-- Remote compaction reduces compute pressure on TiKV nodes.
-- The ChangeSet boundary keeps metadata deterministic even when work is remote.
+- Remote compaction reduces compute pressure on TiKV nodes;
+- ChangeSet boundary keeps metadata deterministic even when work is remote.
 
 ## 16. Row-Store Compaction Details
 
@@ -690,7 +688,7 @@ Why:
 
 Why:
 
-- L0 overlap leads to high read amplification.
+- L0 overlap leads to high read amplification;
 - L0 compaction is the primary driver for read performance stability.
 
 ### 16.2 L1+ Compaction
@@ -730,12 +728,12 @@ Why:
 ### 17.1 SchemaFile Role
 
 - SchemaFile stores table schemas used for columnar and vector building.
-- It is a standalone file with checksum and format version.
+- Standalone file with checksum and format version.
 - SchemaFile includes per-table and per-partition storage class specs.
 
 Why:
 
-- Columnar conversion needs schema to interpret row data.
+- Columnar conversion needs schema to interpret row data;
 - Schema can change independently of data files.
 
 ### 17.2 Columnar File Layout
@@ -743,11 +741,11 @@ Why:
 - Columnar files store data in column packs.
 - Each pack is a compressed batch of values.
 - Special columns exist for handle and MVCC version.
-- A metadata section maps tables and columns to pack offsets.
+- Metadata section maps tables and columns to pack offsets.
 
 Why:
 
-- Columnar layout allows efficient scans and predicate pushdown.
+- Columnar layout allows efficient scans and predicate pushdown;
 - Packs enable vectorized processing and compression efficiency.
 
 ### 17.3 Unconverted L0 Tracking
@@ -758,7 +756,7 @@ Why:
 
 Why:
 
-- Decoupling conversion keeps the write path fast.
+- Decoupling conversion keeps the write path fast;
 - Tracking unconverted L0 avoids losing visibility in analytical queries.
 
 ### 17.4 Schema Updates And Columnar Table Ids
@@ -767,11 +765,11 @@ Why:
 - ShardData keeps `schema_version` and `restore_version`
   even if the schema file is temporarily unavailable.
 - `columnar_table_ids` tracks tables that have completed columnar major
-  compaction, and influences conversion and vector index scheduling.
+  compaction, and influences conversion, vector index, and FTS scheduling.
 
 Why:
 
-- Schema changes must be applied deterministically to derived data.
+- Schema changes must be applied deterministically to derived data;
 - Keeping explicit table id sets prevents partial columnar state.
 
 ## 18. Columnar Compaction And Major Compaction
@@ -788,16 +786,16 @@ Why:
 - Columnar major from SST is used when table id sets need add/clear actions
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
-- The schema file version is validated to avoid rebuilding with stale schema.
+- Schema file version is validated to avoid rebuilding with stale schema.
 
 Why:
 
-- Columnar files must reflect the latest schema.
+- Columnar files must reflect the latest schema;
 - Rebuild from SST avoids compounding errors from incremental conversion.
 
 ### 18.3 Columnar Major From Columnar
 
-- A purely columnar major compaction merges columnar files without row data.
+- Purely columnar major compaction merges columnar files without row data.
 - Used for space reclamation when schema is stable.
 
 ### 18.4 Clear Columnar
@@ -807,7 +805,8 @@ Why:
 
 Why:
 
-- Columnar data is derived; it can be rebuilt from row data when needed.
+- Columnar data is derived;
+- It can be rebuilt from row data when needed.
 
 ## 19. Vector Index Pipeline
 
@@ -837,17 +836,33 @@ Why:
 
 - Vector results must match MVCC visibility of row data.
 
-## 20. Full-Text Search (FTS) Path
+## 20. Full-Text Search (FTS) Pipeline
 
-- FTS is implemented as a columnar reader that scans a text column.
-- The current implementation is a brute force scorer over the columnar data.
-- The reader reconstructs an inner schema when the query omits the FTS column.
-- FTS queries use `FtsQueryInfo` and operate within shard bounds.
+### 20.1 File and Level Structure
 
-Why:
-
-- FTS is a derived feature; correctness requires consistency with row data.
+- FtsPackedFile for mix-table data.
+- FtsDedicatedFile for single-table data.
+- Both FtsPackedFile and FtsDedicatedFile are organized by "LogicalPartition" (table id + index id + optional user key).
+- Fts Levels:
+  - L0 (PackedFile): comes from columnar L0 files → index quickly
+  - L1 (PackedFile): merged from multiple FTS L0 files → read fewer files
+  - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
 - Brute-force is used where index structures are not yet available.
+
+### 20.2 Tracking And Watermarks
+
+- tracked_indexes: set of (table id, index id).
+  - Used in read path - untracked indexes fall back to brute-force scan.
+  - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+- `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
+  - Used in read path - know what data is indexed
+  - Used in compact path - know what columnar L0 need to index incrementally.
+  - `pending_columnar_l0_ids` marks columnar L0s that are explicitly not covered (mainly after merge).
+
+Invariants:
+
+- Watermark separates historical build from incremental maintenance;
+- Pending ids prevent incorrect coverage assumptions after merge.
 
 ## 21. TxnFile And Lock Handling
 
@@ -859,9 +874,9 @@ Why:
 
 ### 21.2 TxnFile Structure
 
-- A TxnFile is identified by (shard_id, shard_ver, start_ts).
-- It contains a list of TxnChunks, each with an index over key ranges.
-- The TxnCtx records the key bounds and metadata used for reads.
+- TxnFile is identified by (shard_id, shard_ver, start_ts).
+- Contains a list of TxnChunks, each with an index over key ranges.
+- TxnCtx records the key bounds and metadata used for reads.
 
 ### 21.3 TxnChunkManager
 
@@ -871,7 +886,7 @@ Why:
 
 Why:
 
-- Lock data is transient and does not need full SST semantics.
+- Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
 
 ### 21.4 Lock Reads
@@ -892,13 +907,15 @@ Key steps:
 1. Switch memtables and clear pending background tasks.
 2. Build new shard ranges and inherit relevant properties.
 3. Split memtables, L0s, L1+ tables, blobs, columnar files, vector indexes.
+   Split/retain FTS levels and files by range overlap.
 4. Trigger initial flush to make each shard independent.
 5. Filter columnar table ids by table id range derived from the shard bounds.
 6. Keep only columnar and vector index files that overlap the new range.
+   Keep only FTS files that overlap the new range and tracked tables.
 
 Why:
 
-- Sharing files avoids expensive re-compaction during split.
+- Sharing files avoids expensive re-compaction during split;
 - Initial flush ensures future compactions are shard-local.
 
 ### 22.2 Merge Preconditions
@@ -919,7 +936,7 @@ Why:
 ### 22.3 Prepare Merge
 
 - `prepare_merge` switches memtables and creates a new shard version.
-- The new shard inherits parent id to enable initial flush.
+- New shard inherits parent id to enable initial flush.
 - Background tasks are cleared to avoid using stale versions.
 
 ### 22.4 Commit Merge
@@ -931,8 +948,8 @@ Why:
 
 Why:
 
-- When inner key offsets differ (different keyspaces), old data can violate
-  ordering; clearing prevents corruption.
+- When inner key offsets differ (different keyspaces), old data can violate ordering;
+- Clearing prevents corruption;
 - Advancing base version prevents SnapVersion regressions.
 
 ### 22.5 Rollback Merge
@@ -945,54 +962,52 @@ Why:
 ### 23.1 StorageClassSpec
 
 - StorageClassSpec describes tiering rules per table or partition.
-- It is encoded in schema metadata and persisted as a shard property.
+- Encoded in schema metadata and persisted as a shard property.
 - Shard pending ops track the current storage class spec.
 
 ### 23.2 IA Files
 
 - IA files keep only metadata locally; data blocks are fetched on demand.
-- IA files are built for SST, columnar, vector, and blob file types.
+- IA files are built for SST, columnar, vector, blob, and FTS file types.
 - Segment offsets are used to align remote fetches to block boundaries.
 
 Why:
 
-- This reduces local disk footprint and suits object storage backends.
-- It preserves correctness while trading latency for cost.
+- Reduces local disk footprint and suits object storage backends;
+- Preserves correctness while trading latency for cost.
 
 ### 23.3 IaAutoFile And Transitions
 
 - IaAutoFile can transition between storage classes based on rules.
-- The decision uses timestamps and configured transit rules.
+- Decision uses timestamps and configured transit rules.
 - Transition logic is designed to be safe for concurrent reads.
 
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- It enforces memory and disk caps with dynamic capacity.
-- It stores a local "meta file" for quick access to table metadata.
+- Enforces memory and disk caps with dynamic capacity.
+- Stores a local "meta file" for quick access to table metadata.
 
 Why:
 
-- Segment-level caching enables consistent performance
-  without keeping full files locally.
+- Segment-level caching enables consistent performance without keeping full files locally.
 
 ### 23.5 Storage Class Updates
 
 - Storage class changes are applied via a ChangeSet with `STORAGE_CLASS_KEY`.
-- The ChangeSet can include reloaded L1+ tables with updated storage class.
+- ChangeSet can include reloaded L1+ tables with updated storage class.
 - If the new spec is unspecified, the property is cleared and only reloads
   are applied.
 
 Why:
 
-- Storage class changes are external to data correctness but must remain
-  consistent across replicas and restarts.
+- Storage class changes are external to data correctness but must remain consistent across replicas and restarts.
 
 ## 24. DFS Layer, Local Files, And Caching
 
 ### 24.1 DFS Abstraction
 
-- The Dfs trait provides create/read/remove and runtime access.
+- Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
 
@@ -1000,11 +1015,11 @@ Why:
 
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
-- A global file lock prevents multiple engines from opening the same dir.
+- Global file lock prevents multiple engines from opening the same dir.
 
 Why:
 
-- Distribution across dirs reduces single-disk contention.
+- Distribution across dirs reduces single-disk contention;
 - File locking avoids destructive concurrent usage.
 
 ### 24.3 File Caches
@@ -1012,11 +1027,12 @@ Why:
 - BlockCache caches data blocks for SST and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
+- Vector and FTS caches reduce repeated IO for derived index reads.
 - Meta file cache reduces repeated reads of table metadata.
 
 Why:
 
-- Caches reduce object storage latency and local disk churn.
+- Caches reduce object storage latency and local disk churn;
 - Metadata caching is critical for IA and remote reads.
 
 ### 24.4 File Blacklist
@@ -1035,8 +1051,8 @@ Why:
 
 Why:
 
-- Throttling prevents memory spikes and reduces tail latency.
-- It also avoids compaction backlog explosions during heavy writes.
+- Throttling prevents memory spikes and reduces tail latency;
+- Avoids compaction backlog explosions during heavy writes.
 
 ### 25.2 DFS Load Limiter
 
@@ -1103,11 +1119,13 @@ Why:
 - Include safe point handling where MVCC data is removed.
 - Add metrics for trigger and result.
 
-### 28.4 Changing Columnar Or Vector Logic
+### 28.4 Changing Columnar, Vector, Or FTS Logic
 
 - Ensure schema version gating is correct.
 - Update snapshot and restore handling to keep derived data consistent.
 - Validate table id range calculations for split/merge.
+- For FTS, preserve watermark/pending-id invariants and coordinate with
+  columnar compaction priorities.
 
 ### 28.5 Storage Class And IA Changes
 
@@ -1119,7 +1137,7 @@ Why:
 
 - ChangeSet: Raft-replicated metadata mutation describing LSM changes.
 - Shard: LSM tree bound to a key range and a Raft region.
-- SnapVersion: (base_version, data_sequence) used to tag file snapshots.
+- SnapVersion: `base_version + data_sequence` (u64 watermark) tagging file snapshots.
 - L0: Level 0 SSTs, overlapping by key range.
 - L1+: Non-overlapping SST levels.
 - Columnar: Derived analytic storage built from row data.
