@@ -153,6 +153,9 @@ while [[ $# -gt 0 ]]; do
 	--disable-columnar-partition-workload)
 		RUN_ARGS+=("--disable-columnar-partition-workload")
 		;;
+	--enable-blob)
+		RUN_ARGS+=("--enable-blob")
+		;;
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")
 		;;
