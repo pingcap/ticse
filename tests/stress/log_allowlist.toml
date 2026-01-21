@@ -22,6 +22,7 @@ warnings = [
     # Channel send failures during failpoint injection
     "send failed",
     "send store failed",
+    "send error SendError",
     # gRPC cancellation during failpoint injection
     "CANCELLED",
     "Canceled",
