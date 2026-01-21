@@ -25,12 +25,10 @@
 //! │                                                                      │
 //! │  [Main Thread] - Test orchestrator                                  │
 //! │    └─ run_workload_loop()                                           │
+//! │       ├─ on startup: fail::cfg() all failpoints once                │
 //! │       ├─ for each operation:                                        │
 //! │       │   ├─ generator.next_op()           // Seeded RNG            │
-//! │       │   ├─ failpoint_scheduler.next()    // Seeded RNG            │
-//! │       │   ├─ fail::cfg("fp_name", "return") // Global enable        │
 //! │       │   ├─ client.kv_mutate() ───────────┐ // gRPC call          │
-//! │       │   ├─ fail::remove("fp_name")       │ // Global disable      │
 //! │       │   └─ refstore.put()                │                        │
 //! │       │                                     │                        │
 //! │  ┌──────────────────────────────────────────┼────────────────────┐ │
@@ -50,32 +48,31 @@
 //! │  │             └─ if full → trigger flush ────────────┐    │    │ │
 //! │  │                                                     │    │    │ │
 //! │  │  [Flush Worker Thread] ◄────────────────────────────┘    │    │ │
-//! │  │    └─ flush_memtable()                                  │    │ │
-//! │  │       ├─ fail_point!("kvengine_sst_write_io_error") ◄───┼────┼──┐
-//! │  │       ├─ write SST to DFS                      Check global │   │
-//! │  │       └─ fail_point!("kvengine_sst_sync_io_error")  failpoint│ │
-//! │  │          └─ if enabled → return Err()                  │    │   │
-//! │  │                                                        │    │   │
-//! │  │  [Compaction Worker Thread]                           │    │   │
-//! │  │    └─ run_compaction()                                │    │   │
-//! │  │       ├─ fail_point!("kvengine_file_rename_error") ◄──┼────┼───┤
-//! │  │       └─ merge SSTs                            Check global│   │
-//! │  │                                                        │    │   │
-//! │  │  [IoWorker Thread] (rfengine)                         │    │   │
-//! │  │    └─ persist_raft_logs()                             │    │   │
-//! │  │       └─ fail_point!("rfengine_wal_sync_io_error") ◄──┼────┼───┤
-//! │  │                                                        │    │   │
-//! │  └────────────────────────────────────────────────────────┼────┼───┤
-//! │                                                           │    │   │
-//! │  [RefStore - Test Oracle]                                │    │   │
-//! │    └─ RocksDB instance (persistent HashMap)              │    │   │
-//! │                                                           │    │   │
-//! │  fail-rs Global Registry ◄────────────────────────────────┴────┴───┘
-//! │    HashMap<&str, FailpointConfig>                                  │
-//! │    ├─ "kvengine_sst_write_io_error" → "return" or None             │
-//! │    ├─ "kvengine_sst_sync_io_error"  → None                         │
-//! │    └─ ...                                                           │
-//! └─────────────────────────────────────────────────────────────────────┘
+//! │  │    └─ flush_memtable()                                          │ │
+//! │  │       ├─ fail_point!("kvengine_sst_write_io_error")             │ │
+//! │  │       │    └─ should_inject() checks per-thread RNG             │ │
+//! │  │       ├─ write SST to DFS                                       │ │
+//! │  │       └─ fail_point!("kvengine_sst_sync_io_error")              │ │
+//! │  │                                                                  │ │
+//! │  │  [Compaction Worker Thread]                                     │ │
+//! │  │    └─ run_compaction()                                          │ │
+//! │  │       ├─ fail_point!("kvengine_file_rename_error")              │ │
+//! │  │       └─ merge SSTs                                             │ │
+//! │  │                                                                  │ │
+//! │  │  [IoWorker Thread] (rfengine)                                   │ │
+//! │  │    └─ persist_raft_logs()                                       │ │
+//! │  │       └─ fail_point!("rfengine_wal_sync_io_error")              │ │
+//! │  │                                                                  │ │
+//! │  └──────────────────────────────────────────────────────────────────┘ │
+//! │                                                                       │
+//! │  [RefStore - Test Oracle]                                            │
+//! │    └─ RocksDB instance (persistent HashMap)                          │
+//! │                                                                       │
+//! │  [Failpoint Injection Layer]                                         │
+//! │    ├─ fail-rs: all failpoints globally enabled ("return")            │
+//! │    └─ engine_traits::error_injection: per-thread RNG gating          │
+//! │       └─ should_inject() → rng.gen::<f64>() < error_rate             │
+//! └───────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! ## Key Points
@@ -84,29 +81,26 @@
 //!    - Worker subprocess embeds TiKV server (not separate process)
 //!    - TiKV runs in multiple threads within same process
 //!
-//! 2. **Global Failpoint Registry**:
-//!    - `fail::cfg()` / `fail::remove()` modify global HashMap
-//!    - All threads check same global registry at `fail_point!()` sites
-//!    - Test thread enables → Server threads check
+//! 2. **Two-Layer Failpoint Injection**:
+//!    - Layer 1 (fail-rs): All failpoints globally enabled once at startup
+//!    - Layer 2 (engine_traits::error_injection): Per-thread RNG gating
+//!    - Each thread's should_inject() uses seeded RNG to decide injection
+//!    - No per-operation enable/disable races
 //!
 //! 3. **Thread Boundaries**:
-//!    - Test thread: Orchestrates workload, controls failpoints
+//!    - Test thread: Orchestrates workload
 //!    - gRPC threads: Handle client requests
 //!    - RaftWorker/ApplyWorker: Raft consensus + apply mutations
 //!    - Flush/Compaction workers: Background LSM maintenance
 //!    - IoWorker: Async Raft log persistence
 //!
 //! 4. **Why Replay Is NOT Deterministic**:
-//!    - Test thread execution IS deterministic (seeded RNG, round-robin)
-//!    - But server background threads (Flush/Compaction) are triggered by: a.
-//!      Memtable size thresholds (deterministic given same writes) b. Thread
-//!      scheduling by OS (NON-deterministic) c. Auto-compaction triggers
-//!      (partially non-deterministic)
-//!    - Failpoint is enabled globally BEFORE client.kv_mutate()
-//!    - But background thread may hit it at different times across runs
-//!    - Example race: ``` Run 1: fail::cfg("flush_error") → client.put() →
-//!      [background flush hits error] Run 2: fail::cfg("flush_error") →
-//!      [background flush hits error EARLY] → client.put() ```
+//!    - Per-thread RNG sequences ARE deterministic (same seed → same sequence)
+//!    - But server background threads are triggered non-deterministically:
+//!      a. Memtable size thresholds (deterministic given same writes)
+//!      b. Thread scheduling by OS (NON-deterministic)
+//!      c. Auto-compaction triggers (partially non-deterministic)
+//!    - Same thread hits same RNG sequence, but which thread runs first varies
 //!
 //! 5. **Compared to RocksDB db_stress**:
 //!    - RocksDB: Similar architecture (test thread + engine threads)
@@ -119,12 +113,11 @@
 //! **Deterministic (controlled by seed)**:
 //! - Operation sequence (Put/Get/Delete order)
 //! - Key selection
-//! - Failpoint injection decisions (which failpoint, when to enable)
+//! - Per-thread failpoint injection sequence (each thread's RNG is seeded)
 //!
 //! **Non-deterministic (not controlled by seed)**:
-//! - Background thread scheduling
-//! - Exact timing of when background thread hits failpoint
-//! - Race conditions between test thread and server threads
+//! - Background thread scheduling (OS-controlled)
+//! - Which thread hits a failpoint first across runs
 //! - Auto-compaction/auto-flush triggers (LSM-dependent)
 //!
 //! ## Module Overview
