@@ -9,6 +9,7 @@ mod backup;
 mod check_table;
 mod common;
 mod dfsgc;
+mod encryption;
 mod http;
 mod key_rotation;
 mod mvcc;
@@ -38,6 +39,7 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
+    encryption::{execute_encryption, EncryptionArgs},
     http::HttpArgs,
     key_rotation::{execute_rotate_data_key_if_expired, RotateDataKeyArgs},
     mvcc::{execute_mvcc, MvccArgs},
@@ -106,8 +108,11 @@ fn main() {
         Region(region_cmd) => {
             execute_region_command(region_cmd);
         }
-        Commands::RotateDataKeyIfExpired(args) => {
+        RotateDataKeyIfExpired(args) => {
             execute_rotate_data_key_if_expired(args);
+        }
+        Encryption(args) => {
+            execute_encryption(args);
         }
     }
 }
@@ -192,6 +197,8 @@ pub enum Commands {
     Region(RegionCommand),
     /// Rotate data key if expired for a keyspace.
     RotateDataKeyIfExpired(RotateDataKeyArgs),
+    /// Show encryption status for regions or keyspaces.
+    Encryption(EncryptionArgs),
 }
 
 #[derive(Args)]
