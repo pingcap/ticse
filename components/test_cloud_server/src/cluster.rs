@@ -515,6 +515,40 @@ impl ServerCluster {
         );
     }
 
+    pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..10 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id != r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
+    pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..100 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id == r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
     pub fn evict_peer(&mut self, peer_id: u64) {
         let (peer_state, old_store_id) = self
             .servers

@@ -10,30 +10,46 @@ use std::{sync::mpsc::sync_channel, thread, time::Duration};
 use kvproto::kvrpcpb::{self, Op};
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
-use test_cloud_server::{client::TxnMutations, ServerCluster};
-use test_cloud_server::util::RawRegion;
+use test_cloud_server::{client::TxnMutations, util::RawRegion, ServerCluster};
 use test_pd_client::PdClientExt;
 use tikv::storage::mvcc::CloudReader;
 use tikv_kv::{Engine, SnapContext, Snapshot};
-use txn_types::{Key, Lock, LockType, WriteType};
+use tikv_util::info;
+use txn_types::{Key, Lock, LockType, PessimisticLock, WriteType};
 
 use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
-fn scan_locks_from_storage(cluster: &mut ServerCluster, region: &RawRegion, start_key: Option<&[u8]>, end_key: Option<&[u8]>, limit:  usize) -> (Vec<(Key, Lock)>, bool) {
-    let mut raftkv = cluster.get_raft_kv(cluster.get_server_node_id(region.peers[region.leader_idx].store_id).unwrap()).unwrap();
+fn scan_locks_from_storage(
+    cluster: &mut ServerCluster,
+    region: &RawRegion,
+    start_key: Option<&[u8]>,
+    end_key: Option<&[u8]>,
+    limit: usize,
+) -> (Vec<(Key, Lock)>, bool) {
+    let leader = cluster.leader_of_region(region.id).unwrap();
+    let mut raftkv = cluster
+        .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
+        .unwrap();
     let snap_ctx = SnapContext {
-        pb_ctx: &kvrpcpb::Context{
+        pb_ctx: &kvrpcpb::Context {
             region_id: region.id,
             region_epoch: Some(region.epoch.clone()).into(),
-            peer: Some(region.peers[region.leader_idx].clone()).into(),
+            peer: Some(leader.clone()).into(),
             ..Default::default()
         },
         ..Default::default()
     };
     let snapshot = raftkv.snapshot(snap_ctx).unwrap();
     let mut reader = CloudReader::new(snapshot.get_kvengine_snap().unwrap().clone(), false);
-    reader.scan_locks_from_storage(start_key.map(Key::from_raw).as_ref(), end_key.map(Key::from_raw).as_ref(), |_| true, limit).unwrap()
+    reader
+        .scan_locks_from_storage(
+            start_key.map(Key::from_raw).as_ref(),
+            end_key.map(Key::from_raw).as_ref(),
+            |_| true,
+            limit,
+        )
+        .unwrap()
 }
 
 /// Test basic in-memory pessimistic lock functionality.
@@ -91,7 +107,8 @@ fn test_basic_in_memory_pessimistic_lock() {
         assert_eq!(lock.primary, i_to_key(1));
     }
 
-    let (storage_locks, has_remain) = scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) =
+        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(storage_locks.is_empty());
 
@@ -926,6 +943,151 @@ fn test_merge_status_with_in_memory_pessimistic_locks() {
     must_unlocked(&mut client, &left_key);
 
     cluster.stop();
+}
+
+#[test]
+fn test_propose_in_memory_pessimistic_locks_when_merging() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Prepare two keys and split them.
+    {
+        let start_ts = client.get_ts();
+        let for_update_ts = start_ts;
+        client
+            .prewrite_and_commit(
+                start_ts,
+                &[
+                    new_put_mutation(i_to_key(1), i_to_val(1)),
+                    new_put_mutation(i_to_key(3), i_to_val(3)),
+                ],
+                for_update_ts,
+            )
+            .unwrap();
+
+        client.split(&i_to_key(2));
+        cluster.wait_keys_split(&i_to_key(1), &i_to_key(3));
+    }
+
+    let node_ids = cluster.get_nodes();
+    let store_ids = node_ids
+        .iter()
+        .map(|&n| cluster.get_store_id(n))
+        .collect::<Vec<_>>();
+    let left = client.get_region_by_key(&i_to_key(1));
+    let right = client.get_region_by_key(&i_to_key(3));
+
+    // Transfer the leader of the right region to store 2 and left to store 1. The
+    // leaders of source and target regions don't need to be on the same store.
+    cluster.transfer_leader(
+        left.id,
+        left.peers
+            .iter()
+            .find(|p| p.store_id == store_ids[0])
+            .cloned()
+            .unwrap(),
+    );
+    cluster.transfer_leader(
+        right.id,
+        right
+            .peers
+            .iter()
+            .find(|p| p.store_id == store_ids[1])
+            .cloned()
+            .unwrap(),
+    );
+
+    info!("ServerCluster and regions prepared";
+        "node_ids" => ?node_ids,
+        "store_ids" => ?store_ids,
+        "left_region" => ?left,
+        "right_region" => ?right,
+    );
+
+    let locks_start_ts = client.get_ts();
+    let locks_for_update_ts = client.get_ts();
+    let locks_min_commit_ts = client.get_ts();
+
+    // Insert lock l1 into the left region
+    let txn_ext = cluster.get_txn_ext(left.id).unwrap();
+    let l1 = PessimisticLock {
+        primary: i_to_key(1).into_boxed_slice(),
+        start_ts: locks_start_ts,
+        ttl: 3000,
+        for_update_ts: locks_for_update_ts,
+        min_commit_ts: locks_min_commit_ts,
+        last_change_ts: 5.into(),
+        versions_to_last_change: 3,
+    };
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(Key::from_raw(&i_to_key(1)), l1.clone())])
+        .unwrap();
+
+    // Insert lock l2 into the right region
+    let txn_ext = cluster.get_txn_ext(right.id).unwrap();
+    let l2 = PessimisticLock {
+        primary: i_to_key(3).into_boxed_slice(),
+        start_ts: locks_start_ts,
+        ttl: 3000,
+        for_update_ts: locks_for_update_ts,
+        min_commit_ts: locks_min_commit_ts,
+        last_change_ts: 5.into(),
+        versions_to_last_change: 3,
+    };
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(Key::from_raw(&i_to_key(3)), l2.clone())])
+        .unwrap();
+
+    // Merge left region into the right region
+    client.merge(&i_to_key(1), &i_to_key(3));
+    cluster.wait_keys_merged(&i_to_key(1), &i_to_key(3));
+
+    // After the left region is merged into the right region, its pessimistic locks
+    // should be proposed and applied to the storage, while the lock belonging to
+    // the target region should remain unchanged.
+    client.clear_region_cache();
+    let new_region = client.get_region_by_id(right.id);
+    assert!(new_region.epoch.version > right.epoch.version);
+    let (storage_locks, has_remain) =
+        scan_locks_from_storage(&mut cluster, &new_region, None, None, 10);
+    assert!(!has_remain);
+    assert_eq!(
+        storage_locks.len(),
+        1,
+        "incorrect storage locks: {:?}",
+        storage_locks
+    );
+    assert_eq!(storage_locks[0].0, Key::from_raw(&i_to_key(1)));
+    assert_eq!(storage_locks[0].1, l1.into_lock());
+
+    let txn_ext = cluster.get_txn_ext(right.id).unwrap();
+    assert!(
+        txn_ext
+            .pessimistic_locks
+            .read()
+            .get(&Key::from_raw(&i_to_key(1)))
+            .is_none()
+    );
+    assert_eq!(
+        txn_ext
+            .pessimistic_locks
+            .read()
+            .get(&Key::from_raw(&i_to_key(3))),
+        Some(&(l2, false))
+    );
 }
 
 /// Test that pessimistic rollback correctly removes in-memory pessimistic

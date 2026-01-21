@@ -1293,6 +1293,18 @@ impl ClusterClient {
         region
     }
 
+    pub fn get_region_by_id(&mut self, id: u64) -> RawRegion {
+        if let Some(region) = self.regions.get(&id).cloned() {
+            return region;
+        }
+        let region: RawRegion = block_on(self.pd_client.get_region_by_id(id))
+            .unwrap()
+            .unwrap()
+            .into();
+        self.update_cache_by_id(region.id, Some(region.clone()));
+        region
+    }
+
     // Note: `scan_regions` do not use region cache.
     pub fn scan_regions(&mut self, raw_start: &[u8], raw_end: &[u8]) -> Result<Vec<RawRegion>> {
         if !raw_end.is_empty() && raw_start >= raw_end {
