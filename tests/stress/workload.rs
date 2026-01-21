@@ -10,7 +10,7 @@
 //! - Region operations: Split, Merge, BatchSplit
 //!
 //! Threads can either own disjoint key ranges or share a keyspace,
-//! depending on the shared_keyspace setting.
+//! depending on the shared_key_range setting.
 
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use rand::{distributions::Distribution, rngs::StdRng, Rng, SeedableRng};
@@ -131,7 +131,7 @@ impl WorkloadGenerator {
     pub fn new(thread_id: u32, config: &StressConfig, seed: u64) -> Self {
         // Derive per-thread seed following RocksDB's formula
         let thread_seed = seed.wrapping_add(1000).wrapping_add(thread_id as u64);
-        let key_base = if config.shared_keyspace {
+        let key_base = if config.shared_key_range {
             0
         } else {
             thread_id as u64 * config.key_range

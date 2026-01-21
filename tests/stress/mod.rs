@@ -371,7 +371,7 @@ fn collect_stress_args() -> Vec<String> {
 /// Check if whitebox mode is requested in arguments.
 fn is_whitebox_mode(args: &[String]) -> bool {
     args.iter()
-        .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=combined")
+        .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=all")
 }
 
 /// Spawn worker subprocess with arguments passed through directly.

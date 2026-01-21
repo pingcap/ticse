@@ -52,7 +52,7 @@ invariants, and log scanning.
 - Keys include the ApiV2 keyspace prefix.
 - User keys: stress_{:016}.
 - Ingest keys: stress_ingest_{thread:04}_{:016}.
-- Optional shared_keyspace uses per-key locks to avoid interleaving races.
+- Optional shared_key_range uses per-key locks to avoid interleaving races.
 
 ## Pending + RefStore Protocol
 
@@ -76,7 +76,7 @@ RefStore writes.
 
 - blackbox: control process sends SIGKILL at random interval.
 - whitebox: failpoint IO errors with deterministic per-thread gating.
-- combined: both blackbox and whitebox.
+- all: both blackbox and whitebox.
 - none: run without fault injection.
 
 ### Whitebox gating
@@ -88,7 +88,7 @@ RefStore writes.
 
 1. Test Oracle (validator.rs):
    - Compare RefStore vs kvengine, skip pending keys.
-   - In whitebox/combined, lock resolution may skip locked keys after retries.
+   - In whitebox/all, lock resolution may skip locked keys after retries.
 2. State Validation (state_validator.rs):
    - Check LSM invariants (no overlap in L1+).
    - Validate SST existence and rfengine/kvengine shard metadata alignment.
@@ -121,7 +121,7 @@ Examples (pass args after --):
 
 ```bash
 # Default run
-cargo nextest run -p tests test_stress -- duration=90 threads=4 fault_mode=combined
+cargo nextest run -p tests test_stress -- duration=90 threads=4 fault_mode=all
 
 # Load saved config
 cargo nextest run -p tests test_stress -- config=/tmp/stress-test.toml
@@ -134,7 +134,7 @@ cargo nextest run -p tests test_stress --features failpoints -- fault_mode=white
 ```
 
 Key parameters (non-exhaustive):
-- fault_mode=blackbox|whitebox|combined|none
+- fault_mode=blackbox|whitebox|all|none
 - duration, threads, seed
 - ingest_one_in, flush_one_in, compaction_one_in, split_one_in, merge_one_in
 - ops_per_refstore_sync, write_batch_min, write_batch_max

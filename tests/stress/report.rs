@@ -195,7 +195,7 @@ pub fn dir_size_bytes(path: &Path) -> Result<u64> {
 
 fn fault_mode_name(config: &StressConfig) -> &'static str {
     if config.fault_mode.is_blackbox() && config.fault_mode.is_whitebox() {
-        return "combined";
+        return "all";
     }
     if config.fault_mode.is_whitebox_only() {
         return "whitebox";

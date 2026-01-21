@@ -995,7 +995,7 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     }
     lines.push("run_config:".to_string());
     lines.push(format!("  - key_range: {}", config.key_range));
-    lines.push(format!("  - shared_keyspace: {}", config.shared_keyspace));
+    lines.push(format!("  - shared_key_range: {}", config.shared_key_range));
     lines.push(format!(
         "  - key_distribution: {}",
         config.key_distribution.as_str()
@@ -1100,10 +1100,10 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     }
 
     let sync_coordinator = Arc::new(SyncCoordinator::new());
-    let key_lock = if config.shared_keyspace {
+    let key_lock = if config.shared_key_range {
         let lock = Arc::new(KeyLock::new(KEY_LOCK_SHARDS));
         info!(
-            "Shared keyspace lock enabled";
+            "Shared key range lock enabled";
             "shards" => KEY_LOCK_SHARDS
         );
         Some(lock)

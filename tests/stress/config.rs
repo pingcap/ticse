@@ -40,7 +40,7 @@ impl FaultMode {
         }
     }
 
-    pub fn combined() -> Self {
+    pub fn all() -> Self {
         Self {
             blackbox: true,
             whitebox: true,
@@ -107,12 +107,12 @@ pub struct StressConfig {
 
     /// Number of keys per thread.
     ///
-    /// When shared_keyspace is enabled, this is the total key space shared by
+    /// When shared_key_range is enabled, this is the total key space shared by
     /// all threads.
     pub key_range: u64,
 
     /// Enable shared keyspace across threads (default: false).
-    pub shared_keyspace: bool,
+    pub shared_key_range: bool,
 
     /// Key selection distribution (uniform, hot, zipf).
     pub key_distribution: KeyDistribution,
@@ -277,9 +277,9 @@ impl Default for StressConfig {
     fn default() -> Self {
         Self {
             duration: Duration::from_secs(90),
-            threads: 4,
+            threads: 8,
             key_range: 100_000,
-            shared_keyspace: false,
+            shared_key_range: false,
             key_distribution: KeyDistribution::Uniform,
             hot_key_percent: 10,
             hot_op_percent: 80,
@@ -443,7 +443,7 @@ impl StressConfig {
     /// - `dfs_gc_lifetime_secs=<secs>`: DFS GC lifetime (0 = disabled)
     /// - `threads=<n>`: Number of worker threads (default: 2)
     /// - `key_range=<n>`: Key range per thread (default: 100000)
-    /// - `shared_keyspace=<true|false>`: Share keyspace across threads
+    /// - `shared_key_range=<true|false>`: Share keyspace across threads
     /// - `key_distribution=<uniform|hot|zipf>`: Key distribution mode
     /// - `enable_blob=<true|false>`: Enable blob table for default keyspace
     /// - `hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
@@ -598,9 +598,9 @@ impl StressConfig {
                             config.batch_size = n;
                         }
                     }
-                    "shared_keyspace" => {
+                    "shared_key_range" => {
                         if let Some(flag) = parse_bool_arg(value) {
-                            config.shared_keyspace = flag;
+                            config.shared_key_range = flag;
                         }
                     }
                     "key_distribution" => {
@@ -733,7 +733,7 @@ impl StressConfig {
                         config.fault_mode = match value {
                             "blackbox" => FaultMode::blackbox_only(),
                             "whitebox" => FaultMode::whitebox_only(),
-                            "combined" => FaultMode::combined(),
+                            "all" => FaultMode::all(),
                             "none" => FaultMode::none(),
                             _ => config.fault_mode,
                         };
@@ -860,7 +860,7 @@ struct TomlTestConfig {
     #[serde(default)]
     value_size_max: usize,
     #[serde(default)]
-    shared_keyspace: bool,
+    shared_key_range: bool,
     #[serde(default = "default_key_distribution")]
     key_distribution: String,
     #[serde(default = "default_hot_key_percent")]
@@ -932,7 +932,7 @@ impl From<TomlStressConfig> for StressConfig {
         let fault_mode = match toml.fault.mode.as_str() {
             "blackbox" => FaultMode::blackbox_only(),
             "whitebox" => FaultMode::whitebox_only(),
-            "combined" => FaultMode::combined(),
+            "all" => FaultMode::all(),
             "none" => FaultMode::none(),
             _ => FaultMode::blackbox_only(),
         };
@@ -962,7 +962,7 @@ impl From<TomlStressConfig> for StressConfig {
                 .then(|| Duration::from_secs(toml.test.dfs_gc_lifetime_secs)),
             threads: toml.test.threads,
             key_range: toml.test.key_range,
-            shared_keyspace: toml.test.shared_keyspace,
+            shared_key_range: toml.test.shared_key_range,
             key_distribution,
             hot_key_percent: toml.test.hot_key_percent,
             hot_op_percent: toml.test.hot_op_percent,
@@ -1011,7 +1011,7 @@ impl From<TomlStressConfig> for StressConfig {
 impl From<StressConfig> for TomlStressConfig {
     fn from(config: StressConfig) -> Self {
         let fault_mode_str = if config.fault_mode.blackbox && config.fault_mode.whitebox {
-            "combined"
+            "all"
         } else if config.fault_mode.whitebox {
             "whitebox"
         } else if config.fault_mode.blackbox {
@@ -1039,7 +1039,7 @@ impl From<StressConfig> for TomlStressConfig {
                 value_size: config.value_size_max,
                 value_size_min: config.value_size_min,
                 value_size_max: config.value_size_max,
-                shared_keyspace: config.shared_keyspace,
+                shared_key_range: config.shared_key_range,
                 key_distribution: config.key_distribution.as_str().to_string(),
                 hot_key_percent: config.hot_key_percent,
                 hot_op_percent: config.hot_op_percent,
