@@ -550,6 +550,8 @@ pub enum Error {
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]
     CorruptedMetaPack(String),
+    #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
+    OutOfOrder(Vec<u8>, Vec<u8>),
     #[error("{0}")]
     Other(String),
 }
