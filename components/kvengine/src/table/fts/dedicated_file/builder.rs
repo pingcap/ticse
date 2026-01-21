@@ -54,7 +54,7 @@ impl Default for DedicatedFileBuilderOptions {
             handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
             handle_rank_stride: 10_000,
-            tantivy_file_divide_size: 1 * 1024 * 1024, // 1 MiB
+            tantivy_file_divide_size: 1024 * 1024, // 1 MiB
         }
     }
 }
