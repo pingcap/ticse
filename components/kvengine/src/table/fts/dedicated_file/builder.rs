@@ -7,11 +7,11 @@ use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use tantivy::{
     directory::{CompositeFile, FileSlice, strip_managed_footer},
     termdict::TermDictionary,
 };
+use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
 use super::{BytesStableDeref, DedicatedFileFooter};
@@ -208,7 +208,8 @@ fn build_term_aligned_offsets_from_term_file(
         None => None,
     };
 
-    let mut idx_builder = TermAlignedOffsetsBuilder::new(".idx", target, idx_body.num_bytes().get_bytes())?;
+    let mut idx_builder =
+        TermAlignedOffsetsBuilder::new(".idx", target, idx_body.num_bytes().get_bytes())?;
     let mut pos_builder = if let Some(body) = &pos_body {
         Some(TermAlignedOffsetsBuilder::new(
             ".pos",
@@ -240,13 +241,15 @@ fn build_term_aligned_offsets_from_term_file(
         }
 
         let pos_range = match (&pos_composite, &mut pos_builder) {
-            (Some(composite), Some(_)) => Some(composite.file_range(field, idx).ok_or_else(|| {
-                anyhow!(
-                    "missing .pos composite entry for field {} idx {}",
-                    field.field_id(),
-                    idx
-                )
-            })?),
+            (Some(composite), Some(_)) => {
+                Some(composite.file_range(field, idx).ok_or_else(|| {
+                    anyhow!(
+                        "missing .pos composite entry for field {} idx {}",
+                        field.field_id(),
+                        idx
+                    )
+                })?)
+            }
             _ => None,
         };
 
