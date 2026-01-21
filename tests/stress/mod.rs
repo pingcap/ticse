@@ -179,8 +179,6 @@ use validator::validate_all;
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 const OPS_STATS_DIR_NAME: &str = "ops_stats";
 const TEST_REPORT_NAME: &str = "test_report.txt";
-const WORKER_READY_NAME: &str = "worker_ready";
-const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const EFFECT_SAMPLE_LIMIT: u64 = 3;
 
 #[derive(Default, Clone, Copy, Deserialize)]
@@ -413,6 +411,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         "threads" => config.threads,
         "min_crash_interval" => ?config.min_crash_interval,
         "max_crash_interval" => ?config.max_crash_interval,
+        "startup_grace" => ?config.startup_grace,
         "gc_interval" => ?config.gc_interval,
         "dfs_gc_interval" => ?config.dfs_gc_interval,
         "local_file_gc_interval" => ?config.local_file_gc_interval,
@@ -422,32 +421,45 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     );
 
     while start.elapsed() < config.duration {
-        let _ = fs::remove_file(config.data_dir.join(WORKER_READY_NAME));
         // Spawn worker subprocess with passthrough args
-        let worker = spawn_worker(args, &config.data_dir)?;
+        let mut worker = spawn_worker(args, &config.data_dir)?;
         let worker_pid = worker.id();
 
         info!("Worker spawned"; "pid" => worker_pid, "crash_count" => crash_count);
 
-        wait_for_worker_ready(&config.data_dir, WORKER_READY_TIMEOUT)?;
+        if config.fault_mode.is_blackbox() && config.startup_grace > Duration::ZERO {
+            std::thread::sleep(config.startup_grace);
+        }
 
         // Black-box: Send SIGKILL after random interval
         if config.fault_mode.is_blackbox() {
-            let interval_ms = rng.gen_range(
-                config.min_crash_interval.as_millis()..=config.max_crash_interval.as_millis(),
-            ) as u64;
-            std::thread::sleep(Duration::from_millis(interval_ms));
-
-            // Send SIGKILL to worker using libc
-            let result = unsafe { libc::kill(worker_pid as i32, libc::SIGKILL) };
-            if result != 0 {
-                anyhow::bail!("failed to send SIGKILL");
+            if let Some(status) = worker.try_wait()? {
+                info!("Worker exited before crash injection"; "status" => ?status);
+            } else {
+                let interval_ms = rng.gen_range(
+                    config.min_crash_interval.as_millis()..=config.max_crash_interval.as_millis(),
+                ) as u64;
+                std::thread::sleep(Duration::from_millis(interval_ms));
+                if let Some(status) = worker.try_wait()? {
+                    info!("Worker exited before SIGKILL"; "status" => ?status);
+                } else {
+                    // Send SIGKILL to worker using libc
+                    let result = unsafe { libc::kill(worker_pid as i32, libc::SIGKILL) };
+                    if result != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::ESRCH) {
+                            info!("Worker already exited before SIGKILL"; "error" => ?err);
+                        } else {
+                            anyhow::bail!("failed to send SIGKILL: {:?}", err);
+                        }
+                    } else {
+                        info!("Worker killed with SIGKILL"; "interval_ms" => interval_ms);
+                    }
+                }
             }
-            info!("Worker killed with SIGKILL"; "interval_ms" => interval_ms);
         }
 
         // Wait for worker to exit (SIGKILL or failpoint crash)
-        let mut worker = worker;
         let _ = worker.wait();
 
         // Restart cluster for verification
@@ -530,9 +542,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         "threads" => config.threads
     );
 
-    let _ = fs::remove_file(config.data_dir.join(WORKER_READY_NAME));
     let mut worker = spawn_worker(args, &config.data_dir)?;
-    wait_for_worker_ready(&config.data_dir, WORKER_READY_TIMEOUT)?;
     let status = worker.wait().context("failed to wait for worker")?;
     if !status.success() {
         anyhow::bail!("worker exited with non-zero status");
@@ -614,22 +624,6 @@ fn read_perf_report(data_dir: &std::path::Path) -> Option<String> {
             None
         }
     }
-}
-
-fn wait_for_worker_ready(data_dir: &Path, timeout: Duration) -> Result<()> {
-    let ready_path = data_dir.join(WORKER_READY_NAME);
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if ready_path.exists() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    anyhow::bail!(
-        "worker_ready marker not found after {:?}: path={:?}",
-        timeout,
-        ready_path
-    );
 }
 
 fn load_ops_stats(data_dir: &Path) -> Result<Option<OpsStatsAggregate>> {
@@ -867,6 +861,10 @@ fn format_test_report(
     lines.push(format!("  - duration_s: {}", config.duration.as_secs()));
     lines.push(format!("  - threads: {}", config.threads));
     lines.push(format!("  - fault_mode: {}", fault_mode_name(config)));
+    lines.push(format!(
+        "  - startup_grace_ms: {}",
+        config.startup_grace.as_millis()
+    ));
     lines.push(format!(
         "  - require_coverage: {}",
         config.require_coverage
