@@ -3,6 +3,7 @@
 use std::{
     convert::TryFrom,
     io::Cursor,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,7 +13,7 @@ use std::{
 use anyhow::Result;
 use bytes::Bytes;
 use tantivy::{
-    IndexSettings, doc,
+    Directory, IndexSettings, doc,
     schema::{SchemaBuilder, TEXT},
 };
 use tikv_util::codec::number::NumberEncoder;
@@ -40,21 +41,19 @@ impl DedicatedFile<()> {
 
 pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
     let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    let (schema, body_field) = {
-        let mut builder = SchemaBuilder::new();
-        let body_field = builder.add_text_field("body", TEXT);
-        (builder.build(), body_field)
-    };
-    let settings = IndexSettings::default();
-    let index = tantivy::Index::create(dir.clone(), schema, settings).unwrap();
-    // Tantivy enforces a 15MB minimum arena. Use the minimum to avoid
-    // InvalidArgument.
-    let mut writer = index.writer(15_000_000).unwrap();
-    writer
-        .add_document(doc!(body_field => "hello world"))
-        .unwrap();
-    writer.commit().unwrap();
-    index.load_metas().unwrap();
+    let files = [
+        ("meta.json", b"{}" as &[u8]),
+        (".managed.json", b"{}"),
+        ("seg_1.term", b"term"),
+        ("seg_1.idx", b"idx"),
+        ("seg_1.pos", b"pos"),
+        ("seg_1.store", b"store"),
+        ("seg_1.fast", b"fast"),
+        ("seg_1.fieldnorm", b"fieldnorm"),
+    ];
+    for (name, data) in files {
+        dir.atomic_write(Path::new(name), data).unwrap();
+    }
     dir
 }
 
