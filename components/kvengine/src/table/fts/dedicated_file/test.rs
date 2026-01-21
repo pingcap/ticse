@@ -857,6 +857,38 @@ mod ia_segment_tests {
     }
 
     #[test]
+    fn test_generate_ia_segment_boundaries_pos_offsets_empty_when_pos_size_zero() -> Result<()> {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(vec![0, 64], Vec::new(), 0, 128, 128, 0);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let offsets = generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128)?;
+        assert_eq!(offsets, vec![0, 200, 400]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_generate_ia_segment_boundaries_missing_pos_offsets() {
+        let mut iblock = ftspb::DedFileIBlock::new();
+        iblock.hblock_offsets = vec![0, 200];
+
+        let props = make_props(vec![0], Vec::new(), 0, 128, 128, 64);
+
+        let mut footer = DedicatedFileFooter::new();
+        footer.data_block_offset = 200;
+        footer.iblock_offset = 400;
+
+        let err =
+            generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
+        assert!(err.to_string().contains("missing .pos segment offsets"));
+    }
+
+    #[test]
     fn test_generate_ia_segment_boundaries_offsets_out_of_range() {
         let mut iblock = ftspb::DedFileIBlock::new();
         iblock.hblock_offsets = vec![0, 200];
