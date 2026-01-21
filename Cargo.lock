@@ -9526,8 +9526,8 @@ dependencies = [
 
 [[package]]
 name = "tikv-client"
-version = "0.3.0"
-source = "git+https://github.com/tikv/client-rust.git?branch=cse#c7db27f8b4f7001e54d4d903bb102d4189b5ec82"
+version = "0.4.0"
+source = "git+https://github.com/tikv/client-rust.git?rev=c2e2216fc929268691ba6383746a98f8fd5de798#c2e2216fc929268691ba6383746a98f8fd5de798"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
@@ -9545,6 +9545,8 @@ dependencies = [
  "semver 1.0.4",
  "serde",
  "serde_derive",
+ "serde_json",
+ "take_mut",
  "thiserror 1.0.44",
  "tokio",
  "tonic 0.10.2",
