@@ -390,7 +390,7 @@ fn prepare_cluster(
             } else {
                 1.0
             },
-            enable_blob: rng.gen_bool(ENABLE_BLOB_RATIO),
+            enable_blob: switches.enable_blob && rng.gen_bool(ENABLE_BLOB_RATIO),
         })
         .collect::<Vec<_>>();
 
@@ -687,6 +687,7 @@ pub(crate) struct Switches {
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
     pub enable_rfengine_cache: bool,
+    pub enable_blob: bool,
     pub restore_lower_memory: bool,
 }
 
@@ -698,6 +699,7 @@ impl Switches {
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
+        let enable_blob = env_switch_opt("ENABLE_BLOB", 0);
         let lower_memory = rng.gen_bool(0.5);
 
         Self {
@@ -706,6 +708,7 @@ impl Switches {
             txn_check_backup_ts,
             enable_value_cache,
             enable_rfengine_cache,
+            enable_blob,
             restore_lower_memory: lower_memory,
         }
     }
