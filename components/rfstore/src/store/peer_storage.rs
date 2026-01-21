@@ -893,8 +893,11 @@ pub fn load_engine_meta(
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
     let meta_diffs = get_engine_meta_diffs(raft, None, peer_id);
-    for cs in meta_diffs.change_sets.iter() {
-        shard_meta.apply_change_set(cs);
+    if !meta_diffs.change_sets.is_empty() {
+        for cs in meta_diffs.change_sets.iter() {
+            shard_meta.apply_change_set(cs);
+        }
+        shard_meta.rebuild_txn_file_locks_from_properties();
     }
     Some(shard_meta)
 }
