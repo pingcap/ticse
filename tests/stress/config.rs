@@ -142,10 +142,10 @@ pub struct StressConfig {
     pub value_size_max: usize,
 
     /// Minimum interval between crashes.
-    pub min_crash_interval: Duration,
+    pub min_blackbox_interval: Duration,
 
     /// Maximum interval between crashes.
-    pub max_crash_interval: Duration,
+    pub max_blackbox_interval: Duration,
 
     /// Interval between explicit GC triggers (0 = disabled).
     pub gc_interval: Duration,
@@ -256,6 +256,13 @@ pub struct StressConfig {
     /// Failpoint error rate (e.g., 0.001 = 1 in 1000 operations).
     pub failpoint_error_rate: f64,
 
+    /// Minimum interval before enabling failpoints (whitebox mode).
+    ///
+    /// After worker threads start, wait this duration before enabling
+    /// failpoint injection. Similar to min_blackbox_interval for blackbox mode,
+    /// this ensures some data is written before fault injection begins.
+    pub min_whitebox_interval: Duration,
+
     /// Path to log validation allowlist file (TOML).
     pub log_allowlist_path: Option<PathBuf>,
 
@@ -282,8 +289,8 @@ impl Default for StressConfig {
             value_size: 1024,
             value_size_min: 1024,
             value_size_max: 1024,
-            min_crash_interval: Duration::from_secs(5),
-            max_crash_interval: Duration::from_secs(15),
+            min_blackbox_interval: Duration::from_secs(5),
+            max_blackbox_interval: Duration::from_secs(15),
             gc_interval: Duration::from_secs(600),
             dfs_gc_interval: Duration::from_secs(600),
             local_file_gc_interval: Duration::from_secs(600),
@@ -317,6 +324,7 @@ impl Default for StressConfig {
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05,
+            min_whitebox_interval: Duration::from_secs(1),
             log_allowlist_path: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
             ),
@@ -340,11 +348,11 @@ impl StressConfig {
                 self.write_batch_max
             );
         }
-        if self.min_crash_interval > self.max_crash_interval {
+        if self.min_blackbox_interval > self.max_blackbox_interval {
             anyhow::bail!(
-                "min_crash_interval must be <= max_crash_interval: min={:?}, max={:?}",
-                self.min_crash_interval,
-                self.max_crash_interval
+                "min_blackbox_interval must be <= max_blackbox_interval: min={:?}, max={:?}",
+                self.min_blackbox_interval,
+                self.max_blackbox_interval
             );
         }
         if self.value_size_min == 0 || self.value_size_max == 0 {
@@ -523,8 +531,8 @@ impl StressConfig {
                     }
                     "crash_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
-                            config.min_crash_interval = Duration::from_secs(secs.saturating_sub(5));
-                            config.max_crash_interval = Duration::from_secs(secs.saturating_add(5));
+                            config.min_blackbox_interval = Duration::from_secs(secs.saturating_sub(5));
+                            config.max_blackbox_interval = Duration::from_secs(secs.saturating_add(5));
                         }
                     }
                     "gc_interval_secs" | "gc_interval" => {
@@ -740,6 +748,11 @@ impl StressConfig {
                             config.failpoint_error_rate = rate;
                         }
                     }
+                    "min_whitebox_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.min_whitebox_interval = Duration::from_secs(secs);
+                        }
+                    }
                     "log_allowlist" => {
                         config.log_allowlist_path = Some(PathBuf::from(value));
                     }
@@ -868,9 +881,11 @@ struct TomlTestConfig {
 #[derive(Debug, Serialize, Deserialize)]
 struct TomlFaultConfig {
     mode: String,
-    min_crash_interval_secs: u64,
-    max_crash_interval_secs: u64,
+    min_blackbox_interval_secs: u64,
+    max_blackbox_interval_secs: u64,
     failpoint_error_rate: f64,
+    #[serde(default = "default_min_whitebox_interval_secs")]
+    min_whitebox_interval_secs: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -962,10 +977,11 @@ impl From<TomlStressConfig> for StressConfig {
             write_batch_max: toml.operations.write_batch_max,
             ops_per_refstore_sync: toml.test.ops_per_refstore_sync,
             seed: toml.test.seed,
-            min_crash_interval: Duration::from_secs(toml.fault.min_crash_interval_secs),
-            max_crash_interval: Duration::from_secs(toml.fault.max_crash_interval_secs),
+            min_blackbox_interval: Duration::from_secs(toml.fault.min_blackbox_interval_secs),
+            max_blackbox_interval: Duration::from_secs(toml.fault.max_blackbox_interval_secs),
             fault_mode,
             failpoint_error_rate: toml.fault.failpoint_error_rate,
+            min_whitebox_interval: Duration::from_secs(toml.fault.min_whitebox_interval_secs),
             ingest_one_in: toml.operations.ingest_one_in,
             flush_one_in: toml.operations.flush_one_in,
             compaction_one_in: toml.operations.compaction_one_in,
@@ -1036,9 +1052,10 @@ impl From<StressConfig> for TomlStressConfig {
             },
             fault: TomlFaultConfig {
                 mode: fault_mode_str.to_string(),
-                min_crash_interval_secs: config.min_crash_interval.as_secs(),
-                max_crash_interval_secs: config.max_crash_interval.as_secs(),
+                min_blackbox_interval_secs: config.min_blackbox_interval.as_secs(),
+                max_blackbox_interval_secs: config.max_blackbox_interval.as_secs(),
                 failpoint_error_rate: config.failpoint_error_rate,
+                min_whitebox_interval_secs: config.min_whitebox_interval.as_secs(),
             },
             operations: TomlOperationsConfig {
                 write_only: config.write_only,
@@ -1135,6 +1152,10 @@ fn default_op_mix_scan_pct() -> u32 {
 
 fn default_op_mix_batch_get_pct() -> u32 {
     0
+}
+
+fn default_min_whitebox_interval_secs() -> u64 {
+    1
 }
 
 fn parse_bool_arg(value: &str) -> Option<bool> {

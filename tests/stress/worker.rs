@@ -1025,80 +1025,6 @@ pub fn run_worker() -> Result<()> {
     Ok(())
 }
 
-/// Minimum operations before enabling failpoints to ensure data is persisted.
-const WARMUP_OPS_BEFORE_FAILPOINT: u64 = 100;
-
-/// Run warm-up phase to ensure data is persisted before failpoint injection.
-///
-/// This prevents the scenario where failpoints trigger before any data is written,
-/// causing the cluster to crash with zero regions.
-fn run_warmup_phase(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
-    info!(
-        "Starting warm-up phase";
-        "ops" => WARMUP_OPS_BEFORE_FAILPOINT
-    );
-
-    let mut client = cluster.new_client().expect("failed to create client for warm-up");
-    let seed = config.seed.unwrap_or(0);
-    let mut generator = WorkloadGenerator::new(0, config, seed);
-    let mut apply_mutation = |op: Op, key: Vec<u8>, value: Option<Vec<u8>>| -> Result<()> {
-        let mutation = Mutation {
-            op,
-            key: Bytes::from(key.clone()),
-            value: value.as_ref().map(|v| Bytes::from(v.clone())).unwrap_or_default(),
-            ..Default::default()
-        };
-
-        client.kv_mutate(vec![mutation])?;
-        match (op, value) {
-            (Op::Put, Some(value)) => refstore.put_batch(&[(key, value)]),
-            (Op::Del, _) => refstore.delete_batch(&[key]),
-            _ => Ok(()),
-        }
-    };
-
-    let mut write_count = 0u64;
-    for i in 0..WARMUP_OPS_BEFORE_FAILPOINT {
-        let op = generator.next_op();
-        match op {
-            Operation::Put { key, value, .. } => {
-                match apply_mutation(Op::Put, key, Some(value)) {
-                    Ok(()) => write_count += 1,
-                    Err(e) => warn!("Warm-up put failed"; "error" => ?e, "op" => i),
-                }
-            }
-            Operation::Delete { key, .. } => {
-                match apply_mutation(Op::Del, key, None) {
-                    Ok(()) => write_count += 1,
-                    Err(e) => warn!("Warm-up delete failed"; "error" => ?e, "op" => i),
-                }
-            }
-            _ => {
-                // Skip non-write operations during warm-up
-            }
-        }
-    }
-
-    // Sync refstore to ensure data is persisted
-    if let Err(e) = refstore.sync() {
-        warn!("Warm-up refstore sync failed"; "error" => ?e);
-    }
-
-    // Flush all regions to ensure data is on disk
-    if let Ok(region_ids) = cluster.get_region_ids() {
-        for region_id in region_ids {
-            if let Err(e) = cluster.flush(region_id) {
-                warn!("Warm-up flush failed"; "error" => ?e, "region_id" => region_id);
-            }
-        }
-    }
-
-    info!(
-        "Warm-up phase completed";
-        "write_count" => write_count
-    );
-}
-
 /// Run workload operations in a loop until process is killed.
 fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &StressConfig) {
     if config.threads == 0 {
@@ -1107,24 +1033,6 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
             "threads" => config.threads
         );
         return;
-    }
-
-    // For whitebox mode, run warm-up operations BEFORE enabling failpoints.
-    // This ensures some data is persisted before crash injection begins.
-    if config.fault_mode.is_whitebox() {
-        run_warmup_phase(cluster, refstore, config);
-    }
-
-    // Enable deterministic failpoint gating for stress threads AFTER warm-up.
-    if config.fault_mode.is_whitebox() {
-        let seed = config.seed.unwrap_or(0);
-        engine_error_injection::reset_failpoint_hits();
-        engine_error_injection::enable_deterministic_with_seed(seed, config.failpoint_error_rate);
-        error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
-        info!(
-            "Deterministic failpoints configured after warm-up";
-            "rate" => config.failpoint_error_rate
-        );
     }
 
     let sync_coordinator = Arc::new(SyncCoordinator::new());
@@ -1148,12 +1056,27 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     let (handles, panic_rx, stats_rx) = spawn_workload_threads(
         cluster,
         refstore,
-        config,
+        &config,
         sync_coordinator,
         key_lock,
         stop_at,
         use_stats,
     );
+
+    // Enable failpoints after grace period (whitebox mode only).
+    // Worker threads start immediately but failpoints won't trigger until enabled.
+    if config.fault_mode.is_whitebox() {
+        std::thread::sleep(config.min_whitebox_interval);
+        let seed = config.seed.unwrap_or(0);
+        engine_error_injection::reset_failpoint_hits();
+        engine_error_injection::enable_deterministic_with_seed(seed, config.failpoint_error_rate);
+        error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
+        info!(
+            "Failpoints enabled after grace period";
+            "min_whitebox_interval" => ?config.min_whitebox_interval,
+            "rate" => config.failpoint_error_rate
+        );
+    }
 
     if use_stats {
         let stats_rx = match stats_rx {
