@@ -43,7 +43,8 @@ use rfstore::store::RegionIdVer;
 use test_pd_client;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
-    CheckLevel, IntoOwnedRange, TransactionOptions, transaction::Mutation as TxnMutation,
+    CheckLevel, IntoOwnedRange, TransactionClient as TxnClient, TransactionOptions,
+    transaction::Mutation as TxnMutation,
 };
 use tikv_util::{
     box_err,
@@ -2272,8 +2273,6 @@ impl ClusterClient {
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
 const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-type TxnClient = tikv_client::TransactionClient;
-
 /// ClusterTxnClient provides transaction operations.
 #[derive(Clone)]
 pub struct ClusterTxnClient {
@@ -2591,12 +2590,7 @@ impl ClusterTxnClient {
         };
 
         let ok = !key_err.retryable.is_empty();
-        info!(
-            "{} ClusterTxnClient::is_key_error_retryable",
-            tag;
-            "key_err" => ?key_err,
-            "ok" => ok
-        );
+        info!("{} ClusterTxnClient::is_key_error_retryable", tag; "key_err" => ?key_err, "ok" => ok);
         ok
     }
 

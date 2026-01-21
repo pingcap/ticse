@@ -272,7 +272,7 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
                             tx.commit().await.unwrap();
                             break;
                         }
-                        Err(err) if is_write_conflict_error(&err) => {
+                        Err(err) if is_write_conflict_err(&err) => {
                             tx.rollback().await.unwrap();
                             continue;
                         }
@@ -658,11 +658,11 @@ async fn inc(tx: &mut Transaction, key: &[u8]) -> tikv_client::Result<()> {
 }
 
 // Avoid exposing tikv-client’s private proto types.
-fn is_write_conflict_error(err: &tikv_client::Error) -> bool {
+fn is_write_conflict_err(err: &tikv_client::Error) -> bool {
     match err {
         tikv_client::Error::KeyError(e) => e.conflict.is_some(),
-        tikv_client::Error::MultipleKeyErrors(errs) => errs.iter().all(is_write_conflict_error),
-        tikv_client::Error::PessimisticLockError { inner, .. } => is_write_conflict_error(inner),
+        tikv_client::Error::MultipleKeyErrors(errs) => errs.iter().all(is_write_conflict_err),
+        tikv_client::Error::PessimisticLockError { inner, .. } => is_write_conflict_err(inner),
         _ => false,
     }
 }

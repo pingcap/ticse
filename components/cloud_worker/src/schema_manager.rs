@@ -45,7 +45,8 @@ use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
-    BoundRange, Key, KvPair, TimestampExt, TransactionClient, TransactionOptions, Value,
+    BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
+    Value,
 };
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
 use tokio::sync::Semaphore;
@@ -74,8 +75,6 @@ const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
 const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
-
-type TxnClient = TransactionClient;
 
 #[derive(Clone)]
 struct MetaFile {
@@ -448,7 +447,7 @@ impl SchemaManager {
             client_config = client_config.with_security(ca_path, cert_path, key_path);
         }
         let txn_client = runtime
-            .block_on(TransactionClient::new_with_config_api_v2_no_prefix(
+            .block_on(TxnClient::new_with_config_api_v2_no_prefix(
                 endpoints.to_vec(),
                 client_config,
             ))
