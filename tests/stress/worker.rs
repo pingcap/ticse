@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -112,12 +112,18 @@ impl SyncCoordinator {
 const KEY_LOCK_SHARDS: usize = 1024;
 
 /// Key-level locking to keep shared-keyspace operations ordered per key.
+///
+/// Uses RwLock to allow concurrent reads while writes are exclusive.
 struct KeyLock {
-    shards: Vec<Mutex<()>>,
+    shards: Vec<RwLock<()>>,
 }
 
-struct KeyLockGuard<'a> {
-    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+struct KeyLockReadGuard<'a> {
+    _guards: Vec<std::sync::RwLockReadGuard<'a, ()>>,
+}
+
+struct KeyLockWriteGuard<'a> {
+    _guards: Vec<std::sync::RwLockWriteGuard<'a, ()>>,
 }
 
 fn format_panic(panic: Box<dyn Any + Send>) -> String {
@@ -228,21 +234,18 @@ impl KeyLock {
         let shard_count = shards.max(1);
         let mut locks = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            locks.push(Mutex::new(()));
+            locks.push(RwLock::new(()));
         }
         Self { shards: locks }
     }
 
-    fn lock_key(&self, key: &[u8]) -> KeyLockGuard<'_> {
-        let idx = self.shard_for_key(key);
-        KeyLockGuard {
-            _guards: vec![self.shards[idx].lock().unwrap()],
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Write locks (exclusive)
+    // -------------------------------------------------------------------------
 
-    fn lock_keys(&self, keys: &[Vec<u8>]) -> KeyLockGuard<'_> {
+    fn write_keys(&self, keys: &[Vec<u8>]) -> KeyLockWriteGuard<'_> {
         if keys.is_empty() {
-            return KeyLockGuard { _guards: Vec::new() };
+            return KeyLockWriteGuard { _guards: Vec::new() };
         }
 
         let mut shard_ids: Vec<usize> =
@@ -252,17 +255,78 @@ impl KeyLock {
 
         let mut guards = Vec::with_capacity(shard_ids.len());
         for idx in shard_ids {
-            guards.push(self.shards[idx].lock().unwrap());
+            guards.push(self.shards[idx].write().unwrap());
         }
-        KeyLockGuard { _guards: guards }
+        KeyLockWriteGuard { _guards: guards }
     }
 
-    fn lock_all(&self) -> KeyLockGuard<'_> {
+    // -------------------------------------------------------------------------
+    // Read locks (shared, concurrent)
+    // -------------------------------------------------------------------------
+
+    fn read_key(&self, key: &[u8]) -> KeyLockReadGuard<'_> {
+        let idx = self.shard_for_key(key);
+        KeyLockReadGuard {
+            _guards: vec![self.shards[idx].read().unwrap()],
+        }
+    }
+
+    fn read_keys(&self, keys: &[Vec<u8>]) -> KeyLockReadGuard<'_> {
+        if keys.is_empty() {
+            return KeyLockReadGuard { _guards: Vec::new() };
+        }
+
+        let mut shard_ids: Vec<usize> =
+            keys.iter().map(|key| self.shard_for_key(key)).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+
+        let mut guards = Vec::with_capacity(shard_ids.len());
+        for idx in shard_ids {
+            guards.push(self.shards[idx].read().unwrap());
+        }
+        KeyLockReadGuard { _guards: guards }
+    }
+
+    /// Read-lock shards for a key range [start_key, end_key).
+    ///
+    /// Computes which shards are touched by keys in the range and locks only
+    /// those. Falls back to read_all() if the range exceeds MAX_RANGE_KEYS to
+    /// avoid excessive computation.
+    fn read_range(&self, start_key: &[u8], end_key: &[u8]) -> KeyLockReadGuard<'_> {
+        const MAX_RANGE_KEYS: u64 = 10000;
+
+        let start_num = parse_user_key_num(start_key).unwrap_or(0);
+        let end_num = parse_user_key_num(end_key).unwrap_or(start_num + 1);
+
+        if end_num <= start_num {
+            return KeyLockReadGuard { _guards: Vec::new() };
+        }
+
+        let range_size = end_num - start_num;
+        if range_size > MAX_RANGE_KEYS {
+            return self.read_all();
+        }
+
+        let mut shard_ids: Vec<usize> = (start_num..end_num)
+            .map(|num| self.shard_for_key(&make_user_key(num)))
+            .collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+
+        let mut guards = Vec::with_capacity(shard_ids.len());
+        for idx in shard_ids {
+            guards.push(self.shards[idx].read().unwrap());
+        }
+        KeyLockReadGuard { _guards: guards }
+    }
+
+    fn read_all(&self) -> KeyLockReadGuard<'_> {
         let mut guards = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
-            guards.push(shard.lock().unwrap());
+            guards.push(shard.read().unwrap());
         }
-        KeyLockGuard { _guards: guards }
+        KeyLockReadGuard { _guards: guards }
     }
 
     fn shard_for_key(&self, key: &[u8]) -> usize {
@@ -1383,22 +1447,43 @@ impl OpExecutor {
         self.cluster.compact(region_id)
     }
 
-    fn lock_key<'a>(
-        key_lock: &'a Option<Arc<KeyLock>>,
-        key: &[u8],
-    ) -> Option<KeyLockGuard<'a>> {
-        key_lock.as_ref().map(|lock| lock.lock_key(key))
-    }
+    // -------------------------------------------------------------------------
+    // Write lock helpers (exclusive)
+    // -------------------------------------------------------------------------
 
-    fn lock_keys<'a>(
+    fn write_lock_keys<'a>(
         key_lock: &'a Option<Arc<KeyLock>>,
         keys: &[Vec<u8>],
-    ) -> Option<KeyLockGuard<'a>> {
-        key_lock.as_ref().map(|lock| lock.lock_keys(keys))
+    ) -> Option<KeyLockWriteGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.write_keys(keys))
     }
 
-    fn lock_all(key_lock: &Option<Arc<KeyLock>>) -> Option<KeyLockGuard<'_>> {
-        key_lock.as_ref().map(|lock| lock.lock_all())
+    // -------------------------------------------------------------------------
+    // Read lock helpers (shared, concurrent)
+    // -------------------------------------------------------------------------
+
+    fn read_lock_key<'a>(
+        key_lock: &'a Option<Arc<KeyLock>>,
+        key: &[u8],
+    ) -> Option<KeyLockReadGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.read_key(key))
+    }
+
+    fn read_lock_keys<'a>(
+        key_lock: &'a Option<Arc<KeyLock>>,
+        keys: &[Vec<u8>],
+    ) -> Option<KeyLockReadGuard<'a>> {
+        key_lock.as_ref().map(|lock| lock.read_keys(keys))
+    }
+
+    fn read_lock_range<'a>(
+        key_lock: &'a Option<Arc<KeyLock>>,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Option<KeyLockReadGuard<'a>> {
+        key_lock
+            .as_ref()
+            .map(|lock| lock.read_range(start_key, end_key))
     }
 
     fn build_batch_keys(base_key: &[u8], batch_size: usize) -> Vec<Vec<u8>> {
@@ -1448,7 +1533,7 @@ impl OpExecutor {
     ) -> Result<()> {
         let batch_keys = Self::build_batch_keys(&key, batch_size);
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_keys(&key_lock, &batch_keys);
+        let _guard = Self::write_lock_keys(&key_lock, &batch_keys);
 
         let mutations = Self::build_mutations(&batch_keys, Op::Put, Some(&value));
         let batch_kvs: Vec<_> = batch_keys
@@ -1482,7 +1567,7 @@ impl OpExecutor {
     ) -> Result<()> {
         let batch_keys = Self::build_batch_keys(&key, batch_size);
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_keys(&key_lock, &batch_keys);
+        let _guard = Self::write_lock_keys(&key_lock, &batch_keys);
 
         let mutations = Self::build_mutations(&batch_keys, Op::Del, None);
         Self::mark_pending_and_flush(pending, stats, &batch_keys);
@@ -1509,7 +1594,7 @@ impl OpExecutor {
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_keys(&key_lock, &keys);
+        let _guard = Self::write_lock_keys(&key_lock, &keys);
         Self::mark_pending_and_flush(pending, stats, &keys);
 
         let ingest_start = Instant::now();
@@ -1533,7 +1618,7 @@ impl OpExecutor {
 
     fn verify_get(&mut self, key: &[u8]) -> Result<()> {
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_key(&key_lock, key);
+        let _guard = Self::read_lock_key(&key_lock, key);
         let ts = self.client.get_ts().into_inner();
         let cluster_val = self.client.kv_get(key, ts)?;
         let refstore_val = self.refstore.get(key)?;
@@ -1546,7 +1631,7 @@ impl OpExecutor {
 
     fn verify_batch_get(&mut self, keys: &[Vec<u8>]) -> Result<()> {
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_keys(&key_lock, keys);
+        let _guard = Self::read_lock_keys(&key_lock, keys);
         let ts = self.client.get_ts().into_inner();
         let cluster_vals = self.client.kv_batch_get(keys, ts)?;
 
@@ -1561,8 +1646,8 @@ impl OpExecutor {
 
     fn verify_scan(&self, start_key: &[u8], limit: usize, reverse: bool) -> Result<()> {
         let key_lock = self.key_lock.clone();
-        let _guard = Self::lock_all(&key_lock);
         let end_key = scan_end_key(start_key, limit);
+        let _guard = Self::read_lock_range(&key_lock, start_key, &end_key);
         let cluster_kvs = self.cluster.scan(start_key, &end_key, limit, reverse)?;
         let refstore_kvs = if reverse {
             self.refstore

@@ -126,16 +126,3 @@ pub fn clear_pending_dir(dir: &Path) {
         }
     }
 }
-
-/// Count the number of pending keys in the directory.
-#[allow(dead_code)]
-pub fn count_pending(dir: &Path) -> usize {
-    match fs::read_dir(dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|e| e.path().is_file())
-            .filter(|e| fs::read(e.path()).map(|c| !c.is_empty()).unwrap_or(false))
-            .count(),
-        Err(_) => 0,
-    }
-}

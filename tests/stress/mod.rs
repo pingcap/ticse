@@ -418,14 +418,6 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     Ok(child)
 }
 
-/// Create a cluster for verification (restart after crash).
-#[allow(dead_code)]
-fn create_verification_cluster(config: &StressConfig) -> Result<StressCluster> {
-    let mut cluster = StressCluster::new(config)?;
-    cluster.start_for_restart()?;
-    Ok(cluster)
-}
-
 /// Check if we're running as worker subprocess.
 pub fn is_worker_process() -> bool {
     std::env::var(WORKER_ENV_VAR)
