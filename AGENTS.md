@@ -22,9 +22,9 @@
 
 ## Workflow Principles
 
-- When working with each components (e.g. components/kvengine), lookup and read `MAINTAINER_GUIDE.md` inside (if exists) first, e.g. `components/kvengine/MAINTAINER_GUIDE.md`.
+- When working with each components (e.g. components/kvengine), lookup and fully read `MAINTAINER_GUIDE.md` inside (if exists) first, e.g. `components/kvengine/MAINTAINER_GUIDE.md`.
+  It helps you understand the whole codebase architecture.
   It is critical to learn design decisions and invariants of each component before you plan or start changes to ensure you are on the right track.
-  It also helps you understand the whole codebase architecture.
 - Update the MAINTAINER_GUIDE.md after your changes if necessary.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Always ensure format and lint is ok (`make format` and `make clippy`) before you finish your work.
