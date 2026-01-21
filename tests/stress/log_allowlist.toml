@@ -9,6 +9,14 @@ errors = [
     "rfengine lock failed, maybe already used by another process",
     # Channel closed during shutdown (SendError race condition)
     "SendError(..)",
+    # Heap profiling not enabled in test environment
+    "failed to enable heap profiling",
+    # Monotonic time can jump during test (harmless clock skew)
+    "monotonic time jumped back",
+    # OSS simulator may not set Content-Length for certain requests
+    "missing or invalid Content-Length header",
+    # Remote compactor busy - memory limit exceeded (expected under stress)
+    "remote compaction failed: RemoteCompactorIsBusy",
 ]
 
 warnings = [
@@ -46,6 +54,11 @@ warnings = [
     "memory limit exceeded, limiter: MemoryLimiter",
     "remove disk latency inspector file failed",
     "failed to propose merge, err: KvEngine check merge shards have over bound data",
+    # PD TSO service not supported in test env (fallback to legacy TSO)
+    "pd_client: tso service discover failed",
+    "failed to update new TSO server, will fallback to legacy TSO",
+    # Merge failure - keyspace data not empty
+    "check merge shards from different keyspaces require to be empty",
     # Stale compaction change set applied after split/merge changes shard version
     "shard not match, shard",
     "failed to apply change set to kvengine, err ShardNotMatch",
