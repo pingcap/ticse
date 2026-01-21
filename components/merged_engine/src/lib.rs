@@ -80,7 +80,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     manifest::{Manifest, UncommittedEntries},
-    preprocessor::Preprocessor,
+    preprocessor::{Preprocessor, RecoverTxnFileLocksContext},
     util::RegionPersistProgress,
 };
 
@@ -480,12 +480,14 @@ impl MergedEngine {
         };
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
+        let mut recover_txn_file_locks_ctx =
+            RecoverTxnFileLocksContext::new(merged_store_id, &raft);
         for (region_id, _) in raft.get_region_peer_map() {
             if region_id == 0 || tombstone_regions.contains_key(&region_id) {
                 continue;
             }
             tikv_util::set_current_region(region_id);
-            let Some(processor) =
+            let Some(mut processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
                 error!(
@@ -498,8 +500,17 @@ impl MergedEngine {
             if let Some(merge_state) = processor.pending_merge_state() {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
+
+            let progress = region_progresses.get(&region_id).unwrap_or_else(|| {
+                panic!("{} no region progress", processor.tag());
+            });
+            let synced_index = progress.synced_index;
+            let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
+            box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
+
             preprocessors.insert(region_id, processor);
         }
+        drop(recover_txn_file_locks_ctx);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
@@ -1280,17 +1291,18 @@ impl MergedEngine {
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
                     let origin_commit = raft_state.get_commit();
                     if progress.update_commit_index(origin_commit) {
-                        debug!(
+                        trace!(
                             "{} update_wal: advance commit index {}",
                             tag, progress.commit_index; "origin" => %origin_tag);
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        debug!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
+                        trace!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
                         progress.upsert_entry(tag, log_op.index, log_op.term, || log_op.clone().into());
                     }
                 });
+                debug!("{} update_wal: progress: {:?}", tag, progress; "origin" => %origin_tag);
                 self.updated_regions.insert(region_id);
             }
         }

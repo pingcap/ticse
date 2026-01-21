@@ -239,10 +239,14 @@ impl ServerCluster {
                 .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
                 .after_start(move || {
-                    tikv_alloc::add_thread_memory_accessor();
                     tikv_util::thread_group::set_properties(props.clone());
+                    // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
+                    tikv_alloc::thread_allocate_exclusive_arena().unwrap();
                 })
-                .before_stop(move || {
+                .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
                 })
                 .build(),

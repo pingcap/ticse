@@ -1,49 +1,71 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
+## Project Structure
 
-- `cmd/`: binary/CLI entry points (e.g. server/worker/ctl).
+- `cmd/`: binary entry points (e.g. server/worker/ctl).
 - `components/`: main Rust workspace crates (engine, server, cloud, native_br, test utilities).
 - `src/`: top-level `tikv` crate sources.
 - `tests/`: integration test harness crate and suites:
   - `tests/cloud_engine/`: cloud-engine integration tests.
   - `tests/cloud_engine_failpoints/`: cloud-engine failpoint integration tests.
   - `tests/random/`: random tests.
-- `metrics/`: metrics docs/config; runtime metrics live in crate code (e.g. `components/native_br/src/metrics.rs`).
-- `scripts/`, `etc/`, `doc/`: tooling and documentation.
 - `~/.cargo/registry/src`: depedencies source code path.
 
-## Build, Test, and Development Commands
+## Commands
 
-- Build dev target: `make build`
-- Build release artifacts: `make release`
-- Run all tests (workspace default): `cargo test`
-- Run the cloud-engine integration suite: `cargo test -p tests --test cloud_engine`
-- Run a single test with nextest:  
-  `cargo nextest run -p tests --test cloud_engine -E 'test(native_backup::limiter::...)'`
+- Build dev: `make build`
+- Build release: `make release`
+- Run integration tests: `cargo test --package tests --test cloud_engine --features testexport <test_name>`
+  Note: `testexport` feature is important to make some tests work.
 - Lint: `make clippy`
 - Format: `make format`
 
-## Coding Style & Naming Conventions
+## Workflow Principles
 
-- Rust style is enforced via `rustfmt.toml`; run `make format` before pushing.
-- Prefer minimal, localized changes (avoid drive-by refactors in `components/`).
-- Use descriptive, scoped names for tests and changes (e.g. `native_backup::limiter::...`).
+- When working with each components (e.g. components/kvengine), lookup and fully read `MAINTAINER_GUIDE.md` inside (if exists) first, e.g. `components/kvengine/MAINTAINER_GUIDE.md`.
+  It helps you understand the whole codebase architecture.
+  It is critical to learn design decisions and invariants of each component before you plan or start changes to ensure you are on the right track.
+- Update the MAINTAINER_GUIDE.md after your changes if necessary.
+- Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
+- Always ensure format and lint is ok (`make format` and `make clippy`) before you finish your work.
+- **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
-## Testing Guidelines
+## Engineering Rules
 
-- Integration tests live under `tests/` and are registered in `tests/Cargo.toml` as `[[test]]` targets.
-- Some test targets require the `testexport` feature (enabled by default in `tests/Cargo.toml`).
+This project requires extremely high code quality and maintainability. Best engineering practices must be followed at all times.
+
+The rules below are some typical principles. They are not exhaustive, and you must always use your best judgment to **write the cleanest code possible**.
+
+### Core Principles: Simplicity & Readability
+
+- Boring Code - Obvious, self-explanatory > clever, minimize cognitive load
+- Single Responsibility - One function, one job
+- Explicit over Implicit - Clear is better than concise
+- Meaningful Abstractions - Only when they reduce cognitive load
+- Keep DRY - Only if it does not conflict with the above principles
+
+### Better Maintainability
+
+- Keep the public API surface minimal; prefer reusing existing methods
+  - Prefer `pub` over `pub(crate)` unless there is a strong reason; avoid hacky visibility levels
+- Don't treat "looks similar" as "equivalent"
+- Abstractions must be meaningful
+- Keep certainty, single source of truth - e.g. don't introduce "optional" unless absolutely necessary
+- Always add clear, concise and explicit doc comments for public APIs, complex logic, and non-obvious code
+
+For non-refactor tasks:
+
+- Prefer minimal, necessary, localized changes (avoid drive-by refactors in `components/`)
+- Follow existing code patterns, even if they are not ideal or party against our principles
+  - Do your best to trade off between "ideal code", "consistent codebase", "only change what is necessary"
+  - Point out any refactor chance you discovered after finishing your work, avoid changing them in the same work. Let human decides later.
+
+### Naming Symbols
+
+- Choosing the name that needs the least explanation, consider: verb clarity, noun specificity, context
 - Name tests by behavior and expectation (e.g. `test_restore_keyspace_with_failed_store`).
-- Prefer targeted runs during iteration (use `cargo nextest run ... -E 'test(...)'`).
 
-## Commit & Pull Request Guidelines
-
-- Commit subjects commonly follow `area: summary (#NNNN)` (e.g. `rfengine: ... (#4123)`), or multi-area `a,b: ...`.
-- PRs should include: problem statement, approach, and test evidence (exact command used).
-- Link the relevant issue/PR number when applicable.
-
-## Configuration Tips
+## Tips
 
 - Many integration tests spin up in-process clusters and an object-store mock; keep files/ports under temp dirs.
 - For panic debugging, set `LOG_FILE=/tmp/test.log` to capture logs (panic hook may exit via `_exit(1)`).

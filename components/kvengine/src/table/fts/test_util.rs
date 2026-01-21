@@ -267,7 +267,9 @@ impl TestWriteBatchBuilder {
         );
         for e in &self.entries {
             let val = Value::new_with_meta_version(e.meta, e.version, 0, e.value.as_slice());
-            builder.add(WRITE_CF, InnerKey::from_inner_buf(&e.key), &val, None);
+            builder
+                .add(WRITE_CF, InnerKey::from_inner_buf(&e.key), &val, None)
+                .unwrap();
         }
         let (_, data) = builder.finish();
         let file = Arc::new(InMemFile::new(file_id, data));

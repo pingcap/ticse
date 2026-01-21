@@ -105,9 +105,6 @@ To debug integration test failures step by step, you could add debug logs with t
 
 ## Style / API reminders
 
-- Keep the public API surface minimal; prefer reusing existing methods instead of adding new ones.
-- Prefer `pub` over `pub(crate)` unless there is a strong reason; avoid hacky visibility levels.
-- Follow existing code patterns; don't invent new styles unless necessary or explicitly requested.
 - **Query object creation**: Use proper `FtsQueryInfo` setup for different query types
 - **Search validation**: Verify both document presence and absence in search results
 - **Multi-index isolation**: Ensure searches in one index don't return results from other indexes

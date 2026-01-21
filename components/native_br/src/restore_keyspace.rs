@@ -50,7 +50,8 @@ use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async, time::Instant,
+    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
+    sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 
@@ -1081,9 +1082,12 @@ impl BackupCluster {
             ));
             self.meta_applier = Some(meta_applier.clone());
             self.meta_sender = Some(sender);
-            thread::spawn(move || {
-                meta_applier.run();
-            });
+            std::thread::Builder::new()
+                .name("native-br-handler".into())
+                .spawn_wrapper(move || {
+                    meta_applier.run();
+                })
+                .unwrap();
 
             self.kv_engine = Some(kv_engine);
         }
