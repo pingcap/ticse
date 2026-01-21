@@ -153,7 +153,8 @@ impl Preprocessor {
         };
         let tag = shard_meta.tag();
         let region_id = shard_meta.id;
-        let low_idx = shard_meta.data_sequence.saturating_add(1);
+        // Recover from parent (if there is, as merge target region).
+        let low_idx = shard_meta.data_persisted_log_index().saturating_add(1);
         let high_idx = synced_index.saturating_add(1); // exclusive
         if low_idx >= high_idx {
             return Ok(());
