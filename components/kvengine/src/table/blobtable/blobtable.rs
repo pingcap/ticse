@@ -330,9 +330,9 @@ impl BlobTable {
         };
 
         let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(data_bound);
-        let start_off = self.index.get_block_addr(first_block).curr_off as u64;
+        let start_off = self.index.get_block_addr_for_blob(first_block) as u64;
         let end_off = if exclusive_last_block < self.index.num_blocks() {
-            self.index.get_block_addr(exclusive_last_block).curr_off as u64
+            self.index.get_block_addr_for_blob(exclusive_last_block) as u64
         } else {
             self.meta_offset() as u64
         };
@@ -403,9 +403,12 @@ impl BlobPrefetcher {
                     blob_table.id()
                 )
             });
+            // No prefetch for IA files to avoid read excess segment boundary.
+            // TODO: Support read up to segment boundary for better prefetching.
+            let prefetch_size = self.prefetch_size * file.is_sync() as usize;
             let len = cmp::min(
-                cmp::max(self.prefetch_size, data_size),
-                file.size() as usize - blob_ref.offset as usize,
+                cmp::max(prefetch_size, data_size),
+                blob_table.meta_offset() as usize - blob_ref.offset as usize,
             );
             if len != buffer.len() {
                 buffer.resize(len, 0);
