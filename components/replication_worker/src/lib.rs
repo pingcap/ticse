@@ -53,7 +53,8 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_client::{
-    TransactionClient, backoff::OPTIMISTIC_BACKOFF, proto::kvrpcpb as client_kvrpcpb,
+    TransactionClient as TxnClient, backoff::OPTIMISTIC_BACKOFF,
+    transaction::LockInfo as TxnLockInfo,
 };
 use tikv_util::{
     box_try,
@@ -67,17 +68,6 @@ use crate::{
     delegate::{InitId, RequestId},
     metrics::{REP_LIVE_LOCKS, REP_RESOLVED_LOCKS},
 };
-
-#[derive(Clone, Default)]
-struct ApiV2NoPrefixCodec {}
-
-impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
-    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
-        req.set_api_version(client_kvrpcpb::ApiVersion::V2);
-    }
-}
-
-type TxnClient = TransactionClient<ApiV2NoPrefixCodec>;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -376,13 +366,12 @@ impl ReplicationService {
             } = security_config;
             client_config = client_config.with_security(ca_path, cert_path, key_path);
         }
-        let txn_client = box_try!(runtime.block_on(
-            tikv_client::TransactionClient::new_with_codec(
+        let txn_client = box_try!(
+            runtime.block_on(TxnClient::new_with_config_api_v2_no_prefix(
                 pd_endpoints.clone(),
                 client_config.clone(),
-                ApiV2NoPrefixCodec::default(),
-            )
-        ));
+            ))
+        );
         Ok(Self {
             kv,
             scheduler,
@@ -879,8 +868,8 @@ pub async fn bootstrap(
     Ok(())
 }
 
-fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> client_kvrpcpb::LockInfo {
-    client_kvrpcpb::LockInfo {
+fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
+    TxnLockInfo {
         primary_lock: lock.take_primary_lock(),
         lock_version: lock.get_lock_version(),
         key: lock.take_key(),
@@ -892,5 +881,6 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> client_kvrpcpb::Lo
         min_commit_ts: lock.get_min_commit_ts(),
         secondaries: lock.take_secondaries().into_iter().collect(),
         is_txn_file: lock.get_is_txn_file(),
+        duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
     }
 }
