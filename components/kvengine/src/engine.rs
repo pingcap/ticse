@@ -25,7 +25,10 @@ use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{HandyRwLock, box_err, mpsc, sys::thread::StdThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    HandyRwLock, box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper,
+    time::Instant,
+};
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -223,7 +226,7 @@ impl Engine {
         }
         en.add_worker_handle(
             thread::Builder::new()
-                .name("free_mem".to_string())
+                .name("free-mem".to_string())
                 .spawn_wrapper(move || {
                     free_mem(free_rx);
                 })
@@ -296,7 +299,7 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
-            std::thread::spawn(move || {
+            spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
                 let shard = engine
                     .load_and_ingest_shard(&meta, load_table_filter, recoverer.meta_pack_reader())
@@ -850,7 +853,7 @@ impl EngineCore {
             let id = fids.pop().unwrap();
             builder.reset(id);
             while iter.valid() {
-                builder.add(iter.key(), &iter.value(), None);
+                builder.add(iter.key(), &iter.value(), None)?;
                 iter.next();
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());

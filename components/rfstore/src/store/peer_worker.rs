@@ -270,7 +270,7 @@ impl RaftWorker {
             self.sent_aux_task.push(false);
             let props = tikv_util::thread_group::current_properties();
             let aux_handle = std::thread::Builder::new()
-                .name(format!("raftstore_{}", i + 1))
+                .name(format!("raft-aux-worker-{}", i + 1))
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     aux_worker.run()

@@ -3,7 +3,11 @@
 use std::time::Duration;
 
 use online_config::OnlineConfig;
-use raftstore::{coprocessor, store::config::SPLIT_REGION_MAX_KEYS_DEF};
+use raftstore::{
+    coprocessor,
+    coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
+    store::config::SPLIT_REGION_MAX_KEYS_DEF,
+};
 use serde::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use time::Duration as TimeDuration;
@@ -143,6 +147,10 @@ pub struct Config {
     pub skip_storage_size_metrics_threshold: ReadableSize,
 }
 
+// WARNING:
+// These default values will be replaced by raftstore::Config through the
+// `from_old` method at tikv-server startup. DO NOT rely on these default
+// values.
 impl Default for Config {
     fn default() -> Config {
         Config {
@@ -170,8 +178,8 @@ impl Default for Config {
             split_region_check_tick_interval: ReadableDuration::secs(3),
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
-            region_split_size: ReadableSize::mb(256),
-            region_split_keys: 2_560_000,
+            region_split_size: ReadableSize::mb(SPLIT_SIZE_MB),
+            region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             enable_region_bucket: false,
             region_bucket_size: ReadableSize::mb(96),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),

@@ -14,7 +14,6 @@ use kvengine::{
         },
     },
 };
-use log_wrappers::hex_encode_upper;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::{common::get_file_data_from_dfs, stats::format_size};
@@ -105,19 +104,19 @@ fn print_packed_summary(packed: &PackedFile) {
     println!("  pk_live_unique: {}", props.get_pk_live_unique());
     println!(
         "  smallest_lp_key: {}",
-        hex_encode_upper(props.get_smallest_lp_key())
+        log_wrappers::hex_encode_upper(props.get_smallest_lp_key())
     );
     println!(
         "  largest_lp_key: {}",
-        hex_encode_upper(props.get_largest_lp_key())
+        log_wrappers::hex_encode_upper(props.get_largest_lp_key())
     );
     println!(
         "  smallest_key: {}",
-        hex_encode_upper(props.get_smallest_key())
+        log_wrappers::hex_encode_upper(props.get_smallest_key())
     );
     println!(
         "  biggest_key: {}",
-        hex_encode_upper(props.get_biggest_key())
+        log_wrappers::hex_encode_upper(props.get_biggest_key())
     );
     println!(
         "  table_ids: {}",
@@ -158,7 +157,10 @@ async fn print_packed_lps(packed: &PackedFile, dump_handles: bool) {
 fn print_lp_summary(idx: usize, lp: &EPackedFileLp) {
     let props = lp.props();
     println!("  [LP {}]", idx);
-    println!("    lp_key: {}", hex_encode_upper(lp.lp_key()));
+    println!(
+        "    lp_key: {}",
+        log_wrappers::hex_encode_upper(lp.lp_key())
+    );
     println!("    table_id: {}", props.get_table_id());
     println!("    index_id: {}", props.get_index_id());
     println!("    is_int_handle: {}", props.get_is_int_handle());
@@ -202,14 +204,17 @@ fn print_dedicated_summary(file: &EDedicatedFile) {
     println!("  index_id: {}", props.get_index_id());
     println!("  pk_total: {}", props.get_pk_total());
     println!("  pk_live_unique: {}", props.get_pk_live_unique());
-    println!("  lp_key: {}", hex_encode_upper(props.get_lp_key()));
+    println!(
+        "  lp_key: {}",
+        log_wrappers::hex_encode_upper(props.get_lp_key())
+    );
     println!(
         "  smallest_key: {}",
-        hex_encode_upper(props.get_smallest_key())
+        log_wrappers::hex_encode_upper(props.get_smallest_key())
     );
     println!(
         "  biggest_key: {}",
-        hex_encode_upper(props.get_biggest_key())
+        log_wrappers::hex_encode_upper(props.get_biggest_key())
     );
 }
 
@@ -253,12 +258,20 @@ fn format_table_index_range(props: &kvenginepb::fts::PackedFilePropBlock) -> Str
 fn format_handle<Pk: PkType>(pk: Bytes) -> String {
     if Pk::IS_INT {
         match IntPk::decode(pk.as_ref()) {
-            Ok(v) => format!("{} (raw {})", v, hex_encode_upper(pk.as_ref())),
-            Err(_) => format!("raw {}", hex_encode_upper(pk.as_ref())),
+            Ok(v) => format!(
+                "{} (raw {})",
+                v,
+                log_wrappers::hex_encode_upper(pk.as_ref())
+            ),
+            Err(_) => format!("raw {}", log_wrappers::hex_encode_upper(pk.as_ref())),
         }
     } else {
         let utf8 = String::from_utf8_lossy(pk.as_ref());
-        format!("{} (raw {})", utf8, hex_encode_upper(pk.as_ref()))
+        format!(
+            "{} (raw {})",
+            utf8,
+            log_wrappers::hex_encode_upper(pk.as_ref())
+        )
     }
 }
 
