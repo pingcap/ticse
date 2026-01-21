@@ -11,7 +11,6 @@ use kvengine::{
         schema_file::{Schema, SchemaFile},
     },
 };
-use log_wrappers::hex_encode_upper;
 use tokio::runtime::Builder;
 
 use crate::{common::get_file_data_from_dfs, stats::format_size};
@@ -114,7 +113,10 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
         println!("[Table {}]", table_id);
         println!("  is_common_handle: {}", schema.is_common_handle());
         if let Some(last) = columnar.get_table_last_handle(table_id) {
-            println!("  last_handle_raw: {}", hex_encode_upper(last.as_slice()));
+            println!(
+                "  last_handle_raw: {}",
+                log_wrappers::hex_encode_upper(last.as_slice())
+            );
         }
         let head = args.head;
         runtime.block_on(dump_table_handles(&columnar, schema, head));
@@ -165,11 +167,11 @@ fn print_columnar_summary(file: &ColumnarFile) {
     );
     println!(
         "  smallest_key: {}",
-        hex_encode_upper(file.get_smallest().deref())
+        log_wrappers::hex_encode_upper(file.get_smallest().deref())
     );
     println!(
         "  biggest_key: {}",
-        hex_encode_upper(file.get_biggest().deref())
+        log_wrappers::hex_encode_upper(file.get_biggest().deref())
     );
     let mut table_ids = file.get_table_ids();
     table_ids.sort_unstable();
@@ -215,12 +217,15 @@ async fn dump_table_handles(columnar: &ColumnarFile, schema: Schema, head: Optio
                 let v = handles.get_int_handle_value(i);
                 (
                     v.to_string(),
-                    hex_encode_upper(handles.get_not_null_value(i)),
+                    log_wrappers::hex_encode_upper(handles.get_not_null_value(i)),
                 )
             } else {
                 (
-                    format!("raw {}", hex_encode_upper(handles.get_not_null_value(i))),
-                    hex_encode_upper(handles.get_not_null_value(i)),
+                    format!(
+                        "raw {}",
+                        log_wrappers::hex_encode_upper(handles.get_not_null_value(i))
+                    ),
+                    log_wrappers::hex_encode_upper(handles.get_not_null_value(i)),
                 )
             };
             let version = versions.get_version(i);
