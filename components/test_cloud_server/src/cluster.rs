@@ -64,7 +64,7 @@ use tikv_util::{
 
 use crate::{
     alloc_node_id_vec,
-    client::{ApiV2NoPrefixCodec, ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
+    client::{ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
     oss::{ObjectStorageService, prepare_dfs},
     scheduler::Scheduler,
@@ -778,10 +778,9 @@ impl ServerCluster {
 
     pub async fn new_txn_client(&self) -> ClusterTxnClient {
         let pd_endpoints = self.pd_endpoints().to_vec();
-        let client = tikv_client::TransactionClient::new_with_codec(
+        let client = tikv_client::TransactionClient::new_with_config_api_v2_no_prefix(
             pd_endpoints,
             tikv_client::Config::default(),
-            ApiV2NoPrefixCodec::default(),
         )
         .await
         .unwrap();

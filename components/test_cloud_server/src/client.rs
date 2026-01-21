@@ -39,12 +39,11 @@ use pd_client::{
     PdClient, check_regions_boundary,
     util::{RegionLike, compare_region_end_key},
 };
-use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
-    CheckLevel, IntoOwnedRange, TransactionOptions, proto::kvrpcpb::Mutation as KvMutation,
+    CheckLevel, IntoOwnedRange, TransactionOptions, transaction::Mutation as TxnMutation,
 };
 use tikv_util::{
     box_err,
@@ -2273,16 +2272,7 @@ impl ClusterClient {
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
 const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-#[derive(Clone, Default)]
-pub struct ApiV2NoPrefixCodec {}
-
-impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
-    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
-        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
-    }
-}
-
-type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
+type TxnClient = tikv_client::TransactionClient;
 
 /// ClusterTxnClient provides transaction operations.
 #[derive(Clone)]
@@ -2475,7 +2465,7 @@ impl ClusterTxnClient {
                 Err(elapsed) => {
                     let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
                     error!("{}", err_msg);
-                    return Err(tikv_client::Error::OtherError(err_msg));
+                    return Err(tikv_client::Error::StringError(err_msg));
                 }
             }
         }
@@ -2484,8 +2474,8 @@ impl ClusterTxnClient {
 
     async fn kv_mutate_inner(
         &self,
-        txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
-        muts: Vec<KvMutation>,
+        txn: &mut tikv_client::Transaction,
+        muts: Vec<TxnMutation>,
         started_commit: &mut bool,
     ) -> std::result::Result<(), tikv_client::Error> {
         if !*started_commit {
@@ -2500,13 +2490,12 @@ impl ClusterTxnClient {
     pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
-        let muts: Vec<KvMutation> = muts
+        let muts: Vec<TxnMutation> = muts
             .into_iter()
-            .map(|m| KvMutation {
-                op: m.op.value(),
-                key: m.key.to_vec(),
-                value: m.value.to_vec(),
-                ..Default::default()
+            .map(|m| match m.op {
+                kvrpcpb::Op::Put => TxnMutation::Put(m.key.to_vec().into(), m.value.to_vec()),
+                kvrpcpb::Op::Del => TxnMutation::Delete(m.key.to_vec().into()),
+                op => panic!("unsupported mutation op: {:?}", op),
             })
             .collect();
 
@@ -2589,17 +2578,25 @@ impl ClusterTxnClient {
             tikv_client::Error::MultipleKeyErrors(key_errors) => key_errors
                 .iter()
                 .all(|err| Self::is_kv_error_retryable(tag, err)),
-            tikv_client::Error::KeyError(key_err) => {
-                Self::is_key_error_retryable(tag, key_err.as_ref())
-            }
+            tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
             _ => false,
         }
     }
 
-    fn is_key_error_retryable(tag: &str, key_err: &tikv_client::proto::kvrpcpb::KeyError) -> bool {
+    fn is_key_error_retryable(tag: &str, err: &tikv_client::Error) -> bool {
+        // Avoid exposing tikv-client’s private proto types.
+        let tikv_client::Error::KeyError(key_err) = err else {
+            return false;
+        };
+
         let ok = !key_err.retryable.is_empty();
-        info!("{} ClusterTxnClient::is_key_error_retryable", tag; "key_err" => ?key_err, "ok" => ok);
+        info!(
+            "{} ClusterTxnClient::is_key_error_retryable",
+            tag;
+            "key_err" => ?key_err,
+            "ok" => ok
+        );
         ok
     }
 

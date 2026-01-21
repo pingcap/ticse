@@ -44,7 +44,9 @@ use schema::schema::{
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{BoundRange, Key, KvPair, TimestampExt, TransactionOptions, Value};
+use tikv_client::{
+    BoundRange, Key, KvPair, TimestampExt, TransactionClient, TransactionOptions, Value,
+};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
 use tokio::sync::Semaphore;
 
@@ -73,16 +75,7 @@ const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
 
-#[derive(Clone, Default)]
-pub struct ApiV2NoPrefixCodec {}
-
-impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
-    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
-        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
-    }
-}
-
-type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
+type TxnClient = TransactionClient;
 
 #[derive(Clone)]
 struct MetaFile {
@@ -455,10 +448,9 @@ impl SchemaManager {
             client_config = client_config.with_security(ca_path, cert_path, key_path);
         }
         let txn_client = runtime
-            .block_on(tikv_client::TransactionClient::new_with_codec(
+            .block_on(TransactionClient::new_with_config_api_v2_no_prefix(
                 endpoints.to_vec(),
                 client_config,
-                ApiV2NoPrefixCodec::default(),
             ))
             .unwrap();
         info!("SchemaManager started with config: {:?}", config);
@@ -590,8 +582,9 @@ impl SchemaManager {
         keyspace_id: u32,
         keyspace_shard_stats: &[ShardStatsLite],
     ) -> Option<Option<u64>> {
-        // Skip the default keyspace. The tikv-client not support the default keyspace
-        // with ApiV2NoPrefixCodec.
+        // Skip the default keyspace. The transactional client is created in
+        // api-v2-no-prefix mode, which doesn't support accessing the default
+        // keyspace.
         if keyspace_id == DEFAULT_KEYSPACE_ID {
             return None;
         }
