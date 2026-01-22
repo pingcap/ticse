@@ -176,4 +176,22 @@ lazy_static! {
             "Bucketed histogram of apply future running time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
+
+    pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_trigger_compaction_total",
+        "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
+    )
+    .unwrap();
+
+    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_wait_compaction_total",
+        "Counter for how many times ingest had to wait for an ongoing compaction"
+    )
+    .unwrap();
+
+    pub static ref INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_compaction_proposal_failed_total",
+        "Counter for how many times manual major compaction proposal failed for ingest"
+    )
+    .unwrap();
 }
