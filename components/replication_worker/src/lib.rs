@@ -455,7 +455,7 @@ impl ReplicationService {
             .unwrap_or_else(|| shard.outer_start.clone());
         let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
             .unwrap_or_else(|| shard.outer_end.clone());
-        let max_version = req.max_version;
+        let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
         let snap_access = shard.new_snap_access();
@@ -470,7 +470,7 @@ impl ReplicationService {
                         keyspace_prefix_len,
                         outer_start_key,
                         outer_end_key,
-                        max_version.into(),
+                        max_version,
                         limit,
                     )
                 })
