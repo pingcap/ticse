@@ -9,7 +9,9 @@
 //! - `s3_metadata`: S3 list/size/tagging operations
 //! - `s3_data`: S3 get/put/copy operations
 //! - `rfengine_write`: Write operations in rfengine
-//! - `rfengine_read`: Read operations in rfengine
+//!
+//! Note: rfengine_read is not included because it only triggers during WAL
+//! recovery (restart scenarios), not during normal stress test workloads.
 
 use engine_traits::error_injection::set_failpoint_rate;
 use slog_global::info;
@@ -57,7 +59,6 @@ pub const FAILPOINT_GROUPS: &[(&str, &[&str])] = &[
             "rfengine_manifest_update_error",
         ],
     ),
-    ("rfengine_read", &["rfengine_wal_read_io_error"]),
 ];
 
 /// Per-group error rates for failpoint injection.
@@ -69,7 +70,6 @@ pub struct FailpointGroupRates {
     pub s3_metadata: f64,
     pub s3_data: f64,
     pub rfengine_write: f64,
-    pub rfengine_read: f64,
 }
 
 impl Default for FailpointGroupRates {
@@ -81,7 +81,6 @@ impl Default for FailpointGroupRates {
             s3_metadata: 0.0,
             s3_data: 0.0,
             rfengine_write: 0.0,
-            rfengine_read: 0.0,
         }
     }
 }
@@ -96,7 +95,6 @@ impl FailpointGroupRates {
             s3_metadata: rate,
             s3_data: rate,
             rfengine_write: rate,
-            rfengine_read: rate,
         }
     }
 
@@ -109,7 +107,6 @@ impl FailpointGroupRates {
             "s3_metadata" => self.s3_metadata,
             "s3_data" => self.s3_data,
             "rfengine_write" => self.rfengine_write,
-            "rfengine_read" => self.rfengine_read,
             _ => 0.0,
         }
     }
@@ -123,7 +120,6 @@ impl FailpointGroupRates {
             "s3_metadata" => self.s3_metadata = rate,
             "s3_data" => self.s3_data = rate,
             "rfengine_write" => self.rfengine_write = rate,
-            "rfengine_read" => self.rfengine_read = rate,
             _ => {}
         }
     }
@@ -136,7 +132,6 @@ impl FailpointGroupRates {
             || self.s3_metadata > 0.0
             || self.s3_data > 0.0
             || self.rfengine_write > 0.0
-            || self.rfengine_read > 0.0
     }
 
     /// Get list of enabled group names.
@@ -159,9 +154,6 @@ impl FailpointGroupRates {
         }
         if self.rfengine_write > 0.0 {
             groups.push("rfengine_write");
-        }
-        if self.rfengine_read > 0.0 {
-            groups.push("rfengine_read");
         }
         groups
     }

@@ -253,7 +253,7 @@ pub struct StressConfig {
     /// Per-group failpoint error rates.
     ///
     /// Groups: kvengine_write, kvengine_read, kvengine_lifecycle,
-    /// s3_metadata, s3_data, rfengine_write, rfengine_read.
+    /// s3_metadata, s3_data, rfengine_write.
     pub failpoint_group_rates: FailpointGroupRates,
 
     /// Minimum interval before enabling failpoints (whitebox mode).
@@ -778,11 +778,6 @@ impl StressConfig {
                             config.failpoint_group_rates.rfengine_write = rate;
                         }
                     }
-                    "fp_rfengine_read_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.rfengine_read = rate;
-                        }
-                    }
                     "min_whitebox_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_whitebox_interval = Duration::from_secs(secs);
@@ -935,8 +930,6 @@ struct TomlFaultConfig {
     fp_s3_data_rate: f64,
     #[serde(default)]
     fp_rfengine_write_rate: f64,
-    #[serde(default)]
-    fp_rfengine_read_rate: f64,
 }
 
 impl TomlFaultConfig {
@@ -948,7 +941,6 @@ impl TomlFaultConfig {
             s3_metadata: self.fp_s3_metadata_rate,
             s3_data: self.fp_s3_data_rate,
             rfengine_write: self.fp_rfengine_write_rate,
-            rfengine_read: self.fp_rfengine_read_rate,
         }
     }
 }
@@ -1125,7 +1117,6 @@ impl From<StressConfig> for TomlStressConfig {
                 fp_s3_metadata_rate: config.failpoint_group_rates.s3_metadata,
                 fp_s3_data_rate: config.failpoint_group_rates.s3_data,
                 fp_rfengine_write_rate: config.failpoint_group_rates.rfengine_write,
-                fp_rfengine_read_rate: config.failpoint_group_rates.rfengine_read,
             },
             operations: TomlOperationsConfig {
                 write_only: config.write_only,
