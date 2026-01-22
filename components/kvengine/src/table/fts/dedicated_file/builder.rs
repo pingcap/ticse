@@ -114,6 +114,12 @@ impl WrittenSize for Vec<u8> {
     }
 }
 
+/// **NOTE:**
+///
+/// In the current version of Tantivy, the first 8 bytes of the .idx file are
+/// fixed as a footer. This constraint may become invalid after upgrading the
+/// Tantivy version. You can check whether this constraint is in effect using
+/// `test_idx_header_len_matches_postings_body`.
 const IDX_HEADER_LEN: u64 = 8;
 
 struct TermAlignedOffsetsBuilder {
@@ -183,22 +189,20 @@ impl TermAlignedOffsetsBuilder {
     }
 }
 
-fn file_slice_from_bytes(bytes: &Bytes) -> FileSlice {
-    FileSlice::from(BytesStableDeref::new(bytes.clone()))
-}
-
 fn build_term_aligned_offsets_from_term_file(
     term: &Bytes,
     idx: &Bytes,
     pos: &Bytes,
     target: u64,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    let term_body = strip_managed_footer(file_slice_from_bytes(term))?;
-    let idx_body = strip_managed_footer(file_slice_from_bytes(idx))?;
+    let term_body = strip_managed_footer(FileSlice::from(BytesStableDeref::new(term.clone())))?;
+    let idx_body = strip_managed_footer(FileSlice::from(BytesStableDeref::new(idx.clone())))?;
     let pos_body = if pos.is_empty() {
         None
     } else {
-        Some(strip_managed_footer(file_slice_from_bytes(pos))?)
+        Some(strip_managed_footer(FileSlice::from(
+            BytesStableDeref::new(pos.clone()),
+        ))?)
     };
 
     let term_composite = CompositeFile::open(&term_body)?;
@@ -220,13 +224,16 @@ fn build_term_aligned_offsets_from_term_file(
         None
     };
 
-    // Note: `term_composite.entries()` iterates over a hashmap and does not
-    // guarantee the order of entries. The offsets calculation for the
-    // `.idx/.pos` files must match the order of the entries. In the current
-    // implementation, the default tantivy index has only one entry (entries = 1),
-    // so out-of-order entries will not occur.
+    // A dedicated file describes only one index item, so there will only be one
+    // entry.
+    let term_entries_count = term_composite.entries().count();
+    if term_entries_count > 1 {
+        bail!(
+            "Dedicated File only include 1 index item, but got {} entries from term_composite.",
+            term_entries_count
+        );
+    }
 
-    // TODO: Support multiple entries() case.
     for (field, idx, term_range) in term_composite.entries() {
         let idx_range = idx_composite.file_range(field, idx).ok_or_else(|| {
             anyhow!(
@@ -812,7 +819,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
-    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir_with_document;
+    use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -1030,7 +1037,7 @@ mod tests {
         builder.add_pk(2, 8, true)?;
         builder.add_pk(3, 7, false)?;
 
-        let summary = builder.finish(&dummy_tantivy_dir_with_document(vec!["hello world"]))?;
+        let summary = builder.finish(&dummy_tantivy_dir())?;
         assert_eq!(summary.props.pk_total, 4);
         assert_eq!(summary.props.pk_live_unique, 2);
         Ok(())
@@ -1067,5 +1074,170 @@ mod tests {
         let mut builder = TermAlignedOffsetsBuilder::new(".idx", 16, 32).unwrap();
         let err = builder.push_term_end(0, 8, 32).unwrap_err();
         assert!(err.to_string().contains("exceeds file size"));
+    }
+
+    fn assert_range_in_segment(label: &str, offsets: &[u64], file_size: u64, start: u64, end: u64) {
+        assert!(
+            start <= end,
+            "{label} range start {start} > end {end}",
+            label = label,
+            start = start,
+            end = end
+        );
+        assert!(
+            end <= file_size,
+            "{label} range end {end} > file size {file_size}",
+            label = label,
+            end = end,
+            file_size = file_size
+        );
+        assert!(
+            !offsets.is_empty(),
+            "{label} offsets should include 0",
+            label = label
+        );
+
+        let mut seg_start = offsets[0];
+        let mut seg_end = file_size;
+        for window in offsets.windows(2) {
+            if start >= window[0] && start < window[1] {
+                seg_start = window[0];
+                seg_end = window[1];
+                break;
+            }
+        }
+        if start >= *offsets.last().unwrap() {
+            seg_start = *offsets.last().unwrap();
+            seg_end = file_size;
+        }
+
+        assert!(
+            start >= seg_start && end <= seg_end,
+            "{label} range [{start},{end}) crosses segment [{seg_start},{seg_end})",
+            label = label,
+            start = start,
+            end = end,
+            seg_start = seg_start,
+            seg_end = seg_end
+        );
+    }
+
+    #[test]
+    fn test_term_offsets_do_not_cross_min_segments() -> Result<()> {
+        let dir = dummy_tantivy_dir();
+        let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
+
+        let (idx_offsets, pos_offsets) =
+            build_term_aligned_offsets_from_term_file(&dir.term, &dir.idx, &dir.pos, 1)?;
+
+        let term_body =
+            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.term.clone())))?;
+        let idx_body =
+            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.idx.clone())))?;
+        let pos_body = if dir.pos.is_empty() {
+            None
+        } else {
+            Some(strip_managed_footer(FileSlice::from(
+                BytesStableDeref::new(dir.pos.clone()),
+            ))?)
+        };
+
+        let term_composite = CompositeFile::open(&term_body)?;
+        let idx_composite = CompositeFile::open(&idx_body)?;
+        let pos_composite = match &pos_body {
+            Some(body) => Some(CompositeFile::open(body)?),
+            None => None,
+        };
+
+        let idx_file_size = idx_body.num_bytes().get_bytes();
+        let pos_file_size = pos_body.as_ref().map(|body| body.num_bytes().get_bytes());
+
+        let mut checked_term = false;
+        for (field, idx, term_range) in term_composite.entries() {
+            let idx_range = idx_composite
+                .file_range(field, idx)
+                .expect("missing .idx composite entry");
+            let pos_range = match &pos_composite {
+                Some(composite) => Some(
+                    composite
+                        .file_range(field, idx)
+                        .expect("missing .pos composite entry"),
+                ),
+                None => None,
+            };
+
+            let term_slice = term_body.slice(term_range);
+            let term_dict = TermDictionary::open(term_slice)?;
+            let mut stream = term_dict.stream()?;
+
+            while let Some((_term, term_info)) = stream.next() {
+                checked_term = true;
+                let abs_idx_start =
+                    idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.start as u64;
+                let abs_idx_end =
+                    idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.end as u64;
+                assert_range_in_segment(
+                    "idx",
+                    &idx_offsets,
+                    idx_file_size,
+                    abs_idx_start,
+                    abs_idx_end,
+                );
+
+                if let (Some(pos_range), Some(pos_file_size)) = (pos_range.as_ref(), pos_file_size)
+                {
+                    let abs_pos_start =
+                        pos_range.start as u64 + term_info.positions_range.start as u64;
+                    let abs_pos_end = pos_range.start as u64 + term_info.positions_range.end as u64;
+                    assert_range_in_segment(
+                        "pos",
+                        &pos_offsets,
+                        pos_file_size,
+                        abs_pos_start,
+                        abs_pos_end,
+                    );
+                }
+            }
+        }
+
+        assert!(checked_term, "expected at least one term");
+        Ok(())
+    }
+
+    #[test]
+    fn test_idx_header_len_matches_postings_body() -> Result<()> {
+        let dir = dummy_tantivy_dir();
+        let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
+
+        let term_body =
+            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.term.clone())))?;
+        let idx_body =
+            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.idx.clone())))?;
+        let term_composite = CompositeFile::open(&term_body)?;
+        let idx_composite = CompositeFile::open(&idx_body)?;
+
+        let mut checked_entry = false;
+        for (field, idx, term_range) in term_composite.entries() {
+            checked_entry = true;
+            let idx_range = idx_composite
+                .file_range(field, idx)
+                .expect("missing .idx composite entry");
+
+            let term_slice = term_body.slice(term_range);
+            let term_dict = TermDictionary::open(term_slice)?;
+            let mut stream = term_dict.stream()?;
+
+            let mut last_postings_end = None;
+            while let Some((_term, term_info)) = stream.next() {
+                last_postings_end = Some(term_info.postings_range.end as u64);
+            }
+            let last_postings_end = last_postings_end.expect("expected at least one term in .term");
+
+            let idx_entry_len = idx_range.end as u64 - idx_range.start as u64;
+            assert_eq!(idx_entry_len, IDX_HEADER_LEN + last_postings_end);
+        }
+
+        assert!(checked_entry, "expected .term composite entries");
+        Ok(())
     }
 }
