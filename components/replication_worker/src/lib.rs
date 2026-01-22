@@ -489,14 +489,12 @@ impl ReplicationService {
         debug!("{} kv_scan_lock: resolving locks", tag;
             "count" => total_locks_count, "locks" => ?&locks[..locks.len().min(5)]);
 
+        // Use a zero start_ts to avoid push `min_commit_ts`.
+        let caller_start_ts = TxnTimestamp::from_version(0);
         let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
         let live_locks = box_try!(
             txn_client
-                .resolve_locks(
-                    client_locks,
-                    TxnTimestamp::from_version(max_version),
-                    OPTIMISTIC_BACKOFF
-                )
+                .resolve_locks(client_locks, caller_start_ts, OPTIMISTIC_BACKOFF)
                 .await
         );
 
