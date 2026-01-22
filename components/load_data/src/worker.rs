@@ -1912,7 +1912,18 @@ pub async fn get_leader_store(
     } else {
         leader.unwrap().store_id
     };
-    Ok(pd.get_store_async(store_id).await?)
+    if store_id == 0 {
+        return Err(Error::LeaderNotFound(region_id));
+    }
+    match pd.get_store_async(store_id).await {
+        Ok(store) => Ok(store),
+        Err(err) => {
+            if err.to_string().contains("invalid store ID 0") {
+                return Err(Error::LeaderNotFound(region_id));
+            }
+            Err(Error::PdError(err))
+        }
+    }
 }
 
 pub fn build_ingest_files(
@@ -2108,9 +2119,25 @@ pub fn verify_regions_boundary(
 
 #[cfg(test)]
 mod tests {
+    use futures::executor::block_on;
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
+
+    #[derive(Default)]
+    struct MockPdClient {}
+
+    impl security::GetSecurityManager for MockPdClient {}
+
+    impl PdClient for MockPdClient {
+        fn get_store_async(&self, _store_id: u64) -> pd_client::PdFuture<metapb::Store> {
+            Box::pin(async {
+                Err(pd_client::Error::Other(box_err!(
+                    "invalid store ID 0, not found"
+                )))
+            })
+        }
+    }
 
     #[test]
     fn test_verify_regions_boundary() {
@@ -2222,5 +2249,15 @@ mod tests {
         assert_eq!(groups[1].len(), 3);
         assert_eq!(groups[2].len(), 1);
         assert_eq!(groups[3].len(), 2);
+    }
+
+    #[test]
+    fn test_get_leader_store_maps_invalid_store_id_error() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient::default());
+        let mut leader = metapb::Peer::default();
+        leader.set_store_id(1);
+
+        let res = block_on(get_leader_store(pd_client, 42, Some(&leader)));
+        assert!(matches!(res, Err(Error::LeaderNotFound(42))));
     }
 }
