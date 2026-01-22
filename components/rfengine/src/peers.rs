@@ -11,7 +11,7 @@ use bytes::Bytes;
 use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::eraftpb::Entry;
-use tikv_util::{defer, info, time::Instant};
+use tikv_util::{debug, defer, time::Instant};
 
 use crate::{
     Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
@@ -125,7 +125,7 @@ impl RaftPeers {
             .load()
             .get(&peer_id)
             .and_then(|files| rlog_by_entry_index(files, index))?;
-        info!(
+        debug!(
             "Fetching term for peer_id {} index: {} from offloaded rlog file {:?}",
             peer_id, index, file
         );
@@ -378,7 +378,7 @@ impl RaftPeers {
         let first_idx_in_mem = peer_data.raft_logs.first_index();
         let need_read_from_disk = first_idx_in_mem == 0 || low < first_idx_in_mem;
         if need_read_from_disk {
-            info!(
+            debug!(
                 "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
                 peer_id, low, high, first_idx_in_mem
             );
@@ -397,7 +397,7 @@ impl RaftPeers {
             )?;
             let mut expected_idx = disk_fetch_low;
             for (range, peer_file) in read_plan {
-                info!(
+                debug!(
                     "peer {}: loading offloaded entries [{},{}] from file={:?}",
                     peer_id, range.start, range.end, peer_file
                 );

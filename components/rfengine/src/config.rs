@@ -119,11 +119,14 @@ pub struct Config {
     /// older WAL files to disk. Due to factors such as WAL compression, this
     /// mechanism is best-effort and the limit should be considered soft.
     ///
-    /// Should be a multiple of the WAL file size (`target_file_size`); if not,
-    /// it will be rounded up. It is recommended to set it to at least 4× the
-    /// WAL file size. Smaller values are allowed, but offloading may be delayed
-    /// until the corresponding rlog files are generated (i.e., after WAL
-    /// compaction).
+    /// This value is converted into the maximum number of WAL epochs that can
+    /// be kept in memory by dividing it by the WAL file size (target_file_size)
+    /// and rounding up. In other words, the effective in-memory rlog limit
+    /// is always an integer multiple of the WAL file size.
+    ///
+    /// It is recommended to set this value to at least 4× the WAL file size.
+    /// Smaller values are allowed, but rlog offloading may be delayed until the
+    /// corresponding rlog files are generated (i.e., after WAL compaction).
     ///
     /// Default: "0MB" (disabled)
     pub rlog_soft_memory_limit: ReadableSize,
