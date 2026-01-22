@@ -19,11 +19,11 @@
 
 use std::{
     cell::RefCell,
-    collections::{hash_map::DefaultHasher, BTreeMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
     hash::{Hash, Hasher},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        Mutex, OnceLock, RwLock,
     },
 };
 
@@ -32,6 +32,23 @@ use slog_global::info;
 use tikv_util::sys::thread::hook_thread_start;
 
 static DETERMINISTIC_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Per-failpoint error rates. When set, overrides the thread-level default
+/// rate.
+static FAILPOINT_RATES: OnceLock<RwLock<HashMap<String, f64>>> = OnceLock::new();
+
+/// Set error rate for a specific failpoint.
+pub fn set_failpoint_rate(name: &str, rate: f64) {
+    let rates = FAILPOINT_RATES.get_or_init(|| RwLock::new(HashMap::new()));
+    rates.write().unwrap().insert(name.to_string(), rate);
+}
+
+/// Get error rate for a failpoint. Returns None if not specifically configured.
+fn get_failpoint_rate(name: &str) -> Option<f64> {
+    FAILPOINT_RATES
+        .get()
+        .and_then(|rates| rates.read().unwrap().get(name).copied())
+}
 
 // Background thread config. Set once by enable_deterministic_with_seed().
 // - Hook-based init: thread-start hook uses these to initialize each thread
@@ -241,9 +258,21 @@ macro_rules! inject_io_error_return {
 }
 
 /// Decide whether to trigger a configured failpoint at this call site.
+///
+/// Rate priority:
+/// 1. Per-failpoint rate (if configured via `set_failpoint_rate()`)
+/// 2. Thread-level default rate (from `init_thread()` or background config)
 pub fn should_inject(name: &str) -> bool {
     if !DETERMINISTIC_ENABLED.load(Ordering::Relaxed) {
         return true;
+    }
+
+    // Check per-failpoint rate first.
+    let fp_rate = get_failpoint_rate(name);
+    if let Some(rate) = fp_rate {
+        if rate <= 0.0 {
+            return false;
+        }
     }
 
     THREAD_STATE.with(|state| {
@@ -257,7 +286,7 @@ pub fn should_inject(name: &str) -> bool {
             }
             let error_rate =
                 f64::from_bits(BACKGROUND_THREAD_ERROR_RATE_BITS.load(Ordering::Relaxed));
-            if error_rate <= 0.0 {
+            if error_rate <= 0.0 && fp_rate.is_none() {
                 return false;
             }
             // Use fallback seed directly (no thread-name hashing) for simplicity.
@@ -271,10 +300,14 @@ pub fn should_inject(name: &str) -> bool {
             Some(state) => state,
             None => return false,
         };
-        if state.error_rate <= 0.0 {
+
+        // Use per-failpoint rate if set, otherwise use thread default.
+        let effective_rate = fp_rate.unwrap_or(state.error_rate);
+        if effective_rate <= 0.0 {
             return false;
         }
-        let should = state.rng.gen::<f64>() < state.error_rate;
+
+        let should = state.rng.gen::<f64>() < effective_rate;
         if should {
             record_hit(name);
         }

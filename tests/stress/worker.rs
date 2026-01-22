@@ -1146,12 +1146,24 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         std::thread::sleep(config.min_whitebox_interval);
         let seed = config.seed.unwrap_or(0);
         engine_error_injection::reset_failpoint_hits();
-        engine_error_injection::enable_deterministic_with_seed(seed, config.failpoint_error_rate);
-        error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
+
+        // Use per-group rates if any are set, otherwise use legacy uniform rate.
+        let effective_rate = if config.failpoint_group_rates.any_enabled() {
+            error_injection::configure_failpoints_with_group_rates(&config.failpoint_group_rates);
+            // Use a small positive rate for thread RNG initialization.
+            // Per-failpoint rates override this in should_inject().
+            0.01
+        } else {
+            error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
+            config.failpoint_error_rate
+        };
+        engine_error_injection::enable_deterministic_with_seed(seed, effective_rate);
+
         info!(
             "Failpoints enabled after grace period";
             "min_whitebox_interval" => ?config.min_whitebox_interval,
-            "rate" => config.failpoint_error_rate
+            "legacy_rate" => config.failpoint_error_rate,
+            "group_rates_enabled" => config.failpoint_group_rates.any_enabled()
         );
     }
 

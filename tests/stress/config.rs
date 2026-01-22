@@ -9,6 +9,8 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::error_injection::FailpointGroupRates;
+
 /// Fault injection mode configuration.
 #[derive(Clone, Debug)]
 pub struct FaultMode {
@@ -243,7 +245,16 @@ pub struct StressConfig {
     pub seed: Option<u64>,
 
     /// Failpoint error rate (e.g., 0.001 = 1 in 1000 operations).
+    ///
+    /// This is a legacy option that sets all groups to the same rate.
+    /// Use per-group rates (fp_*_rate) for finer control.
     pub failpoint_error_rate: f64,
+
+    /// Per-group failpoint error rates.
+    ///
+    /// Groups: kvengine_write, kvengine_read, kvengine_lifecycle,
+    /// s3_metadata, s3_data, rfengine_write, rfengine_read.
+    pub failpoint_group_rates: FailpointGroupRates,
 
     /// Minimum interval before enabling failpoints (whitebox mode).
     ///
@@ -313,6 +324,7 @@ impl Default for StressConfig {
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05,
+            failpoint_group_rates: FailpointGroupRates::default(),
             min_whitebox_interval: Duration::from_secs(1),
             log_allowlist_path: Some(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
@@ -736,6 +748,41 @@ impl StressConfig {
                             config.failpoint_error_rate = rate;
                         }
                     }
+                    "fp_kvengine_write_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.kvengine_write = rate;
+                        }
+                    }
+                    "fp_kvengine_read_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.kvengine_read = rate;
+                        }
+                    }
+                    "fp_kvengine_lifecycle_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.kvengine_lifecycle = rate;
+                        }
+                    }
+                    "fp_s3_metadata_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.s3_metadata = rate;
+                        }
+                    }
+                    "fp_s3_data_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.s3_data = rate;
+                        }
+                    }
+                    "fp_rfengine_write_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.rfengine_write = rate;
+                        }
+                    }
+                    "fp_rfengine_read_rate" => {
+                        if let Ok(rate) = value.parse::<f64>() {
+                            config.failpoint_group_rates.rfengine_read = rate;
+                        }
+                    }
                     "min_whitebox_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_whitebox_interval = Duration::from_secs(secs);
@@ -876,6 +923,34 @@ struct TomlFaultConfig {
     failpoint_error_rate: f64,
     #[serde(default = "default_min_whitebox_interval_secs")]
     min_whitebox_interval_secs: u64,
+    #[serde(default)]
+    fp_kvengine_write_rate: f64,
+    #[serde(default)]
+    fp_kvengine_read_rate: f64,
+    #[serde(default)]
+    fp_kvengine_lifecycle_rate: f64,
+    #[serde(default)]
+    fp_s3_metadata_rate: f64,
+    #[serde(default)]
+    fp_s3_data_rate: f64,
+    #[serde(default)]
+    fp_rfengine_write_rate: f64,
+    #[serde(default)]
+    fp_rfengine_read_rate: f64,
+}
+
+impl TomlFaultConfig {
+    fn failpoint_group_rates(&self) -> FailpointGroupRates {
+        FailpointGroupRates {
+            kvengine_write: self.fp_kvengine_write_rate,
+            kvengine_read: self.fp_kvengine_read_rate,
+            kvengine_lifecycle: self.fp_kvengine_lifecycle_rate,
+            s3_metadata: self.fp_s3_metadata_rate,
+            s3_data: self.fp_s3_data_rate,
+            rfengine_write: self.fp_rfengine_write_rate,
+            rfengine_read: self.fp_rfengine_read_rate,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -971,6 +1046,7 @@ impl From<TomlStressConfig> for StressConfig {
             max_blackbox_interval: Duration::from_secs(toml.fault.max_blackbox_interval_secs),
             fault_mode,
             failpoint_error_rate: toml.fault.failpoint_error_rate,
+            failpoint_group_rates: toml.fault.failpoint_group_rates(),
             min_whitebox_interval: Duration::from_secs(toml.fault.min_whitebox_interval_secs),
             ingest_one_in: toml.operations.ingest_one_in,
             flush_one_in: toml.operations.flush_one_in,
@@ -1043,6 +1119,13 @@ impl From<StressConfig> for TomlStressConfig {
                 max_blackbox_interval_secs: config.max_blackbox_interval.as_secs(),
                 failpoint_error_rate: config.failpoint_error_rate,
                 min_whitebox_interval_secs: config.min_whitebox_interval.as_secs(),
+                fp_kvengine_write_rate: config.failpoint_group_rates.kvengine_write,
+                fp_kvengine_read_rate: config.failpoint_group_rates.kvengine_read,
+                fp_kvengine_lifecycle_rate: config.failpoint_group_rates.kvengine_lifecycle,
+                fp_s3_metadata_rate: config.failpoint_group_rates.s3_metadata,
+                fp_s3_data_rate: config.failpoint_group_rates.s3_data,
+                fp_rfengine_write_rate: config.failpoint_group_rates.rfengine_write,
+                fp_rfengine_read_rate: config.failpoint_group_rates.rfengine_read,
             },
             operations: TomlOperationsConfig {
                 write_only: config.write_only,
