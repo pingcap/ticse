@@ -17,6 +17,7 @@ use rand::{distributions::Distribution, rngs::StdRng, Rng, SeedableRng};
 use zipf::ZipfDistribution;
 
 use crate::config::{KeyDistribution, StressConfig};
+use crate::value::{generate_value_with_size, MIN_VALUE_SIZE};
 
 /// Types of operations supported by the stress test.
 #[derive(Debug, Clone)]
@@ -125,6 +126,8 @@ pub struct WorkloadGenerator {
     write_batch_max: usize,
     write_only: bool,
     ingest_next_key: u64,
+    /// Next value_base for deterministic value generation (RocksDB pattern).
+    next_value_base: u32,
 }
 
 impl WorkloadGenerator {
@@ -177,6 +180,8 @@ impl WorkloadGenerator {
             write_batch_max: config.write_batch_max,
             write_only: config.write_only,
             ingest_next_key: 0,
+            // Initialize value_base from thread_seed for deterministic sequence.
+            next_value_base: thread_seed as u32,
         }
     }
 
@@ -338,17 +343,28 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a random value of the configured size.
+    /// Generate a deterministic value using RocksDB's value_base pattern.
+    ///
+    /// The value embeds a `value_base` (u32) in its first 4 bytes, allowing:
+    /// - Reproducible value generation (same value_base → same value)
+    /// - Value integrity verification (detect corruption)
+    ///
+    /// Value size is determined by value_base within [min, max] range.
     fn generate_value(&mut self) -> Vec<u8> {
+        let value_base = self.next_value_base;
+        self.next_value_base = self.next_value_base.wrapping_add(1);
+
+        // Determine size deterministically from value_base.
         let size = if self.value_size_min == self.value_size_max {
             self.value_size_min
         } else {
-            self.rng
-                .gen_range(self.value_size_min..=self.value_size_max)
+            let range = self.value_size_max - self.value_size_min + 1;
+            self.value_size_min + (value_base as usize % range)
         };
-        let mut value = vec![0u8; size];
-        self.rng.fill(&mut value[..]);
-        value
+
+        // Ensure minimum size for value_base storage.
+        let size = size.max(MIN_VALUE_SIZE);
+        generate_value_with_size(value_base, size)
     }
 
     /// Returns true with probability 1/n (RocksDB-style OneInOpt).

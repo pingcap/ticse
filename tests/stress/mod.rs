@@ -147,6 +147,7 @@ mod refstore;
 mod report;
 mod state_validator;
 mod validator;
+mod value;
 mod worker;
 mod workload;
 
