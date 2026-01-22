@@ -435,6 +435,8 @@ impl ReplicationService {
         txn_client: Arc<TxnClient>,
         req: ScanLockRequest,
     ) -> Result<ScanLockResponse> {
+        const SCAN_LOCKS_MAX_LIMIT: usize = 65536;
+
         let region_id = req.get_context().get_region_id();
         tikv_util::set_current_region(region_id);
 
@@ -454,12 +456,14 @@ impl ReplicationService {
             .unwrap_or_else(|| shard.outer_end.clone());
         let snap_access = shard.new_snap_access();
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
+        let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
         let locks = Self::scan_locks(
             snap_access,
             keyspace_prefix_len,
             outer_start_key,
             outer_end_key,
+            limit,
         );
         if locks.is_empty() {
             return Ok(ScanLockResponse::default());
@@ -499,13 +503,12 @@ impl ReplicationService {
         keyspace_prefix_len: usize,
         outer_start_key: Bytes,
         outer_end_key: Bytes,
+        limit: usize,
     ) -> Vec<kvproto::kvrpcpb::LockInfo> {
-        const SCAN_LOCK_MAX_BATCH_SIZE: usize = 256;
-
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);
         let mut locks = Vec::new();
-        while lock_iter.valid() && locks.len() < SCAN_LOCK_MAX_BATCH_SIZE {
+        while lock_iter.valid() && locks.len() < limit {
             let key = lock_iter.key().to_vec();
             let inner_lock_key = &key[keyspace_prefix_len..];
             if is_index_key(inner_lock_key) {
@@ -514,6 +517,7 @@ impl ReplicationService {
             }
             let lock_val = lock_iter.val().to_vec();
             let lock = Lock::parse(&lock_val).unwrap();
+            // Only Put/Delete locks need to be resolved.
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
                 continue;
