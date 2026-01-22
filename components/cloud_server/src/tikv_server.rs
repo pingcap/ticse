@@ -53,8 +53,8 @@ use prometheus::labels;
 use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
-    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
-    TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
+    TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
@@ -1392,7 +1392,51 @@ impl TikvServer {
         // Read
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
-        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
+        let mut read_subscriber = ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+
+        // Initialize CPU throttle manager if enabled
+        if config.resource_control.get_cpu_throttle_enabled() {
+            use resource_control::CpuThrottleConfig;
+            use std::collections::HashMap;
+
+            let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
+
+            // Convert global millicores to us per 100ms
+            let global_cpu_us = CpuThrottleConfig::millicores_to_us_per_interval(
+                cpu_throttle_config.global_cpu_millicores,
+                cpu_throttle_config.refill_interval_ms,
+            );
+
+            // Parse keyspace quotas from config string
+            // Note: parse_keyspace_quotas already converts millicores to us per interval
+            let keyspace_cpu_us: HashMap<u32, u64> = CpuThrottleConfig::parse_keyspace_quotas(
+                &cpu_throttle_config.keyspace_cpu_quotas,
+                cpu_throttle_config.refill_interval_ms,
+            );
+
+            let keyspace_count = keyspace_cpu_us.len();
+
+            // Create CpuThrottleManager with parsed config
+            let cpu_throttle_manager = Arc::new(CpuThrottleManager::new(
+                cpu_throttle_config,
+                global_cpu_us,
+                keyspace_cpu_us,
+            ));
+
+            // Inject into ReadLimiter
+            read_limiter.set_cpu_throttle_manager(cpu_throttle_manager.clone());
+
+            // Inject into ReadSubscriber
+            read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
+
+            info!(
+                "CPU throttle manager initialized with global_cpu_us: {}, keyspace count: {}",
+                global_cpu_us,
+                keyspace_count
+            );
+        }
+
+        resource_controller.set_read_limiter(read_limiter.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,

@@ -16,4 +16,53 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+
+    // CPU Throttle Metrics
+    pub static ref CPU_THROTTLE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_allocations_total",
+        "Total CPU throttle token allocations (success or failure)",
+        &["result"]  // result: success, global_exhausted, keyspace_exhausted, fair_share_exceeded
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_refill_rate_adjustments_total",
+        "Total refill rate adjustments due to dynamic adjustment",
+        &["level", "direction"]  // level: global/keyspace, direction: increase/decrease
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_FAIR_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_fair_allocations_total",
+        "Total fair allocation triggers when global CPU > threshold",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_BURST_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_burst_total",
+        "Total burst allocations when keyspace quota exhausted but global available",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_BURST_TOKENS_USED: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_burst_tokens_used_total",
+        "Total CPU tokens used in burst mode (in microseconds)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref CPU_USAGE_MONITOR_GLOBAL: prometheus::Gauge = register_gauge!(
+        "tikv_cpu_usage_monitor_global_ratio",
+        "Global CPU usage ratio (0.0 - 1.0)"
+    )
+    .unwrap();
+
+    pub static ref CPU_USAGE_MONITOR_KEYSPACE: prometheus::GaugeVec = register_gauge_vec!(
+        "tikv_cpu_usage_monitor_keyspace_ratio",
+        "Per-keyspace CPU usage ratio (0.0 - 1.0)",
+        &["keyspace_id"]
+    )
+    .unwrap();
 }

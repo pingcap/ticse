@@ -10,6 +10,7 @@ use tikv_util::{info, sys::SysQuota};
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, Config, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
     TransferLeaderLimiter,
+    metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
     usage::{KeyspaceInstantUsages, Usages},
 };
 
@@ -26,6 +27,7 @@ pub struct ReadSubscriberData {
     pub(crate) cpu_severity: Severity,
     pub(crate) usages: KeyspaceInstantUsages,
     pub(crate) read_limiter: ReadLimiter,
+    pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
 }
 
 impl ReadSubscriberData {
@@ -38,9 +40,14 @@ impl ReadSubscriberData {
             cpu_severity: Default::default(),
             usages: Default::default(),
             read_limiter,
+            cpu_throttle_manager: None,
         };
         subscriber.update_config(&config);
         subscriber
+    }
+
+    pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        self.cpu_throttle_manager = Some(manager);
     }
 
     pub fn update_config(&mut self, new_config: &Config) {
@@ -87,6 +94,17 @@ impl ReadSubscriberData {
                     read_pool_cpu_ratio,
                     self.cpu_severity,
                 );
+
+                // Update CPU usage gauge metric
+                CPU_USAGE_MONITOR_GLOBAL.set(read_pool_cpu_ratio);
+
+                // Update CPU throttle manager with global CPU ratio
+                if let Some(ref manager) = self.cpu_throttle_manager {
+                    // For now, just update with the global ratio
+                    // The keyspace ratios will be updated when we receive Keyspace usages
+                    manager.update_usage(read_pool_cpu_ratio, std::collections::HashMap::new());
+                    manager.adjust_refill_rates();
+                }
             }
             Usages::Keyspace { usages } => {
                 self.usages = usages.clone();
@@ -96,6 +114,45 @@ impl ReadSubscriberData {
                     usages.total(),
                     self.cpu_severity
                 );
+
+                // Update CPU throttle manager with keyspace CPU ratios
+                if let Some(ref manager) = self.cpu_throttle_manager {
+                    let mut keyspace_ratios = std::collections::HashMap::new();
+
+                    // Calculate CPU ratio for each keyspace
+                    // Note: usages already contains CPU time data
+                    for (keyspace_id, keyspace_usage) in &usages.usages {
+                        let keyspace_cpu_time = keyspace_usage.cpu_time();
+                        let keyspace_cpu_ratio = if self.max_cpu_time > 0.0 {
+                            keyspace_cpu_time / self.max_cpu_time
+                        } else {
+                            0.0
+                        };
+                        keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
+
+                        // Update CPU usage gauge metric for this keyspace
+                        CPU_USAGE_MONITOR_KEYSPACE
+                            .with_label_values(&[&keyspace_id.to_string()])
+                            .set(keyspace_cpu_ratio);
+                    }
+
+                    // Use the global cpu_severity ratio we calculated earlier
+                    let global_ratio = if self.cpu_severity == Severity::Normal {
+                        0.0
+                    } else {
+                        // Use the severity thresholds as a proxy for the ratio
+                        match self.cpu_severity {
+                            Severity::Stressed => self.severity_threshold.stressed,
+                            Severity::Critical => self.severity_threshold.critical,
+                            Severity::Exhausted => self.severity_threshold.exhausted,
+                            _ => 0.0,
+                        }
+                    };
+
+                    manager.update_usage(global_ratio, keyspace_ratios);
+                    manager.adjust_refill_rates();
+                }
+
                 if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
                     self.read_limiter.clear_all_limiter();
                     return;
@@ -217,6 +274,11 @@ impl ReadSubscriber {
     pub fn on_usages(&mut self, usages: &Usages) {
         let mut data = self.data.lock().unwrap();
         data.on_usages(usages);
+    }
+
+    pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        let mut data = self.data.lock().unwrap();
+        data.set_cpu_throttle_manager(manager);
     }
 }
 

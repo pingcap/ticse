@@ -8,7 +8,9 @@ edition = "2021"
 api_version = { workspace = true }
 async-trait = "0.1"
 bytes = "1.2.1"
+cpu-time = "1.0"
 dashmap = "4.0"
+futures-util = "0.3"
 fs2 = "0.4"
 http = "0.2"
 hyper = { version = "0.14", features = ["full"] }
