@@ -53,8 +53,8 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_client::{
-    TransactionClient as TxnClient, backoff::OPTIMISTIC_BACKOFF,
-    transaction::ProtoLockInfo as TxnLockInfo,
+    Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
+    backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
     box_err, box_try,
@@ -455,9 +455,11 @@ impl ReplicationService {
             .unwrap_or_else(|| shard.outer_start.clone());
         let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
             .unwrap_or_else(|| shard.outer_end.clone());
+        let max_version = req.max_version;
+        let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
+
         let snap_access = shard.new_snap_access();
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
-        let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
         let locks = match runtime
             .spawn_blocking(move || {
@@ -468,6 +470,7 @@ impl ReplicationService {
                         keyspace_prefix_len,
                         outer_start_key,
                         outer_end_key,
+                        max_version.into(),
                         limit,
                     )
                 })
@@ -486,11 +489,14 @@ impl ReplicationService {
         debug!("{} kv_scan_lock: resolving locks", tag;
             "count" => total_locks_count, "locks" => ?&locks[..locks.len().min(5)]);
 
-        let timestamp = box_try!(txn_client.current_timestamp().await);
         let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
         let live_locks = box_try!(
             txn_client
-                .resolve_locks(client_locks, timestamp, OPTIMISTIC_BACKOFF)
+                .resolve_locks(
+                    client_locks,
+                    TxnTimestamp::from_version(max_version),
+                    OPTIMISTIC_BACKOFF
+                )
                 .await
         );
 
@@ -517,6 +523,7 @@ impl ReplicationService {
         keyspace_prefix_len: usize,
         outer_start_key: Bytes,
         outer_end_key: Bytes,
+        max_version: TimeStamp,
         limit: usize,
     ) -> Result<Vec<kvproto::kvrpcpb::LockInfo>> {
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
@@ -534,11 +541,10 @@ impl ReplicationService {
                 e
             }));
             // Only Put/Delete locks need to be resolved.
-            if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
-                lock_iter.next();
-                continue;
+            if lock.ts <= max_version && matches!(lock.lock_type, LockType::Put | LockType::Delete)
+            {
+                locks.push(lock.into_lock_info(key));
             }
-            locks.push(lock.into_lock_info(key));
             lock_iter.next();
         }
         Ok(locks)
