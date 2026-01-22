@@ -21,17 +21,8 @@ pub struct RefStore {
 }
 
 impl RefStore {
-    /// Reopen an existing RefStore at the given path.
-    pub fn reopen(path: &Path) -> Result<Self> {
-        Self::open(path)
-    }
-
-    /// Create new or reopen existing RefStore.
-    pub fn new_or_reopen(path: &Path) -> Result<Self> {
-        Self::open(path)
-    }
-
-    fn open(path: &Path) -> Result<Self> {
+    /// Open RefStore at the given path (creates if missing).
+    pub fn open(path: &Path) -> Result<Self> {
         let mut opts = DBOptions::new();
         opts.create_if_missing(true);
         let path_str = path.to_str().context("invalid path")?;

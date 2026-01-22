@@ -316,7 +316,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         cluster.start_for_restart()?;
 
         // Load refstore state for verification
-        let refstore = RefStore::reopen(&config.refstore_path)?;
+        let refstore = RefStore::open(&config.refstore_path)?;
 
         // Run all validations: test oracle + LSM structure + log validation
         let validation_options = ValidationOptions {
@@ -385,7 +385,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     let mut cluster = StressCluster::new(&config)?;
     cluster.start_for_restart()?;
 
-    let refstore = RefStore::reopen(&config.refstore_path)?;
+    let refstore = RefStore::open(&config.refstore_path)?;
     let validation_options = ValidationOptions {
         allow_locked_skips: false,
     };

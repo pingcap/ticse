@@ -125,13 +125,11 @@ struct KeyLockWriteGuard<'a> {
 }
 
 fn format_panic(panic: Box<dyn Any + Send>) -> String {
-    match panic.downcast::<String>() {
-        Ok(message) => *message,
-        Err(panic) => match panic.downcast::<&str>() {
-            Ok(message) => (*message).to_string(),
-            Err(_) => "unknown panic".to_string(),
-        },
-    }
+    panic
+        .downcast::<String>()
+        .map(|s| *s)
+        .or_else(|p| p.downcast::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|_| "unknown panic".to_string())
 }
 
 fn build_dfs_gc_args(config_path: &Path, config: &StressConfig) -> DfsGcArgs {
@@ -418,22 +416,39 @@ impl OpCounters {
     }
 }
 
+const OP_KIND_COUNT: usize = 11;
+
 #[derive(Clone, Copy)]
+#[repr(usize)]
 enum OpKind {
-    Put,
-    Delete,
-    Get,
-    Scan,
-    Ingest,
-    Flush,
-    Compaction,
-    Split,
-    Merge,
-    BatchGet,
-    BatchSplit,
+    Put = 0,
+    Delete = 1,
+    Get = 2,
+    Scan = 3,
+    Ingest = 4,
+    Flush = 5,
+    Compaction = 6,
+    Split = 7,
+    Merge = 8,
+    BatchGet = 9,
+    BatchSplit = 10,
 }
 
 impl OpKind {
+    const ALL: [OpKind; OP_KIND_COUNT] = [
+        OpKind::Put,
+        OpKind::Delete,
+        OpKind::Get,
+        OpKind::Scan,
+        OpKind::Ingest,
+        OpKind::Flush,
+        OpKind::Compaction,
+        OpKind::Split,
+        OpKind::Merge,
+        OpKind::BatchGet,
+        OpKind::BatchSplit,
+    ];
+
     fn from_op(op: &Operation) -> Self {
         match op {
             Operation::Put { .. } => OpKind::Put,
@@ -467,66 +482,29 @@ impl OpKind {
     }
 }
 
+/// Error counts indexed by OpKind.
 #[derive(Default, Clone, Copy)]
 struct ErrorCounters {
-    put: u64,
-    delete: u64,
-    get: u64,
-    scan: u64,
-    ingest: u64,
-    flush: u64,
-    compaction: u64,
-    split: u64,
-    merge: u64,
-    batch_get: u64,
-    batch_split: u64,
+    counts: [u64; OP_KIND_COUNT],
 }
 
 impl ErrorCounters {
     fn record(&mut self, op_kind: OpKind) {
-        match op_kind {
-            OpKind::Put => self.put += 1,
-            OpKind::Delete => self.delete += 1,
-            OpKind::Get => self.get += 1,
-            OpKind::Scan => self.scan += 1,
-            OpKind::Ingest => self.ingest += 1,
-            OpKind::Flush => self.flush += 1,
-            OpKind::Compaction => self.compaction += 1,
-            OpKind::Split => self.split += 1,
-            OpKind::Merge => self.merge += 1,
-            OpKind::BatchGet => self.batch_get += 1,
-            OpKind::BatchSplit => self.batch_split += 1,
-        }
+        self.counts[op_kind as usize] += 1;
     }
 
     fn merge(&mut self, other: &ErrorCounters) {
-        self.put += other.put;
-        self.delete += other.delete;
-        self.get += other.get;
-        self.scan += other.scan;
-        self.ingest += other.ingest;
-        self.flush += other.flush;
-        self.compaction += other.compaction;
-        self.split += other.split;
-        self.merge += other.merge;
-        self.batch_get += other.batch_get;
-        self.batch_split += other.batch_split;
+        for i in 0..OP_KIND_COUNT {
+            self.counts[i] += other.counts[i];
+        }
     }
 
-    fn as_pairs(&self) -> [(&'static str, u64); 11] {
-        [
-            (OpKind::Put.as_str(), self.put),
-            (OpKind::Delete.as_str(), self.delete),
-            (OpKind::Get.as_str(), self.get),
-            (OpKind::Scan.as_str(), self.scan),
-            (OpKind::Ingest.as_str(), self.ingest),
-            (OpKind::Flush.as_str(), self.flush),
-            (OpKind::Compaction.as_str(), self.compaction),
-            (OpKind::Split.as_str(), self.split),
-            (OpKind::Merge.as_str(), self.merge),
-            (OpKind::BatchGet.as_str(), self.batch_get),
-            (OpKind::BatchSplit.as_str(), self.batch_split),
-        ]
+    fn non_zero_pairs(&self) -> Vec<(&'static str, u64)> {
+        OpKind::ALL
+            .iter()
+            .map(|&kind| (kind.as_str(), self.counts[kind as usize]))
+            .filter(|(_, count)| *count > 0)
+            .collect()
     }
 }
 
@@ -540,68 +518,75 @@ struct ErrorSamples {
 impl ErrorSamples {
     fn record(&mut self, error: &Error) {
         let message = format!("{:?}", error);
-        if let Some(count) = self.counts.get_mut(&message) {
-            *count += 1;
-            return;
-        }
-        if self.counts.len() >= MAX_ERROR_SAMPLES {
-            return;
-        }
-        self.counts.insert(message, 1);
+        self.add_count(message, 1);
     }
 
     fn merge(&mut self, other: &ErrorSamples) {
         for (message, count) in &other.counts {
-            if let Some(existing) = self.counts.get_mut(message) {
-                *existing += count;
-                continue;
-            }
-            if self.counts.len() >= MAX_ERROR_SAMPLES {
-                continue;
-            }
-            self.counts.insert(message.clone(), *count);
+            self.add_count(message.clone(), *count);
+        }
+    }
+
+    fn add_count(&mut self, message: String, delta: u64) {
+        if let Some(count) = self.counts.get_mut(&message) {
+            *count += delta;
+        } else if self.counts.len() < MAX_ERROR_SAMPLES {
+            self.counts.insert(message, delta);
         }
     }
 
     fn top_samples(&self, limit: usize) -> Vec<(String, u64)> {
-        let mut samples: Vec<(String, u64)> = self
-            .counts
-            .iter()
-            .map(|(message, count)| (message.clone(), *count))
-            .collect();
+        let mut samples: Vec<_> = self.counts.iter().map(|(m, c)| (m.clone(), *c)).collect();
         samples.sort_by(|a, b| b.1.cmp(&a.1));
         samples.truncate(limit);
         samples
     }
 }
 
+const WRITE_KEY_KIND_COUNT: usize = 3;
+
 #[derive(Clone, Copy)]
+#[repr(usize)]
 enum WriteKeyKind {
-    Put,
-    Delete,
-    Ingest,
+    Put = 0,
+    Delete = 1,
+    Ingest = 2,
+}
+
+impl WriteKeyKind {
+    const ALL: [WriteKeyKind; WRITE_KEY_KIND_COUNT] = [
+        WriteKeyKind::Put,
+        WriteKeyKind::Delete,
+        WriteKeyKind::Ingest,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            WriteKeyKind::Put => "put",
+            WriteKeyKind::Delete => "delete",
+            WriteKeyKind::Ingest => "ingest",
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
 struct WriteKeyCounters {
-    put: u64,
-    delete: u64,
-    ingest: u64,
+    counts: [u64; WRITE_KEY_KIND_COUNT],
 }
 
 impl WriteKeyCounters {
     fn add(&mut self, kind: WriteKeyKind, keys: u64) {
-        match kind {
-            WriteKeyKind::Put => self.put += keys,
-            WriteKeyKind::Delete => self.delete += keys,
-            WriteKeyKind::Ingest => self.ingest += keys,
-        }
+        self.counts[kind as usize] += keys;
+    }
+
+    fn get(&self, kind: WriteKeyKind) -> u64 {
+        self.counts[kind as usize]
     }
 
     fn merge(&mut self, other: &WriteKeyCounters) {
-        self.put += other.put;
-        self.delete += other.delete;
-        self.ingest += other.ingest;
+        for i in 0..WRITE_KEY_KIND_COUNT {
+            self.counts[i] += other.counts[i];
+        }
     }
 }
 
@@ -923,10 +908,8 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     lines.push(format!("  - errors: {}", totals.errors));
     if totals.errors > 0 {
         lines.push("errors_by_op:".to_string());
-        for (name, count) in totals.error_counters.as_pairs() {
-            if count > 0 {
-                lines.push(format!("  - {}: {}", name, count));
-            }
+        for (name, count) in totals.error_counters.non_zero_pairs() {
+            lines.push(format!("  - {}: {}", name, count));
         }
         let samples = totals.error_samples.top_samples(5);
         if !samples.is_empty() {
@@ -953,22 +936,16 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         ops_per_sec(other_ops)
     ));
     lines.push("write_keys_by_op (wall_clock):".to_string());
-    for (name, ops, keys) in [
-        ("put", totals.counters.put, totals.write_key_counters.put),
-        (
-            "delete",
-            totals.counters.delete,
-            totals.write_key_counters.delete,
-        ),
-        (
-            "ingest",
-            totals.counters.ingest,
-            totals.write_key_counters.ingest,
-        ),
-    ] {
+    let op_counts = [
+        totals.counters.put,
+        totals.counters.delete,
+        totals.counters.ingest,
+    ];
+    for (kind, &ops) in WriteKeyKind::ALL.iter().zip(op_counts.iter()) {
+        let keys = totals.write_key_counters.get(*kind);
         lines.push(format!(
             "  - {}: ops={}, keys={}, keys/s={:.1}, keys/op={:.1}",
-            name,
+            kind.as_str(),
             ops,
             keys,
             keys_per_sec(keys),
@@ -1108,7 +1085,7 @@ pub fn run_worker() -> Result<()> {
         cluster.start()?;
     }
 
-    let refstore = RefStore::new_or_reopen(&config.refstore_path)?;
+    let refstore = RefStore::open(&config.refstore_path)?;
 
     info!(
         "Worker started";
