@@ -22,6 +22,7 @@ use test_cloud_server::{
 };
 use test_util::{alloc_port, init_log_for_test};
 use tikv::config::TikvConfig;
+use tikv_client::TimestampExt as _;
 use tikv_util::config::ReadableDuration;
 use txn_types::{LockType, WriteType};
 
@@ -168,7 +169,6 @@ fn test_resolve_lock() {
         || "wait replication worker store registered".into(),
     );
     let rep_txn_client = rt.block_on(keyspace_svc.new_txn_client());
-    let current_ts = rt.block_on(rep_txn_client.current_timestamp()).unwrap();
 
     // Create 3 transaction states on upstream:
     // 1) not committed
@@ -236,6 +236,7 @@ fn test_resolve_lock() {
             lock_ttl,
         )
         .unwrap();
+    let scan_ts = tikv_client::Timestamp::from_version(commit_ts_full.into_inner());
 
     // Sanity check initial states.
     for k in no_commit_keys.iter() {
@@ -283,7 +284,7 @@ fn test_resolve_lock() {
     try_wait_result(
         || -> Result<(), String> {
             let locks = rt
-                .block_on(rep_txn_client.scan_locks(&current_ts, .., 1024))
+                .block_on(rep_txn_client.scan_locks(&scan_ts, .., 1024))
                 .map_err(|e| format!("scan_locks failed: {e:?}"))?;
             assert!(locks.is_empty(), "locks: {:?}", locks); // Replication worker always return empty.
 
