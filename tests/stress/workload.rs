@@ -16,8 +16,10 @@ use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use rand::{distributions::Distribution, rngs::StdRng, Rng, SeedableRng};
 use zipf::ZipfDistribution;
 
-use crate::config::{KeyDistribution, StressConfig};
-use crate::value::{generate_value_with_size, MIN_VALUE_SIZE};
+use crate::{
+    config::{KeyDistribution, StressConfig},
+    value::{generate_value_with_size, MIN_VALUE_SIZE},
+};
 
 /// Types of operations supported by the stress test.
 #[derive(Debug, Clone)]

@@ -20,31 +20,23 @@ pub struct FaultMode {
 
 impl FaultMode {
     pub fn none() -> Self {
-        Self {
-            blackbox: false,
-            whitebox: false,
-        }
+        Self::new(false, false)
     }
 
     pub fn blackbox_only() -> Self {
-        Self {
-            blackbox: true,
-            whitebox: false,
-        }
+        Self::new(true, false)
     }
 
     pub fn whitebox_only() -> Self {
-        Self {
-            blackbox: false,
-            whitebox: true,
-        }
+        Self::new(false, true)
     }
 
     pub fn all() -> Self {
-        Self {
-            blackbox: true,
-            whitebox: true,
-        }
+        Self::new(true, true)
+    }
+
+    fn new(blackbox: bool, whitebox: bool) -> Self {
+        Self { blackbox, whitebox }
     }
 
     pub fn is_blackbox(&self) -> bool {
@@ -57,10 +49,6 @@ impl FaultMode {
 
     pub fn is_whitebox_only(&self) -> bool {
         self.whitebox && !self.blackbox
-    }
-
-    pub fn is_blackbox_only(&self) -> bool {
-        self.blackbox && !self.whitebox
     }
 
     pub fn is_none(&self) -> bool {

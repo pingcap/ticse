@@ -108,7 +108,6 @@ impl SyncCoordinator {
 }
 
 const KEY_LOCK_SHARDS: usize = 1024;
-const INGEST_SYNC_DELAY: Duration = Duration::from_secs(1);
 
 /// Key-level locking to keep shared-keyspace operations ordered per key.
 ///
@@ -231,38 +230,20 @@ fn spawn_gc_background(
 impl KeyLock {
     fn new(shards: usize) -> Self {
         let shard_count = shards.max(1);
-        let mut locks = Vec::with_capacity(shard_count);
-        for _ in 0..shard_count {
-            locks.push(RwLock::new(()));
+        Self {
+            shards: (0..shard_count).map(|_| RwLock::new(())).collect(),
         }
-        Self { shards: locks }
     }
-
-    // -------------------------------------------------------------------------
-    // Write locks (exclusive)
-    // -------------------------------------------------------------------------
 
     fn write_keys(&self, keys: &[Vec<u8>]) -> KeyLockWriteGuard<'_> {
-        if keys.is_empty() {
-            return KeyLockWriteGuard {
-                _guards: Vec::new(),
-            };
+        let shard_ids = self.shard_ids_for_keys(keys);
+        KeyLockWriteGuard {
+            _guards: shard_ids
+                .into_iter()
+                .map(|idx| self.shards[idx].write().unwrap())
+                .collect(),
         }
-
-        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
-        shard_ids.sort_unstable();
-        shard_ids.dedup();
-
-        let mut guards = Vec::with_capacity(shard_ids.len());
-        for idx in shard_ids {
-            guards.push(self.shards[idx].write().unwrap());
-        }
-        KeyLockWriteGuard { _guards: guards }
     }
-
-    // -------------------------------------------------------------------------
-    // Read locks (shared, concurrent)
-    // -------------------------------------------------------------------------
 
     fn read_key(&self, key: &[u8]) -> KeyLockReadGuard<'_> {
         let idx = self.shard_for_key(key);
@@ -272,21 +253,13 @@ impl KeyLock {
     }
 
     fn read_keys(&self, keys: &[Vec<u8>]) -> KeyLockReadGuard<'_> {
-        if keys.is_empty() {
-            return KeyLockReadGuard {
-                _guards: Vec::new(),
-            };
+        let shard_ids = self.shard_ids_for_keys(keys);
+        KeyLockReadGuard {
+            _guards: shard_ids
+                .into_iter()
+                .map(|idx| self.shards[idx].read().unwrap())
+                .collect(),
         }
-
-        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
-        shard_ids.sort_unstable();
-        shard_ids.dedup();
-
-        let mut guards = Vec::with_capacity(shard_ids.len());
-        for idx in shard_ids {
-            guards.push(self.shards[idx].read().unwrap());
-        }
-        KeyLockReadGuard { _guards: guards }
     }
 
     /// Read-lock shards for a key range [start_key, end_key).
@@ -317,19 +290,28 @@ impl KeyLock {
         shard_ids.sort_unstable();
         shard_ids.dedup();
 
-        let mut guards = Vec::with_capacity(shard_ids.len());
-        for idx in shard_ids {
-            guards.push(self.shards[idx].read().unwrap());
+        KeyLockReadGuard {
+            _guards: shard_ids
+                .into_iter()
+                .map(|idx| self.shards[idx].read().unwrap())
+                .collect(),
         }
-        KeyLockReadGuard { _guards: guards }
     }
 
     fn read_all(&self) -> KeyLockReadGuard<'_> {
-        let mut guards = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
-            guards.push(shard.read().unwrap());
+        KeyLockReadGuard {
+            _guards: self.shards.iter().map(|s| s.read().unwrap()).collect(),
         }
-        KeyLockReadGuard { _guards: guards }
+    }
+
+    fn shard_ids_for_keys(&self, keys: &[Vec<u8>]) -> Vec<usize> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        shard_ids
     }
 
     fn shard_for_key(&self, key: &[u8]) -> usize {
@@ -633,7 +615,6 @@ struct WorkloadStats {
     counters: OpCounters,
     write_keys: u64,
     write_key_counters: WriteKeyCounters,
-    last_ingest_at: Option<Instant>,
     op_time: Duration,
     write_op_time: Duration,
     read_op_time: Duration,
@@ -657,7 +638,6 @@ impl WorkloadStats {
             counters: OpCounters::default(),
             write_keys: 0,
             write_key_counters: WriteKeyCounters::default(),
-            last_ingest_at: None,
             op_time: Duration::ZERO,
             write_op_time: Duration::ZERO,
             read_op_time: Duration::ZERO,
@@ -699,9 +679,6 @@ impl WorkloadStats {
     fn add_write_keys(&mut self, kind: WriteKeyKind, keys: u64) {
         self.write_keys += keys;
         self.write_key_counters.add(kind, keys);
-        if matches!(kind, WriteKeyKind::Ingest) {
-            self.last_ingest_at = Some(Instant::now());
-        }
     }
 
     fn add_pending_flush_time(&mut self, elapsed: Duration) {
@@ -729,8 +706,28 @@ impl WorkloadStats {
         self.ops_since_sync >= threshold
     }
 
-    fn ingest_sync_ready(&self, delay: Duration) -> bool {
-        self.last_ingest_at.map_or(true, |ts| ts.elapsed() >= delay)
+    fn sync_refstore_if_needed(
+        &mut self,
+        threshold: u64,
+        refstore: &RefStore,
+        pending: &PendingTracker,
+        sync_coordinator: &SyncCoordinator,
+    ) {
+        if self.should_sync(threshold) {
+            self.do_sync(refstore, pending, sync_coordinator);
+        }
+    }
+
+    fn do_sync(
+        &mut self,
+        refstore: &RefStore,
+        pending: &PendingTracker,
+        sync_coordinator: &SyncCoordinator,
+    ) {
+        if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
+            self.record_sync_time(metrics);
+            self.reset_sync_counter();
+        }
     }
 
     fn should_log_progress(&self) -> bool {
@@ -1083,7 +1080,7 @@ fn init_worker_log(config: &StressConfig) -> Result<()> {
     if env::var("LOG_FILE").is_err() {
         std::fs::create_dir_all(&config.data_dir)?;
         let worker_log = config.data_dir.join("worker.log");
-        env::set_var("LOG_FILE", &worker_log);
+        env::set_var("LOG_FILE", worker_log);
         env::set_var("LOG_APPEND", "1");
     }
     test_util::init_log_for_test();
@@ -1159,7 +1156,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     let (handles, panic_rx, stats_rx) = spawn_workload_threads(
         cluster,
         refstore,
-        &config,
+        config,
         sync_coordinator,
         key_lock,
         stop_at,
@@ -1367,35 +1364,18 @@ fn handle_op_result(
     sync_coordinator: &SyncCoordinator,
     sync_threshold: u64,
 ) {
-    fn sync_refstore(
-        stats: &mut WorkloadStats,
-        refstore: &RefStore,
-        pending: &PendingTracker,
-        sync_coordinator: &SyncCoordinator,
-    ) {
-        if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
-            stats.record_sync_time(metrics);
-            stats.reset_sync_counter();
-        }
-    }
-
     match result {
         Ok(()) => {
             stats.record_success(is_write_op);
-            if is_write_op
-                && stats.should_sync(sync_threshold)
-                && stats.ingest_sync_ready(INGEST_SYNC_DELAY)
-            {
-                sync_refstore(stats, refstore, pending, sync_coordinator);
+            if is_write_op {
+                stats.sync_refstore_if_needed(sync_threshold, refstore, pending, sync_coordinator);
             }
         }
         Err(e) => {
             stats.record_error(op_kind, &e);
             warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
-                if stats.ingest_sync_ready(INGEST_SYNC_DELAY) {
-                    sync_refstore(stats, refstore, pending, sync_coordinator);
-                }
+                stats.do_sync(refstore, pending, sync_coordinator);
             }
         }
     }
@@ -1495,48 +1475,11 @@ impl OpExecutor {
     // Write lock helpers (exclusive)
     // -------------------------------------------------------------------------
 
-    fn write_lock_keys<'a>(
-        key_lock: &'a Option<Arc<KeyLock>>,
-        keys: &[Vec<u8>],
-    ) -> Option<KeyLockWriteGuard<'a>> {
-        key_lock.as_ref().map(|lock| lock.write_keys(keys))
-    }
-
-    // -------------------------------------------------------------------------
-    // Read lock helpers (shared, concurrent)
-    // -------------------------------------------------------------------------
-
-    fn read_lock_key<'a>(
-        key_lock: &'a Option<Arc<KeyLock>>,
-        key: &[u8],
-    ) -> Option<KeyLockReadGuard<'a>> {
-        key_lock.as_ref().map(|lock| lock.read_key(key))
-    }
-
-    fn read_lock_keys<'a>(
-        key_lock: &'a Option<Arc<KeyLock>>,
-        keys: &[Vec<u8>],
-    ) -> Option<KeyLockReadGuard<'a>> {
-        key_lock.as_ref().map(|lock| lock.read_keys(keys))
-    }
-
-    fn read_lock_range<'a>(
-        key_lock: &'a Option<Arc<KeyLock>>,
-        start_key: &[u8],
-        end_key: &[u8],
-    ) -> Option<KeyLockReadGuard<'a>> {
-        key_lock
-            .as_ref()
-            .map(|lock| lock.read_range(start_key, end_key))
-    }
-
     fn build_batch_keys(base_key: &[u8], batch_size: usize) -> Vec<Vec<u8>> {
         let base_num = parse_user_key_num(base_key).unwrap_or(0);
-        let mut keys = Vec::with_capacity(batch_size);
-        for i in 0..batch_size {
-            keys.push(make_user_key(base_num + i as u64));
-        }
-        keys
+        (0..batch_size)
+            .map(|i| make_user_key(base_num + i as u64))
+            .collect()
     }
 
     fn mark_pending_and_flush(
@@ -1576,8 +1519,7 @@ impl OpExecutor {
         batch_size: usize,
     ) -> Result<()> {
         let batch_keys = Self::build_batch_keys(&key, batch_size);
-        let key_lock = self.key_lock.clone();
-        let _guard = Self::write_lock_keys(&key_lock, &batch_keys);
+        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
         let mutations = Self::build_mutations(&batch_keys, Op::Put, Some(&value));
         let batch_kvs: Vec<_> = batch_keys
@@ -1610,8 +1552,7 @@ impl OpExecutor {
         batch_size: usize,
     ) -> Result<()> {
         let batch_keys = Self::build_batch_keys(&key, batch_size);
-        let key_lock = self.key_lock.clone();
-        let _guard = Self::write_lock_keys(&key_lock, &batch_keys);
+        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
         let mutations = Self::build_mutations(&batch_keys, Op::Del, None);
         Self::mark_pending_and_flush(pending, stats, &batch_keys);
@@ -1637,8 +1578,7 @@ impl OpExecutor {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
     ) -> Result<()> {
-        let key_lock = self.key_lock.clone();
-        let _guard = Self::write_lock_keys(&key_lock, &keys);
+        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&keys));
         Self::mark_pending_and_flush(pending, stats, &keys);
 
         let ingest_start = Instant::now();
@@ -1661,8 +1601,7 @@ impl OpExecutor {
     // -------------------------------------------------------------------------
 
     fn verify_get(&mut self, key: &[u8]) -> Result<()> {
-        let key_lock = self.key_lock.clone();
-        let _guard = Self::read_lock_key(&key_lock, key);
+        let _guard = self.key_lock.as_ref().map(|l| l.read_key(key));
         let ts = self.client.get_ts().into_inner();
         let cluster_val = self.client.kv_get(key, ts)?;
         let refstore_val = self.refstore.get(key)?;
@@ -1674,8 +1613,7 @@ impl OpExecutor {
     }
 
     fn verify_batch_get(&mut self, keys: &[Vec<u8>]) -> Result<()> {
-        let key_lock = self.key_lock.clone();
-        let _guard = Self::read_lock_keys(&key_lock, keys);
+        let _guard = self.key_lock.as_ref().map(|l| l.read_keys(keys));
         let ts = self.client.get_ts().into_inner();
         let cluster_vals = self.client.kv_batch_get(keys, ts)?;
 
@@ -1689,9 +1627,11 @@ impl OpExecutor {
     }
 
     fn verify_scan(&self, start_key: &[u8], limit: usize, reverse: bool) -> Result<()> {
-        let key_lock = self.key_lock.clone();
         let end_key = scan_end_key(start_key, limit);
-        let _guard = Self::read_lock_range(&key_lock, start_key, &end_key);
+        let _guard = self
+            .key_lock
+            .as_ref()
+            .map(|l| l.read_range(start_key, &end_key));
         let cluster_kvs = self.cluster.scan(start_key, &end_key, limit, reverse)?;
         let refstore_kvs = if reverse {
             self.refstore

@@ -479,12 +479,12 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     let stdout_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&worker_stdout)
+        .open(worker_stdout)
         .context("failed to open worker stdout log")?;
     let stderr_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&worker_stderr)
+        .open(worker_stderr)
         .context("failed to open worker stderr log")?;
     cmd.stdout(stdout_file).stderr(stderr_file);
 

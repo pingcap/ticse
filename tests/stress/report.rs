@@ -206,16 +206,13 @@ pub fn dir_size_bytes(path: &Path) -> Result<u64> {
 }
 
 fn fault_mode_name(config: &StressConfig) -> &'static str {
-    if config.fault_mode.is_blackbox() && config.fault_mode.is_whitebox() {
-        return "all";
+    let fm = &config.fault_mode;
+    match (fm.blackbox, fm.whitebox) {
+        (true, true) => "all",
+        (true, false) => "blackbox",
+        (false, true) => "whitebox",
+        (false, false) => "none",
     }
-    if config.fault_mode.is_whitebox_only() {
-        return "whitebox";
-    }
-    if config.fault_mode.is_blackbox_only() {
-        return "blackbox";
-    }
-    "none"
 }
 
 fn append_summary(lines: &mut Vec<String>, config: &StressConfig) {
