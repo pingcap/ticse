@@ -97,6 +97,8 @@ impl StressCluster {
             conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
             conf.rocksdb.writecf.write_buffer_size = write_buffer_size;
             conf.rocksdb.writecf.target_file_size_base = target_file_size_base;
+            conf.rocksdb.max_open_files = 8192;
+            conf.raftdb.max_open_files = 8192;
             conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
                 keyspace: DEFAULT_KEYSPACE_ID,
                 split_size_factor: 1.0,
