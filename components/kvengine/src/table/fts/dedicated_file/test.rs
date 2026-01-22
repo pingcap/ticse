@@ -911,7 +911,7 @@ mod ia_segment_tests {
         let props = make_props(idx_offsets, pos_offsets, idx_size, pos_size);
         let err =
             generate_ia_segment_boundaries_from_meta(&iblock, &props, &footer, 128).unwrap_err();
-        assert!(err.to_string().contains(expected), "got error: {err}");
+        assert!(err.to_string().contains(expected), "got error: {}", err);
     }
 
     #[test]
