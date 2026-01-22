@@ -33,6 +33,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
+    errors::Context as _,
     mpsc::{Receiver, SendError, Sender},
     time::Instant,
 };
@@ -312,7 +313,7 @@ impl CompactWorker {
             change_set.mut_peers().push(peer_meta_pb);
         }
         self.sync_files();
-        let _ = file_system::sync_dir(self.dir.as_path());
+        file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
 
         try_force_stop_err!(self);
         self.manifest.handle_compaction(change_set)?;
