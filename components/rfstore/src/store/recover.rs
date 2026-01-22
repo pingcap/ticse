@@ -314,7 +314,12 @@ fn recover_change_set(
     // exec_custom_log, other change sets are applied asynchronously.
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
-        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+        let should_apply = if cs.has_ingest_files() {
+            meta.ver == cs.get_shard_ver()
+        } else {
+            meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs)
+        };
+        if should_apply {
             // We don't have a background region worker now, should do it
             // synchronously.
             let cs1 = ctx.engine.prepare_change_set(

@@ -328,7 +328,14 @@ impl ObjectStorageService {
             file_path.to_str().unwrap()
         );
         let res = match fs::metadata(file_path.to_str().unwrap()).await {
-            Ok(_) => Response::new(Body::empty()),
+            Ok(meta) => Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&meta.len().to_string()).unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
             Err(_) => {
                 info!("handle_get_object: path not found: {}", parts.uri.path());
                 Self::not_found()

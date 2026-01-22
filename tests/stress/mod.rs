@@ -269,6 +269,31 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
             }
         }
 
+        // White-box: failpoints should crash the worker. If not, enforce a max wait.
+        if config.fault_mode.is_whitebox() && !config.fault_mode.is_blackbox() {
+            let deadline = Instant::now() + config.duration;
+            while Instant::now() < deadline {
+                if worker.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if worker.try_wait()?.is_none() {
+                let result = unsafe { libc::kill(worker_pid as i32, libc::SIGKILL) };
+                if result != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        info!("Worker already exited before SIGKILL"; "error" => ?err);
+                    } else {
+                        anyhow::bail!("failed to send SIGKILL: {:?}", err);
+                    }
+                } else {
+                    sigkill_sent = true;
+                    info!("Worker killed with SIGKILL"; "interval_ms" => config.duration.as_millis() as u64);
+                }
+            }
+        }
+
         // Wait for worker to exit (SIGKILL or failpoint crash)
         let status = worker.wait().context("failed to wait for worker")?;
         if config.fault_mode.is_blackbox() {
@@ -279,7 +304,9 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                 );
             }
         } else if !status.success() {
-            anyhow::bail!("worker exited with non-zero status: {:?}", status);
+            if !sigkill_sent {
+                anyhow::bail!("worker exited with non-zero status: {:?}", status);
+            }
         }
 
         // Restart cluster for verification

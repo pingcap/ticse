@@ -102,6 +102,14 @@ pub(crate) struct PendingCmdQueue {
     pub(crate) conf_change: Option<PendingCmd>,
 }
 
+struct DeferredChangeSet {
+    term: u64,
+    apply_index: u64,
+    apply_term: u64,
+    response: RaftCmdResponse,
+    cb: Callback,
+}
+
 impl PendingCmdQueue {
     pub(crate) fn pop_normal(&mut self, index: u64, term: u64) -> Option<PendingCmd> {
         self.normals.pop_front().and_then(|cmd| {
@@ -297,6 +305,10 @@ pub struct Applier {
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
 
+    deferred_change_sets: HashMap<u64, DeferredChangeSet>,
+
+    deferred_change_set_results: HashMap<u64, Result<()>>,
+
     pub(crate) role: raft::StateRole,
 
     mem_table_state: Option<MemTableState>,
@@ -406,6 +418,8 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            deferred_change_sets: HashMap::new(),
+            deferred_change_set_results: HashMap::new(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -973,8 +987,11 @@ impl Applier {
         result: &ApplyResult,
         is_conf_change: bool,
     ) {
-        self.apply_state.applied_index = ctx.exec_log_index;
-        self.apply_state.applied_index_term = ctx.exec_log_term;
+        let should_defer = Self::should_defer_ingest_callback(&cmd.request);
+        if !should_defer {
+            self.apply_state.applied_index = ctx.exec_log_index;
+            self.apply_state.applied_index_term = ctx.exec_log_term;
+        }
         if let ApplyResult::Res(exec_result) = result {
             match exec_result {
                 ExecResult::ChangePeer(cp) => {
@@ -1008,6 +1025,7 @@ impl Applier {
         // store will call it after handing exec result.
         bind_term(&mut cmd.response, ctx.exec_log_term);
         let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
+        let should_defer = cmd_cb.is_some() && should_defer;
         let response = cmd.response.clone();
 
         if ctx.coprocessor_host.is_some() {
@@ -1020,8 +1038,74 @@ impl Applier {
             for tracker in cmd_cb.write_trackers() {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
+            if should_defer {
+                self.defer_change_set_callback(
+                    ctx.exec_log_index,
+                    ctx.exec_log_term,
+                    response,
+                    cmd_cb,
+                );
+                return;
+            }
             cmd_cb.invoke_with_response(response);
         }
+    }
+
+    fn should_defer_ingest_callback(req: &RaftCmdRequest) -> bool {
+        let Some(custom) = rlog::get_custom_log(req) else {
+            return false;
+        };
+        if custom.get_type() != rlog::CustomRaftLogType::EngineMeta {
+            return false;
+        }
+        match custom.get_change_set() {
+            Ok(cs) => cs.has_ingest_files(),
+            Err(err) => {
+                warn!("failed to parse change set for deferred ingest callback"; "error" => ?err);
+                false
+            }
+        }
+    }
+
+    fn defer_change_set_callback(
+        &mut self,
+        index: u64,
+        term: u64,
+        response: RaftCmdResponse,
+        cb: Callback,
+    ) {
+        let deferred = DeferredChangeSet {
+            term,
+            apply_index: index,
+            apply_term: term,
+            response,
+            cb,
+        };
+        if let Some(result) = self.deferred_change_set_results.remove(&index) {
+            let response = match result {
+                Ok(()) => deferred.response,
+                Err(err) => err_resp(err, term),
+            };
+            self.apply_state.applied_index = deferred.apply_index;
+            self.apply_state.applied_index_term = deferred.apply_term;
+            deferred.cb.invoke_with_response(response);
+            return;
+        }
+        self.deferred_change_sets.insert(index, deferred);
+    }
+
+    fn finish_deferred_change_set(&mut self, index: u64, result: Result<()>) {
+        if let Some(deferred) = self.deferred_change_sets.remove(&index) {
+            let response = match result {
+                Ok(()) => deferred.response,
+                Err(err) => err_resp(err, deferred.term),
+            };
+            self.apply_state.applied_index = deferred.apply_index;
+            self.apply_state.applied_index_term = deferred.apply_term;
+            deferred.cb.invoke_with_response(response);
+            return;
+        }
+        self.deferred_change_set_results.insert(index, result);
     }
 
     fn find_callback(&mut self, index: u64, term: u64, is_conf_change: bool) -> Option<Callback> {
@@ -1601,13 +1685,23 @@ impl Applier {
             };
 
             match result {
-                Ok(()) => self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results),
-                Err(err) => warn!(
-                    "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
-                    self.tag(),
-                    err,
-                    cs_pb
-                ),
+                Ok(()) => {
+                    self.handle_apply_change_set_result(ctx, cs_pb.clone(), &mut exec_results);
+                    if cs_pb.has_ingest_files() {
+                        self.finish_deferred_change_set(seq, Ok(()));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
+                        self.tag(),
+                        err,
+                        cs_pb
+                    );
+                    if cs_pb.has_ingest_files() {
+                        self.finish_deferred_change_set(seq, Err(Error::from(err)));
+                    }
+                }
             }
 
             if self
@@ -1687,6 +1781,10 @@ impl Applier {
         if let Some(cmd) = self.pending_cmds.conf_change.take() {
             notify_stale_req(self.term, cmd.cb, "reregistration");
         }
+        for (_, deferred) in self.deferred_change_sets.drain() {
+            notify_stale_req(self.term, deferred.cb, "reregistration");
+        }
+        self.deferred_change_set_results.clear();
     }
 
     /// Handles peer registration. When a peer is created, it will register an
@@ -1727,6 +1825,10 @@ impl Applier {
         if let Some(cmd) = self.pending_cmds.conf_change.take() {
             notify_req_region_removed(self.region.get_id(), cmd.cb);
         }
+        for (_, deferred) in self.deferred_change_sets.drain() {
+            notify_req_region_removed(self.region.get_id(), deferred.cb);
+        }
+        self.deferred_change_set_results.clear();
 
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();

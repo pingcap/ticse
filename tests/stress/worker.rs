@@ -108,6 +108,7 @@ impl SyncCoordinator {
 }
 
 const KEY_LOCK_SHARDS: usize = 1024;
+const INGEST_SYNC_DELAY: Duration = Duration::from_secs(1);
 
 /// Key-level locking to keep shared-keyspace operations ordered per key.
 ///
@@ -632,6 +633,7 @@ struct WorkloadStats {
     counters: OpCounters,
     write_keys: u64,
     write_key_counters: WriteKeyCounters,
+    last_ingest_at: Option<Instant>,
     op_time: Duration,
     write_op_time: Duration,
     read_op_time: Duration,
@@ -655,6 +657,7 @@ impl WorkloadStats {
             counters: OpCounters::default(),
             write_keys: 0,
             write_key_counters: WriteKeyCounters::default(),
+            last_ingest_at: None,
             op_time: Duration::ZERO,
             write_op_time: Duration::ZERO,
             read_op_time: Duration::ZERO,
@@ -696,6 +699,9 @@ impl WorkloadStats {
     fn add_write_keys(&mut self, kind: WriteKeyKind, keys: u64) {
         self.write_keys += keys;
         self.write_key_counters.add(kind, keys);
+        if matches!(kind, WriteKeyKind::Ingest) {
+            self.last_ingest_at = Some(Instant::now());
+        }
     }
 
     fn add_pending_flush_time(&mut self, elapsed: Duration) {
@@ -721,6 +727,10 @@ impl WorkloadStats {
 
     fn should_sync(&self, threshold: u64) -> bool {
         self.ops_since_sync >= threshold
+    }
+
+    fn ingest_sync_ready(&self, delay: Duration) -> bool {
+        self.last_ingest_at.map_or(true, |ts| ts.elapsed() >= delay)
     }
 
     fn should_log_progress(&self) -> bool {
@@ -1372,7 +1382,10 @@ fn handle_op_result(
     match result {
         Ok(()) => {
             stats.record_success(is_write_op);
-            if is_write_op && stats.should_sync(sync_threshold) {
+            if is_write_op
+                && stats.should_sync(sync_threshold)
+                && stats.ingest_sync_ready(INGEST_SYNC_DELAY)
+            {
                 sync_refstore(stats, refstore, pending, sync_coordinator);
             }
         }
@@ -1380,7 +1393,9 @@ fn handle_op_result(
             stats.record_error(op_kind, &e);
             warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
-                sync_refstore(stats, refstore, pending, sync_coordinator);
+                if stats.ingest_sync_ready(INGEST_SYNC_DELAY) {
+                    sync_refstore(stats, refstore, pending, sync_coordinator);
+                }
             }
         }
     }

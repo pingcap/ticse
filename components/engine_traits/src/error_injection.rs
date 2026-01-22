@@ -6,15 +6,16 @@
 //!
 //! ## Thread Initialization
 //!
-//! - **Workload threads**: Call `init_thread(seed + 1000 + thread_id, error_rate)`
-//!   with explicit per-thread seeds.
+//! - **Workload threads**: Call `init_thread(seed + 1000 + thread_id,
+//!   error_rate)` with explicit per-thread seeds.
 //!
-//! - **Background threads** (compaction, flush, GC, etc.): Automatically initialized
-//!   via a thread-start hook registered by `enable_deterministic_with_seed()`. Each
-//!   thread gets a unique seed derived from `hash(base_seed, thread_name)`.
+//! - **Background threads** (compaction, flush, GC, etc.): Automatically
+//!   initialized via a thread-start hook registered by
+//!   `enable_deterministic_with_seed()`. Each thread gets a unique seed derived
+//!   from `hash(base_seed, thread_name)`.
 //!
-//! - **Fallback**: Threads not using `spawn_wrapper()` will lazily initialize on
-//!   first `should_inject()` call using `BACKGROUND_THREAD_FALLBACK_SEED`.
+//! - **Fallback**: Threads not using `spawn_wrapper()` will lazily initialize
+//!   on first `should_inject()` call using `BACKGROUND_THREAD_FALLBACK_SEED`.
 
 use std::{
     cell::RefCell,
@@ -32,8 +33,10 @@ use tikv_util::sys::thread::hook_thread_start;
 static DETERMINISTIC_ENABLED: AtomicBool = AtomicBool::new(false);
 
 // Background thread config. Set once by enable_deterministic_with_seed().
-// - Hook-based init: thread-start hook uses these to initialize each thread with unique seed.
-// - Fallback lazy init: threads not using spawn_wrapper() read these on first should_inject().
+// - Hook-based init: thread-start hook uses these to initialize each thread
+//   with unique seed.
+// - Fallback lazy init: threads not using spawn_wrapper() read these on first
+//   should_inject().
 static BACKGROUND_THREAD_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_THREAD_FALLBACK_SEED: AtomicU64 = AtomicU64::new(0);
 static BACKGROUND_THREAD_ERROR_RATE_BITS: AtomicU64 = AtomicU64::new(0);
@@ -66,8 +69,8 @@ fn compute_thread_seed(base_seed: u64, thread_name: &str) -> u64 {
 /// Enable deterministic gating with a seed for background threads.
 ///
 /// This function:
-/// 1. Registers a thread-start hook that initializes each new thread with a unique
-///    seed derived from `hash(seed, thread_name)`.
+/// 1. Registers a thread-start hook that initializes each new thread with a
+///    unique seed derived from `hash(seed, thread_name)`.
 /// 2. Stores config for fallback lazy initialization (for threads not using
 ///    `spawn_wrapper()`).
 pub fn enable_deterministic_with_seed(seed: u64, error_rate: f64) {
@@ -84,8 +87,9 @@ pub fn enable_deterministic_with_seed(seed: u64, error_rate: f64) {
             .unwrap_or("unnamed")
             .to_string();
 
-        // Skip workload threads - they call init_thread() explicitly with their own seed.
-        // Workload threads are named "workload-N" where N is the thread index.
+        // Skip workload threads - they call init_thread() explicitly with their own
+        // seed. Workload threads are named "workload-N" where N is the thread
+        // index.
         if thread_name.starts_with("workload-") {
             return;
         }

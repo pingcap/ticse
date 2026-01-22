@@ -948,13 +948,29 @@ impl EngineCore {
             }
         }
         let old_data = shard.get_data();
+        let mut existing_sst_ids = HashSet::new();
+        for l0_table in &old_data.l0_tbls {
+            existing_sst_ids.insert(l0_table.id());
+        }
+        for level in &old_data.cfs[0].levels {
+            for table in level.tables.as_ref() {
+                existing_sst_ids.insert(table.id());
+            }
+        }
         let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
         for blob_table_create in ingest_files.get_blob_creates() {
             let id = blob_table_create.get_id();
+            if new_blob_tbl_map.contains_key(&id) {
+                continue;
+            }
             new_blob_tbl_map.insert(id, cs.blob_tables.get(&id).unwrap().clone());
         }
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {
+            let id = l0_create.get_id();
+            if existing_sst_ids.contains(&id) {
+                continue;
+            }
             let l0_table = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
             new_l0s.push(l0_table);
             ENGINE_INGEST_LEVEL_HISTOGRAM.observe(0.0)
@@ -967,7 +983,11 @@ impl EngineCore {
             }
         }
         for tbl_create in ingest_files.get_table_creates() {
-            let table = cs.ln_tables.get(&tbl_create.get_id()).unwrap().clone();
+            let id = tbl_create.get_id();
+            if existing_sst_ids.contains(&id) {
+                continue;
+            }
+            let table = cs.ln_tables.get(&id).unwrap().clone();
             scf_builder.add_table(table, tbl_create.level as usize);
             ENGINE_INGEST_LEVEL_HISTOGRAM.observe(tbl_create.level as f64);
         }

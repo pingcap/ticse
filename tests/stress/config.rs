@@ -480,11 +480,16 @@ impl StressConfig {
     /// # Command line arguments
     /// cargo test -p tests --test stress test_stress -- duration=600 fault_mode=whitebox
     ///
+    /// # nextest with STRESS_ARGS (space-separated, no leading --)
+    /// STRESS_ARGS="duration=600 fault_mode=whitebox" \
+    ///   FAIL_POINT=1 cargo nextest run -p tests test_stress --features failpoints
+    ///
     /// # Using config file
     /// cargo test -p tests --test stress test_stress -- config=/path/to/config.toml
     /// ```
     pub fn from_args() -> Self {
-        let args: Vec<String> = std::env::args().collect();
+        let mut args = stress_args_from_env();
+        args.extend(std::env::args().map(|arg| normalize_arg(&arg)));
         let mut config = Self::default();
         let mut config_path = None;
 
@@ -822,7 +827,10 @@ impl StressConfig {
 
     /// Check if config was loaded from a file (config=<path> argument).
     pub fn has_config_file_arg() -> bool {
-        std::env::args().any(|arg| arg.starts_with("config="))
+        std::env::args().any(|arg| normalize_arg(&arg).starts_with("config="))
+            || stress_args_from_env()
+                .iter()
+                .any(|arg| arg.starts_with("config="))
     }
 }
 
@@ -1151,6 +1159,17 @@ fn default_op_mix_batch_get_pct() -> u32 {
 
 fn default_min_whitebox_interval_secs() -> u64 {
     1
+}
+
+fn normalize_arg(arg: &str) -> String {
+    arg.strip_prefix("--").unwrap_or(arg).to_string()
+}
+
+fn stress_args_from_env() -> Vec<String> {
+    std::env::var("STRESS_ARGS")
+        .ok()
+        .map(|value| value.split_whitespace().map(normalize_arg).collect())
+        .unwrap_or_default()
 }
 
 fn parse_bool_arg(value: &str) -> Option<bool> {
