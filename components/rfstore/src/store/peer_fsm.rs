@@ -698,6 +698,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut lock_count = 0;
         {
             let pessimistic_locks = RwLockWriteGuard::downgrade(pessimistic_locks);
+            fail_point!("invalidate_locks_before_transfer_leader");
             for (key, (lock, deleted)) in &*pessimistic_locks {
                 if *deleted {
                     // Skip locks marked as deleted. The corresponding writes are already
