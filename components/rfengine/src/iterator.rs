@@ -202,7 +202,14 @@ impl<R: Read> WalIterator<R> {
         let (mut compression_type, batch_data) = batch.split_at(4);
         let compression = compression_type.get_u32_le() > 0;
         if compression {
-            let dst = lz4::block::decompress(batch_data, None)?;
+            let dst = lz4::block::decompress(batch_data, None).map_err(|err| {
+                Error::Corruption {
+                    msg: format!("lz4 decompress failed: {}", err),
+                    epoch_id,
+                    offset: self.offset,
+                    data: batch_data.to_vec(),
+                }
+            })?;
             Ok(Bytes::from(dst))
         } else {
             Ok(Bytes::from(batch_data.to_vec()))
