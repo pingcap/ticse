@@ -529,8 +529,7 @@ impl ReplicationService {
                 lock_iter.next();
                 continue;
             }
-            let lock_val = lock_iter.val().to_vec();
-            let lock = box_try!(Lock::parse(&lock_val));
+            let lock = box_try!(Lock::parse(lock_iter.val()));
             // Only Put/Delete locks need to be resolved.
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
