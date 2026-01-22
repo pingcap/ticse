@@ -719,6 +719,39 @@ impl EngineCore {
             .map(|x| x.iter().cloned().collect())
     }
 
+    pub fn get_cf_levels_files(
+        &self,
+        shard_id: u64,
+        cf: usize,
+    ) -> Vec<Vec<(u64, bytes::Bytes, bytes::Bytes)>> {
+        let shard = self.get_shard(shard_id).unwrap();
+        let shard_cf = &shard.data.rl().cfs[cf];
+        // Allocate space for all levels (levels are 1-indexed, so we need max_level + 1
+        // slots)
+        let max_level = shard_cf.levels.iter().map(|lh| lh.level).max().unwrap_or(0);
+        let mut levels_files = vec![vec![]; max_level + 1];
+
+        for level_handler in &shard_cf.levels {
+            let files: Vec<_> = level_handler
+                .tables
+                .iter()
+                .map(|tbl| {
+                    let smallest = tbl.smallest().to_vec();
+                    let biggest = tbl.biggest().to_vec();
+                    (
+                        tbl.id(),
+                        bytes::Bytes::from(smallest),
+                        bytes::Bytes::from(biggest),
+                    )
+                })
+                .collect();
+
+            levels_files[level_handler.level] = files;
+        }
+
+        levels_files
+    }
+
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {
         self.files_in_blacklist.clone()
     }
@@ -1111,6 +1144,11 @@ impl EngineCore {
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
         }
+    }
+
+    pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
+        self.get_shard(shard_id)
+            .map(|shard| load_bool(&shard.compacting))
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
