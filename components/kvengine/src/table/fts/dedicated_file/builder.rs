@@ -14,7 +14,7 @@ use tantivy::{
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
-use super::{BytesStableDeref, DedicatedFileFooter};
+use super::{DedicatedFileFooter, bytes_directory::BytesStableDeref};
 use crate::{
     codecutil::next_aligned_offset,
     table::{
