@@ -2067,13 +2067,17 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
+        if let Err(e) = &res {
+            // Log error and return. The change set will not be applied, but the region
+            // can recover via leadership transfer, snapshot, or client retry.
+            // This is safer than panicking on transient errors (e.g., S3 connectivity).
+            error!(
+                "failed to prepare change set, skipping";
+                "tag" => self.peer.tag(),
+                "error" => ?e,
+                "peer_id" => peer_id,
             );
+            return;
         }
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
@@ -2097,13 +2101,17 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         commit_index: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
+        if let Err(e) = &res {
+            // Log error and return. The merge will not complete, but the region
+            // can recover via leadership transfer or snapshot.
+            // This is safer than panicking on transient errors (e.g., S3 connectivity).
+            error!(
+                "failed to prepare commit merge, skipping";
+                "tag" => self.peer.tag(),
+                "error" => ?e,
+                "commit_index" => commit_index,
             );
+            return;
         }
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
             source: res.unwrap(),
