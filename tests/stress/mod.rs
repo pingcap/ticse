@@ -425,11 +425,19 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     Ok(())
 }
 
-/// Collect stress test arguments from command line.
+/// Collect stress test arguments from STRESS_ARGS.
 ///
 /// Returns key=value pairs that should be passed through to worker subprocess.
 fn collect_stress_args() -> Vec<String> {
-    std::env::args().filter(|arg| arg.contains('=')).collect()
+    std::env::var("STRESS_ARGS")
+        .ok()
+        .map(|value| {
+            value
+                .split_whitespace()
+                .map(|arg| arg.strip_prefix("--").unwrap_or(arg).to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Check if whitebox mode is requested in arguments.

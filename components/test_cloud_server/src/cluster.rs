@@ -1439,21 +1439,38 @@ impl TikvConfigExt for TikvConfig {
     }
 }
 
-// Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
-// TODO: Remove this work around.
-fn node_addr(node_id: u16) -> String {
-    let process_shift = (tikv_util::sys::thread::process_id() as u32 * 50 % 1023) as u16;
-    format!("127.0.0.1:{}", process_shift + node_id + 20000)
-}
-
-// Keep away from 3xxxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
-// TODO: Remove this work around.
-fn node_status_addr(node_id: u16) -> String {
-    format!("127.0.0.1:{}", process_offset() + node_id + 25000)
-}
-
 lazy_static! {
+    static ref TIKV_NODE_PORTS: Mutex<HashMap<u16, u16>> = Mutex::new(HashMap::new());
+    static ref TIKV_NODE_STATUS_PORTS: Mutex<HashMap<u16, u16>> = Mutex::new(HashMap::new());
     static ref TIKV_WORKER_PORTS: Mutex<HashMap<u16, u16>> = Mutex::new(HashMap::new());
+}
+
+fn node_port(node_id: u16) -> u16 {
+    let mut ports = TIKV_NODE_PORTS.lock().unwrap();
+    if let Some(port) = ports.get(&node_id) {
+        return *port;
+    }
+    let port = alloc_port();
+    ports.insert(node_id, port);
+    port
+}
+
+fn node_status_port(node_id: u16) -> u16 {
+    let mut ports = TIKV_NODE_STATUS_PORTS.lock().unwrap();
+    if let Some(port) = ports.get(&node_id) {
+        return *port;
+    }
+    let port = alloc_port();
+    ports.insert(node_id, port);
+    port
+}
+
+fn node_addr(node_id: u16) -> String {
+    format!("127.0.0.1:{}", node_port(node_id))
+}
+
+fn node_status_addr(node_id: u16) -> String {
+    format!("127.0.0.1:{}", node_status_port(node_id))
 }
 
 fn tikv_worker_port(idx: u16) -> u16 {
@@ -1473,12 +1490,6 @@ fn tikv_worker_addr(idx: u16) -> String {
 
 pub fn tikv_worker_cop_url(idx: u16) -> String {
     format!("http://{}/coprocessor", tikv_worker_addr(idx))
-}
-
-// Generate an offset based on process_id to avoid port conflict
-// when nextest(case-per-process) is used.
-fn process_offset() -> u16 {
-    (tikv_util::sys::thread::process_id() as u32 * 50 % 1023) as u16
 }
 
 #[derive(Clone)]

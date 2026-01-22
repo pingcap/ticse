@@ -421,12 +421,12 @@ impl StressConfig {
         Ok(())
     }
 
-    /// Parse config from command line arguments.
+    /// Parse config from STRESS_ARGS.
     ///
     /// Uses `key=value` format to avoid conflicts with libtest's argument
     /// parser.
     ///
-    /// Supported arguments (after `--`):
+    /// Supported arguments (from STRESS_ARGS):
     /// - `config=<path>`: Load config from TOML file
     /// - `duration=<secs>`: Total test duration (default: 30)
     /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
@@ -477,19 +477,16 @@ impl StressConfig {
     ///
     /// Example:
     /// ```sh
-    /// # Command line arguments
-    /// cargo test -p tests --test stress test_stress -- duration=600 fault_mode=whitebox
-    ///
-    /// # nextest with STRESS_ARGS (space-separated, no leading --)
+    /// # STRESS_ARGS (space-separated, no leading --)
     /// STRESS_ARGS="duration=600 fault_mode=whitebox" \
     ///   FAIL_POINT=1 cargo nextest run -p tests test_stress --features failpoints
     ///
-    /// # Using config file
-    /// cargo test -p tests --test stress test_stress -- config=/path/to/config.toml
+    /// # Using config file (via STRESS_ARGS)
+    /// STRESS_ARGS="config=/path/to/config.toml" \
+    ///   cargo nextest run -p tests test_stress
     /// ```
     pub fn from_args() -> Self {
         let mut args = stress_args_from_env();
-        args.extend(std::env::args().map(|arg| normalize_arg(&arg)));
         let mut config = Self::default();
         let mut config_path = None;
 
@@ -827,10 +824,9 @@ impl StressConfig {
 
     /// Check if config was loaded from a file (config=<path> argument).
     pub fn has_config_file_arg() -> bool {
-        std::env::args().any(|arg| normalize_arg(&arg).starts_with("config="))
-            || stress_args_from_env()
-                .iter()
-                .any(|arg| arg.starts_with("config="))
+        stress_args_from_env()
+            .iter()
+            .any(|arg| arg.starts_with("config="))
     }
 }
 

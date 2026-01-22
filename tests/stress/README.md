@@ -35,7 +35,7 @@ tests/stress/
 | **keylock.rs** | 共享键空间锁 | `KeyLock` (1024 分片 RwLock) |
 | **cluster.rs** | TiKV 集群生命周期 | `StressCluster` |
 | **validator.rs** | 崩溃恢复后数据验证 | `verify_data()`, `LockAwareReader` |
-| **config.rs** | 命令行参数解析 | `StressConfig` |
+| **config.rs** | STRESS_ARGS 参数解析 | `StressConfig` |
 
 ---
 
@@ -294,20 +294,14 @@ config.seed = 12345
 
 ```bash
 # 基本运行
-cargo nextest run -p tests test_stress -- duration=60 threads=4
+STRESS_ARGS="duration=60 threads=4" \
+  cargo nextest run -p tests test_stress
 
 # Whitebox 模式 (failpoint 注入)
-FAIL_POINT=1 cargo nextest run -p tests test_stress -- \
-  duration=120 \
-  threads=4 \
-  fault_mode=whitebox \
-  failpoint_rate=0.01
+STRESS_ARGS="duration=120 threads=4 fault_mode=whitebox failpoint_rate=0.01" \
+  FAIL_POINT=1 cargo nextest run -p tests test_stress --features failpoints
 
 # Blackbox 模式 (SIGKILL 注入)
-cargo nextest run -p tests test_stress -- \
-  duration=300 \
-  threads=8 \
-  fault_mode=blackbox \
-  min_blackbox_interval=5000 \
-  max_blackbox_interval=30000
+STRESS_ARGS="duration=300 threads=8 fault_mode=blackbox min_blackbox_interval=5000 max_blackbox_interval=30000" \
+  cargo nextest run -p tests test_stress
 ```
