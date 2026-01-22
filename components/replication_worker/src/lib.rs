@@ -474,7 +474,8 @@ impl ReplicationService {
             })
             .await
         {
-            Ok(locks) => locks,
+            Ok(Ok(locks)) => locks,
+            Ok(Err(err)) => return Err(box_err!(err)),
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
             Err(err) => return Err(box_err!(err)),
         };
@@ -517,7 +518,7 @@ impl ReplicationService {
         outer_start_key: Bytes,
         outer_end_key: Bytes,
         limit: usize,
-    ) -> Vec<kvproto::kvrpcpb::LockInfo> {
+    ) -> Result<Vec<kvproto::kvrpcpb::LockInfo>> {
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);
         let mut locks = Vec::new();
@@ -529,7 +530,7 @@ impl ReplicationService {
                 continue;
             }
             let lock_val = lock_iter.val().to_vec();
-            let lock = Lock::parse(&lock_val).unwrap();
+            let lock = box_try!(Lock::parse(&lock_val));
             // Only Put/Delete locks need to be resolved.
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
@@ -538,7 +539,7 @@ impl ReplicationService {
             locks.push(lock.into_lock_info(key));
             lock_iter.next();
         }
-        locks
+        Ok(locks)
     }
 }
 
