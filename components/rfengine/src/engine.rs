@@ -2013,7 +2013,11 @@ mod tests {
         let mut data_map = HashMap::new();
         // Track the next index that should be inserted for each peer.
         let mut next_index = [1u64; 2];
-        let keyspace_id = 1;
+        // The keyspace id of PeerBatch exists only in memory and is not persisted to
+        // disk, so it is lost after restarting rfengine. This test checks whether peer
+        // meta remains consistent before and after restarting rfengine.  To avoid the
+        // keyspace id affecting the result, the keyspace id is set to zero.
+        let keyspace_id = 0;
         for peer_id in [1, 2, 1, 2] {
             let mut wb = WriteBatch::new();
             for i in 1..=1000 {
