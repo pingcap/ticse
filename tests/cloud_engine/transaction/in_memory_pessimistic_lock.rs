@@ -230,6 +230,151 @@ fn test_transfer_leader_with_in_memory_pessimistic_locks() {
     cluster.stop();
 }
 
+#[test]
+fn test_delete_lock_proposed_after_proposing_locks_1() {
+    test_delete_lock_proposed_after_proposing_locks_impl(1);
+}
+
+#[test]
+fn test_delete_lock_proposed_after_proposing_locks_2() {
+    // Repeated transfer leader requests before proposing the delete-lock write.
+    test_delete_lock_proposed_after_proposing_locks_impl(2);
+}
+
+fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usize) {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    // Split keyspace to ensure we have a valid region.
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    cluster.wait_region_replicated(&key, 3);
+
+    let region = client.get_region_by_key(&key);
+    let region_id = region.id;
+
+    // Insert one in-memory pessimistic lock (not persisted in CF_LOCK).
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let lock_key = Key::from_raw(&key);
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            lock_key.clone(),
+            PessimisticLock {
+                primary: key.clone().into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 1000,
+                for_update_ts: 10.into(),
+                min_commit_ts: 20.into(),
+                last_change_ts: 5.into(),
+                versions_to_last_change: 3,
+            },
+        )])
+        .unwrap();
+
+    let (storage_locks, has_remain) =
+        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(
+        storage_locks.is_empty(),
+        "in-memory lock should not be persisted to storage: {:?}",
+        storage_locks
+    );
+
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let transfer_to = cluster
+        .get_other_peer(region_id)
+        .expect("no other peer found");
+    assert_ne!(leader.get_id(), transfer_to.get_id());
+
+    let ctx = client
+        .new_rpc_ctx(region_id, &key)
+        .expect("failed to create rpc context");
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut req = kvrpcpb::CleanupRequest::default();
+    req.set_context(ctx);
+    req.set_key(key.clone());
+    req.set_start_version(10);
+    req.set_current_ts(u64::MAX);
+
+    // Pause the cleanup write right after it marks the in-memory lock as deleted.
+    fail::cfg("raftkv_async_write", "pause").unwrap();
+    defer!(fail::remove("raftkv_async_write"));
+
+    let (resp_tx, resp_rx) = sync_channel(1);
+    thread::spawn(move || resp_tx.send(kv_client.kv_cleanup(&req).unwrap()).unwrap());
+
+    // Wait until the lock is marked as deleted but the request is still blocked.
+    let start = std::time::Instant::now();
+    loop {
+        let deleted = txn_ext
+            .pessimistic_locks
+            .read()
+            .get(&lock_key)
+            .map(|(_, deleted)| *deleted)
+            .unwrap_or(false);
+        if deleted {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout waiting for lock to be marked deleted"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        resp_rx.try_recv().unwrap_err(),
+        std::sync::mpsc::TryRecvError::Empty,
+        "cleanup response should be blocked by raftkv_async_write"
+    );
+
+    // Trigger leader transfer before the cleanup write is proposed.
+    for _ in 0..transfer_msg_count {
+        cluster
+            .get_pd_client_ext()
+            .transfer_leader(region_id, transfer_to.clone(), vec![]);
+    }
+    // Give the transfer-leader path a chance to run while the cleanup write is
+    // still blocked at `raftkv_async_write`.
+    thread::sleep(Duration::from_millis(200));
+
+    // Leader transfer should not make the cleanup fail.
+    fail::remove("raftkv_async_write");
+    let resp = resp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("cleanup response should arrive");
+    assert!(!resp.has_region_error(), "cleanup resp: {:?}", resp);
+
+    assert!(
+        cluster.wait_leader(region_id, transfer_to.clone(), Duration::from_secs(10)),
+        "region should succeed to transfer leader"
+    );
+
+    let region = client.get_region_by_key(&key);
+    let (storage_locks, has_remain) =
+        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(
+        storage_locks.is_empty(),
+        "lock should be removed from storage after cleanup+transfer: {:?}",
+        storage_locks
+    );
+
+    cluster.stop();
+}
+
 /// Test that in-memory pessimistic locks are cleared when a former leader
 /// becomes leader again.
 ///
