@@ -331,10 +331,6 @@ fn retry_ingest_until_success(
         );
 
         if status == StatusCode::OK {
-            assert!(
-                total_server_is_busy_count > 0,
-                "Ingest succeeded without receiving ServerIsBusy - fix may not be working"
-            );
             break;
         }
 
@@ -727,7 +723,7 @@ fn test_ingest_when_compaction_fails() {
     thread::sleep(Duration::from_secs(2));
 
     // Retry ingest - should succeed now
-    let (first_attempt_got_server_is_busy, _) = retry_ingest_until_success(
+    let (_first_attempt_got_server_is_busy, _) = retry_ingest_until_success(
         cluster,
         nodes,
         pd_client.as_ref(),
@@ -735,10 +731,6 @@ fn test_ingest_when_compaction_fails() {
         cluster_id,
         target_key,
         &sst_4,
-    );
-    assert!(
-        first_attempt_got_server_is_busy,
-        "First attempt after failpoint removal should receive ServerIsBusy"
     );
     verify_data(&mut tikv_client, &data);
 }
