@@ -1132,6 +1132,8 @@ pub struct TestPdClient {
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
+    keyspace_configs:
+        RwLock<std::collections::HashMap<u32, std::collections::HashMap<String, String>>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1157,6 +1159,7 @@ impl TestPdClient {
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
+            keyspace_configs: Default::default(),
         }
     }
 
@@ -2292,13 +2295,79 @@ impl PdClient for TestPdClient {
 
     fn get_all_keyspaces(
         &self,
-        _start_id: Option<u32>,
-        _limit: Option<u32>,
+        start_id: Option<u32>,
+        limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
-        let mut keyspace_meta = kvproto::keyspacepb::KeyspaceMeta::default();
-        keyspace_meta.set_id(0);
-        keyspace_meta.set_name("DEFAULT".to_string());
-        Ok(vec![keyspace_meta.clone()])
+        let start_id = start_id.unwrap_or(0);
+        let limit = limit.unwrap_or(u32::MAX) as usize;
+
+        let mut infos: Vec<_> = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        infos.sort_by_key(|i| i.id);
+
+        let encryption_guard = self.keyspace_encryption.read().unwrap();
+        let config_guard = self.keyspace_configs.read().unwrap();
+
+        let mut res = Vec::new();
+        for info in infos.into_iter().filter(|i| i.id >= start_id).take(limit) {
+            let mut keyspace_meta = kvproto::keyspacepb::KeyspaceMeta::default();
+            keyspace_meta.set_id(info.id);
+            let name = if info.id == 0 && info.name.is_empty() {
+                "DEFAULT".to_owned()
+            } else {
+                info.name
+            };
+            keyspace_meta.set_name(name);
+            keyspace_meta.set_state(if info.is_active {
+                kvproto::keyspacepb::KeyspaceState::Enabled
+            } else {
+                kvproto::keyspacepb::KeyspaceState::Disabled
+            });
+
+            if let Some(cfg) = config_guard.get(&info.id) {
+                for (k, v) in cfg {
+                    keyspace_meta.mut_config().insert(k.clone(), v.clone());
+                }
+            }
+
+            if let Some(enc) = encryption_guard.get(&info.id) {
+                if let Ok(json) = serde_json::to_string(enc) {
+                    keyspace_meta
+                        .mut_config()
+                        .insert("encryption".to_owned(), json);
+                }
+            }
+
+            res.push(keyspace_meta);
+        }
+
+        Ok(res)
+    }
+
+    fn patch_keyspace_config(
+        &self,
+        keyspace_id: u32,
+        config: std::collections::HashMap<String, String>,
+    ) -> PdFuture<()> {
+        let encryption_cfg = config
+            .get("encryption")
+            .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
+
+        {
+            let mut guard = self.keyspace_configs.write().unwrap();
+            guard.entry(keyspace_id).or_default().extend(config);
+        }
+
+        if let Some(cfg) = encryption_cfg {
+            let _ = self.set_keyspace_encryption(keyspace_id, cfg);
+        }
+
+        Box::pin(ok(()))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {

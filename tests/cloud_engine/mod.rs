@@ -27,6 +27,7 @@ mod columnar;
 mod delete_range;
 mod delta_scanner;
 mod encryption_meta;
+mod encryption_rollout_job;
 mod engine_basic;
 mod gc;
 mod ia_file;

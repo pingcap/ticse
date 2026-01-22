@@ -39,6 +39,7 @@ concurrency_manager = { path = "../concurrency_manager", default-features = fals
 crossbeam = "0.8"
 encryption = { path = "../encryption", default-features = false }
 encryption_export = { path = "../encryption/export", default-features = false }
+encryption_conf_change = { workspace = true }
 engine_rocks = { path = "../engine_rocks", default-features = false }
 engine_traits = { path = "../engine_traits", default-features = false }
 error_code = { path = "../error_code", default-features = false }

@@ -935,7 +935,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{env, io::Read, path::PathBuf, sync::Arc};
+    use std::{env, io::Read, path::PathBuf, sync::Arc, time::Duration};
 
     use collections::HashSet;
     use engine_test::kv::KvTestEngine;
