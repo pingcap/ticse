@@ -4,7 +4,7 @@ use std::{
     ops::{Add, Deref, Sub},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use std::{
 use dashmap::DashMap;
 use tikv_util::{error, info};
 
-use crate::{AtomicDuration, AtomicTime, Config, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES};
+use crate::{AtomicDuration, AtomicTime, Config, CpuThrottleManager, ThrottleError, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES};
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -38,6 +38,7 @@ pub struct ReadLimiterCore {
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
+    pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
 }
 
 impl Deref for ReadLimiter {
@@ -58,6 +59,7 @@ impl ReadLimiterCore {
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
+            cpu_throttle_manager: RwLock::new(None),
         }
     }
 }
@@ -102,6 +104,34 @@ impl ReadLimiter {
             );
         });
         self.keyspace_limiters.clear();
+    }
+
+    pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
+        let mut guard = self.cpu_throttle_manager.write().unwrap();
+        *guard = Some(manager);
+    }
+
+    pub fn try_allocate_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            // CPU throttling not enabled - return a no-op token handle
+            Ok(crate::CpuTokenHandle {
+                keyspace_id,
+                allocated_us: std::sync::atomic::AtomicU64::new(estimated_cpu_us),
+                actual_used_us: std::sync::atomic::AtomicU64::new(0),
+                global_bucket: Arc::new(crate::CpuTokenBucket::new(u64::MAX, u64::MAX)),
+                keyspace_bucket: None,
+                is_burst: false,
+                request_deadline,
+            })
+        }
     }
 
     pub(crate) fn update_limit(

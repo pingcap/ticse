@@ -37,6 +37,24 @@ pub struct Config {
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
     pub max_read_wait_time: ReadableDuration,
+    // cpu throttle
+    pub cpu_throttle_enabled: bool,
+    pub cpu_throttle_global_cpu_millicores: u64,
+    pub cpu_throttle_keyspace_cpu_quotas: String,
+    pub cpu_throttle_estimated_cpu_per_request_us: u64,
+    pub cpu_throttle_refill_interval: ReadableDuration,
+    pub cpu_throttle_enable_dynamic_adjustment: bool,
+    pub cpu_throttle_high_watermark: f64,
+    pub cpu_throttle_low_watermark: f64,
+    pub cpu_throttle_enable_fair_allocation: bool,
+    pub cpu_throttle_fair_allocation_threshold: f64,
+    pub cpu_throttle_enable_burst: bool,
+    pub cpu_throttle_burst_threshold: f64,
+    pub cpu_throttle_smoothing_factor: f64,
+    pub cpu_throttle_enable_runtime_token_management: bool,
+    pub cpu_throttle_runtime_check_interval_us: u64,
+    pub cpu_throttle_additional_allocation_threshold: f64,
+    pub cpu_throttle_per_allocation_us: u64,
 }
 
 impl Default for Config {
@@ -65,6 +83,23 @@ impl Default for Config {
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
+            cpu_throttle_enabled: false,
+            cpu_throttle_global_cpu_millicores: 0,
+            cpu_throttle_keyspace_cpu_quotas: String::new(),
+            cpu_throttle_estimated_cpu_per_request_us: 1000,
+            cpu_throttle_refill_interval: ReadableDuration::millis(100),
+            cpu_throttle_enable_dynamic_adjustment: true,
+            cpu_throttle_high_watermark: 0.8,
+            cpu_throttle_low_watermark: 0.5,
+            cpu_throttle_enable_fair_allocation: true,
+            cpu_throttle_fair_allocation_threshold: 0.7,
+            cpu_throttle_enable_burst: true,
+            cpu_throttle_burst_threshold: 0.9,
+            cpu_throttle_smoothing_factor: 0.5,
+            cpu_throttle_enable_runtime_token_management: true,
+            cpu_throttle_runtime_check_interval_us: 2000,
+            cpu_throttle_additional_allocation_threshold: 0.5,
+            cpu_throttle_per_allocation_us: 4000,
         }
     }
 }
@@ -117,7 +152,57 @@ impl Config {
         if self.max_read_wait_time.0 < Duration::from_millis(1) {
             return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
         }
+        // CPU throttle validation
+        if self.cpu_throttle_enabled {
+            if self.cpu_throttle_refill_interval.0 < Duration::from_millis(1) {
+                return Err("cpu-throttle-refill-interval cannot be less than 1 milliseconds".into());
+            }
+            if self.cpu_throttle_high_watermark <= self.cpu_throttle_low_watermark {
+                return Err("cpu-throttle-high-watermark must be greater than cpu-throttle-low-watermark".into());
+            }
+            if self.cpu_throttle_high_watermark > 1.0 || self.cpu_throttle_low_watermark < 0.0 {
+                return Err("cpu-throttle watermarks must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle_fair_allocation_threshold > 1.0 || self.cpu_throttle_fair_allocation_threshold < 0.0 {
+                return Err("cpu-throttle-fair-allocation-threshold must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle_burst_threshold > 1.0 || self.cpu_throttle_burst_threshold < 0.0 {
+                return Err("cpu-throttle-burst-threshold must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle_smoothing_factor > 1.0 || self.cpu_throttle_smoothing_factor < 0.0 {
+                return Err("cpu-throttle-smoothing-factor must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle_estimated_cpu_per_request_us == 0 {
+                return Err("cpu-throttle-estimated-cpu-per-request-us cannot be 0".into());
+            }
+        }
         Ok(())
+    }
+
+    pub fn get_cpu_throttle_enabled(&self) -> bool {
+        self.enabled && self.cpu_throttle_enabled
+    }
+
+    pub fn to_cpu_throttle_config(&self) -> crate::CpuThrottleConfig {
+        crate::CpuThrottleConfig {
+            enabled: self.get_cpu_throttle_enabled(),
+            global_cpu_millicores: self.cpu_throttle_global_cpu_millicores,
+            keyspace_cpu_quotas: self.cpu_throttle_keyspace_cpu_quotas.clone(),
+            estimated_cpu_per_request_us: self.cpu_throttle_estimated_cpu_per_request_us,
+            refill_interval_ms: self.cpu_throttle_refill_interval.as_millis() as u64,
+            enable_dynamic_adjustment: self.cpu_throttle_enable_dynamic_adjustment,
+            high_watermark: self.cpu_throttle_high_watermark,
+            low_watermark: self.cpu_throttle_low_watermark,
+            enable_fair_allocation: self.cpu_throttle_enable_fair_allocation,
+            fair_allocation_threshold: self.cpu_throttle_fair_allocation_threshold,
+            enable_burst: self.cpu_throttle_enable_burst,
+            burst_threshold: self.cpu_throttle_burst_threshold,
+            smoothing_factor: self.cpu_throttle_smoothing_factor,
+            enable_runtime_token_management: self.cpu_throttle_enable_runtime_token_management,
+            runtime_check_interval_us: self.cpu_throttle_runtime_check_interval_us,
+            additional_allocation_threshold: self.cpu_throttle_additional_allocation_threshold,
+            per_allocation_us: self.cpu_throttle_per_allocation_us,
+        }
     }
 }
 

@@ -250,6 +250,15 @@ def Templates() -> Templating:
                 data_source=DATASOURCE,
                 hide=SHOW,
             ),
+            template(
+                name="keyspace_id",
+                type="query",
+                query='label_values(tikv_cpu_throttle_allocations_total{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                data_source=DATASOURCE,
+                hide=SHOW,
+                multi=True,
+                include_all=True,
+            ),
         ]
     )
 
@@ -8773,6 +8782,121 @@ def ResourceControl() -> RowPanel:
                             "tikv_resource_control_priority_quota_limit",
                             by_labels=["instance", "priority"],
                         ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    # CPU Throttle Metrics
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Token Allocation Rate",
+                description="Rate of CPU throttle token allocations by result",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_count_rate(
+                            "tikv_cpu_throttle_allocations_total",
+                            by_labels=["instance", "result"],
+                        ),
+                        legend_format="{{ result }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Global CPU Usage Ratio",
+                description="Global CPU usage ratio (0.0 - 1.0)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_usage_monitor_global_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Per-Keyspace CPU Usage Ratio",
+                description="Per-keyspace CPU usage ratio (0.0 - 1.0)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            'tikv_cpu_usage_monitor_keyspace_ratio{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster", keyspace_id=~"$keyspace_id"}',
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Throttle Refill Rate Adjustments",
+                description="Rate of refill rate adjustments (dynamic adjustment)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_count_rate(
+                            "tikv_cpu_throttle_refill_rate_adjustments_total",
+                            by_labels=["instance", "level", "direction"],
+                        ),
+                        legend_format="{{ level }}-{{ direction }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Burst Count",
+                description="Number of burst allocations per keyspace",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_count_rate(
+                            'tikv_cpu_throttle_burst_total{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster", keyspace_id=~"$keyspace_id"}',
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Throttle Burst Tokens Used",
+                description="Rate of CPU tokens used in burst mode (microseconds)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            'tikv_cpu_throttle_burst_tokens_used_total{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster", keyspace_id=~"$keyspace_id"}',
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Fair Allocations",
+                description="Rate of fair allocation triggers when global CPU > threshold",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_count_rate(
+                            'tikv_cpu_throttle_fair_allocations_total{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster", keyspace_id=~"$keyspace_id"}',
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
                     ),
                 ],
             ),
