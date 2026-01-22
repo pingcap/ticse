@@ -6,7 +6,11 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{collect_snap_lock_txn_file_refs, Engine, Shard, ShardMeta};
+use kvengine::{
+    collect_snap_lock_txn_file_refs,
+    table::{BoundedDataSet, DataBound, InnerKey},
+    Engine, Shard, ShardMeta,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -17,8 +21,8 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
 use rfengine::{
-    load_store_ident, raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY,
-    TRUNCATE_ALL_INDEX,
+    load_store_ident, raft_state_key, region_state_key, Error as RfError, WriteBatch,
+    KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX,
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
@@ -199,6 +203,74 @@ impl RecoverHandler {
         );
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
+        let snap = shard.new_snap_access();
+        let encryption_key = snap.get_encryption_key();
+        let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
+        let truncated_index = load_raft_truncated_state(&self.rf_engine, peer_id)
+            .filter(|state| state.truncated_index != TRUNCATE_ALL_INDEX)
+            .map(|state| state.truncated_index)
+            .unwrap_or(0);
+        let ingest_low = std::cmp::max(truncated_index.saturating_add(1), meta.seq.saturating_add(1));
+        let ingest_high = std::cmp::min(applied_index, preprocessed_index).saturating_add(1);
+        if ingest_low < ingest_high {
+            info!(
+                "replay ingest entries";
+                "tag" => ?tag,
+                "low" => ingest_low,
+                "high" => ingest_high,
+                "meta_seq" => meta.seq,
+                "applied_index" => applied_index,
+                "preprocessed_index" => preprocessed_index,
+                "truncated_index" => truncated_index,
+            );
+            let mut ingest_entries =
+                Vec::with_capacity((ingest_high.saturating_sub(ingest_low)) as usize);
+            let ingest_result = self.rf_engine.fetch_raft_entries_to(
+                peer_id,
+                ingest_low,
+                ingest_high,
+                None,
+                &mut ingest_entries,
+                None,
+            );
+            match ingest_result {
+                Ok(_) => replay_ingest_entries(
+                    ctx,
+                    &mut applier,
+                    meta,
+                    encryption_key.as_ref(),
+                    &ingest_entries,
+                )?,
+                Err(RfError::EntriesUnavailable | RfError::EntriesCompacted) => {
+                    let stats = self.rf_engine.get_peer_stats(peer_id);
+                    warn!(
+                        "ingest entries unavailable, skip replay";
+                        "tag" => ?tag,
+                        "low" => ingest_low,
+                        "high" => ingest_high,
+                        "meta_seq" => meta.seq,
+                        "applied_index" => applied_index,
+                        "preprocessed_index" => preprocessed_index,
+                        "truncated_index" => truncated_index,
+                        "stats" => ?stats,
+                    );
+                }
+                Err(err) => {
+                    let err_msg = format!(
+                        "{} ingest entries unavailable err: {:?}, low: {}, high: {}, meta_seq: {}, applied_index: {}, preprocessed_index: {}, truncated_index: {}",
+                        tag,
+                        err,
+                        ingest_low,
+                        ingest_high,
+                        meta.seq,
+                        applied_index,
+                        preprocessed_index,
+                        truncated_index
+                    );
+                    return Err(kvengine::Error::ErrOpen(err_msg));
+                }
+            }
+        }
         self.rf_engine
             .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
             .map_err(|e| {
@@ -216,10 +288,6 @@ impl RecoverHandler {
                 kvengine::Error::ErrOpen(err_msg)
             })?;
 
-        let snap = shard.new_snap_access();
-        let encryption_key = snap.get_encryption_key();
-        let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
-
         for e in &entries {
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                 continue;
@@ -227,10 +295,10 @@ impl RecoverHandler {
             ctx.exec_log_index = e.get_index();
             ctx.exec_log_term = e.get_term();
             let req = applier.parse_cmd(e);
-            if req.get_header().get_region_epoch().version != shard.ver {
-                continue;
-            }
             if req.has_admin_request() {
+                if req.get_header().get_region_epoch().version != shard.ver {
+                    continue;
+                }
                 let admin = req.get_admin_request();
                 let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
                 if is_split_or_prepare_merge && shard.has_txn_file_locks() {
@@ -250,6 +318,11 @@ impl RecoverHandler {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
             } else if let Some(custom) = rlog::get_custom_log(&req) {
+                if !rlog::is_engine_meta_log(custom.data)
+                    && req.get_header().get_region_epoch().version != shard.ver
+                {
+                    continue;
+                }
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
@@ -302,6 +375,85 @@ fn prepare_txn_file_ref(
     manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
 }
 
+fn filter_ingest_files_in_range(
+    meta: &ShardMeta,
+    ingest_files: &mut kvenginepb::IngestFiles,
+) -> bool {
+    let shard_bound = meta.range.data_bound();
+    let overlap = |smallest: &[u8], biggest: &[u8]| {
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(smallest),
+            InnerKey::from_inner_buf(biggest),
+            true,
+        );
+        shard_bound.overlap_bound(bound)
+    };
+
+    let mut has_any = false;
+    let l0_creates = ingest_files
+        .take_l0_creates()
+        .into_iter()
+        .filter(|tbl| overlap(tbl.get_smallest(), tbl.get_biggest()))
+        .collect::<Vec<_>>();
+    if !l0_creates.is_empty() {
+        has_any = true;
+    }
+    ingest_files.set_l0_creates(l0_creates.into());
+
+    let table_creates = ingest_files
+        .take_table_creates()
+        .into_iter()
+        .filter(|tbl| overlap(tbl.get_smallest(), tbl.get_biggest()))
+        .collect::<Vec<_>>();
+    if !table_creates.is_empty() {
+        has_any = true;
+    }
+    ingest_files.set_table_creates(table_creates.into());
+
+    let blob_creates = ingest_files
+        .take_blob_creates()
+        .into_iter()
+        .filter(|tbl| overlap(tbl.get_smallest(), tbl.get_biggest()))
+        .collect::<Vec<_>>();
+    if !blob_creates.is_empty() {
+        has_any = true;
+    }
+    ingest_files.set_blob_creates(blob_creates.into());
+
+    has_any
+}
+
+fn replay_ingest_entries(
+    ctx: &mut ApplyContext,
+    applier: &mut Applier,
+    meta: &ShardMeta,
+    encryption_key: Option<&EncryptionKey>,
+    entries: &[eraftpb::Entry],
+) -> kvengine::Result<()> {
+    for e in entries {
+        if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
+            continue;
+        }
+        let req = applier.parse_cmd(e);
+        let Some(custom) = rlog::get_custom_log(&req) else {
+            continue;
+        };
+        if !rlog::is_engine_meta_log(custom.data) {
+            continue;
+        }
+        let cs = custom
+            .get_change_set()
+            .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))?;
+        if !cs.has_ingest_files() {
+            continue;
+        }
+        ctx.exec_log_index = e.get_index();
+        ctx.exec_log_term = e.get_term();
+        let _ = recover_change_set(ctx, e, meta, encryption_key, &custom)?;
+    }
+    Ok(())
+}
+
 fn recover_change_set(
     ctx: &mut ApplyContext,
     e: &eraftpb::Entry,
@@ -315,7 +467,42 @@ fn recover_change_set(
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
         let should_apply = if cs.has_ingest_files() {
-            meta.ver == cs.get_shard_ver()
+            let ingest_files = cs.get_ingest_files();
+            info!(
+                "recover ingest change set";
+                "tag" => ?meta.tag(),
+                "seq" => cs.sequence,
+                "cs_ver" => cs.get_shard_ver(),
+                "meta_ver" => meta.ver,
+                "l0_creates" => ingest_files.get_l0_creates().len(),
+                "table_creates" => ingest_files.get_table_creates().len(),
+                "blob_creates" => ingest_files.get_blob_creates().len(),
+            );
+            if meta.ver == cs.get_shard_ver() {
+                true
+            } else {
+                let ingest_files = cs.mut_ingest_files();
+                let before = (
+                    ingest_files.get_l0_creates().len(),
+                    ingest_files.get_table_creates().len(),
+                    ingest_files.get_blob_creates().len(),
+                );
+                let has_any = filter_ingest_files_in_range(meta, ingest_files);
+                let after = (
+                    ingest_files.get_l0_creates().len(),
+                    ingest_files.get_table_creates().len(),
+                    ingest_files.get_blob_creates().len(),
+                );
+                info!(
+                    "recover ingest filtered";
+                    "tag" => ?meta.tag(),
+                    "seq" => cs.sequence,
+                    "before" => ?before,
+                    "after" => ?after,
+                    "has_any" => has_any,
+                );
+                has_any
+            }
         } else {
             meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs)
         };
@@ -332,6 +519,13 @@ fn recover_change_set(
             )?;
             ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
+            if cs.has_ingest_files() {
+                info!(
+                    "recover ingest applied";
+                    "tag" => ?meta.tag(),
+                    "seq" => cs.sequence,
+                );
+            }
         }
     }
     Ok(cs)
