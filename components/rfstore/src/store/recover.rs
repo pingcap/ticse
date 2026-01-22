@@ -210,7 +210,10 @@ impl RecoverHandler {
             .filter(|state| state.truncated_index != TRUNCATE_ALL_INDEX)
             .map(|state| state.truncated_index)
             .unwrap_or(0);
-        let ingest_low = std::cmp::max(truncated_index.saturating_add(1), meta.seq.saturating_add(1));
+        let ingest_low = std::cmp::max(
+            truncated_index.saturating_add(1),
+            meta.seq.saturating_add(1),
+        );
         let ingest_high = std::cmp::min(applied_index, preprocessed_index).saturating_add(1);
         if ingest_low < ingest_high {
             info!(

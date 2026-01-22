@@ -155,6 +155,92 @@ pub fn reset_failpoint_hits() {
 }
 
 /// Decide whether to trigger a configured failpoint at this call site.
+/// Macro to inject IO errors at failpoint locations.
+///
+/// Usage:
+/// ```ignore
+/// // Without context:
+/// inject_io_error!("kvengine_sst_write_io_error");
+///
+/// // With context for diagnostics:
+/// inject_io_error!("kvengine_sst_write_io_error", file_id => file_id);
+/// inject_io_error!("s3fs_get_object_error", file => file_name.as_str());
+/// ```
+#[macro_export]
+macro_rules! inject_io_error {
+    ($name:expr) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name);
+                return Err(Error::Io(format!("injected: {}", $name)));
+            }
+        );
+    };
+    ($name:expr, $($key:ident => $val:expr),+ $(,)?) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name, $(stringify!($key) => $val),+);
+                return Err(Error::Io(format!("injected: {}", $name)));
+            }
+        );
+    };
+}
+
+/// Variant for dfs::Error::S3 error type.
+#[macro_export]
+macro_rules! inject_s3_error {
+    ($name:expr) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name);
+                return Err(dfs::Error::S3(format!("injected: {}", $name)));
+            }
+        );
+    };
+    ($name:expr, $($key:ident => $val:expr),+ $(,)?) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name, $(stringify!($key) => $val),+);
+                return Err(dfs::Error::S3(format!("injected: {}", $name)));
+            }
+        );
+    };
+}
+
+/// Variant that returns early without error (for void functions like remove).
+#[macro_export]
+macro_rules! inject_io_error_return {
+    ($name:expr) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name);
+                return;
+            }
+        );
+    };
+    ($name:expr, $($key:ident => $val:expr),+ $(,)?) => {
+        fail_point!(
+            $name,
+            engine_traits::error_injection::should_inject($name),
+            |_| {
+                error!("failpoint triggered"; "name" => $name, $(stringify!($key) => $val),+);
+                return;
+            }
+        );
+    };
+}
+
+/// Decide whether to trigger a configured failpoint at this call site.
 pub fn should_inject(name: &str) -> bool {
     if !DETERMINISTIC_ENABLED.load(Ordering::Relaxed) {
         return true;
