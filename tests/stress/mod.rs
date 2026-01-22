@@ -447,13 +447,18 @@ fn is_whitebox_mode(args: &[String]) -> bool {
         .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=all")
 }
 
-/// Spawn worker subprocess with arguments passed through directly.
+/// Spawn worker subprocess with arguments passed via STRESS_ARGS env var.
 fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
 
     debug!("Spawning worker"; "exe" => ?current_exe, "args" => ?args);
 
     let mut cmd = Command::new(&current_exe);
+
+    // Pass config via STRESS_ARGS environment variable.
+    // Worker's from_args() reads from this env var.
+    let stress_args = args.join(" ");
+    cmd.env("STRESS_ARGS", &stress_args);
 
     // Set worker process environment
     cmd.env(WORKER_ENV_VAR, "1");
@@ -467,11 +472,8 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     cmd.env("LOG_APPEND", "1");
     cmd.env("RFENGINE_LOCK_DIAG", "1");
 
-    // Test harness arguments
-    cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
-
-    // Passthrough original arguments
-    cmd.args(args);
+    // Test harness arguments (no config args needed, they're in STRESS_ARGS)
+    cmd.args(["--exact", "test_stress", "--nocapture"]);
 
     // Capture worker stdout/stderr for debugging unexpected exits.
     let worker_stdout = data_dir.join("worker.stdout");

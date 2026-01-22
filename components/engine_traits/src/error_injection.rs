@@ -28,6 +28,7 @@ use std::{
 };
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use slog_global::info;
 use tikv_util::sys::thread::hook_thread_start;
 
 static DETERMINISTIC_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -119,11 +120,20 @@ pub fn init_thread(seed: u64, error_rate: f64) {
 }
 
 fn record_hit(name: &str) {
-    FAILPOINT_HITS.fetch_add(1, Ordering::Relaxed);
+    let count = FAILPOINT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     let map = FAILPOINT_HITS_BY_NAME.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut map = map.lock().unwrap();
     let entry = map.entry(name.to_string()).or_insert(0);
     *entry += 1;
+    let fp_count = *entry;
+    drop(map);
+
+    info!(
+        "failpoint triggered";
+        "name" => name,
+        "fp_count" => fp_count,
+        "total_count" => count
+    );
 }
 
 pub fn failpoint_hits_total() -> u64 {
