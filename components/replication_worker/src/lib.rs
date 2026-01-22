@@ -57,7 +57,7 @@ use tikv_client::{
     transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_try,
+    box_err, box_try,
     config::{AbsoluteOrPercentSize, ReadableDuration},
     debug, error, info, warn,
 };
@@ -414,7 +414,7 @@ impl ReplicationService {
             current_region.set_end_key(shard.inner_end().to_vec());
 
             let mut peer = metapb::Peer::default();
-            peer.set_id(1);
+            peer.set_id(region_id);
             peer.set_store_id(kv.get_engine_id());
             current_region.mut_peers().push(peer);
 
@@ -431,6 +431,7 @@ impl ReplicationService {
     }
 
     async fn kv_scan_lock_impl(
+        runtime: tokio::runtime::Handle,
         kv: kvengine::Engine,
         txn_client: Arc<TxnClient>,
         req: ScanLockRequest,
@@ -458,13 +459,25 @@ impl ReplicationService {
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
-        let locks = Self::scan_locks(
-            snap_access,
-            keyspace_prefix_len,
-            outer_start_key,
-            outer_end_key,
-            limit,
-        );
+        let locks = match runtime
+            .spawn_blocking(move || {
+                tikv_util::init_task_local_sync(|| {
+                    tikv_util::set_current_region(region_id);
+                    Self::scan_locks(
+                        snap_access,
+                        keyspace_prefix_len,
+                        outer_start_key,
+                        outer_end_key,
+                        limit,
+                    )
+                })
+            })
+            .await
+        {
+            Ok(locks) => locks,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => return Err(box_err!(err)),
+        };
         if locks.is_empty() {
             return Ok(ScanLockResponse::default());
         }
@@ -813,7 +826,12 @@ impl Tikv for ReplicationService {
     ) {
         let tag = ShardTag::from_pb_ctx(req.get_context());
         info!("{} kv_scan_lock", tag; "req" => ?req);
-        let task = Self::kv_scan_lock_impl(self.kv.clone(), self.txn_client.clone(), req);
+        let task = Self::kv_scan_lock_impl(
+            self.runtime.clone(),
+            self.kv.clone(),
+            self.txn_client.clone(),
+            req,
+        );
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {
             match resp.await {

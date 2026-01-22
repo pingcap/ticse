@@ -12,7 +12,6 @@ export LOG_LEVEL=info
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 # Also see "--env-logger" of make-bin.sh
 export RUST_LOG="info"
-export RUST_LOG="info,merged_engine=debug,replication_worker=debug"
 
 # Optional keep temporary data on error for debugging.
 # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
