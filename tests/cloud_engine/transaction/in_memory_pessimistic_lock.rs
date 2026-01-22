@@ -14,7 +14,7 @@ use test_cloud_server::{client::TxnMutations, util::RawRegion, ServerCluster};
 use test_pd_client::PdClientExt;
 use tikv::storage::mvcc::CloudReader;
 use tikv_kv::{Engine, SnapContext, Snapshot};
-use tikv_util::info;
+use tikv_util::{defer, info};
 use txn_types::{Key, Lock, LockType, PessimisticLock, WriteType};
 
 use super::helper::*;
@@ -226,6 +226,82 @@ fn test_transfer_leader_with_in_memory_pessimistic_locks() {
         .expect("get should succeed")
         .expect("value should exist");
     assert_eq!(val, value, "value should match");
+
+    cluster.stop();
+}
+
+/// Test that in-memory pessimistic locks are cleared when a former leader
+/// becomes leader again.
+///
+/// This ports the old `test_leader_drop_with_pessimistic_lock` (classic
+/// raftstore integration test) into the cloud-engine transaction integration
+/// tests.
+#[test]
+fn test_leader_drop_with_pessimistic_lock() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    // Split keyspace to ensure we have a valid region.
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    let region_id = client.get_region_id(&key);
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            Key::from_raw(&key),
+            PessimisticLock {
+                primary: key.clone().into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 1000,
+                for_update_ts: 10.into(),
+                min_commit_ts: 10.into(),
+                last_change_ts: 5.into(),
+                versions_to_last_change: 3,
+            },
+        )])
+        .unwrap();
+    assert!(
+        !txn_ext.pessimistic_locks.read().is_empty(),
+        "lock should exist before leader drop"
+    );
+
+    // Approximate "leader drop" (old test used network isolation and election)
+    // by transferring leader away while preventing in-memory locks from being
+    // proposed and persisted during the transfer.
+    fail::cfg("propose_locks_before_transfer_leader", "return").unwrap();
+    // `defer!` is scope-bound; keep the guard alive until the end of the test.
+    defer!(fail::remove("propose_locks_before_transfer_leader"));
+
+    let other_peer = cluster.get_other_peer(region_id).expect("no other peer");
+    cluster.transfer_leader(region_id, other_peer);
+
+    // Wait for role change to take effect on the old leader.
+    let start = std::time::Instant::now();
+    while !txn_ext.pessimistic_locks.read().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "pessimistic locks not cleared after leader drop"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // When the original leader becomes leader again, the pessimistic locks must
+    // still be empty.
+    cluster.transfer_leader(region_id, leader);
+    assert!(txn_ext.pessimistic_locks.read().is_empty());
 
     cluster.stop();
 }
