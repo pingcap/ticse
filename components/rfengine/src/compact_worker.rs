@@ -305,7 +305,7 @@ impl CompactWorker {
             }
             change_set.mut_peers().push(peer_meta_pb);
         }
-        self.sync_files();
+        self.sync_files()?;
         file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
 
         try_force_stop_err!(self);
@@ -591,9 +591,9 @@ impl CompactWorker {
         Ok((object_key, object.freeze()))
     }
 
-    fn sync_files(&mut self) {
+    fn sync_files(&mut self) -> Result<()> {
         if self.files_to_sync.is_empty() {
-            return;
+            return Ok(());
         }
         let group_size = (self.files_to_sync.len() / self.sync_concurrency) + 1;
         let mut group_files = vec![];
@@ -602,22 +602,24 @@ impl CompactWorker {
             group_files.push(file);
             if group_files.len() == group_size {
                 let files = mem::take(&mut group_files);
-                let handle = thread::spawn(|| {
+                let handle = thread::spawn(|| -> Result<()> {
                     for file in files {
-                        file.sync_data().unwrap()
+                        file.sync_data().ctx("compact_sync_rlog")?;
                     }
+                    Ok(())
                 });
                 join_handles.push(handle);
             }
         }
         if !group_files.is_empty() {
             for file in group_files {
-                file.sync_data().unwrap()
+                file.sync_data().ctx("compact_sync_rlog")?;
             }
         }
         for handle in join_handles {
-            handle.join().unwrap();
+            handle.join().unwrap()?;
         }
+        Ok(())
     }
 }
 
