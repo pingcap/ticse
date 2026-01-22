@@ -9521,7 +9521,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/pingyu/client-rust?branch=reexport-lock-info#5b16922ed65350e77349439d7f6875e141c82656"
+source = "git+https://github.com/pingyu/client-rust?branch=reexport-lock-info#285cd09ca757a86ad3a3db22d460c0a4e64bc4bd"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
