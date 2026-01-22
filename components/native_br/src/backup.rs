@@ -50,7 +50,7 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // 7. tidb worker keys: "/tidb/remote/worker/"
 // 8. pd config: "/pd/$cluster_id/config"
 // 9. meta-service groups statuses "/pd/$cluster_id/meta_service_groups/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 8] = [
+const PD_KEY_SPACE_META_PATH: [(&str, bool); 9] = [
     ("keyspaces/", true),
     ("region_label/keyspaces/", true),
     ("rules/", true),
