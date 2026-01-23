@@ -1164,11 +1164,12 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         let seed = config.seed.unwrap_or(0);
         engine_error_injection::reset_failpoint_hits();
 
-        // Use per-group rates if any are set, otherwise use legacy uniform rate.
-        let effective_rate = if config.failpoint_group_rates.any_enabled() {
+        // Priority: failpoint_only > group_rates > legacy uniform rate.
+        let effective_rate = if let Some(ref fp_name) = config.failpoint_only {
+            error_injection::configure_single_failpoint(fp_name, config.failpoint_error_rate);
+            0.01
+        } else if config.failpoint_group_rates.any_enabled() {
             error_injection::configure_failpoints_with_group_rates(&config.failpoint_group_rates);
-            // Use a small positive rate for thread RNG initialization.
-            // Per-failpoint rates override this in should_inject().
             0.01
         } else {
             error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);

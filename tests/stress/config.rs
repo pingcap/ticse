@@ -250,6 +250,12 @@ pub struct StressConfig {
     /// Use per-group rates (fp_*_rate) for finer control.
     pub failpoint_error_rate: f64,
 
+    /// Only enable this specific failpoint (all others disabled).
+    ///
+    /// When set, overrides both failpoint_error_rate and failpoint_group_rates.
+    /// The specified failpoint uses failpoint_error_rate as its rate.
+    pub failpoint_only: Option<String>,
+
     /// Per-group failpoint error rates.
     ///
     /// Groups: kvengine_write, kvengine_read, kvengine_lifecycle,
@@ -324,6 +330,7 @@ impl Default for StressConfig {
             fault_mode: FaultMode::blackbox_only(),
             seed: None,
             failpoint_error_rate: 0.05,
+            failpoint_only: None,
             failpoint_group_rates: FailpointGroupRates::default(),
             min_whitebox_interval: Duration::from_secs(1),
             log_allowlist_path: Some(
@@ -748,6 +755,9 @@ impl StressConfig {
                             config.failpoint_error_rate = rate;
                         }
                     }
+                    "failpoint_only" => {
+                        config.failpoint_only = Some(value.to_string());
+                    }
                     "fp_kvengine_write_rate" => {
                         if let Ok(rate) = value.parse::<f64>() {
                             config.failpoint_group_rates.kvengine_write = rate;
@@ -916,6 +926,8 @@ struct TomlFaultConfig {
     min_blackbox_interval_secs: u64,
     max_blackbox_interval_secs: u64,
     failpoint_error_rate: f64,
+    #[serde(default)]
+    failpoint_only: Option<String>,
     #[serde(default = "default_min_whitebox_interval_secs")]
     min_whitebox_interval_secs: u64,
     #[serde(default)]
@@ -1038,6 +1050,7 @@ impl From<TomlStressConfig> for StressConfig {
             max_blackbox_interval: Duration::from_secs(toml.fault.max_blackbox_interval_secs),
             fault_mode,
             failpoint_error_rate: toml.fault.failpoint_error_rate,
+            failpoint_only: toml.fault.failpoint_only.clone(),
             failpoint_group_rates: toml.fault.failpoint_group_rates(),
             min_whitebox_interval: Duration::from_secs(toml.fault.min_whitebox_interval_secs),
             ingest_one_in: toml.operations.ingest_one_in,
@@ -1110,6 +1123,7 @@ impl From<StressConfig> for TomlStressConfig {
                 min_blackbox_interval_secs: config.min_blackbox_interval.as_secs(),
                 max_blackbox_interval_secs: config.max_blackbox_interval.as_secs(),
                 failpoint_error_rate: config.failpoint_error_rate,
+                failpoint_only: config.failpoint_only.clone(),
                 min_whitebox_interval_secs: config.min_whitebox_interval.as_secs(),
                 fp_kvengine_write_rate: config.failpoint_group_rates.kvengine_write,
                 fp_kvengine_read_rate: config.failpoint_group_rates.kvengine_read,

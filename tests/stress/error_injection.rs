@@ -196,6 +196,32 @@ pub fn configure_failpoints_with_group_rates(rates: &FailpointGroupRates) {
     );
 }
 
+/// Configure only a single failpoint, disabling all others.
+pub fn configure_single_failpoint(name: &str, rate: f64) {
+    let mut found = false;
+    for &(_group_name, failpoints) in FAILPOINT_GROUPS {
+        for &fp_name in failpoints {
+            if fp_name == name {
+                let _ = fail::cfg(fp_name, "return");
+                set_failpoint_rate(fp_name, rate);
+                found = true;
+            } else {
+                set_failpoint_rate(fp_name, 0.0);
+            }
+        }
+    }
+
+    if found {
+        info!(
+            "Configured single failpoint";
+            "name" => name,
+            "rate" => rate
+        );
+    } else {
+        panic!("Unknown failpoint: {}", name);
+    }
+}
+
 /// Configure all failpoints with a uniform error rate (legacy API).
 pub fn configure_deterministic_failpoints(error_rate: f64) {
     if error_rate <= 0.0 {
