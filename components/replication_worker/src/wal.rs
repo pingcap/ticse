@@ -29,6 +29,12 @@ const MAX_PENDING_TARGETS: usize = 64;
 
 const SEARCH_BACKUPS_LIMIT: usize = 50;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoreEpochId {
+    pub(crate) store_id: u64,
+    pub(crate) epoch: u32,
+}
+
 // None: When the store is not ready.
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
 

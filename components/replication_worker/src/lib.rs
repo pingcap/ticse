@@ -86,7 +86,7 @@ pub struct ReplicationWorkerConfig {
     /// This should match the cluster's rfengine WAL file target size
     /// (`rfengine.target-file-size`) to keep update-store batching safe when
     /// enabling parallel remote IO.
-    pub max_single_fetch_bytes: ReadableSize,
+    pub tikv_rfengine_wal_size: ReadableSize,
     /// The hard cap for concurrent remote WAL fetches.
     pub max_fetch_concurrency: usize,
 
@@ -129,8 +129,8 @@ impl Default for ReplicationWorkerConfig {
             namespace: "".to_string(),
             tolerate_store_err: false,
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
-            max_single_fetch_bytes: ReadableSize::mb(512),
-            max_fetch_concurrency: 4,
+            tikv_rfengine_wal_size: ReadableSize::mb(512),
+            max_fetch_concurrency: 9,
             incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),

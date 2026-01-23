@@ -43,6 +43,8 @@ pub enum Error {
     StoreUnhealthy { store_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
+    #[error("stopped: {0}")]
+    Stopped(String),
     #[error("other error {0}")]
     OtherError(#[from] Box<dyn std::error::Error + Sync + Send>),
 
