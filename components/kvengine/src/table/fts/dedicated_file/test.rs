@@ -109,7 +109,7 @@ async fn test_empty_doc_index_search() -> Result<()> {
     let mut result: Vec<ScoredResult> = Vec::new();
     reader.search(&noscore_query, &mut result)?;
 
-    assert!(result.len() == 0);
+    assert!(result.is_empty());
     Ok(())
 }
 

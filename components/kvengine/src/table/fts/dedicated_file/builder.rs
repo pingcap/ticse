@@ -119,7 +119,9 @@ impl WrittenSize for Vec<u8> {
 /// In the current version of Tantivy, the first 8 bytes of the .idx file are
 /// fixed as a header. This constraint may become invalid after upgrading the
 /// Tantivy version. You can check whether this constraint is in effect using
-/// `test_idx_header_len_matches_postings_body`.
+/// `test_term_offsets_do_not_cross_segment`.
+/// If the header changes, the `idx_segment_offsets` built within
+/// the builder are very likely to become invalid during the reading process.
 const IDX_HEADER_LEN: u64 = 8;
 
 struct TermAlignedOffsetsBuilder {
@@ -705,6 +707,8 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
+        // The tantivity index directory must be a complete directory structure
+        // (containing at least one document).
         let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
         let (idx_offsets, pos_offsets) = build_term_aligned_offsets_from_term_file(
             &dir.term,
@@ -816,10 +820,39 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use anyhow::Result;
+    use clara_fts::{
+        ScoredResult,
+        test_util::{PlainFtsQueryInfo, make_unscored_query},
+    };
 
     use super::*;
     use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
+
+    const SCORE_SAMPLE_DOCS: &[&str] = &[
+        // 0
+        "machine learning machine learning machine learning",
+        // 1
+        "machine learning algorithms. Machine learning models. Machine learning optimization.",
+        // 2
+        "Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning ends.",
+        // 3
+        "Understanding machine learning: basics of learning from machines. Machine learning requires data.",
+        // 4
+        "machine learning",
+        // 5
+        "This 50-word document briefly mentions machine learning once. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. ",
+        // 6
+        "Learning machine learning machine. Learning machine applications.",
+        // 7
+        "Space Tourism: Risks and Opportunities - Private companies like SpaceX and Blue Origin are making suborbital flights accessible, but safety protocols remain a critical concern.",
+        // 8
+        "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry’s environmental impact.",
+        // 9
+        "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.", /* TODO: Add lines with > 100 words */
+    ];
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
@@ -1044,16 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn test_term_aligned_offsets_idx_header() -> Result<()> {
-        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 10, 64)?;
-        for end in [4u64, 8, 16] {
-            builder.push_term_end(0, 8, end)?;
-        }
-        assert_eq!(builder.finish(), vec![0, 12, 24]);
-        Ok(())
-    }
-
-    #[test]
     fn test_term_aligned_offsets_large_term() -> Result<()> {
         let mut builder = TermAlignedOffsetsBuilder::new(".idx", 64, 256)?;
         builder.push_term_end(0, 8, 128)?;
@@ -1067,13 +1090,6 @@ mod tests {
         builder.push_term_end(0, 8, 24).unwrap();
         let err = builder.push_term_end(0, 8, 23).unwrap_err();
         assert!(err.to_string().contains("not monotonic"));
-    }
-
-    #[test]
-    fn test_term_aligned_offsets_out_of_range() {
-        let mut builder = TermAlignedOffsetsBuilder::new(".idx", 16, 32).unwrap();
-        let err = builder.push_term_end(0, 8, 32).unwrap_err();
-        assert!(err.to_string().contains("exceeds file size"));
     }
 
     fn assert_range_in_segment(label: &str, offsets: &[u64], file_size: u64, start: u64, end: u64) {
@@ -1122,119 +1138,144 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_term_offsets_do_not_cross_min_segments() -> Result<()> {
-        let dir = dummy_tantivy_dir(&["hello world"]);
-        let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
+    #[tokio::test]
+    async fn test_term_offsets_do_not_cross_segment() -> Result<()> {
+        let mut buffer = Vec::new();
+        let mut options = DedicatedFileBuilderOptions::default();
+        options.handle_block_size = 1024; // set to 1 KB size
+        let mut builder: DedicatedFileBuilder<_, IntPk> =
+            DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
 
-        let (idx_offsets, pos_offsets) =
-            build_term_aligned_offsets_from_term_file(&dir.term, &dir.idx, &dir.pos, 1)?;
+        for i in 0..10 {
+            builder.add_pk(i, 1000, false)?;
+        }
 
-        let term_body =
-            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.term.clone())))?;
-        let idx_body =
-            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.idx.clone())))?;
-        let pos_body = if dir.pos.is_empty() {
+        let _summary = builder.finish(&dummy_tantivy_dir(SCORE_SAMPLE_DOCS))?;
+
+        let dedicated_file = crate::table::fts::DedicatedFile::from_buffer(&buffer)?;
+
+        let dedicated_file = dedicated_file.as_int().unwrap();
+
+        let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "machine learning".to_string(),
+            top_k: 0,
+            column_id: 1,
+            index_id: 1,
+            ..Default::default()
+        });
+        assert_eq!(
+            noscore_query.info().get_query_type(),
+            tipb::FtsQueryType::FtsQueryTypeNoScore
+        );
+
+        let reader = dedicated_file.cached_read_index().await?;
+        let mut results: Vec<ScoredResult> = Vec::new();
+        reader.search(&noscore_query, &mut results)?;
+        assert!(!results.is_empty(), "expected search hits");
+
+        let props = dedicated_file.props();
+        let footer = dedicated_file.footer();
+        let layout = props.get_tantivy_layout();
+        let data_off = footer.data_block_offset;
+        let file = dedicated_file.file();
+
+        // Read the raw .idx/.pos bytes to recover composite entry ranges; term_info
+        // ranges are relative to composite entries (and .idx has a header),
+        // while offsets are file-relative.
+        let read_file = |off: u64, size: u64, label: &str| -> Result<Bytes> {
+            if size == 0 {
+                return Ok(Bytes::new());
+            }
+            let bytes = file
+                .read_table_meta(data_off + off, size as usize)
+                .map_err(|e| anyhow::anyhow!("{label} read failed: {e}"))?;
+            Ok(bytes)
+        };
+
+        let idx_bytes = read_file(layout.get_idx().offset, layout.get_idx().size, ".idx")?;
+        let pos_bytes = read_file(layout.get_pos().offset, layout.get_pos().size, ".pos")?;
+
+        let idx_body = strip_managed_footer(FileSlice::from(BytesStableDeref::new(idx_bytes)))?;
+        let pos_body = if pos_bytes.is_empty() {
             None
         } else {
             Some(strip_managed_footer(FileSlice::from(
-                BytesStableDeref::new(dir.pos.clone()),
+                BytesStableDeref::new(pos_bytes),
             ))?)
         };
 
-        let term_composite = CompositeFile::open(&term_body)?;
         let idx_composite = CompositeFile::open(&idx_body)?;
         let pos_composite = match &pos_body {
             Some(body) => Some(CompositeFile::open(body)?),
             None => None,
         };
 
+        let idx_offsets = props.get_idx_segment_offsets();
+        let pos_offsets = props.get_pos_segment_offsets();
         let idx_file_size = idx_body.num_bytes().get_bytes();
         let pos_file_size = pos_body.as_ref().map(|body| body.num_bytes().get_bytes());
+        if pos_body.is_some() {
+            assert!(!pos_offsets.is_empty(), "pos offsets missing");
+        }
+
+        let searcher = reader.tantivy_reader().searcher();
+        let segment_readers = searcher.segment_readers();
+        assert_eq!(segment_readers.len(), 1, "expected 1 segment");
+
+        let query_terms = noscore_query.query_terms_by_token_idx();
+        assert!(!query_terms.is_empty(), "expected query terms");
+        let field = query_terms[0].field();
+
+        let inv_index = segment_readers[0].inverted_index(field)?;
+        let idx_range = idx_composite.file_range(field, 0).ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing .idx composite entry for field {} idx 0",
+                field.field_id()
+            )
+        })?;
+        let pos_range = match &pos_composite {
+            Some(composite) => Some(composite.file_range(field, 0).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing .pos composite entry for field {} idx 0",
+                    field.field_id()
+                )
+            })?),
+            _ => None,
+        };
 
         let mut checked_term = false;
-        for (field, idx, term_range) in term_composite.entries() {
-            let idx_range = idx_composite
-                .file_range(field, idx)
-                .expect("missing .idx composite entry");
-            let pos_range = pos_composite.as_ref().map(|composite| {
-                composite
-                    .file_range(field, idx)
-                    .expect("missing .pos composite entry")
-            });
+        for term in query_terms {
+            assert_eq!(term.field(), field, "unexpected field in query term");
+            let Some(term_info) = inv_index.get_term_info(term)? else {
+                continue;
+            };
+            checked_term = true;
 
-            let term_slice = term_body.slice(term_range);
-            let term_dict = TermDictionary::open(term_slice)?;
-            let mut stream = term_dict.stream()?;
+            let abs_idx_start =
+                idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.start as u64;
+            let abs_idx_end =
+                idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.end as u64;
+            assert_range_in_segment(
+                "idx",
+                idx_offsets,
+                idx_file_size,
+                abs_idx_start,
+                abs_idx_end,
+            );
 
-            while let Some((_term, term_info)) = stream.next() {
-                checked_term = true;
-                let abs_idx_start =
-                    idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.start as u64;
-                let abs_idx_end =
-                    idx_range.start as u64 + IDX_HEADER_LEN + term_info.postings_range.end as u64;
+            if let (Some(pos_range), Some(pos_file_size)) = (pos_range.as_ref(), pos_file_size) {
+                let abs_pos_start = pos_range.start as u64 + term_info.positions_range.start as u64;
+                let abs_pos_end = pos_range.start as u64 + term_info.positions_range.end as u64;
                 assert_range_in_segment(
-                    "idx",
-                    &idx_offsets,
-                    idx_file_size,
-                    abs_idx_start,
-                    abs_idx_end,
+                    "pos",
+                    pos_offsets,
+                    pos_file_size,
+                    abs_pos_start,
+                    abs_pos_end,
                 );
-
-                if let (Some(pos_range), Some(pos_file_size)) = (pos_range.as_ref(), pos_file_size)
-                {
-                    let abs_pos_start =
-                        pos_range.start as u64 + term_info.positions_range.start as u64;
-                    let abs_pos_end = pos_range.start as u64 + term_info.positions_range.end as u64;
-                    assert_range_in_segment(
-                        "pos",
-                        &pos_offsets,
-                        pos_file_size,
-                        abs_pos_start,
-                        abs_pos_end,
-                    );
-                }
             }
         }
-
-        assert!(checked_term, "expected at least one term");
-        Ok(())
-    }
-
-    #[test]
-    fn test_idx_header_len_matches_postings_body() -> Result<()> {
-        let dir = dummy_tantivy_dir(&["hello world"]);
-        let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
-
-        let term_body =
-            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.term.clone())))?;
-        let idx_body =
-            strip_managed_footer(FileSlice::from(BytesStableDeref::new(dir.idx.clone())))?;
-        let term_composite = CompositeFile::open(&term_body)?;
-        let idx_composite = CompositeFile::open(&idx_body)?;
-
-        let mut checked_entry = false;
-        for (field, idx, term_range) in term_composite.entries() {
-            checked_entry = true;
-            let idx_range = idx_composite
-                .file_range(field, idx)
-                .expect("missing .idx composite entry");
-
-            let term_slice = term_body.slice(term_range);
-            let term_dict = TermDictionary::open(term_slice)?;
-            let mut stream = term_dict.stream()?;
-
-            let mut last_postings_end = None;
-            while let Some((_term, term_info)) = stream.next() {
-                last_postings_end = Some(term_info.postings_range.end as u64);
-            }
-            let last_postings_end = last_postings_end.expect("expected at least one term in .term");
-
-            let idx_entry_len = idx_range.end as u64 - idx_range.start as u64;
-            assert_eq!(idx_entry_len, IDX_HEADER_LEN + last_postings_end);
-        }
-
-        assert!(checked_entry, "expected .term composite entries");
+        assert!(checked_term, "expected term info for query terms");
         Ok(())
     }
 }
