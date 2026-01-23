@@ -309,9 +309,9 @@ impl Default for StressConfig {
             compaction_one_in: 1000,
             split_one_in: 100,
             merge_one_in: 200,
-            scan_one_in: 5000,
+            scan_one_in: 500,
             scan_max_limit: 100,
-            batch_get_one_in: 1000,
+            batch_get_one_in: 500,
             batch_get_size: 16,
             batch_split_one_in: 1000,
             batch_split_size: 3,
@@ -459,7 +459,7 @@ impl StressConfig {
     ///   0=disabled)
     /// - `compaction_one_in=<n>`: Trigger compaction every N ops (default: 500,
     ///   0=disabled)
-    /// - `batch_get_one_in=<n>`: Trigger batch-get every N ops (default: 1000,
+    /// - `batch_get_one_in=<n>`: Trigger batch-get every N ops (default: 500,
     ///   0=disabled)
     /// - `batch_get_size=<n>`: Number of keys per batch-get (default: 16)
     /// - `batch_split_one_in=<n>`: Trigger batch-split every N ops (default:

@@ -401,14 +401,11 @@ impl WorkloadGenerator {
             values.push(self.generate_value());
         }
 
-        // Sort keys (SST requires sorted keys)
+        // Sort keys (SST requires sorted keys). Keys from make_ingest_key are
+        // already sorted (monotonic counter with zero-padded format), but sort
+        // defensively in case the format changes.
         let mut kvs: Vec<_> = keys.into_iter().zip(values).collect();
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
-        kvs.dedup_by(|a, b| a.0 == b.0);
-
-        if kvs.is_empty() {
-            kvs.push((self.generate_key(), self.generate_value()));
-        }
 
         let (sorted_keys, sorted_values): (Vec<_>, Vec<_>) = kvs.into_iter().unzip();
 
@@ -431,8 +428,16 @@ impl WorkloadGenerator {
 
         split_keys.sort();
         split_keys.dedup();
-        if split_keys.len() < 2 {
-            split_keys.push(self.generate_key());
+
+        // Guarantee at least 2 distinct keys by generating an adjacent key.
+        if split_keys.len() < 2 && self.key_span >= 2 {
+            let existing_num = parse_user_key_num(&split_keys[0]).unwrap_or(self.key_base);
+            let adjacent = if existing_num + 1 < self.key_base + self.key_span {
+                existing_num + 1
+            } else {
+                existing_num.saturating_sub(1).max(self.key_base)
+            };
+            split_keys.push(self.make_key(adjacent));
             split_keys.sort();
             split_keys.dedup();
         }

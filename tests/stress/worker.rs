@@ -1646,6 +1646,13 @@ impl OpExecutor {
         let ts = self.client.get_ts().into_inner();
         let cluster_vals = self.client.kv_batch_get(keys, ts)?;
 
+        if cluster_vals.len() != keys.len() {
+            bail!(
+                "batch-get length mismatch: requested={}, returned={}",
+                keys.len(),
+                cluster_vals.len()
+            );
+        }
         for (key, cluster_val) in keys.iter().zip(cluster_vals.iter()) {
             let refstore_val = self.refstore.get(key)?;
             if cluster_val != &refstore_val {
