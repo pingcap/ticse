@@ -249,7 +249,7 @@ impl RecoverHandler {
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
+        if let Err(err) = self.rf_engine
             .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
@@ -264,7 +264,9 @@ impl RecoverHandler {
                     high_idx
                 );
                 kvengine::Error::ErrOpen(err_msg)
-            })?;
+            }) {
+                warn!("{} failed to fetch entries: {:?}", tag, err);
+            }
 
         let snap = shard.new_snap_access();
         let encryption_key = snap.get_encryption_key();
