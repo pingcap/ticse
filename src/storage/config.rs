@@ -30,8 +30,8 @@ const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // second, and it takes about 100ms to process the write requests
 // on average, in that situation the writing bytes estimated 10MB,
 // here we use 100MB as default value for tolerate 1s latency.
-// NOTE: Enlarge the default value to 512MB to tolerate larger throughput.
-const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 512;
+// NOTE: Enlarge the default value to 1024MB to tolerate larger throughput.
+const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 1024;
 
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;

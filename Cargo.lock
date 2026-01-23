@@ -10058,6 +10058,7 @@ dependencies = [
  "openssl",
  "overload_protector",
  "panic_hook",
+ "papaya",
  "parking_lot 0.12.0",
  "paste",
  "pd_client",

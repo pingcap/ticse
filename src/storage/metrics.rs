@@ -296,6 +296,15 @@ make_auto_flush_static_metric! {
         "type" => CommandKind,
     }
 
+    pub label_enum SchedTooBusyReason {
+        global,
+        keyspace,
+    }
+
+    pub struct SchedTooBusyReasonVec: LocalIntCounter {
+        "reason" => SchedTooBusyReason,
+    }
+
     pub struct SchedCommandPriCounterVec: LocalIntCounter {
         "priority" => CommandPriority,
     }
@@ -508,6 +517,14 @@ lazy_static! {
     .unwrap();
     pub static ref SCHED_TOO_BUSY_COUNTER_VEC: SchedTooBusyVec =
         auto_flush_from!(SCHED_TOO_BUSY_COUNTER, SchedTooBusyVec);
+    pub static ref SCHED_TOO_BUSY_REASON_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_scheduler_too_busy_reason_total",
+        "Total count of scheduler too busy by reason",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref SCHED_TOO_BUSY_REASON_COUNTER_VEC: SchedTooBusyReasonVec =
+        auto_flush_from!(SCHED_TOO_BUSY_REASON_COUNTER, SchedTooBusyReasonVec);
     pub static ref SCHED_COMMANDS_PRI_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_scheduler_commands_pri_total",
         "Total count of different priority commands",
