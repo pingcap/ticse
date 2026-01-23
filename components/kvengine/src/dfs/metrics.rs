@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use lazy_static::lazy_static;
 use prometheus::{
     HistogramVec, IntCounterVec, exponential_buckets, register_histogram_vec,
     register_int_counter_vec,
