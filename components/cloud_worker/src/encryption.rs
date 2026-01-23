@@ -58,7 +58,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
     let encryption_key = encryption_key_from_shard_properties(
         snapshot.get_properties(),
         encryption_key_manager.clone(),
-        &legacy_master_key,
+        legacy_master_key,
     );
     match encryption_key.as_ref() {
         None => {
