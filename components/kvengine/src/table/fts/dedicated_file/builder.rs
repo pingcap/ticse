@@ -117,7 +117,7 @@ impl WrittenSize for Vec<u8> {
 /// **NOTE:**
 ///
 /// In the current version of Tantivy, the first 8 bytes of the .idx file are
-/// fixed as a footer. This constraint may become invalid after upgrading the
+/// fixed as a header. This constraint may become invalid after upgrading the
 /// Tantivy version. You can check whether this constraint is in effect using
 /// `test_idx_header_len_matches_postings_body`.
 const IDX_HEADER_LEN: u64 = 8;
@@ -134,7 +134,7 @@ struct TermAlignedOffsetsBuilder {
 impl TermAlignedOffsetsBuilder {
     fn new(label: &'static str, target: u64, file_size: u64) -> Result<Self> {
         if target == 0 {
-            bail!("{label} ia_segment_size must be greater than 0");
+            bail!("{label} divied size must be greater than 0");
         }
         Ok(Self {
             label,
@@ -1037,7 +1037,7 @@ mod tests {
         builder.add_pk(2, 8, true)?;
         builder.add_pk(3, 7, false)?;
 
-        let summary = builder.finish(&dummy_tantivy_dir())?;
+        let summary = builder.finish(&dummy_tantivy_dir(&[]))?;
         assert_eq!(summary.props.pk_total, 4);
         assert_eq!(summary.props.pk_live_unique, 2);
         Ok(())
@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn test_term_offsets_do_not_cross_min_segments() -> Result<()> {
-        let dir = dummy_tantivy_dir();
+        let dir = dummy_tantivy_dir(&["hello world"]);
         let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
 
         let (idx_offsets, pos_offsets) =
@@ -1157,14 +1157,11 @@ mod tests {
             let idx_range = idx_composite
                 .file_range(field, idx)
                 .expect("missing .idx composite entry");
-            let pos_range = match &pos_composite {
-                Some(composite) => Some(
-                    composite
-                        .file_range(field, idx)
-                        .expect("missing .pos composite entry"),
-                ),
-                None => None,
-            };
+            let pos_range = pos_composite.as_ref().map(|composite| {
+                composite
+                    .file_range(field, idx)
+                    .expect("missing .pos composite entry")
+            });
 
             let term_slice = term_body.slice(term_range);
             let term_dict = TermDictionary::open(term_slice)?;
@@ -1206,7 +1203,7 @@ mod tests {
 
     #[test]
     fn test_idx_header_len_matches_postings_body() -> Result<()> {
-        let dir = dummy_tantivy_dir();
+        let dir = dummy_tantivy_dir(&["hello world"]);
         let dir = crate::table::fts::BytesDirRO::from_directory(&dir)?;
 
         let term_body =

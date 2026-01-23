@@ -881,7 +881,7 @@ mod tests {
 
         builder.start_lp(1, 0, true, b"lp2").unwrap();
         builder.add_pk_int(1, 100, false).unwrap();
-        builder.finish_lp(&dummy_tantivy_dir()).unwrap();
+        builder.finish_lp(&dummy_tantivy_dir(&[])).unwrap();
 
         // Try to add LP with smaller key
         let result = builder.start_lp(1, 0, true, b"lp1");
@@ -989,7 +989,7 @@ mod tests {
             PackedFileBuilderOptions::default(),
         );
 
-        let result = builder.finish_lp(&dummy_tantivy_dir());
+        let result = builder.finish_lp(&dummy_tantivy_dir(&[]));
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No active LP"));
     }
@@ -1048,7 +1048,7 @@ mod tests {
 
         builder.start_lp(1, 0, true, b"lp1").unwrap();
         // No PKs added
-        let result = builder.finish_lp(&dummy_tantivy_dir());
+        let result = builder.finish_lp(&dummy_tantivy_dir(&[]));
         assert!(result.is_err());
         assert!(
             result
@@ -1071,7 +1071,7 @@ mod tests {
         builder.add_pk_int(1, 9, true).unwrap();
         builder.add_pk_int(2, 8, true).unwrap();
         builder.add_pk_int(3, 7, false).unwrap();
-        builder.finish_lp(&dummy_tantivy_dir()).unwrap();
+        builder.finish_lp(&dummy_tantivy_dir(&[])).unwrap();
 
         let summary = builder.finish(SnapVersion::zero()).unwrap();
         assert_eq!(summary.props.pk_total, 4);

@@ -156,7 +156,7 @@ async fn from_local_file() -> Result<()> {
     builder.start_lp(15, 0, true, b"lp_local")?;
     builder.add_pk_int(1, 10, false)?;
     builder.add_pk_int(2, 9, true)?;
-    let tantivy_layout = dummy_tantivy_dir();
+    let tantivy_layout = dummy_tantivy_dir(&[]);
     builder.finish_lp(&tantivy_layout)?;
     builder.finish(SnapVersion::zero())?;
 
@@ -245,7 +245,7 @@ async fn test_int_pk() -> Result<()> {
     builder.add_pk_int(1, 100, false)?;
     builder.add_pk_int(2, 99, false)?;
     builder.add_pk_int(3, 98, true)?;
-    let tantivy_layout = dummy_tantivy_dir();
+    let tantivy_layout = dummy_tantivy_dir(&[]);
     builder.finish_lp(&tantivy_layout)?;
 
     // Second LP: lp2
@@ -255,7 +255,7 @@ async fn test_int_pk() -> Result<()> {
     builder.add_pk_int(1, 60, false)?;
     builder.add_pk_int(10, 50, false)?;
     builder.add_pk_int(20, 49, false)?;
-    let tantivy_layout = dummy_tantivy_dir();
+    let tantivy_layout = dummy_tantivy_dir(&[]);
     builder.finish_lp(&tantivy_layout)?;
 
     builder.finish(SnapVersion::zero())?;
@@ -320,7 +320,7 @@ async fn test_common_pk() -> Result<()> {
     builder.add_pk_common(b"pk_a", 200, false)?;
     builder.add_pk_common(b"pk_b", 199, false)?;
     builder.add_pk_common(b"pk_c", 198, true)?;
-    let tantivy_layout = dummy_tantivy_dir();
+    let tantivy_layout = dummy_tantivy_dir(&[]);
     builder.finish_lp(&tantivy_layout)?;
 
     builder.finish(SnapVersion::zero())?;
@@ -378,14 +378,14 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     builder.add_pk_common(b"a_key", 450, false)?; // older same key
     builder.add_pk_common(b"b_key", 400, true)?;
     builder.add_pk_common(b"c_key", 350, false)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 0, true, b"lp_int")?;
     builder.add_pk_int(10, 300, false)?; // Newest
     builder.add_pk_int(10, 250, false)?; // Older version same PK
     builder.add_pk_int(11, 200, true)?; // A delete mark PK
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.finish(SnapVersion::zero())?;
@@ -452,7 +452,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     // Cross-LP negative: keys should not appear in other LP
     let none = packed_file.cached_get_lp(b"nonexistent_lp").await?;
     assert!(none.is_none());
-    assert_eq!(packed_file.n_data_blocks()?, 1);
+    assert_eq!(packed_file.n_data_blocks()?, 2);
     Ok(())
 }
 
@@ -473,7 +473,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp_a")?;
     builder.add_pk_int(1, 300, false)?; // Single version
     builder.add_pk_int(2, 250, true)?; // Delete mark
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     // LP 2: lp_b
@@ -481,7 +481,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     builder.add_pk_int(10, 200, false)?;
     builder.add_pk_int(20, 190, false)?;
     builder.add_pk_int(30, 180, true)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     // LP 3: lp_c with duplicate PK versions
@@ -489,7 +489,7 @@ async fn test_builder_multiple_data_blocks() -> Result<()> {
     builder.add_pk_int(100, 160, false)?; // Newest
     builder.add_pk_int(100, 150, false)?; // Older version same PK
     builder.add_pk_int(110, 140, true)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.finish(SnapVersion::zero())?;
@@ -569,7 +569,7 @@ async fn test_empty_lp_not_allowed() -> Result<()> {
     let mut buffer = Vec::new();
     let mut builder = PackedFileBuilder::new(Cursor::new(&mut buffer), options);
     builder.start_lp(1, 0, true, b"lp1")?;
-    assert!(builder.finish_lp(&dummy_tantivy_dir()).is_err());
+    assert!(builder.finish_lp(&dummy_tantivy_dir(&[])).is_err());
 
     Ok(())
 }
@@ -588,20 +588,20 @@ async fn test_roundtrip_multiple_lps_with_tantivy_data() -> Result<()> {
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
     builder.add_pk_int(2, 99, false)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 1, false, b"lp2")?;
     builder.add_pk_common(b"key_a", 200, false)?;
     builder.add_pk_common(b"key_b", 199, true)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.start_lp(1, 2, true, b"lp3")?;
     builder.add_pk_int(10, 300, false)?;
     builder.add_pk_int(20, 299, false)?;
     builder.add_pk_int(30, 298, true)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     builder.finish(SnapVersion::zero())?;
@@ -645,7 +645,7 @@ async fn test_checksum_data_block_corruption() -> Result<()> {
 
     builder.start_lp(1, 0, true, b"lp1")?;
     builder.add_pk_int(1, 100, false)?;
-    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish_lp(&dummy_tantivy_dir(&[]))?;
     builder.finish(SnapVersion::zero())?;
 
     // Corrupt a byte in the data block
@@ -675,11 +675,11 @@ async fn test_get_lp_edge_cases() -> Result<()> {
 
     builder.start_lp(1, 1, true, b"lp_b")?;
     builder.add_pk_int(1, 100, false)?;
-    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish_lp(&dummy_tantivy_dir(&[]))?;
 
     builder.start_lp(1, 3, true, b"lp_d")?;
     builder.add_pk_int(2, 200, false)?;
-    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish_lp(&dummy_tantivy_dir(&[]))?;
 
     builder.finish(SnapVersion::zero())?;
 
@@ -726,7 +726,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     builder.start_lp(100, 1, true, &lp1)?;
     builder.add_pk_int(5, 100, false)?;
     builder.add_pk_int(10, 101, false)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     // Table 200, Index 2, PK range: 1-3 (should be smallest overall)
@@ -734,7 +734,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     builder.start_lp(200, 2, true, &lp2)?;
     builder.add_pk_int(1, 200, false)?;
     builder.add_pk_int(3, 201, false)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     // Table 300, Index 3, PK range: 15-20 (should be biggest overall)
@@ -742,7 +742,7 @@ async fn test_smallest_and_largest_row_keys() -> Result<()> {
     builder.start_lp(300, 3, true, &lp3)?;
     builder.add_pk_int(15, 300, false)?;
     builder.add_pk_int(20, 301, false)?;
-    let dir = dummy_tantivy_dir();
+    let dir = dummy_tantivy_dir(&[]);
     builder.finish_lp(&dir)?;
 
     let _file_size = builder.finish(SnapVersion::zero())?;
@@ -793,7 +793,7 @@ async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Resul
         builder.start_lp(1, 0, true, b"lp_a")?;
         builder.add_pk_int(1, 10, false)?;
         builder.add_pk_int(2, 9, false)?;
-        builder.finish_lp(&dummy_tantivy_dir())?;
+        builder.finish_lp(&dummy_tantivy_dir(&[]))?;
         builder.written_size() as usize
     };
     assert!(entry_len > 0);
@@ -813,7 +813,7 @@ async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Resul
         builder.start_lp(1, 0, true, lp_key)?;
         builder.add_pk_int(1, 10, false)?;
         builder.add_pk_int(2, 9, false)?;
-        builder.finish_lp(&dummy_tantivy_dir())?;
+        builder.finish_lp(&dummy_tantivy_dir(&[]))?;
     }
     builder.finish(SnapVersion::zero())?;
 
@@ -885,7 +885,7 @@ fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
     );
     builder.start_lp(1, 0, true, b"lp")?;
     builder.add_pk_int(1, 10, false)?;
-    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish_lp(&dummy_tantivy_dir(&[]))?;
     builder.finish(SnapVersion::zero())?;
 
     let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
@@ -919,7 +919,7 @@ fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
     );
     builder.start_lp(1, 0, true, b"lp")?;
     builder.add_pk_int(1, 10, false)?;
-    builder.finish_lp(&dummy_tantivy_dir())?;
+    builder.finish_lp(&dummy_tantivy_dir(&[]))?;
     builder.finish(SnapVersion::zero())?;
 
     let footer_start = buffer.len() - FTS_PACKED_FILE_FOOTER_SIZE;
