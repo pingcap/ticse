@@ -39,7 +39,8 @@ pub const FAILPOINT_GROUPS: &[(&str, &[&str])] = &[
         "s3_metadata",
         &[
             "s3fs_list_objects_error",
-            "s3fs_list_folders_error",
+            // s3fs_list_folders_error excluded: list_folders() is only called from
+            // cse-ctl, not from any engine code path exercised by the stress test.
             "s3fs_get_tagging_error",
             "s3fs_size_error",
         ],
