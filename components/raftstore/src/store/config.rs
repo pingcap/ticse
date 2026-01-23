@@ -44,6 +44,25 @@ pub struct Config {
     #[online_config(skip)]
     pub capacity: ReadableSize,
 
+    /// Only load a subset of peers on startup to reduce raftstore CPU when the store has too many
+    /// peers (e.g. hundreds of thousands of regions). This is a restart-only knob.
+    ///
+    /// When `peer_startup_batch_size` is set to a non-zero value, peers are selected by sorting all
+    /// local region IDs and taking a slice:
+    /// `[peer_startup_batch * peer_startup_batch_size, (peer_startup_batch + 1) * peer_startup_batch_size)`.
+    ///
+    /// Notes:
+    /// - This is intended for emergency/maintenance usage. Regions that are not loaded will behave
+    ///   like the peer is temporarily down on this store.
+    /// - The mapping is based on the region set at *this* startup. If regions are removed between
+    ///   restarts, later batches may shift. For a "drain in chunks" workflow, keeping
+    ///   `peer_startup_batch = 0` and restarting after each chunk is migrated away is the simplest.
+    #[online_config(skip)]
+    pub peer_startup_batch_size: usize,
+    /// Which batch to load on startup when `peer_startup_batch_size` is enabled.
+    #[online_config(skip)]
+    pub peer_startup_batch: usize,
+
     // raft_base_tick_interval is a base tick interval (ms).
     #[online_config(hidden)]
     pub raft_base_tick_interval: ReadableDuration,
@@ -346,6 +365,8 @@ impl Default for Config {
             prevote: true,
             raftdb_path: String::new(),
             capacity: ReadableSize(0),
+            peer_startup_batch_size: 0,
+            peer_startup_batch: 0,
             raft_base_tick_interval: ReadableDuration::secs(1),
             raft_heartbeat_ticks: 2,
             raft_election_timeout_ticks: 10,

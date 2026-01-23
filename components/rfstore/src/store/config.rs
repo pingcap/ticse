@@ -20,6 +20,13 @@ pub struct Config {
     #[online_config(skip)]
     pub capacity: ReadableSize,
 
+    /// See `raftstore::store::Config::peer_startup_batch_size`.
+    #[online_config(skip)]
+    pub peer_startup_batch_size: usize,
+    /// See `raftstore::store::Config::peer_startup_batch`.
+    #[online_config(skip)]
+    pub peer_startup_batch: usize,
+
     // raft_base_tick_interval is a base tick interval (ms).
     #[online_config(hidden)]
     pub raft_base_tick_interval: ReadableDuration,
@@ -148,6 +155,8 @@ impl Default for Config {
         Config {
             prevote: true,
             capacity: ReadableSize(0),
+            peer_startup_batch_size: 0,
+            peer_startup_batch: 0,
             raft_base_tick_interval: ReadableDuration::secs(1),
             raft_heartbeat_ticks: 2,
             raft_election_timeout_ticks: 10,
@@ -305,6 +314,8 @@ impl Config {
         }
 
         cfg.capacity = old.capacity;
+        cfg.peer_startup_batch_size = old.peer_startup_batch_size;
+        cfg.peer_startup_batch = old.peer_startup_batch;
         cfg
     }
 }

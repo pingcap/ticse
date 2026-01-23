@@ -62,6 +62,18 @@ use crate::{store::peer_worker::ApplyWorker, RaftRouter, RaftStoreRouter, Result
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 
+fn startup_batch_range(batch_size: usize, batch: usize, total: usize) -> (usize, usize) {
+    if batch_size == 0 || total == 0 {
+        return (0, total);
+    }
+    let start = batch_size.checked_mul(batch).unwrap_or(total);
+    if start >= total {
+        return (total, total);
+    }
+    let end = start.saturating_add(batch_size).min(total);
+    (start, end)
+}
+
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
@@ -294,8 +306,32 @@ impl RaftBatchSystem {
         if let Some(black_list) = store_meta.black_list.as_ref() {
             regions_to_peers.retain(|&region_id, _| !black_list.is_region_blocked(region_id));
         }
+        let startup_batch_size = ctx.cfg.value().peer_startup_batch_size;
+        let startup_batch = ctx.cfg.value().peer_startup_batch;
+        let startup_batch_regions: Option<HashSet<u64>> = if startup_batch_size > 0 {
+            let mut region_ids: Vec<u64> = regions_to_peers.keys().copied().collect();
+            region_ids.sort_unstable();
+            let (start, end) =
+                startup_batch_range(startup_batch_size, startup_batch, region_ids.len());
+            let selected = &region_ids[start..end];
+            info!(
+                "rfstore peer startup batch enabled";
+                "store_id" => ctx.store.id,
+                "total_regions" => region_ids.len(),
+                "batch_size" => startup_batch_size,
+                "batch" => startup_batch,
+                "range_start" => start,
+                "range_end" => end,
+                "selected_regions" => selected.len(),
+                "first_region_id" => selected.first().copied().unwrap_or_default(),
+                "last_region_id" => selected.last().copied().unwrap_or_default(),
+            );
+            Some(selected.iter().copied().collect())
+        } else {
+            None
+        };
         let mut tomb_stone_peers = vec![];
-        for (_, peer_id) in regions_to_peers {
+        for (region_id, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
                 if key[0] != REGION_META_KEY_BYTE {
                     return true;
@@ -303,7 +339,12 @@ impl RaftBatchSystem {
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(val).unwrap();
                 if local_state.state != PeerState::Tombstone {
-                    local_states.push(local_state);
+                    if startup_batch_regions
+                        .as_ref()
+                        .map_or(true, |regions| regions.contains(&region_id))
+                    {
+                        local_states.push(local_state);
+                    }
                 } else {
                     let keyspace_id =
                         ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
@@ -1202,6 +1243,19 @@ impl<'a> StoreMsgHandler<'a> {
             // Target tombstone peer doesn't exist, so ignore it.
             return;
         }
+        if self.ctx.cfg.peer_startup_batch_size > 0
+            && !self
+                .ctx
+                .store_meta
+                .region_map
+                .regions
+                .contains_key(&region_id)
+        {
+            // In peer-startup batching mode we intentionally don't load all peers. Dropping
+            // raft messages for unloaded regions reduces CPU and avoids
+            // creating peers unexpectedly.
+            return;
+        }
         let check_msg_result = self.check_msg(&msg);
         if let Err(err) = check_msg_result {
             error!("{} failed to check message err:{:?}", tag, err);
@@ -2097,5 +2151,19 @@ mod tests {
                 expect.1,
             );
         }
+    }
+
+    #[test]
+    fn test_startup_batch_range() {
+        assert_eq!(startup_batch_range(0, 0, 10), (0, 10));
+        assert_eq!(startup_batch_range(3, 0, 10), (0, 3));
+        assert_eq!(startup_batch_range(3, 1, 10), (3, 6));
+        assert_eq!(startup_batch_range(3, 3, 10), (9, 10));
+        assert_eq!(startup_batch_range(3, 4, 10), (10, 10));
+
+        let mut ids = [10, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        ids.sort_unstable();
+        let (s, e) = startup_batch_range(4, 1, ids.len());
+        assert_eq!(&ids[s..e], &[5, 6, 7, 8]);
     }
 }
