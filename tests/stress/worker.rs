@@ -750,6 +750,7 @@ impl WorkloadStats {
             refstore_write_time: self.refstore_write_time,
             refstore_sync_time: self.refstore_sync_time,
             pending_clear_time: self.pending_clear_time,
+            failpoint_hits: engine_error_injection::failpoint_hits_by_name(),
         }
     }
 }
@@ -795,6 +796,7 @@ struct ThreadReport {
     refstore_write_time: Duration,
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
+    failpoint_hits: BTreeMap<String, u64>,
 }
 
 struct PerfTotals {
@@ -815,6 +817,7 @@ struct PerfTotals {
     refstore_write_time: Duration,
     refstore_sync_time: Duration,
     pending_clear_time: Duration,
+    failpoint_hits: BTreeMap<String, u64>,
 }
 
 impl PerfTotals {
@@ -837,6 +840,7 @@ impl PerfTotals {
             refstore_write_time: Duration::ZERO,
             refstore_sync_time: Duration::ZERO,
             pending_clear_time: Duration::ZERO,
+            failpoint_hits: BTreeMap::new(),
         };
 
         for report in reports {
@@ -859,13 +863,18 @@ impl PerfTotals {
             totals.refstore_write_time += report.refstore_write_time;
             totals.refstore_sync_time += report.refstore_sync_time;
             totals.pending_clear_time += report.pending_clear_time;
+            // All threads share the same global failpoint counters, so the
+            // last report's snapshot is the most complete.
+            if !report.failpoint_hits.is_empty() {
+                totals.failpoint_hits = report.failpoint_hits.clone();
+            }
         }
 
         totals
     }
 }
 
-fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String {
+fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String {
     let totals = PerfTotals::from_reports(reports);
     let elapsed_s = totals.elapsed.as_secs_f64().max(0.000_001);
     let write_ops = totals.counters.write_ops();
@@ -892,7 +901,7 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     let pending_clear_ms = duration_ms(totals.pending_clear_time);
 
     let mut lines = Vec::new();
-    lines.push("stress_performance_report".to_string());
+    lines.push("stress_test_report".to_string());
     lines.push("summary:".to_string());
     lines.push(format!("  - duration_s: {:.1}", elapsed_s));
     lines.push(format!("  - threads: {}", config.threads));
@@ -992,6 +1001,13 @@ fn format_perf_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     ] {
         lines.push(format!("  - {}: {}", name, count));
     }
+    if !totals.failpoint_hits.is_empty() {
+        let total_hits: u64 = totals.failpoint_hits.values().sum();
+        lines.push(format!("failpoint_hits: (total={})", total_hits));
+        for (name, count) in &totals.failpoint_hits {
+            lines.push(format!("  - {}: {}", name, count));
+        }
+    }
     lines.push("run_config:".to_string());
     lines.push(format!("  - key_range: {}", config.key_range));
     lines.push(format!("  - shared_key_range: {}", config.shared_key_range));
@@ -1043,8 +1059,8 @@ fn percent(part: Duration, total: Duration) -> f64 {
     (part.as_secs_f64() / total.as_secs_f64()) * 100.0
 }
 
-fn write_perf_report(data_dir: &std::path::Path, report: &str) -> std::io::Result<()> {
-    let path = data_dir.join("perf_report.txt");
+fn write_worker_report(data_dir: &std::path::Path, report: &str) -> std::io::Result<()> {
+    let path = data_dir.join("worker_report.txt");
     std::fs::write(path, report.as_bytes())
 }
 
@@ -1195,15 +1211,15 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         }
 
         if reports.is_empty() {
-            warn!("No performance report produced");
+            warn!("No worker report produced");
             return;
         }
 
-        let report = format_perf_report(config, &reports);
-        if let Err(err) = write_perf_report(&config.data_dir, &report) {
-            warn!("Failed to write performance report"; "error" => ?err);
+        let report = format_test_report(config, &reports);
+        if let Err(err) = write_worker_report(&config.data_dir, &report) {
+            warn!("Failed to write worker report"; "error" => ?err);
         } else {
-            info!("Performance report written"; "path" => ?config.data_dir.join("perf_report.txt"));
+            info!("Worker report written"; "path" => ?config.data_dir.join("worker_report.txt"));
         }
         return;
     }
@@ -1342,6 +1358,17 @@ fn run_workload_thread(
 
         if stats.should_log_progress() {
             stats.log_progress(thread_id);
+        }
+    }
+
+    // FIXME(hhwyt): temporary assertion to ensure whitebox failpoints are
+    // actually firing during development. Will be removed before PR merge.
+    if config.fault_mode.is_whitebox() && config.failpoint_error_rate > 0.0 {
+        let hits = engine_error_injection::failpoint_hits_total();
+        if hits == 0 {
+            error!("Whitebox test completed with zero failpoint hits";
+                   "failpoint_rate" => config.failpoint_error_rate);
+            std::process::exit(3);
         }
     }
 

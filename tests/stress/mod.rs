@@ -162,7 +162,7 @@ use config::StressConfig;
 use pending::clear_pending_dir;
 use rand::Rng;
 use refstore::RefStore;
-use report::{dir_size_bytes, read_perf_report, write_test_report, DiskUsageStats};
+use report::{dir_size_bytes, read_worker_report, write_test_report, DiskUsageStats};
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
@@ -363,7 +363,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         stats.final_region_count,
         stats.final_region_count.map(|_| stats.max_region_count),
         stats.disk_usage(),
-        read_perf_report(&config.data_dir),
+        read_worker_report(&config.data_dir),
     )?;
     Ok(())
 }
@@ -408,9 +408,9 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
             None
         }
     };
-    let perf_report = read_perf_report(&config.data_dir);
-    if let Some(report) = &perf_report {
-        info!("Performance report"; "report" => report);
+    let worker_report = read_worker_report(&config.data_dir);
+    if let Some(report) = &worker_report {
+        info!("Worker report"; "report" => report);
     }
 
     write_test_report(
@@ -418,7 +418,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         Some(region_count),
         Some(region_count),
         disk_usage,
-        perf_report,
+        worker_report,
     )?;
 
     cluster.stop();

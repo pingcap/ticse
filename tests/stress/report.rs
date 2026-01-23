@@ -68,14 +68,14 @@ impl GcLogStats {
     }
 }
 
-pub fn read_perf_report(data_dir: &Path) -> Option<String> {
-    let report_path = data_dir.join("perf_report.txt");
+pub fn read_worker_report(data_dir: &Path) -> Option<String> {
+    let report_path = data_dir.join("worker_report.txt");
     match fs::read_to_string(&report_path) {
         Ok(contents) => {
             if let Err(err) = fs::remove_file(&report_path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     warn!(
-                        "Failed to remove performance report";
+                        "Failed to remove worker report";
                         "path" => ?report_path,
                         "error" => ?err
                     );
@@ -86,7 +86,7 @@ pub fn read_perf_report(data_dir: &Path) -> Option<String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             warn!(
-                "Failed to read performance report";
+                "Failed to read worker report";
                 "path" => ?report_path,
                 "error" => ?err
             );
@@ -306,14 +306,14 @@ fn append_log_stats(lines: &mut Vec<String>, log_stats: Option<LogValidationResu
     }
 }
 
-fn append_perf_report(lines: &mut Vec<String>, perf_report: Option<String>) {
-    if let Some(report) = perf_report {
-        lines.push("perf_report:".to_string());
+fn append_worker_report(lines: &mut Vec<String>, worker_report: Option<String>) {
+    if let Some(report) = worker_report {
+        lines.push("worker_report:".to_string());
         for line in report.lines() {
             lines.push(format!("  {}", line));
         }
     } else {
-        lines.push("perf_report: unavailable".to_string());
+        lines.push("worker_report: unavailable".to_string());
     }
 }
 
@@ -325,7 +325,7 @@ fn format_test_report(
     dfs_sst_files: Option<u64>,
     gc_stats: Option<GcLogStats>,
     log_stats: Option<LogValidationResult>,
-    perf_report: Option<String>,
+    worker_report: Option<String>,
 ) -> String {
     let mut lines = Vec::new();
     lines.push("stress_test_report".to_string());
@@ -334,7 +334,7 @@ fn format_test_report(
     append_disk_usage(&mut lines, disk_usage);
     append_gc_metrics(&mut lines, dfs_sst_files, gc_stats);
     append_log_stats(&mut lines, log_stats);
-    append_perf_report(&mut lines, perf_report);
+    append_worker_report(&mut lines, worker_report);
     lines.join("\n")
 }
 
@@ -344,7 +344,7 @@ pub fn write_test_report(
     final_region_count: Option<u64>,
     max_region_count: Option<u64>,
     disk_usage: Option<DiskUsageStats>,
-    perf_report: Option<String>,
+    worker_report: Option<String>,
 ) -> Result<()> {
     let log_content = read_log_content(&config.data_dir);
     let log_stats = parse_log_stats(log_content.as_deref(), config.log_allowlist_path.as_deref());
@@ -358,7 +358,7 @@ pub fn write_test_report(
         dfs_sst_files,
         gc_stats,
         log_stats,
-        perf_report,
+        worker_report,
     );
     let report_path = config.data_dir.join(TEST_REPORT_NAME);
     fs::write(&report_path, report.as_bytes()).context("write test report failed")?;
