@@ -37,8 +37,8 @@ use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
-    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity,
+    Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope,
+    Severity,
 };
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
 use security::SecurityManager;
@@ -64,6 +64,7 @@ use crate::{
         interceptors::*,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
+        scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
     },
@@ -346,6 +347,30 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
+                let scan_limiter = self.resource_controller.as_ref().and_then(|controller| {
+                    if !controller.get_enabled() {
+                        return None;
+                    }
+                    let keyspace_id = req_ctx.context.keyspace_id;
+                    let region_id = req_ctx.context.region_id;
+                    let task_id = req_ctx.context.task_id;
+                    let dry_run = controller.get_dry_run();
+                    let debug = controller.get_debug();
+                    self.read_limiter
+                        .as_ref()
+                        .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                        .map(|limiter| {
+                            Arc::new(ScanRateLimiter::new(
+                                limiter,
+                                req_ctx.deadline.to_std_instant(),
+                                dry_run,
+                                debug,
+                                keyspace_id,
+                                region_id,
+                                task_id,
+                            )) as ScanLimiterRef
+                        })
+                });
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -398,6 +423,7 @@ impl<E: Engine> Endpoint<E> {
                         max_resp_size,
                         quota_limiter,
                     )
+                    .scan_limiter(scan_limiter.clone())
                     .data_version(data_version)
                     .build::<F>()
                 });
@@ -576,11 +602,6 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
-        keyspace_read_limiter: Option<(
-            KeyspaceReadLimiter,
-            bool, // dry_run
-            bool, // debug
-        )>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -633,28 +654,6 @@ impl<E: Engine> Endpoint<E> {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
         });
-        if let Some((keyspace_read_limiter, dry_run, debug)) = &keyspace_read_limiter
-            && !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-        {
-            let wait_time = if *dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter.wait().await
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            if *debug && !wait_time.is_zero() {
-                let keyspace_id = tracker.req_ctx.context.keyspace_id;
-                let region_id = tracker.req_ctx.context.region_id;
-                let task_id = tracker.req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, *dry_run, wait_time
-                );
-            }
-        }
 
         tracker.on_begin_all_items();
 
@@ -718,9 +717,6 @@ impl<E: Engine> Endpoint<E> {
                 },
                 severity: Severity::Normal,
             }));
-            if let Some((keyspace_read_limiter, ..)) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume(processed_size)
-            }
         }
         Ok(resp)
     }
@@ -735,7 +731,6 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges = req_ctx
             .ranges
@@ -749,26 +744,15 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
-        let (resource_enabled, resource_dry_run, resource_debug) = self
+        let resource_enabled = self
             .resource_controller
             .as_ref()
-            .map(|controller| {
-                (
-                    controller.get_enabled(),
-                    controller.get_dry_run(),
-                    controller.get_debug(),
-                )
-            })
+            .map(|controller| controller.get_enabled())
             .unwrap_or_default();
-        let (resource_publisher, keyspace_read_limiter) = if resource_enabled {
-            let keyspace_read_limiter = self
-                .read_limiter
-                .as_ref()
-                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
-                .map(|limiter| (limiter, resource_dry_run, resource_debug));
-            (self.resource_publisher.clone(), keyspace_read_limiter)
+        let resource_publisher = if resource_enabled {
+            self.resource_publisher.clone()
         } else {
-            (None, None)
+            None
         };
         let tracker_token = get_tls_tracker_token();
         let res = self
@@ -781,7 +765,6 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx,
                     tracker_token,
                     resource_publisher,
-                    keyspace_read_limiter,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,
