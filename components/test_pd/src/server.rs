@@ -522,19 +522,35 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
 
     fn report_buckets(
         &mut self,
-        _: RpcContext<'_>,
-        _: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
-        _: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
+        sink: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
     ) {
-        unimplemented!()
+        // For tests that rely on a real PD server endpoint, TiKV may report
+        // region buckets periodically. The mock PD doesn't need to handle it.
+        //
+        // Drain the stream to avoid breaking the client's streaming RPC.
+        let fut = async move {
+            let _ = stream.try_for_each(|_| future::ready(Ok(()))).await;
+            let _ = sink
+                .success(kvproto::pdpb::ReportBucketsResponse::default())
+                .await;
+        };
+        ctx.spawn(fut);
     }
 
     fn report_min_resolved_ts(
         &mut self,
-        _: RpcContext<'_>,
-        _: kvproto::pdpb::ReportMinResolvedTsRequest,
-        _: UnarySink<kvproto::pdpb::ReportMinResolvedTsResponse>,
+        ctx: RpcContext<'_>,
+        _req: kvproto::pdpb::ReportMinResolvedTsRequest,
+        sink: UnarySink<kvproto::pdpb::ReportMinResolvedTsResponse>,
     ) {
-        unimplemented!()
+        // No-op for tests.
+        let mut resp = kvproto::pdpb::ReportMinResolvedTsResponse::default();
+        resp.set_header(self.default_handler.header());
+        ctx.spawn(
+            sink.success(resp)
+                .unwrap_or_else(|e| error!("failed to reply: {:?}", e)),
+        );
     }
 }
