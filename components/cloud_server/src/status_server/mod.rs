@@ -43,10 +43,10 @@ use kvengine::{
     new_change_set,
     table::file::File,
     util::new_table_create_pb,
-    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, WRITE_CF,
-    WRITE_CF_BOTTOM_LEVEL,
+    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY,
+    PENDING_ENCRYPTION_ROTATION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
-use kvenginepb::ChangeSet;
+use kvenginepb::{ChangeSet, EncryptionMeta};
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
 use openssl::{
@@ -1811,26 +1811,34 @@ impl StatusServer {
         req: Request<Body>,
         router: RaftRouter,
         engine: kvengine::Engine,
-        pd_client: Arc<dyn PdClient>,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect();
 
-        let region_id = params
-            .get("region_id")
-            .and_then(|v| v.parse::<u64>().ok());
+        let region_id = params.get("region_id").and_then(|v| v.parse::<u64>().ok());
 
         if region_id.is_none() {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "missing region_id",
-            ));
+            return Ok(make_response(StatusCode::BAD_REQUEST, "missing region_id"));
         }
         let region_id = region_id.unwrap();
 
-        // Get shard and extract keyspace_id
+        let file_id = params.get("file_id").and_then(|v| v.parse::<u64>().ok());
+        if file_id.is_none() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing file_id parameter",
+            ));
+        }
+        let file_id = file_id.unwrap();
+
+        // clear_pending: if true, clear the pending rotation flag on sentinel region
+        let clear_pending = params
+            .get("clear_pending")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+
         let shard = match engine.get_shard(region_id) {
             Some(s) => s,
             None => {
@@ -1841,54 +1849,264 @@ impl StatusServer {
             }
         };
 
-        // Extract keyspace_id from shard's range
         let keyspace_id = shard.range.keyspace_id;
+        let is_sentinel = Self::is_sentinel_region(&shard);
 
-        // Get encryption config from PD
-        let encryption_cfg = match pd_client.get_keyspace_encryption(keyspace_id) {
-            Ok(cfg) => cfg,
+        // clear_pending is only valid on sentinel region
+        if clear_pending && !is_sentinel {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "clear_pending is only valid on sentinel region".to_string(),
+            ));
+        }
+
+        // For sentinel region, clear PENDING if requested.
+        // This path doesn't need to read the encryption meta file from S3.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cs = if is_sentinel && clear_pending {
+            // Validate that the request's file_id matches the pending file_id
+            match shard.get_property(PENDING_ENCRYPTION_ROTATION_KEY) {
+                Some(pending_bytes) if pending_bytes.len() >= 8 => {
+                    let pending_file_id =
+                        u64::from_le_bytes(pending_bytes[..8].try_into().unwrap());
+                    if pending_file_id != file_id {
+                        return Ok(make_response(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "file_id mismatch: pending={}, request={}",
+                                pending_file_id, file_id
+                            ),
+                        ));
+                    }
+                }
+                Some(pending_bytes) => {
+                    // Pending exists but has invalid length - corrupted state
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "corrupted pending state: expected at least 8 bytes, got {}",
+                            pending_bytes.len()
+                        ),
+                    ));
+                }
+                None => {
+                    return Ok(make_response(
+                        StatusCode::CONFLICT,
+                        "no pending encryption rotation to clear".to_string(),
+                    ));
+                }
+            }
+            let mut pending_cs = new_change_set(shard.id, shard.ver);
+            pending_cs.set_property_key(PENDING_ENCRYPTION_ROTATION_KEY.to_string());
+            pending_cs.set_property_value(vec![]);
+            pending_cs
+        } else {
+            // Normal sync: read encryption meta from S3 and apply to shard
+            let mut opts = kvengine::dfs::Options::default();
+            opts.file_type = FileType::EncryptionDict;
+            let meta_bytes = match engine.core.fs.read_file(file_id, opts).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to read encryption meta from S3: {}", e),
+                    ));
+                }
+            };
+
+            // Validate that the encryption meta's keyspace_id matches the shard's
+            // keyspace_id. This prevents accidentally applying an encryption
+            // meta from a different keyspace.
+            let mut meta = EncryptionMeta::default();
+            if let Err(e) = meta.merge_from_bytes(&meta_bytes) {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to parse encryption meta: {}", e),
+                ));
+            }
+            if meta.get_keyspace_id() != keyspace_id {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "keyspace_id mismatch: encryption meta has {}, shard has {}",
+                        meta.get_keyspace_id(),
+                        keyspace_id
+                    ),
+                ));
+            }
+
+            // Validate file_id to prevent rollback attacks.
+            // file_id comes from TSO which guarantees monotonic increase in normal
+            // operation. Allow new_file_id == current_file_id for idempotent
+            // retries (e.g., --resume).
+            if let Some(current_meta_bytes) = shard.get_property(ENCRYPTION_META_KEY) {
+                let mut current_meta = EncryptionMeta::default();
+                if current_meta.merge_from_bytes(&current_meta_bytes).is_ok() {
+                    let current_file_id = current_meta.get_current().get_file_id();
+                    let new_file_id = meta.get_current().get_file_id();
+                    if new_file_id < current_file_id {
+                        return Ok(make_response(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "file_id rollback detected: current={}, new={}",
+                                current_file_id, new_file_id
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Send ENCRYPTION_META_KEY (will trigger auto-set PENDING on sentinel)
+            let mut cs = new_change_set(shard.id, shard.ver);
+            cs.set_property_key(ENCRYPTION_META_KEY.to_string());
+            cs.set_property_value(meta_bytes.to_vec());
+            cs
+        };
+        router.send_store_msg(StoreMsg::GenerateEngineChangeSetWithCallback(
+            cs,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        ));
+
+        // Wait for apply to complete with timeout
+        match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(()))) => {
+                let response = serde_json::json!({
+                    "status": "success",
+                    "region_id": region_id,
+                    "file_id": file_id,
+                    "keyspace_id": keyspace_id,
+                    "is_sentinel": is_sentinel,
+                    "clear_pending": clear_pending,
+                });
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(response.to_string()))
+                    .unwrap())
+            }
+            Ok(Ok(Err(e))) => {
+                // Apply failed - map error types to appropriate status codes
+                let error_msg = format!("{}", e);
+                let status = if error_msg.contains("rotation pending conflict") {
+                    StatusCode::CONFLICT // 409: pending conflict needs --resume or clear
+                } else if error_msg.contains("not leader") {
+                    StatusCode::SERVICE_UNAVAILABLE // 503: not leader, client should refresh leader and retry
+                } else if error_msg.contains("region") && error_msg.contains("not found") {
+                    StatusCode::NOT_FOUND // 404: region not found
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR // 500: other errors
+                };
+                Ok(make_response(
+                    status,
+                    format!("failed to apply encryption meta change: {}", e),
+                ))
+            }
+            Ok(Err(_)) => {
+                // Channel closed unexpectedly
+                Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error: callback channel closed unexpectedly".to_string(),
+                ))
+            }
+            Err(_) => {
+                // Timeout
+                Ok(make_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout waiting for encryption meta change to apply".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Check if the shard is the sentinel region for its keyspace.
+    /// Sentinel region's start_key equals to the keyspace prefix.
+    /// Note: shard.range.outer_start is raw key (decoded from region's encoded
+    /// start_key).
+    fn is_sentinel_region(shard: &Arc<Shard>) -> bool {
+        let keyspace_id = shard.range.keyspace_id;
+        let ks_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        shard.range.outer_start.as_ref() == ks_prefix.as_slice()
+    }
+
+    /// Get the encryption state and PENDING info for the sentinel region of a
+    /// keyspace.
+    async fn encryption_meta_sentinel_status(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        use txn_types::Key;
+
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+
+        let keyspace_id = params
+            .get("keyspace_id")
+            .and_then(|v| v.parse::<u32>().ok());
+
+        if keyspace_id.is_none() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "missing keyspace_id parameter",
+            ));
+        }
+        let keyspace_id = keyspace_id.unwrap();
+
+        // Get sentinel region from PD
+        let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let encoded_key = Key::from_raw(&ks_start_key).into_encoded();
+
+        let region = match pd_client.get_region(&encoded_key) {
+            Ok(r) => r,
             Err(e) => {
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to get keyspace encryption config: {}", e),
+                    format!("failed to get region from PD: {}", e),
                 ));
             }
         };
 
-        let file_id = match encryption_cfg.encryption_meta_file_id {
-            Some(id) => id,
+        let region_id = region.get_id();
+
+        let shard = match engine.get_shard(region_id) {
+            Some(s) => s,
             None => {
                 return Ok(make_response(
                     StatusCode::NOT_FOUND,
-                    "encryption_meta_file_id not found in keyspace config",
+                    format!("shard {} not found", region_id),
                 ));
             }
         };
 
-        // Read encryption meta from S3
-        let mut opts = kvengine::dfs::Options::default();
-        opts.file_type = FileType::EncryptionDict;
-        let meta_bytes = match engine.core.fs.read_file(file_id, opts).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to read encryption meta from S3: {}", e),
-                ));
-            }
-        };
+        let current_file_id = shard.get_property(ENCRYPTION_META_KEY).and_then(|bytes| {
+            let mut meta = kvenginepb::EncryptionMeta::default();
+            meta.merge_from_bytes(&bytes).ok()?;
+            Some(meta.get_current().get_file_id())
+        });
 
-        let mut cs = new_change_set(shard.id, shard.ver);
-        cs.set_property_key(ENCRYPTION_META_KEY.to_string());
-        cs.set_property_value(meta_bytes.to_vec());
+        // Get PENDING status
+        let pending_file_id = shard
+            .get_property(PENDING_ENCRYPTION_ROTATION_KEY)
+            .and_then(|bytes| {
+                if bytes.len() >= 8 {
+                    Some(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+                } else {
+                    None
+                }
+            });
 
-        router.send_store_msg(StoreMsg::GenerateEngineChangeSet(cs));
+        let is_pending = pending_file_id.is_some();
 
         let response = serde_json::json!({
-            "status": "success",
             "region_id": region_id,
-            "file_id": file_id,
             "keyspace_id": keyspace_id,
+            "current_file_id": current_file_id,
+            "pending_file_id": pending_file_id,
+            "is_pending": is_pending,
         });
 
         Ok(Response::builder()
@@ -2670,7 +2888,10 @@ impl StatusServer {
                                 Self::encryption_meta_gen(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
                             (Method::POST, path) if path.starts_with("/encryption-meta-sync-latest") => {
-                                Self::encryption_meta_sync_latest(req, ctx.router.clone(), ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                                Self::encryption_meta_sync_latest(req, ctx.router.clone(), ctx.kvengine.clone()).await
+                            },
+                            (Method::GET, path) if path.starts_with("/encryption-meta-sentinel-status") => {
+                                Self::encryption_meta_sentinel_status(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
                             _ => {
                                 is_unknown_path = true;

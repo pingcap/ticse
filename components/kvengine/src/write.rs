@@ -4,9 +4,10 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BytesMut};
+use cloud_encryption::current_data_key_from_encryption_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
-use slog_global::info;
+use slog_global::{error, info};
 use tikv_util::defer;
 
 use crate::{
@@ -290,6 +291,32 @@ impl Engine {
 
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
+                }
+                ENCRYPTION_META_KEY => {
+                    // Update the shard's encryption_key from the new ENCRYPTION_META_KEY.
+                    // This ensures that new writes and flushes use the updated encryption key
+                    // after key rotation.
+                    match current_data_key_from_encryption_meta_bytes(
+                        self.encryption_key_manager.clone(),
+                        v.chunk(),
+                    ) {
+                        Ok(new_ek) => {
+                            shard.properties.set(k.as_str(), v.chunk());
+                            shard.set_encryption_key(Some(new_ek.clone()));
+                            self.encryption_key_manager
+                                .register_current_key_for_shard(shard.id, new_ek);
+                        }
+                        Err(e) => {
+                            // Log the error but still update the property to maintain consistency
+                            // with raft log. The encryption key will remain unchanged.
+                            error!(
+                                "failed to decrypt new data key during rotation";
+                                "shard_id" => shard.id,
+                                "error" => %e,
+                            );
+                            shard.properties.set(k.as_str(), v.chunk());
+                        }
+                    }
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());

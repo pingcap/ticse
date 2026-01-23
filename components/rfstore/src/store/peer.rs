@@ -4,10 +4,12 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
+    convert::TryInto,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant as StdInstant},
 };
 
+use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
@@ -17,7 +19,8 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
-    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
+    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY,
+    PENDING_ENCRYPTION_ROTATION_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -2124,8 +2127,53 @@ impl<'a> PreprocessRef<'a> {
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
+
+        // For sentinel region, check rotation pending conflict and auto-set PENDING
+        // when processing ENCRYPTION_META_KEY changeset.
+        let need_set_pending = if cs.get_property_key() == ENCRYPTION_META_KEY {
+            let shard_meta = self.shard_meta();
+            if is_sentinel_region_for_meta(shard_meta) {
+                let current_pending = shard_meta.get_property(PENDING_ENCRYPTION_ROTATION_KEY);
+                let current_pending_file_id = current_pending.as_ref().and_then(|bytes| {
+                    if bytes.len() >= 8 {
+                        Some(u64::from_le_bytes(bytes.chunk()[..8].try_into().unwrap()))
+                    } else {
+                        None
+                    }
+                });
+
+                let mut new_meta = kvenginepb::EncryptionMeta::default();
+                if let Err(e) = new_meta.merge_from_bytes(cs.get_property_value()) {
+                    warn!("failed to parse encryption meta in preprocess: {:?}", e);
+                    None
+                } else {
+                    let new_file_id = new_meta.get_current().get_file_id();
+                    if let Some(pending_file_id) = current_pending_file_id {
+                        if pending_file_id != new_file_id {
+                            return Err(box_err!(
+                                "rotation pending conflict: current pending_file_id={}, new_file_id={}",
+                                pending_file_id,
+                                new_file_id
+                            ));
+                        }
+                    }
+                    Some(new_file_id)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let shard_meta = self.mut_shard_meta();
         shard_meta.apply_change_set(&cs);
+
+        // Auto-set PENDING for sentinel region after applying ENCRYPTION_META_KEY
+        if let Some(file_id) = need_set_pending {
+            shard_meta.set_property(PENDING_ENCRYPTION_ROTATION_KEY, &file_id.to_le_bytes());
+        }
+
         info!(
             "shard meta apply change set {:?}", &cs;
             "region" => tag,
@@ -2295,6 +2343,7 @@ impl<'a> PreprocessRef<'a> {
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
             shard_meta.get_property(ENCRYPTION_META_KEY),
+            shard_meta.get_property(PENDING_ENCRYPTION_ROTATION_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -4473,4 +4522,11 @@ impl<'a> PreprocessContext<'a> {
             _ => {}
         }
     }
+}
+
+/// Check if the shard is the sentinel region for its keyspace.
+fn is_sentinel_region_for_meta(shard_meta: &ShardMeta) -> bool {
+    let keyspace_id = shard_meta.range.keyspace_id;
+    let ks_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    shard_meta.range.outer_start.as_ref() == ks_prefix.as_slice()
 }

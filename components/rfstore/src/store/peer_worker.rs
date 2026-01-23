@@ -514,6 +514,10 @@ impl RaftWorker {
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
             PeerMsg::GenerateEngineChangeSet(_) => {}
+            PeerMsg::GenerateEngineChangeSetWithCallback(_, cb) => {
+                // Region not found, notify callback with error
+                cb(Err(format!("region {} is missing", region_id)));
+            }
             PeerMsg::ApplySnapshotResult(_) => {}
             PeerMsg::PrepareChangeSetResult(..) => {}
             PeerMsg::Persisted(_) => {}

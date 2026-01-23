@@ -1,11 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::path::PathBuf;
+use std::{convert::TryInto, path::PathBuf};
 
 use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
-use kvengine::{get_shard_property, ENCRYPTION_META_KEY};
+use kvengine::{get_shard_property, ENCRYPTION_META_KEY, PENDING_ENCRYPTION_ROTATION_KEY};
 use kvenginepb::EncryptionMeta;
 use kvproto::metapb::{Peer, Region, Store};
 use pd_client::PdClient;
@@ -100,7 +100,7 @@ fn show_region_encryption(ctx: &CtlContext, region_id: u64, expected_keyspace_id
         }
     };
 
-    let encryption_meta = fetch_encryption_meta(ctx, &store, region_id);
+    let encryption_info = fetch_encryption_info(ctx, &store, region_id);
     let keyspace_id = extract_keyspace_id(&region);
 
     // Validate keyspace_id if expected
@@ -111,7 +111,7 @@ fn show_region_encryption(ctx: &CtlContext, region_id: u64, expected_keyspace_id
         }
     }
 
-    print_json_format(region_id, keyspace_id, &leader, &store, encryption_meta);
+    print_json_format(region_id, keyspace_id, &leader, &store, encryption_info);
 }
 
 fn show_keyspace_first_region_encryption(ctx: &CtlContext, keyspace_id: u32) {
@@ -196,7 +196,7 @@ fn get_region_encryption_json(
 
     let store = ctx.pd_client.get_store(leader.get_store_id()).ok()?;
 
-    let encryption_meta = fetch_encryption_meta(ctx, &store, region_id);
+    let encryption_info = fetch_encryption_info(ctx, &store, region_id);
     let keyspace_id = extract_keyspace_id(&region);
 
     // Validate keyspace_id if expected
@@ -211,7 +211,7 @@ fn get_region_encryption_json(
         keyspace_id,
         &leader,
         &store,
-        encryption_meta,
+        encryption_info,
     ))
 }
 
@@ -228,29 +228,52 @@ fn get_region_leader(ctx: &CtlContext, region_id: u64) -> Option<(Region, Peer)>
     Some((region, leader))
 }
 
-fn fetch_encryption_meta(
-    ctx: &CtlContext,
-    store: &Store,
-    region_id: u64,
-) -> Option<EncryptionMeta> {
+struct EncryptionInfo {
+    meta: Option<EncryptionMeta>,
+    pending_file_id: Option<u64>,
+}
+
+fn fetch_encryption_info(ctx: &CtlContext, store: &Store, region_id: u64) -> EncryptionInfo {
     let uri = build_uri(ctx, store, &format!("kvengine/meta/{}", region_id));
     let (status, body) = send_request(ctx, false, uri, "");
 
     if !status.is_success() || body.is_empty() {
-        return None;
+        return EncryptionInfo {
+            meta: None,
+            pending_file_id: None,
+        };
     }
 
     let mut changeset = kvenginepb::ChangeSet::default();
     if changeset.merge_from_bytes(&body).is_err() {
-        return None;
+        return EncryptionInfo {
+            meta: None,
+            pending_file_id: None,
+        };
     }
 
     let snapshot = changeset.get_snapshot();
-    get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties()).and_then(|bytes| {
+    let props = snapshot.get_properties();
+
+    let meta = get_shard_property(ENCRYPTION_META_KEY, props).and_then(|bytes| {
         let mut meta = EncryptionMeta::default();
         meta.merge_from_bytes(&bytes).ok()?;
         Some(meta)
-    })
+    });
+
+    let pending_file_id =
+        get_shard_property(PENDING_ENCRYPTION_ROTATION_KEY, props).and_then(|bytes| {
+            if bytes.len() >= 8 {
+                Some(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+            } else {
+                None
+            }
+        });
+
+    EncryptionInfo {
+        meta,
+        pending_file_id,
+    }
 }
 
 fn extract_keyspace_id(region: &Region) -> Option<u32> {
@@ -276,9 +299,9 @@ fn print_json_format(
     keyspace_id: Option<u32>,
     leader: &Peer,
     store: &Store,
-    encryption_meta: Option<EncryptionMeta>,
+    encryption_info: EncryptionInfo,
 ) {
-    let output = build_json_output(region_id, keyspace_id, leader, store, encryption_meta);
+    let output = build_json_output(region_id, keyspace_id, leader, store, encryption_info);
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 
@@ -287,7 +310,7 @@ fn build_json_output(
     keyspace_id: Option<u32>,
     leader: &Peer,
     store: &Store,
-    encryption_meta: Option<EncryptionMeta>,
+    encryption_info: EncryptionInfo,
 ) -> serde_json::Value {
     let mut output = serde_json::json!({
         "region_id": region_id,
@@ -299,7 +322,14 @@ fn build_json_output(
         output["keyspace_id"] = serde_json::json!(ks_id);
     }
 
-    match encryption_meta {
+    // Show pending rotation info
+    if let Some(pending_file_id) = encryption_info.pending_file_id {
+        output["pending_rotation"] = serde_json::json!({
+            "file_id": pending_file_id,
+        });
+    }
+
+    match encryption_info.meta {
         Some(meta) => {
             output["encrypted"] = serde_json::json!(true);
 

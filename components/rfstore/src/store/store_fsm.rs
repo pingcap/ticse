@@ -1151,6 +1151,9 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_meta_change(cs),
+            StoreMsg::GenerateEngineChangeSetWithCallback(cs, cb) => {
+                self.on_generate_engine_meta_change_with_callback(cs, cb)
+            }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
                 self.on_raft_message(msg)
@@ -1720,6 +1723,20 @@ impl<'a> StoreMsgHandler<'a> {
         let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set);
         // If the region is not found, there is no need to handle the engine meta
         // change, so we can ignore not found error.
+        self.ctx.global.router.send(id, peer_msg);
+    }
+
+    fn on_generate_engine_meta_change_with_callback(
+        &self,
+        change_set: kvenginepb::ChangeSet,
+        callback: super::msg::ChangeSetCallback,
+    ) {
+        debug!(
+            "store on generate engine meta change with callback {:?}",
+            &change_set
+        );
+        let id = change_set.get_shard_id();
+        let peer_msg = PeerMsg::GenerateEngineChangeSetWithCallback(change_set, callback);
         self.ctx.global.router.send(id, peer_msg);
     }
 

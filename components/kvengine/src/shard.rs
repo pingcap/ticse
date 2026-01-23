@@ -174,6 +174,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
+pub const PENDING_ENCRYPTION_ROTATION_KEY: &str = "_pending_encryption_rotation";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 

@@ -22,10 +22,10 @@ use kvengine::{
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
     ChangeSet, Engine, PendingFileType, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
-    ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
-    WRITE_CF,
+    ENCRYPTION_META_KEY, EXTRA_CF, LOCK_CF, PENDING_ENCRYPTION_ROTATION_KEY, TRIM_OVER_BOUND,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, WRITE_CF,
 };
-use kvenginepb::{TxnFileRef, TxnFileRefs};
+use kvenginepb::{EncryptionMeta, TxnFileRef, TxnFileRefs};
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb,
@@ -844,6 +844,18 @@ impl Applier {
                     let current_ver = self.region.get_region_epoch().version;
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
+                            if cs.get_property_key() == ENCRYPTION_META_KEY
+                                && self.is_sentinel_region()
+                            {
+                                if let Some(file_id) =
+                                    parse_encryption_meta_file_id(cs.get_property_value())
+                                {
+                                    wb.set_property(
+                                        PENDING_ENCRYPTION_ROTATION_KEY,
+                                        &file_id.to_le_bytes(),
+                                    );
+                                }
+                            }
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                         }
                         if cs.has_major_compaction()
@@ -2243,6 +2255,18 @@ impl Applier {
         }
         MEMTRACE_APPLYS.trace(*event);
     }
+
+    /// Check if this region is the sentinel region for its keyspace.
+    fn is_sentinel_region(&self) -> bool {
+        let start_key = self.region.get_start_key();
+        let raw_start = match Key::from_encoded_slice(start_key).into_raw() {
+            Ok(key) => key,
+            Err(_) => return false,
+        };
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+        let ks_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw_start.as_slice() == ks_prefix.as_slice()
+    }
 }
 
 pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
@@ -2257,6 +2281,14 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 pub(crate) fn is_change_set_affect_mem_table(cs: &kvenginepb::ChangeSet) -> bool {
     is_property_change_set(cs)
         || (cs.has_major_compaction() && cs.get_major_compaction().get_update_inner_key_offset())
+}
+
+fn parse_encryption_meta_file_id(bytes: &[u8]) -> Option<u64> {
+    let mut meta = EncryptionMeta::default();
+    if meta.merge_from_bytes(bytes).is_err() {
+        return None;
+    }
+    Some(meta.get_current().get_file_id())
 }
 
 struct MemTableState {
@@ -2457,6 +2489,7 @@ pub(crate) fn build_split_pb(
     header: &RaftRequestHeader,
     parent_encryption_key: Option<Bytes>,
     parent_encryption_meta: Option<Bytes>,
+    parent_pending_rotation: Option<Bytes>,
     properties_helper: &PropertiesHelper,
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
@@ -2497,6 +2530,24 @@ pub(crate) fn build_split_pb(
                     .push(encryption_meta.write_to_bytes().unwrap());
             }
         }
+
+        // Only propagate PENDING_ENCRYPTION_ROTATION_KEY to the sentinel region
+        // (where raw_start == keyspace_prefix). After split, the derived region
+        // becomes the tail segment with original region_id, while the sentinel
+        // (first segment) gets a new region_id.
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+        let ks_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        if raw_start.as_slice() == ks_prefix.as_slice() {
+            if let Some(pending_bytes) = parent_pending_rotation.as_ref() {
+                if !pending_bytes.is_empty() {
+                    props
+                        .mut_keys()
+                        .push(PENDING_ENCRYPTION_ROTATION_KEY.to_string());
+                    props.mut_values().push(pending_bytes.to_vec());
+                }
+            }
+        }
+
         properties_helper.split_to_properties(&raw_start, &raw_end, &mut props);
 
         split.mut_new_shards().push(props);

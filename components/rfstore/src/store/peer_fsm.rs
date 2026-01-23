@@ -236,6 +236,9 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::CasualMessage(msg) => self.on_casual_msg(msg),
                 PeerMsg::Start => self.start(),
                 PeerMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_change_set(cs),
+                PeerMsg::GenerateEngineChangeSetWithCallback(cs, cb) => {
+                    self.on_generate_engine_change_set_with_callback(cs, cb)
+                }
                 PeerMsg::ApplySnapshotResult(cs) => {
                     self.on_apply_snapshot_result(cs);
                 }
@@ -1915,6 +1918,16 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(cs);
     }
 
+    fn on_generate_engine_change_set_with_callback(
+        &mut self,
+        cs: kvenginepb::ChangeSet,
+        external_cb: super::msg::ChangeSetCallback,
+    ) {
+        let tag = self.peer.tag();
+        info!("generate meta change event with callback {:?}", &cs; "region" => tag);
+        self.propose_change_set_with_callback(cs, external_cb);
+    }
+
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet) {
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
@@ -1937,6 +1950,42 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             } else {
                 info!("{} proposed meta change event", tag);
+            }
+        }));
+        self.propose_raft_command(req, TraceContext::default(), cb, None);
+        self.ctx.raft_metrics.propose.change_set.inc();
+    }
+
+    fn propose_change_set_with_callback(
+        &mut self,
+        cs: kvenginepb::ChangeSet,
+        external_cb: super::msg::ChangeSetCallback,
+    ) {
+        let tag = self.peer.tag();
+        let mut req = self.new_raft_cmd_request();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&cs);
+        let custom_req = builder.build();
+        req.set_custom_request(custom_req);
+        let kv = self.ctx.global.engines.kv.clone();
+        let cb = Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                let err_msg = resp
+                    .response
+                    .get_header()
+                    .get_error()
+                    .get_message()
+                    .to_string();
+                warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
+                // Reset the state of flush worker or compactor.
+                kv.meta_committed(&cs, true);
+                // Notify external callback with error.
+                // Note: we don't retry on proposal dropped here because the caller
+                // expects a definitive result.
+                external_cb(Err(err_msg));
+            } else {
+                info!("{} proposed meta change event with callback", tag);
+                external_cb(Ok(()));
             }
         }));
         self.propose_raft_command(req, TraceContext::default(), cb, None);

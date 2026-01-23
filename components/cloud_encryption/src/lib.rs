@@ -73,13 +73,13 @@ pub enum EncryptionKeyError {
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
     pub cmek_id: Option<String>,
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
-    pub encryption_meta_file_id: Option<u64>,
 }
 #[derive(Clone)]
 pub struct EncryptionKey {

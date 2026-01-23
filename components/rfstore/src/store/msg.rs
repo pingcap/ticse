@@ -27,7 +27,8 @@ use crate::store::{
     TrimOverBoundParameter,
 };
 
-#[derive(EnumCount, EnumVariantNames, Debug)]
+#[derive(EnumCount, EnumVariantNames, Derivative)]
+#[derivative(Debug)]
 pub enum PeerMsg {
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
@@ -40,6 +41,12 @@ pub enum PeerMsg {
     /// group.
     SignificantMsg(SignificantMsg),
     GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    /// Same as GenerateEngineChangeSet but with a callback invoked after apply
+    /// completes.
+    GenerateEngineChangeSetWithCallback(
+        kvenginepb::ChangeSet,
+        #[derivative(Debug = "ignore")] ChangeSetCallback,
+    ),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -98,6 +105,7 @@ impl PeerMsg {
             PeerMsg::CasualMessage(_) => 5,
             PeerMsg::SignificantMsg(_) => 6,
             PeerMsg::GenerateEngineChangeSet(_) => 7,
+            PeerMsg::GenerateEngineChangeSetWithCallback(..) => 7, /* Same as GenerateEngineChangeSet */
             PeerMsg::ApplySnapshotResult(_) => 8,
             PeerMsg::PrepareChangeSetResult(..) => 9,
             PeerMsg::PrepareCommitMergeResult(..) => 10,
@@ -162,6 +170,8 @@ impl ApplyMsg {
     }
 }
 
+pub type ChangeSetCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
+
 pub enum StoreMsg {
     Tick,
     PdStoreHeartbeatTick,
@@ -172,6 +182,9 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    /// Same as GenerateEngineChangeSet but with a callback that is invoked
+    /// after apply completes.
+    GenerateEngineChangeSetWithCallback(kvenginepb::ChangeSet, ChangeSetCallback),
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {
@@ -225,6 +238,12 @@ impl StoreMsg {
                 shard_id: cs.shard_id,
                 shard_ver: cs.shard_ver,
             },
+            StoreMsg::GenerateEngineChangeSetWithCallback(cs, _) => {
+                StoreMsgDebug::GenerateEngineChangeSetWithCallback {
+                    shard_id: cs.shard_id,
+                    shard_ver: cs.shard_ver,
+                }
+            }
             StoreMsg::RaftMessage(msg) => StoreMsgDebug::RaftMessage {
                 region_id: msg.region_id,
                 from_peer: msg.get_from_peer().id,
@@ -288,6 +307,10 @@ pub(crate) enum StoreMsgDebug {
         store_id: u64,
     },
     GenerateEngineChangeSet {
+        shard_id: u64,
+        shard_ver: u64,
+    },
+    GenerateEngineChangeSetWithCallback {
         shard_id: u64,
         shard_ver: u64,
     },
