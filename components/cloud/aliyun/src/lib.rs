@@ -405,7 +405,19 @@ pub async fn generate_data_key(
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
     let resp = generate_data_key_with_credential(key_id, &cred, region).await?;
+    decode_generate_data_key_response(resp)
+}
 
+#[derive(Serialize, Deserialize, Default, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct GenerateDataKeyResponse {
+    ciphertext_blob: String,
+    plaintext: String,
+}
+
+fn decode_generate_data_key_response(
+    resp: GenerateDataKeyResponse,
+) -> Result<DataKeyPair, CredentialsError> {
     // Aliyun KMS returns base64-encoded plaintext/ciphertext strings.
     let plaintext_key = base64::decode(resp.plaintext)
         .map_err(|e| CredentialsError::new(format!("failed to decode plaintext base64: {e}")))?;
@@ -418,13 +430,6 @@ pub async fn generate_data_key(
         plaintext: PlainKey::new(plaintext_key)
             .map_err(|e| CredentialsError::new(format!("invalid plaintext key: {e}")))?,
     })
-}
-
-#[derive(Serialize, Deserialize, Default, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct GenerateDataKeyResponse {
-    ciphertext_blob: String,
-    plaintext: String,
 }
 
 async fn generate_data_key_with_credential(
@@ -515,9 +520,18 @@ fn build_signed_query(
     input_params: &[(&str, &str)],
     cred: &AwsCredentials,
 ) -> String {
+    let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    build_signed_query_with_timestamp(method, input_params, cred, &timestamp)
+}
+
+fn build_signed_query_with_timestamp(
+    method: &str,
+    input_params: &[(&str, &str)],
+    cred: &AwsCredentials,
+    timestamp: &str,
+) -> String {
     let mut all_params = input_params.to_vec();
     all_params.push(("AccessKeyId", cred.aws_access_key_id()));
-    let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     all_params.push(("Timestamp", &timestamp));
     all_params.push(("Format", "JSON"));
     all_params.push(("SignatureMethod", "HMAC-SHA1"));
@@ -554,4 +568,73 @@ fn percent_encode(input: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_encode() {
+        assert_eq!(percent_encode("abcABC123-_.~"), "abcABC123-_.~");
+        assert_eq!(percent_encode("test/key"), "test%2Fkey");
+        assert_eq!(
+            percent_encode("2017-02-10T10:10:10Z"),
+            "2017-02-10T10%3A10%3A10Z"
+        );
+        assert_eq!(percent_encode(" "), "%20");
+        assert_eq!(percent_encode("*"), "%2A");
+    }
+
+    #[test]
+    fn test_build_query() {
+        let params = [("KeyId", "test/key"), ("Timestamp", "2017-02-10T10:10:10Z")];
+        assert_eq!(
+            build_query(&params),
+            "KeyId=test%2Fkey&Timestamp=2017-02-10T10%3A10%3A10Z"
+        );
+    }
+
+    #[test]
+    fn test_build_signed_query_with_timestamp() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            Some("TOKENEXAMPLE".to_owned()),
+            None,
+        );
+        let params = [
+            ("Action", "GenerateDataKey"),
+            ("KeyId", "test/key"),
+            ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
+            ("Version", ALIYUN_KMS_VERSION),
+        ];
+
+        let query =
+            build_signed_query_with_timestamp("GET", &params, &cred, "2017-02-10T10:10:10Z");
+        assert_eq!(
+            query,
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=ROdlqmvSpSULNPsvOEBPy7EBhDQ%3D"
+        );
+    }
+
+    #[test]
+    fn test_decode_generate_data_key_response() {
+        let plaintext = vec![42u8; 32];
+        let ciphertext = vec![1u8, 2, 3, 4];
+        let resp = GenerateDataKeyResponse {
+            ciphertext_blob: base64::encode(ciphertext.clone()),
+            plaintext: base64::encode(plaintext.clone()),
+        };
+
+        let data_key = decode_generate_data_key_response(resp).unwrap();
+        assert_eq!(data_key.encrypted.clone().into_inner(), ciphertext);
+        assert_eq!(&*data_key.plaintext, &plaintext);
+
+        let resp = GenerateDataKeyResponse {
+            ciphertext_blob: "".to_owned(),
+            plaintext: base64::encode(plaintext),
+        };
+        decode_generate_data_key_response(resp).unwrap_err();
+    }
 }
