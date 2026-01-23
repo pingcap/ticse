@@ -73,11 +73,11 @@ The aux worker count can be configured by
 
 ```
 [raftstore]
-store-pool-size = 2
+rfstore-aux-worker-count = 1
 ````
 
-The aux worker count is `store-pool-size - 1`.
-If the number of CPU cores is larger than 32, it will be set to `number_cores / 16 -1`.
+If not set, rfstore will compute it automatically based on CPU quota (currently `floor(cpu_cores_quota / 8)`).
+Set it to 0 to disable aux workers explicitly.
 
 # 4. ApplyWorker main loop
 

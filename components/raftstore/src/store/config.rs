@@ -311,6 +311,12 @@ pub struct Config {
     // cloud engine configs
     pub local_file_gc_tick_interval: ReadableDuration,
     pub local_file_gc_timeout: ReadableDuration,
+    /// Override rfstore aux worker count. If not set, rfstore will compute it
+    /// based on CPU quota automatically.
+    ///
+    /// Note: this is only used by rfstore, not raftstore.
+    #[online_config(skip)]
+    pub rfstore_aux_worker_count: Option<usize>,
 
     /// Interval to check long uncommitted proposals.
     #[doc(hidden)]
@@ -457,6 +463,7 @@ impl Default for Config {
             // cloud engine configs
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
+            rfstore_aux_worker_count: None,
 
             // They are preserved for compatibility check.
             region_max_size: ReadableSize(0),
