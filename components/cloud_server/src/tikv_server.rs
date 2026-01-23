@@ -1211,6 +1211,11 @@ impl TikvServer {
                 BlackList::new(black_list_keyspaces, black_list_tables, black_list_regions);
             meta_iter.set_black_list(black_list);
         }
+        // Batch-load only a subset of regions on startup to reduce initialization cost.
+        meta_iter.set_peer_startup_batch(
+            conf.raft_store.peer_startup_batch_size,
+            conf.raft_store.peer_startup_batch,
+        );
         // TODO: This feature is risky when multiple stores are shut down improperly
         // if let Some(region_ids) = get_store_regions(pd.clone(), conf,
         // rf_engine.clone()) {     meta_iter.

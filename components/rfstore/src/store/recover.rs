@@ -42,6 +42,8 @@ pub struct RecoverHandler {
     region_peer_map: Arc<HashMap<u64, u64>>,
     black_list: Option<BlackList>,
     contained_region_ids: Option<HashSet<u64>>,
+    peer_startup_batch_size: usize,
+    peer_startup_batch: usize,
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
 
@@ -127,6 +129,8 @@ impl RecoverHandler {
             region_peer_map,
             black_list: None,
             contained_region_ids: None,
+            peer_startup_batch_size: 0,
+            peer_startup_batch: 0,
             files_in_blacklist: vec![],
             merged_engine: false,
             meta_pack_scheduler: None,
@@ -136,6 +140,11 @@ impl RecoverHandler {
 
     pub fn set_contained_region_ids(&mut self, mut region_ids: Vec<u64>) {
         self.contained_region_ids = Some(HashSet::from_iter(region_ids.drain(..)))
+    }
+
+    pub fn set_peer_startup_batch(&mut self, batch_size: usize, batch: usize) {
+        self.peer_startup_batch_size = batch_size;
+        self.peer_startup_batch = batch;
     }
 
     pub fn set_merged_engine(&mut self, merged_engine: bool) {
@@ -403,6 +412,46 @@ impl kvengine::MetaIterator for RecoverHandler {
         let store_id = self.engine_id();
         let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
+        let startup_batch_size = self.peer_startup_batch_size;
+        let startup_batch = self.peer_startup_batch;
+        let startup_batch_regions: Option<HashSet<u64>> = if startup_batch_size > 0 {
+            // Keep it consistent with rfstore's `load_peers`: compute the batch based on
+            // sorted region ids (and exclude regions that are explicitly
+            // blacklisted by region id).
+            let mut region_ids: Vec<u64> = if let Some(black_list) = self.black_list.as_ref() {
+                region_to_peers
+                    .keys()
+                    .copied()
+                    .filter(|&region_id| !black_list.is_region_blocked(region_id))
+                    .collect()
+            } else {
+                region_to_peers.keys().copied().collect()
+            };
+            region_ids.sort_unstable();
+            let total = region_ids.len();
+            let start = startup_batch_size.saturating_mul(startup_batch);
+            let end = (start + startup_batch_size).min(total);
+            let selected = if start < end {
+                &region_ids[start..end]
+            } else {
+                &[]
+            };
+            info!(
+                "kvengine peer startup batch enabled";
+                "store_id" => store_id,
+                "total_regions" => total,
+                "batch_size" => startup_batch_size,
+                "batch" => startup_batch,
+                "range_start" => start,
+                "range_end" => end,
+                "selected_regions" => selected.len(),
+                "first_region_id" => selected.first().copied().unwrap_or_default(),
+                "last_region_id" => selected.last().copied().unwrap_or_default(),
+            );
+            Some(selected.iter().copied().collect())
+        } else {
+            None
+        };
 
         let mut peers_to_destroy = vec![];
         let mut region_ids_to_destroy = HashSet::default();
@@ -419,6 +468,16 @@ impl kvengine::MetaIterator for RecoverHandler {
 
         for (region_id, peer_id) in region_to_peers {
             tikv_util::set_current_region(region_id);
+            let blocked_by_region_id = self
+                .black_list
+                .as_ref()
+                .map_or(false, |black_list| black_list.is_region_blocked(region_id));
+            let selected_by_batch = startup_batch_regions
+                .as_ref()
+                .map_or(true, |regions| regions.contains(&region_id));
+            if !selected_by_batch || blocked_by_region_id {
+                continue;
+            }
             if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
