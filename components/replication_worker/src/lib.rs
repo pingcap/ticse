@@ -23,6 +23,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -31,7 +32,7 @@ pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{Shard, ShardMeta, SnapAccess, WRITE_CF, table::SnapVersion};
+use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -46,22 +47,29 @@ use kvproto::{
     tikvpb_grpc::Tikv,
 };
 use merged_engine::MergedEngineConfig;
-use pd_client::{PdClient, RpcClient};
+use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
+use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
-use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    error, info, warn,
+use tikv_client::{
+    Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
+    backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
-use txn_types::TimeStamp;
+use tikv_util::{
+    box_err, box_try,
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    debug, error, info, warn,
+};
+use txn_types::{Lock, LockType, TimeStamp};
 pub use worker::ReplicationWorker;
 
-use crate::delegate::{InitId, RequestId};
-
-pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+use crate::{
+    delegate::{InitId, RequestId},
+    metrics::{REP_LIVE_LOCKS, REP_RESOLVED_LOCKS},
+};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -158,6 +166,8 @@ impl ReplicationWorkerConfig {
     }
 
     pub fn is_kube_mode(&self) -> bool {
+        const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
+
         !self.pd_sts_name.is_empty()
             && !self.cdc_sts_name.is_empty()
             && !self.namespace.is_empty()
@@ -210,6 +220,14 @@ pub struct KeyspaceStates {
 }
 
 impl KeyspaceStates {
+    #[cfg(feature = "testexport")]
+    pub fn new_provisioned(pd_url: String, cdc_addr: String) -> Self {
+        let mut states = Self::default();
+        states.pd_url = pd_url;
+        states.cdc_addr = cdc_addr;
+        states
+    }
+
     pub(crate) fn marshal(&self) -> Bytes {
         serde_json::to_vec(self).unwrap().into()
     }
@@ -333,6 +351,7 @@ struct ReplicationService {
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
+    txn_client: Arc<TxnClient>,
 }
 
 impl ReplicationService {
@@ -340,13 +359,38 @@ impl ReplicationService {
         kv: kvengine::Engine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
+        pd_endpoints: Vec<String>,
+        security_config: SecurityConfig,
+    ) -> Result<Self> {
+        const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
+
+        let mut client_config = tikv_client::Config::default()
+            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
+        if !security_config.ca_path.is_empty()
+            || !security_config.cert_path.is_empty()
+            || !security_config.key_path.is_empty()
+        {
+            let SecurityConfig {
+                ca_path,
+                cert_path,
+                key_path,
+                ..
+            } = security_config;
+            client_config = client_config.with_security(ca_path, cert_path, key_path);
+        }
+        let txn_client = box_try!(
+            runtime.block_on(TxnClient::new_with_config_api_v2_no_prefix(
+                pd_endpoints.clone(),
+                client_config.clone(),
+            ))
+        );
+        Ok(Self {
             kv,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
-        }
+            txn_client: Arc::new(txn_client),
+        })
     }
 
     fn prepend_keyspace_prefix(shard: &Shard, req_key: &[u8]) -> Option<Bytes> {
@@ -358,9 +402,164 @@ impl ReplicationService {
             Some(outer_req_key.into())
         }
     }
-}
 
-static CDC_CHANNEL_CAPACITY: usize = 128;
+    fn get_shard(
+        kv: &kvengine::Engine,
+        ctx: &kvproto::kvrpcpb::Context,
+    ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
+        let region_id = ctx.get_region_id();
+        let shard = match kv.get_shard(region_id) {
+            Some(shard) => shard,
+            None => {
+                let mut region_err = kvproto::errorpb::Error::default();
+                region_err.mut_region_not_found().set_region_id(region_id);
+                return Err(region_err);
+            }
+        };
+        if shard.ver != ctx.get_region_epoch().get_version() {
+            let mut region_err = kvproto::errorpb::Error::default();
+            let mut epoch_not_match = EpochNotMatch::default();
+
+            let mut current_region = metapb::Region::default();
+            current_region.set_id(region_id);
+            current_region.set_start_key(shard.inner_start().to_vec());
+            current_region.set_end_key(shard.inner_end().to_vec());
+
+            let mut peer = metapb::Peer::default();
+            peer.set_id(region_id);
+            peer.set_store_id(kv.get_engine_id());
+            current_region.mut_peers().push(peer);
+
+            let mut region_epoch = RegionEpoch::default();
+            region_epoch.set_conf_ver(1);
+            region_epoch.set_version(shard.ver);
+            current_region.set_region_epoch(region_epoch);
+
+            epoch_not_match.mut_current_regions().push(current_region);
+            region_err.set_epoch_not_match(epoch_not_match);
+            return Err(region_err);
+        }
+        Ok(shard)
+    }
+
+    async fn kv_scan_lock_impl(
+        runtime: tokio::runtime::Handle,
+        kv: kvengine::Engine,
+        txn_client: Arc<TxnClient>,
+        req: ScanLockRequest,
+    ) -> Result<ScanLockResponse> {
+        const SCAN_LOCKS_MAX_LIMIT: usize = 65536;
+
+        let region_id = req.get_context().get_region_id();
+        tikv_util::set_current_region(region_id);
+
+        let mut resp = ScanLockResponse::default();
+        let shard = match Self::get_shard(&kv, req.get_context()) {
+            Ok(shard) => shard,
+            Err(region_err) => {
+                resp.set_region_error(region_err);
+                return Ok(resp);
+            }
+        };
+        let tag = shard.tag();
+        let keyspace_id = shard.keyspace_id;
+        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
+            .unwrap_or_else(|| shard.outer_start.clone());
+        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
+            .unwrap_or_else(|| shard.outer_end.clone());
+        let max_version = req.max_version.into();
+        let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
+
+        let snap_access = shard.new_snap_access();
+        let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
+
+        let locks = match runtime
+            .spawn_blocking(move || {
+                tikv_util::init_task_local_sync(|| {
+                    tikv_util::set_current_region(region_id);
+                    Self::scan_locks(
+                        snap_access,
+                        keyspace_prefix_len,
+                        outer_start_key,
+                        outer_end_key,
+                        max_version,
+                        limit,
+                    )
+                })
+            })
+            .await
+        {
+            Ok(Ok(locks)) => locks,
+            Ok(Err(err)) => return Err(box_err!(err)),
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => return Err(box_err!(err)),
+        };
+        if locks.is_empty() {
+            return Ok(ScanLockResponse::default());
+        }
+        let total_locks_count = locks.len();
+        debug!("{} kv_scan_lock: resolving locks", tag;
+            "count" => total_locks_count, "locks" => ?&locks[..locks.len().min(5)]);
+
+        // Use a zero start_ts to avoid push `min_commit_ts`.
+        let caller_start_ts = TxnTimestamp::from_version(0);
+        let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
+        let live_locks = box_try!(
+            txn_client
+                .resolve_locks(client_locks, caller_start_ts, OPTIMISTIC_BACKOFF)
+                .await
+        );
+
+        let resolved_locks_count = total_locks_count.saturating_sub(live_locks.len());
+        REP_RESOLVED_LOCKS.inc_by(resolved_locks_count as u64);
+
+        if !live_locks.is_empty() {
+            warn!("{} kv_scan_lock: still has live locks", tag;
+                "live_locks" => live_locks.len(), "resolved_locks" => resolved_locks_count);
+            debug!(
+                "{} kv_scan_lock: live locks {:?}",
+                tag,
+                &live_locks[..live_locks.len().min(5)]
+            );
+            REP_LIVE_LOCKS.inc_by(live_locks.len() as u64);
+        } else {
+            info!("{} kv_scan_lock: locks resolved", tag; "resolved_locks" => resolved_locks_count);
+        }
+        Ok(ScanLockResponse::default())
+    }
+
+    fn scan_locks(
+        snap_access: SnapAccess,
+        keyspace_prefix_len: usize,
+        outer_start_key: Bytes,
+        outer_end_key: Bytes,
+        max_version: TimeStamp,
+        limit: usize,
+    ) -> Result<Vec<kvproto::kvrpcpb::LockInfo>> {
+        let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
+        lock_iter.set_range(outer_start_key, outer_end_key);
+        let mut locks = Vec::new();
+        while lock_iter.valid() && locks.len() < limit {
+            let key = lock_iter.key().to_vec();
+            let inner_lock_key = &key[keyspace_prefix_len..];
+            if is_index_key(inner_lock_key) {
+                lock_iter.next();
+                continue;
+            }
+            let lock = box_try!(Lock::parse(lock_iter.val()).map_err(|e| {
+                debug_assert!(false, "failed to parse lock: {:?}", e);
+                e
+            }));
+            // Only Put/Delete locks need to be resolved.
+            if lock.ts <= max_version && matches!(lock.lock_type, LockType::Put | LockType::Delete)
+            {
+                locks.push(lock.into_lock_info(key));
+            }
+            lock_iter.next();
+        }
+        Ok(locks)
+    }
+}
 
 impl ReplicationService {
     fn handle_event_feed(
@@ -370,6 +569,8 @@ impl ReplicationService {
         mut sink: DuplexSink<ChangeDataEvent>,
         _event_feed_v2: bool,
     ) {
+        const CDC_CHANNEL_CAPACITY: usize = 128;
+
         // TODO: parse header for event_feed_v2.
 
         let (event_sink, mut event_drain) =
@@ -642,16 +843,50 @@ impl Tikv for ReplicationService {
         req: ScanLockRequest,
         sink: UnarySink<ScanLockResponse>,
     ) {
-        // TODO: forward resolve lock request to upstream.
-        warn!("received scan lock from CDC {:?}", req);
-        let resp = ScanLockResponse::new();
-        ctx.spawn(sink.success(resp).unwrap_or_else(|e| {
-            error!("kv_scan_lock failed"; "error" => ?e);
-        }));
+        let tag = ShardTag::from_pb_ctx(req.get_context());
+        info!("{} kv_scan_lock", tag; "req" => ?req);
+        let task = Self::kv_scan_lock_impl(
+            self.runtime.clone(),
+            self.kv.clone(),
+            self.txn_client.clone(),
+            req,
+        );
+        let resp = self.runtime.spawn(tikv_util::init_task_local(task));
+        let fut = async move {
+            match resp.await {
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    error!("{} kv_scan_lock failed", tag; "error" => ?err);
+                    let mut resp = ScanLockResponse::default();
+                    let mut region_err = kvproto::errorpb::Error::default();
+                    region_err.set_message(format!("{}", err));
+                    resp.set_region_error(region_err);
+                    sink.success(resp).await
+                }
+                Err(err) if err.is_panic() => {
+                    panic!("kv_scan_lock panic");
+                }
+                Err(err) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::CANCELLED,
+                        format!("{}", err),
+                    ))
+                    .await
+                }
+            }
+            .unwrap_or_else(|e| {
+                error!("{} kv_scan_lock failed", tag; "error" => ?e);
+            });
+        };
+        ctx.spawn(fut);
     }
 }
 
-async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: String) -> Result<()> {
+pub async fn bootstrap(
+    pd_client: Arc<dyn PdClient>,
+    store_id: u64,
+    advertise_addr: String,
+) -> Result<()> {
     let bootstrapped = pd_client.is_cluster_bootstrapped()?;
     if !bootstrapped {
         let mut store = metapb::Store::new();
@@ -672,4 +907,21 @@ async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: Str
         pd_client.bootstrap_cluster(store, initial_region)?;
     }
     Ok(())
+}
+
+fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
+    TxnLockInfo {
+        primary_lock: lock.take_primary_lock(),
+        lock_version: lock.get_lock_version(),
+        key: lock.take_key(),
+        lock_ttl: lock.get_lock_ttl(),
+        txn_size: lock.get_txn_size(),
+        lock_type: lock.get_lock_type() as i32,
+        lock_for_update_ts: lock.get_lock_for_update_ts(),
+        use_async_commit: lock.get_use_async_commit(),
+        min_commit_ts: lock.get_min_commit_ts(),
+        secondaries: lock.take_secondaries().into_iter().collect(),
+        duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
+        is_txn_file: lock.get_is_txn_file(),
+    }
 }

@@ -69,6 +69,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             context.statistics,
         );
 
+        fail::fail_point!("txn::commit_process_write_lock_not_found", |_| {
+            // To generate a retryable error for testing purpose.
+            Err(self.txn_lock_not_found_error())
+        });
+
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
@@ -96,6 +101,22 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+        })
+    }
+}
+
+#[cfg(feature = "failpoints")]
+impl Commit {
+    fn txn_lock_not_found_error(&self) -> Error {
+        let key = self
+            .keys
+            .first()
+            .and_then(|k| k.to_raw().ok())
+            .unwrap_or_default();
+        Error::from_mvcc(crate::storage::mvcc::ErrorInner::TxnLockNotFound {
+            start_ts: self.lock_ts,
+            commit_ts: self.commit_ts,
+            key,
         })
     }
 }

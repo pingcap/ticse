@@ -2,6 +2,17 @@
 
 use lazy_static::lazy_static;
 use prometheus::*;
+use prometheus_static_metric::*;
+
+make_static_metric! {
+    pub struct RepTxnFileCounter: IntCounter {
+        "type" => {
+            lock,
+            commit,
+            rollback,
+        },
+    }
+}
 
 lazy_static! {
     pub static ref REP_SYNC_WAL_TS: IntGauge = register_int_gauge!(
@@ -102,6 +113,23 @@ lazy_static! {
         "tikv_cdc_rep_keyspace_service_safepoint",
         "The value of keyspace service safepoint",
         &["keyspace", "type"]
+    )
+    .unwrap();
+    pub static ref REP_TXN_FILE_COUNTER_VEC: RepTxnFileCounter = register_static_int_counter_vec!(
+        RepTxnFileCounter,
+        "tikv_cdc_rep_txn_file_counter",
+        "Counter for txn file operations",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref REP_LIVE_LOCKS: IntCounter = register_int_counter!(
+        "tikv_cdc_rep_live_locks_total",
+        "Total number of live locks after resolving scan locks"
+    )
+    .unwrap();
+    pub static ref REP_RESOLVED_LOCKS: IntCounter = register_int_counter!(
+        "tikv_cdc_rep_resolved_locks_total",
+        "Total number of resolved locks after resolving scan locks"
     )
     .unwrap();
 }

@@ -64,7 +64,7 @@ use tikv_util::{
 
 use crate::{
     alloc_node_id_vec,
-    client::{ApiV2NoPrefixCodec, ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
+    client::{ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
     oss::{ObjectStorageService, prepare_dfs},
     scheduler::Scheduler,
@@ -239,10 +239,14 @@ impl ServerCluster {
                 .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
                 .after_start(move || {
-                    tikv_alloc::add_thread_memory_accessor();
                     tikv_util::thread_group::set_properties(props.clone());
+                    // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
+                    tikv_alloc::thread_allocate_exclusive_arena().unwrap();
                 })
-                .before_stop(move || {
+                .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
                 })
                 .build(),
@@ -778,10 +782,9 @@ impl ServerCluster {
 
     pub async fn new_txn_client(&self) -> ClusterTxnClient {
         let pd_endpoints = self.pd_endpoints().to_vec();
-        let client = tikv_client::TransactionClient::new_with_codec(
+        let client = tikv_client::TransactionClient::new_with_config_api_v2_no_prefix(
             pd_endpoints,
             tikv_client::Config::default(),
-            ApiV2NoPrefixCodec::default(),
         )
         .await
         .unwrap();
