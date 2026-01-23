@@ -31,7 +31,10 @@ pub const FAILPOINT_GROUPS: &[(&str, &[&str])] = &[
         "kvengine_read",
         &["kvengine_sst_read_io_error", "kvengine_local_read_error"],
     ),
-    ("kvengine_lifecycle", &["kvengine_file_delete_error"]),
+    (
+        "kvengine_lifecycle",
+        &["kvengine_file_delete_error", "local_file_gc_remove_error"],
+    ),
     (
         "s3_metadata",
         &[
