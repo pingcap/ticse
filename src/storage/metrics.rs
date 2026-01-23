@@ -615,6 +615,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref KV_COMMAND_BLOCK_DECOMPRESS_TIME_NANOS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_block_decompress_time_nanos_total",
+        "Total nanoseconds spent on RocksDB block decompression during storage command execution",
+        &["type"]
+    )
+    .unwrap();
+
     pub static ref KV_COMMAND_PROCESSED_KEYS: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_processed_keys_total",
         "Total user keys processed by storage commands",
