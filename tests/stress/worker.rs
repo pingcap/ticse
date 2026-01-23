@@ -30,6 +30,7 @@ use crate::{
     error_injection,
     pending::PendingTracker,
     refstore::RefStore,
+    value::{generate_value_with_size, get_value_base},
     workload::{make_user_key, parse_user_key_num, Operation, WorkloadGenerator},
 };
 
@@ -1289,7 +1290,13 @@ fn run_workload_thread(
     stop_at: Option<Instant>,
     stats_tx: Option<mpsc::Sender<ThreadReport>>,
 ) {
-    let mut executor = OpExecutor::new(cluster, client, refstore.clone(), key_lock);
+    let key_base = if config.shared_key_range {
+        0
+    } else {
+        thread_id as u64 * config.key_range
+    };
+    let mut executor =
+        OpExecutor::new(cluster, client, refstore.clone(), key_lock, key_base, config.key_range);
     let seed = config.seed.unwrap_or(1000);
     let mut context = ThreadContext::new(thread_id, &config, seed);
     let mut stats = WorkloadStats::new();
@@ -1361,6 +1368,16 @@ fn handle_op_result(
             }
         }
         Err(e) => {
+            let err_msg = e.to_string();
+            if err_msg.contains("mismatch") {
+                error!(
+                    "Verification mismatch detected, aborting worker";
+                    "op" => op_kind.as_str(), "error" => %err_msg
+                );
+                // Sync before exit to preserve refstore state for debugging.
+                stats.do_sync(refstore, pending, sync_coordinator);
+                std::process::exit(2);
+            }
             stats.record_error(op_kind, &e);
             warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
@@ -1383,6 +1400,8 @@ struct OpExecutor {
     client: ClusterClient,
     refstore: RefStore,
     key_lock: Option<Arc<KeyLock>>,
+    /// Upper bound (exclusive) of this thread's key number range.
+    key_num_limit: u64,
 }
 
 impl OpExecutor {
@@ -1391,12 +1410,15 @@ impl OpExecutor {
         client: ClusterClient,
         refstore: RefStore,
         key_lock: Option<Arc<KeyLock>>,
+        key_base: u64,
+        key_span: u64,
     ) -> Self {
         Self {
             cluster,
             client,
             refstore,
             key_lock,
+            key_num_limit: key_base + key_span,
         }
     }
 
@@ -1464,10 +1486,12 @@ impl OpExecutor {
     // Write lock helpers (exclusive)
     // -------------------------------------------------------------------------
 
-    fn build_batch_keys(base_key: &[u8], batch_size: usize) -> Vec<Vec<u8>> {
+    fn build_batch_keys(&self, base_key: &[u8], batch_size: usize) -> Vec<Vec<u8>> {
         let base_num = parse_user_key_num(base_key).unwrap_or(0);
         (0..batch_size)
-            .map(|i| make_user_key(base_num + i as u64))
+            .map(|i| base_num + i as u64)
+            .take_while(|&n| n < self.key_num_limit)
+            .map(make_user_key)
             .collect()
     }
 
@@ -1507,14 +1531,30 @@ impl OpExecutor {
         value: Vec<u8>,
         batch_size: usize,
     ) -> Result<()> {
-        let batch_keys = Self::build_batch_keys(&key, batch_size);
+        let batch_keys = self.build_batch_keys(&key, batch_size);
         let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
-        let mutations = Self::build_mutations(&batch_keys, Op::Put, Some(&value));
+        // Generate unique values per key to detect value-swap bugs in
+        // WriteBatch processing. Each value uses a distinct value_base.
+        let base = get_value_base(&value).unwrap_or(0);
+        let val_size = value.len();
         let batch_kvs: Vec<_> = batch_keys
             .iter()
-            .cloned()
-            .map(|batch_key| (batch_key, value.clone()))
+            .enumerate()
+            .map(|(i, k)| {
+                let v = generate_value_with_size(base.wrapping_add(i as u32), val_size);
+                (k.clone(), v)
+            })
+            .collect();
+
+        let mutations: Vec<_> = batch_kvs
+            .iter()
+            .map(|(k, v)| Mutation {
+                op: Op::Put,
+                key: Bytes::from(k.clone()),
+                value: Bytes::from(v.clone()),
+                ..Default::default()
+            })
             .collect();
 
         Self::mark_pending_and_flush(pending, stats, &batch_keys);
@@ -1540,7 +1580,7 @@ impl OpExecutor {
         key: Vec<u8>,
         batch_size: usize,
     ) -> Result<()> {
-        let batch_keys = Self::build_batch_keys(&key, batch_size);
+        let batch_keys = self.build_batch_keys(&key, batch_size);
         let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
         let mutations = Self::build_mutations(&batch_keys, Op::Del, None);

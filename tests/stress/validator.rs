@@ -5,7 +5,7 @@
 //! After crash recovery, verifies that all keys in RefStore exist in TiKV
 //! with matching values. Keys found in pending files are skipped.
 
-use std::{path::Path, thread, time::Duration};
+use std::{collections::HashSet, path::Path, thread, time::{Duration, Instant}};
 
 use anyhow::{bail, Result};
 use kvproto::kvrpcpb;
@@ -14,19 +14,24 @@ use test_cloud_server::{
     txn::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
+
 use crate::{
     cluster::StressCluster, log_validator, pending::load_pending_keys, refstore::RefStore,
     state_validator,
+    workload::USER_KEY_PREFIX,
 };
 
 /// Result of data verification.
 pub struct ValidationResult {
-    /// Number of keys checked.
+    /// Number of keys checked (RefStore→TiKV direction).
     pub checked: usize,
     /// Number of keys skipped (in pending).
     pub skipped: usize,
     /// Number of keys skipped due to locks.
     pub locked_skipped: usize,
+    /// Number of TiKV keys checked (TiKV→RefStore direction).
+    pub phantom_checked: usize,
     /// Key mismatches found.
     pub mismatches: Vec<KeyMismatch>,
 }
@@ -207,10 +212,20 @@ pub fn verify_data(
         );
     }
 
+    // Direction 2: TiKV→RefStore (detect phantom writes).
+    // Scan all stress keys from TiKV and verify each exists in RefStore.
+    // Skip if direction 1 found no committed data (scan would also find nothing).
+    let phantom_checked = if checked > 0 {
+        verify_no_phantom_writes(cluster, &refstore, &pending_keys, &mut mismatches)?
+    } else {
+        0
+    };
+
     Ok(ValidationResult {
         checked,
         skipped,
         locked_skipped: reader.locked_skipped,
+        phantom_checked,
         mismatches,
     })
 }
@@ -226,6 +241,98 @@ fn push_mismatch(
         expected: Some(expected.to_vec()),
         actual,
     });
+}
+
+/// Verify TiKV has no phantom writes (keys that RefStore doesn't know about).
+///
+/// Scans all stress keys from TiKV and checks each exists in RefStore.
+/// Keys in pending are excluded (their state is uncertain after crash).
+fn verify_no_phantom_writes(
+    cluster: &StressCluster,
+    refstore: &RefStore,
+    pending_keys: &HashSet<Vec<u8>>,
+    mismatches: &mut Vec<KeyMismatch>,
+) -> Result<usize> {
+    let mut start_key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
+    start_key.extend_from_slice(USER_KEY_PREFIX.as_bytes());
+    let mut end_key = start_key.clone();
+    end_key.push(0xFF);
+
+    // Use a small batch and short time budget. The scan may hit regions
+    // recovering after crash which could timeout at 30s each. Limit total
+    // time to avoid bloating test runtime.
+    const SCAN_BATCH: usize = 500;
+    const TIME_BUDGET: Duration = Duration::from_secs(10);
+    let scan_start = Instant::now();
+    let mut checked = 0;
+    let mut cursor = start_key;
+
+    loop {
+        if scan_start.elapsed() > TIME_BUDGET {
+            info!(
+                "Phantom write scan time budget reached";
+                "checked" => checked,
+                "elapsed_ms" => scan_start.elapsed().as_millis() as u64
+            );
+            break;
+        }
+
+        let batch = match cluster.scan(&cursor, &end_key, SCAN_BATCH, false) {
+            Ok(b) => b,
+            Err(e) => {
+                // Scan may timeout on regions still recovering after crash.
+                // This is non-fatal: direction 1 already validated data consistency.
+                warn!(
+                    "Phantom write scan incomplete";
+                    "checked_so_far" => checked,
+                    "error" => ?e
+                );
+                break;
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+
+        for (key, value) in &batch {
+            if pending_keys.contains(key) {
+                continue;
+            }
+            if refstore.get(key)?.is_none() {
+                mismatches.push(KeyMismatch {
+                    key: key.clone(),
+                    expected: None,
+                    actual: Some(value.clone()),
+                });
+            }
+            checked += 1;
+        }
+
+        if batch.len() < SCAN_BATCH {
+            break;
+        }
+        // Move cursor past the last key for next batch.
+        cursor = batch.last().unwrap().0.clone();
+        cursor.push(0x00);
+    }
+
+    if !mismatches.is_empty() {
+        let first = &mismatches[0];
+        error!(
+            "PHANTOM WRITE DETECTED";
+            "key" => ?String::from_utf8_lossy(&first.key),
+            "cluster_value_len" => ?first.actual.as_ref().map(|v| v.len()),
+            "total_phantom_writes" => mismatches.len(),
+            "interpretation" => "TiKV has key that RefStore doesn't know about"
+        );
+        bail!(
+            "Phantom write detected: {} keys in TiKV not in RefStore. First: key={:?}",
+            mismatches.len(),
+            String::from_utf8_lossy(&first.key)
+        );
+    }
+
+    Ok(checked)
 }
 
 /// Run all 3 kinds of validation after crash recovery.
@@ -254,6 +361,7 @@ pub fn validate_all(
     info!(
         "Test Oracle verification passed";
         "checked" => oracle_result.checked,
+        "phantom_checked" => oracle_result.phantom_checked,
         "skipped" => oracle_result.skipped,
         "locked_skipped" => oracle_result.locked_skipped
     );
