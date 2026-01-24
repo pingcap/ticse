@@ -62,6 +62,7 @@ impl LogAllowList {
                 "injected sst read error".to_string(),
                 "injected file rename error".to_string(),
                 "injected file delete error".to_string(),
+                "kvengine_sync_dir_error".to_string(),
                 "injected states write error".to_string(),
                 "injected rlog write error".to_string(),
                 "injected manifest update error".to_string(),
@@ -331,6 +332,7 @@ mod tests {
     fn test_all_allowlisted() {
         let log = r#"
 2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
+2026/01/18 12:00:00.124 dfs.rs:496: [ERROR] IO error: injected: kvengine_sync_dir_error; file_id => 42
 2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
 2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
 "#;
@@ -338,9 +340,9 @@ mod tests {
         let allowlist = LogAllowList::default_with_stress_patterns();
         let result = parse_and_validate(log, &allowlist).unwrap();
 
-        assert_eq!(result.errors_found, 1);
+        assert_eq!(result.errors_found, 2);
         assert_eq!(result.warnings_found, 1);
-        assert_eq!(result.allowlisted, 2);
+        assert_eq!(result.allowlisted, 3);
         assert!(result.unexpected_errors.is_empty());
     }
 }
