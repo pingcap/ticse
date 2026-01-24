@@ -30,7 +30,12 @@
 //! ]
 //! ```
 
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    path::Path,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -134,13 +139,14 @@ pub fn validate_logs(
         });
     }
 
-    let log_content = fs::read_to_string(&log_path)
-        .with_context(|| format!("failed to read log file {:?}", log_path))?;
+    let file =
+        File::open(&log_path).with_context(|| format!("failed to open log file {:?}", log_path))?;
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
 
-    info!("Validating log file"; "path" => ?log_path, "size_bytes" => log_content.len());
+    info!("Validating log file"; "path" => ?log_path, "size_bytes" => file_size);
 
-    // Parse and validate
-    parse_and_validate(&log_content, &allowlist)
+    let reader = BufReader::new(file);
+    parse_and_validate_reader(reader, &allowlist)
 }
 
 /// Validate log content directly (for testing or when logs are captured).
@@ -175,8 +181,10 @@ fn load_allowlist_with_defaults(allowlist_path: Option<&Path>) -> Result<LogAllo
     Ok(allowlist)
 }
 
-/// Parse log content and validate against allowlist.
+/// Parse log content from a string and validate against allowlist.
 fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<LogValidationResult> {
+    let error_patterns = lowercased_patterns(&allowlist.errors);
+    let warning_patterns = lowercased_patterns(&allowlist.warnings);
     let mut result = LogValidationResult {
         total_lines: 0,
         errors_found: 0,
@@ -185,46 +193,75 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
         unexpected_errors: Vec::new(),
     };
 
+    for line in log_content.lines() {
+        check_log_line(line, &error_patterns, &warning_patterns, &mut result);
+    }
+
+    finalize_result(result)
+}
+
+/// Parse log content from a reader (streaming, memory-efficient).
+fn parse_and_validate_reader<R: BufRead>(
+    reader: R,
+    allowlist: &LogAllowList,
+) -> Result<LogValidationResult> {
     let error_patterns = lowercased_patterns(&allowlist.errors);
     let warning_patterns = lowercased_patterns(&allowlist.warnings);
+    let mut result = LogValidationResult {
+        total_lines: 0,
+        errors_found: 0,
+        warnings_found: 0,
+        allowlisted: 0,
+        unexpected_errors: Vec::new(),
+    };
 
-    for line in log_content.lines() {
-        result.total_lines += 1;
+    for line_result in reader.lines() {
+        let line = match line_result {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        check_log_line(&line, &error_patterns, &warning_patterns, &mut result);
+    }
+
+    finalize_result(result)
+}
+
+fn check_log_line(
+    line: &str,
+    error_patterns: &HashSet<String>,
+    warning_patterns: &HashSet<String>,
+    result: &mut LogValidationResult,
+) {
+    result.total_lines += 1;
+
+    if line.contains("[ERROR]") || line.contains("[CRIT]") {
+        result.errors_found += 1;
         let lower_line = line.to_lowercase();
-
-        // Check for ERROR level (case-insensitive)
-        if line.contains("[ERROR]") || line.contains("[CRIT]") {
-            result.errors_found += 1;
-
-            // Check if matches any allowlisted error pattern
-            let is_allowed = error_patterns
-                .iter()
-                .any(|pattern| lower_line.contains(pattern));
-
-            if is_allowed {
-                result.allowlisted += 1;
-            } else {
-                result.unexpected_errors.push(line.to_string());
-            }
-        }
-
-        // Check for WARN level
-        if line.contains("[WARN]") {
-            result.warnings_found += 1;
-
-            let is_allowed = warning_patterns
-                .iter()
-                .any(|pattern| lower_line.contains(pattern));
-
-            if is_allowed {
-                result.allowlisted += 1;
-            } else {
-                // Warnings are also tracked as unexpected for review
-                result.unexpected_errors.push(line.to_string());
-            }
+        let is_allowed = error_patterns
+            .iter()
+            .any(|pattern| lower_line.contains(pattern.as_str()));
+        if is_allowed {
+            result.allowlisted += 1;
+        } else {
+            result.unexpected_errors.push(line.to_string());
         }
     }
 
+    if line.contains("[WARN]") {
+        result.warnings_found += 1;
+        let lower_line = line.to_lowercase();
+        let is_allowed = warning_patterns
+            .iter()
+            .any(|pattern| lower_line.contains(pattern.as_str()));
+        if is_allowed {
+            result.allowlisted += 1;
+        } else {
+            result.unexpected_errors.push(line.to_string());
+        }
+    }
+}
+
+fn finalize_result(result: LogValidationResult) -> Result<LogValidationResult> {
     info!(
         "Log validation complete";
         "total_lines" => result.total_lines,
@@ -240,15 +277,18 @@ fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<Log
             "count" => result.unexpected_errors.len()
         );
 
-        // Print first 10 unexpected errors
         for (i, err) in result.unexpected_errors.iter().take(10).enumerate() {
-            error!("Unexpected log [{}]: {}", i + 1, err);
+            error!(
+                "Unexpected log entry";
+                "index" => i + 1,
+                "content" => err.as_str()
+            );
         }
 
         if result.unexpected_errors.len() > 10 {
             error!(
-                "... and {} more unexpected entries",
-                result.unexpected_errors.len() - 10
+                "Additional unexpected entries omitted";
+                "remaining" => result.unexpected_errors.len() - 10
             );
         }
 

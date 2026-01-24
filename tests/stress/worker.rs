@@ -1312,8 +1312,14 @@ fn run_workload_thread(
     } else {
         thread_id as u64 * config.key_range
     };
-    let mut executor =
-        OpExecutor::new(cluster, client, refstore.clone(), key_lock, key_base, config.key_range);
+    let mut executor = OpExecutor::new(
+        cluster,
+        client,
+        refstore.clone(),
+        key_lock,
+        key_base,
+        config.key_range,
+    );
     let seed = config.seed.unwrap_or(1000);
     let mut context = ThreadContext::new(thread_id, &config, seed);
     let mut stats = WorkloadStats::new();

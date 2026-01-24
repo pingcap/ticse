@@ -95,20 +95,61 @@ pub fn read_worker_report(data_dir: &Path) -> Option<String> {
     }
 }
 
+/// Cap log reads at 64 MB to prevent OOM on accumulated logs.
+const MAX_LOG_READ_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_log_content(data_dir: &Path) -> Option<String> {
     let log_path = data_dir.join("tikv.log");
+    let metadata = match fs::metadata(&log_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!("Failed to stat log file"; "path" => ?log_path, "error" => ?err);
+            return None;
+        }
+    };
+
+    if metadata.len() > MAX_LOG_READ_BYTES {
+        warn!(
+            "Log file too large for report, reading tail only";
+            "path" => ?log_path,
+            "size_bytes" => metadata.len(),
+            "max_bytes" => MAX_LOG_READ_BYTES
+        );
+        // Read only the tail to capture the most recent entries.
+        return read_log_tail(&log_path, MAX_LOG_READ_BYTES);
+    }
+
     match fs::read_to_string(&log_path) {
         Ok(content) => Some(content),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
-            warn!(
-                "Failed to read log file";
-                "path" => ?log_path,
-                "error" => ?err
-            );
+            warn!("Failed to read log file"; "path" => ?log_path, "error" => ?err);
             None
         }
     }
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    if file_len > max_bytes {
+        file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
+    }
+
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+
+    // Skip partial first line after seeking into the middle.
+    if file_len > max_bytes {
+        if let Some(pos) = buf.find('\n') {
+            buf.drain(..=pos);
+        }
+    }
+
+    Some(buf)
 }
 
 fn parse_log_stats(

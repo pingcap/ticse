@@ -20,7 +20,9 @@ use std::{
 /// Tracks in-flight operations for a single thread.
 ///
 /// Uses O_APPEND mode to batch multiple pending keys in a single file.
-/// Keys are newline-separated. CLEAR truncates to 0 bytes and syncs.
+/// Keys are stored as length-prefixed binary records: [u16-LE length][key
+/// bytes]. This is binary-safe (keys may contain arbitrary bytes including \n).
+/// CLEAR truncates to 0 bytes and syncs.
 ///
 /// Uses RefCell<File> for interior mutability because set() and clear()
 /// take &self (to allow calling from multiple places without mut reference).
@@ -51,14 +53,15 @@ impl PendingTracker {
 
     /// Mark a key as pending (append only, no sync).
     ///
-    /// Appends key + newline to the pending file buffer.
+    /// Appends [u16-LE length][key bytes] to the pending file buffer.
     /// Call flush() to sync all pending keys to disk.
     pub fn set(&self, key: &[u8]) {
         let mut file = self.file.borrow_mut();
+        let len = key.len() as u16;
 
-        // Append key + newline (buffered, no sync)
+        file.write_all(&len.to_le_bytes())
+            .expect("failed to write pending key length");
         file.write_all(key).expect("failed to write pending key");
-        file.write_all(b"\n").expect("failed to write newline");
     }
 
     /// Flush pending keys to disk.
@@ -92,7 +95,8 @@ impl PendingTracker {
 /// Load all pending keys from the directory.
 ///
 /// Reads all thread pending files and returns the set of keys that were
-/// in-flight when crash occurred. Each file contains newline-separated keys.
+/// in-flight when crash occurred. Each file contains length-prefixed binary
+/// records: [u16-LE length][key bytes].
 pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
     let mut keys = HashSet::new();
 
@@ -104,18 +108,32 @@ pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() {
-            // Read file as string and parse newline-separated keys
-            if let Ok(content) = fs::read_to_string(&path) {
-                for line in content.lines() {
-                    if !line.is_empty() {
-                        keys.insert(line.as_bytes().to_vec());
-                    }
-                }
+            if let Ok(data) = fs::read(&path) {
+                parse_pending_records(&data, &mut keys);
             }
         }
     }
 
     keys
+}
+
+/// Parse length-prefixed binary records from pending file data.
+///
+/// Tolerates partial records at the end (crash during write).
+fn parse_pending_records(data: &[u8], keys: &mut HashSet<Vec<u8>>) {
+    let mut offset = 0;
+    while offset + 2 <= data.len() {
+        let len = u16::from_le_bytes([data[offset], data[offset + 1]]) as usize;
+        offset += 2;
+
+        if offset + len > data.len() {
+            // Partial record at end — crash interrupted the write.
+            break;
+        }
+
+        keys.insert(data[offset..offset + len].to_vec());
+        offset += len;
+    }
 }
 
 /// Clear all pending files in the directory.

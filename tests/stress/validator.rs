@@ -5,21 +5,24 @@
 //! After crash recovery, verifies that all keys in RefStore exist in TiKV
 //! with matching values. Keys found in pending files are skipped.
 
-use std::{collections::HashSet, path::Path, thread, time::{Duration, Instant}};
+use std::{
+    collections::HashSet,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Result};
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use kvproto::kvrpcpb;
 use test_cloud_server::{
     client::{ClusterClient, Error as ClientError},
     txn::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
-use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
-
 use crate::{
     cluster::StressCluster, log_validator, pending::load_pending_keys, refstore::RefStore,
-    state_validator,
-    workload::USER_KEY_PREFIX,
+    state_validator, workload::USER_KEY_PREFIX,
 };
 
 /// Result of data verification.

@@ -441,10 +441,11 @@ fn collect_stress_args() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Check if whitebox mode is requested in arguments.
+/// Check if failpoint injection is needed (whitebox, combined, or all modes).
 fn is_whitebox_mode(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "fault_mode=whitebox" || arg == "fault_mode=all")
+    args.iter().any(|arg| {
+        arg == "fault_mode=whitebox" || arg == "fault_mode=all" || arg == "fault_mode=combined"
+    })
 }
 
 /// Spawn worker subprocess with arguments passed via STRESS_ARGS env var.
