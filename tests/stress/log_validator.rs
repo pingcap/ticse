@@ -69,6 +69,7 @@ impl LogAllowList {
                 "injected wal read error".to_string(),
                 "injected wal write error".to_string(),
                 "injected wal sync error".to_string(),
+                "rfengine persist failed, stopping store".to_string(),
                 "injected: local_file_gc_remove_error".to_string(),
                 "failpoint triggered".to_string(),
                 // Region operations that may fail transiently
@@ -335,6 +336,7 @@ mod tests {
 2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
 2026/01/18 12:00:00.124 dfs.rs:496: [ERROR] IO error: injected: kvengine_sync_dir_error; file_id => 42
 2026/01/18 12:00:00.125 gc.rs:110: [ERROR] local file gc kv files failed Io { err: Custom { kind: Other, error: "injected: local_file_gc_remove_error" }, ctx: "gc.sst.remove_file" }
+2026/01/18 12:00:00.126 peer_worker.rs:860: [ERROR] rfengine persist failed, stopping store; store_id => 1
 2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
 2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
 "#;
@@ -342,9 +344,9 @@ mod tests {
         let allowlist = LogAllowList::default_with_stress_patterns();
         let result = parse_and_validate(log, &allowlist).unwrap();
 
-        assert_eq!(result.errors_found, 3);
+        assert_eq!(result.errors_found, 4);
         assert_eq!(result.warnings_found, 1);
-        assert_eq!(result.allowlisted, 4);
+        assert_eq!(result.allowlisted, 5);
         assert!(result.unexpected_errors.is_empty());
     }
 }
