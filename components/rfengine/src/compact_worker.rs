@@ -611,15 +611,49 @@ impl CompactWorker {
                 join_handles.push(handle);
             }
         }
-        if !group_files.is_empty() {
-            for file in group_files {
-                file.sync_data().ctx("compact_sync_rlog")?;
+        let mut first_error: Option<Error> = None;
+
+        for file in group_files {
+            if first_error.is_some() {
+                break;
+            }
+            if let Err(err) = file.sync_data().ctx("compact_sync_rlog") {
+                first_error = Some(err.into());
             }
         }
+
         for handle in join_handles {
-            handle.join().unwrap()?;
+            match handle.join() {
+                Ok(result) => {
+                    if let Err(err) = result {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+                Err(panic_payload) => {
+                    if first_error.is_none() {
+                        let panic_message =
+                            if let Some(message) = panic_payload.downcast_ref::<&str>() {
+                                (*message).to_string()
+                            } else if let Some(message) = panic_payload.downcast_ref::<String>() {
+                                message.clone()
+                            } else {
+                                "unknown panic payload".to_string()
+                            };
+                        first_error = Some(Error::Other(format!(
+                            "compact_sync_rlog thread panicked: {}",
+                            panic_message
+                        )));
+                    }
+                }
+            }
         }
-        Ok(())
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
