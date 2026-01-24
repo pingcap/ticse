@@ -116,7 +116,7 @@ pub(crate) fn spawn_wal_fetcher(
     fs: Arc<dyn Dfs>,
     http_client: Arc<security::HttpClient>,
     worker_dir: PathBuf,
-    targets: mpsc::Receiver<(TimeStamp, StoreWalProgresses)>,
+    targets: WalProgressTargets,
     synced_target_ts: ArcTimeStamp,
     config: &ReplicationWorkerConfig,
     handle: tokio::runtime::Handle,
@@ -375,7 +375,7 @@ struct WalFetcher {
     io: Arc<dyn WalFetcherIo>,
     pd: Arc<dyn PdClient>,
     worker_dir: PathBuf,
-    targets_rx: mpsc::Receiver<(TimeStamp, StoreWalProgresses)>,
+    targets: WalProgressTargets,
     synced_target_ts: ArcTimeStamp,
 
     tolerate_store_err: usize,
@@ -405,7 +405,7 @@ impl WalFetcher {
         io: Arc<dyn WalFetcherIo>,
         pd: Arc<dyn PdClient>,
         worker_dir: PathBuf,
-        targets_rx: mpsc::Receiver<(TimeStamp, StoreWalProgresses)>,
+        targets: WalProgressTargets,
         synced_target_ts: ArcTimeStamp,
         tolerate_store_err: usize,
         max_bytes_per_batch: u64,
@@ -418,7 +418,7 @@ impl WalFetcher {
             io,
             pd,
             worker_dir,
-            targets_rx,
+            targets,
             synced_target_ts,
             tolerate_store_err,
             max_bytes_per_batch,
@@ -453,24 +453,25 @@ impl WalFetcher {
         if req.phase == RequestFetchPhase::Synced {
             self.batch_inflight = false;
             if let Some(ts) = req.advanced_target_ts {
-                // self.synced_target_ts.set(ts);
+                self.synced_target_ts.set(ts);
                 if self.active.as_ref().is_some_and(|t| t.ts == ts) {
                     self.active = None;
                 }
             }
         }
 
-        self.ensure_active_target().await?;
-
         match req.phase {
             RequestFetchPhase::Init => {
                 if self.batch_inflight {
-                    Ok(())
-                } else {
-                    self.emit_next_batch().await
+                    return Ok(());
                 }
+                self.ensure_active_target().await?;
+                self.emit_next_batch().await
             }
-            RequestFetchPhase::Synced => self.emit_next_batch().await,
+            RequestFetchPhase::Synced => {
+                self.ensure_active_target().await?;
+                self.emit_next_batch().await
+            }
             RequestFetchPhase::Appended => Ok(()),
         }
     }
@@ -496,28 +497,23 @@ impl WalFetcher {
         if self.active.is_some() {
             return Ok(());
         }
-
-        let (ts, targets) = loop {
-            match timeout(Duration::from_secs(10), self.targets_rx.recv()).await {
-                Ok(Some(x)) => break x,
-                Ok(None) => return Err(Error::Stopped("target fetcher stopped".into())),
-                Err(_) => {
-                    // Have nothing to do, just retry.
-                    warn!("WalFetcher: waiting for next target timeout, retry");
-                    continue;
+        loop {
+            match timeout(Duration::from_secs(10), self.targets.pop_front()).await {
+                Ok(Some((ts, targets))) => {
+                    let store_status_addr = self.refresh_store_status_address_map().await?;
+                    self.active = Some(ActiveTarget {
+                        ts,
+                        targets,
+                        rr_cursor: 0,
+                        store_status_addr,
+                        errors: HashMap::default(),
+                    });
+                    return Ok(());
                 }
+                Ok(None) => return Err(Error::Stopped("target fetcher stopped".into())),
+                Err(_) => warn!("WalFetcher: waiting for next target timeout, retry"),
             }
-        };
-
-        let store_status_addr = self.refresh_store_status_address_map().await?;
-        self.active = Some(ActiveTarget {
-            ts,
-            targets,
-            rr_cursor: 0,
-            store_status_addr,
-            errors: HashMap::default(),
-        });
-        Ok(())
+        }
     }
 
     async fn refresh_store_status_address_map(&self) -> Result<HashMap<u64, String>> {
@@ -579,8 +575,9 @@ impl WalFetcher {
             return Err(Error::Stopped(format!("send apply batch failed: {err}")));
         }
 
-        // Prefetch next target.
-        self.ensure_active_target().await
+        self.batch_inflight = true;
+
+        Ok(())
     }
 
     async fn build_batch(
@@ -703,19 +700,19 @@ impl WalFetcher {
                 Err(join_err) if join_err.is_panic() => {
                     panic!("WalFetcher: fetch task panicked: {:?}", join_err);
                 }
-                Err(join_err) => return Err(Error::Stopped("task cancelled".inot())),
+                Err(_join_err) => return Err(Error::Stopped("task cancelled".into())),
             }
         }
 
         // Decide whether the target can be advanced after applying this batch.
-        let (advance_to, decision) = decide_advance_to(
+        let decision = decide_advance_to(
             active.ts,
             &active.targets,
             &predicted,
             &mut active.errors,
             self.tolerate_store_err,
         );
-        Ok((items, advance_to, decision))
+        Ok((items, decision))
     }
 }
 
@@ -1204,7 +1201,7 @@ mod tests {
         );
 
         let wal_targets = WalProgressTargets::default();
-        wal_targets.push_back((target_ts, targets.clone()));
+        wal_targets.push_back((target_ts, targets.clone())).unwrap();
 
         let (apply_batch_tx, mut apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();

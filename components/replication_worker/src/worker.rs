@@ -161,8 +161,6 @@ pub struct ReplicationWorker {
     wal_progress_targets: WalProgressTargets,
     wal_fetcher: Option<WalFetcherHandle>,
     pending_wals_batch: Option<PendingWalsBatch>,
-    wal_fetcher_started: bool,
-    wal_fetcher_had_sync: bool,
     wal_cache: WalCache,
     update_stores_wal_size_limit: u64,
     incr_scan_concurrency_limit: Arc<Semaphore>,
@@ -320,9 +318,6 @@ impl ReplicationWorker {
             wal_progress_targets: WalProgressTargets::default(),
             wal_fetcher: None,
             pending_wals_batch: None,
-            wal_fetcher_started: false,
-            wal_fetcher_had_sync: false,
-            pending_fetch_request: None,
             wal_cache: WalCache::default(),
             update_stores_wal_size_limit,
             incr_scan_concurrency_limit,
@@ -464,7 +459,7 @@ impl ReplicationWorker {
             self.ctx.fs.clone(),
             self.wal_progress_targets.clone(),
         );
-        self.send_fetch_request();
+        self.send_fetch_request(RequestFetchPhase::Init, None);
 
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
@@ -1417,7 +1412,6 @@ impl ReplicationWorker {
         match sync_res {
             Ok(()) => {
                 self.apply_ctx.flush_observer();
-                self.wal_fetcher_had_sync = true;
                 self.send_fetch_request(RequestFetchPhase::Synced, advance_to);
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;

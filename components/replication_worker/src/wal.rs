@@ -1,6 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    cmp,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use chrono::NaiveDateTime;
 use collections::{HashMap, HashMapExt, HashSet};
@@ -10,13 +17,15 @@ use merged_engine::StoreProgress;
 use native_br::{
     backup::IncrementalBackupFile, common::get_all_incremental_backups, wal::AssembledWalData,
 };
-use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use protobuf::Message;
 use rfengine::service_worker::WalProgress;
 use security::HttpClient;
 use tikv_util::{box_err, box_try, box_try_join, debug, error, info, time::Instant, trace, warn};
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -53,27 +62,50 @@ impl StoreTargetAndLag {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct WalProgressTargets {
-    queue: Arc<Mutex<VecDeque<(TimeStamp, StoreWalProgresses)>>>,
+    tx: mpsc::UnboundedSender<(TimeStamp, StoreWalProgresses)>,
+    rx: Arc<Mutex<mpsc::UnboundedReceiver<(TimeStamp, StoreWalProgresses)>>>,
+    pending_count: Arc<AtomicUsize>,
 }
 
 impl WalProgressTargets {
-    pub(crate) fn push_back(&self, target: (TimeStamp, StoreWalProgresses)) {
-        // TODO: limit the queue length.
-        self.queue.lock().push_back(target);
+    pub(crate) fn push_back(
+        &self,
+        target: (TimeStamp, StoreWalProgresses),
+    ) -> std::result::Result<(), mpsc::error::SendError<(TimeStamp, StoreWalProgresses)>> {
+        self.pending_count.fetch_add(1, Ordering::Relaxed);
+        match self.tx.send(target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.pending_count.fetch_sub(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
     }
 
-    pub(crate) fn pop_front(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
-        self.queue.lock().pop_front()
-    }
-
-    pub(crate) fn front(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
-        self.queue.lock().front().cloned()
+    pub(crate) async fn pop_front(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
+        let mut rx = self.rx.lock().await;
+        let item = rx.recv().await;
+        if item.is_some() {
+            self.pending_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        item
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.queue.lock().len()
+        self.pending_count.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for WalProgressTargets {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+        }
     }
 }
 
@@ -139,8 +171,13 @@ impl WalProgressFetcher {
                     .await
                 {
                     Ok(Some((ts, progress))) => {
+                        if let Err(mpsc::error::SendError((_ts, _progress))) =
+                            targets.push_back((ts, progress))
+                        {
+                            info!("WalProgressFetcher: targets channel closed, exit");
+                            return;
+                        }
                         last_target_ts = Some(ts);
-                        targets.push_back((ts, progress));
                     }
                     Ok(None) => {}
                     Err(err) => {
