@@ -6,9 +6,12 @@ use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
-use rfstore::store::{
-    ApplyMsgs, Config, PreprocessContext, PreprocessRef, RAFT_INIT_LOG_TERM, get_preprocess_cmd,
-    rlog, state::RaftState,
+use rfstore::{
+    errors::Error as RfStoreError,
+    store::{
+        ApplyMsgs, Config, PreprocessContext, PreprocessRef, RAFT_INIT_LOG_TERM,
+        get_preprocess_cmd, rlog, state::RaftState,
+    },
 };
 use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, warn};
 
@@ -150,7 +153,8 @@ impl Preprocessor {
         };
         let tag = shard_meta.tag();
         let region_id = shard_meta.id;
-        let low_idx = shard_meta.data_sequence.saturating_add(1);
+        // Recover from parent (if there is, as merge target region).
+        let low_idx = shard_meta.data_persisted_log_index().saturating_add(1);
         let high_idx = synced_index.saturating_add(1); // exclusive
         if low_idx >= high_idx {
             return Ok(());
@@ -196,6 +200,9 @@ impl Preprocessor {
                         "log_idx" => entry.index,
                         "err" => ?err,
                     );
+                    if !matches!(err, RfStoreError::EpochNotMatch(..)) {
+                        return Err(box_err!(err));
+                    }
                 } else {
                     recover_log_idxes.push(entry.index);
                 }

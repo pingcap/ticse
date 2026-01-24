@@ -142,7 +142,7 @@ fn new_lock_cf_table(
             let value = lock.to_bytes();
             table::Value::new_with_meta_version(0, version, 0, &value)
         };
-        builder.add(key.as_ref(), &val, None);
+        builder.add(key.as_ref(), &val, None).unwrap();
     }
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);

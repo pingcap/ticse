@@ -136,8 +136,8 @@ impl CdcApplyObserver {
 impl ApplyObserver for CdcApplyObserver {
     fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
         if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
-            assert_eq!(wb.num_entries(), 0);
-            return self.on_apply_txn_file(
+            debug_assert_eq!(wb.cf_len(WRITE_CF) + wb.cf_len(LOCK_CF), 0);
+            self.on_apply_txn_file(
                 region_id,
                 region_version,
                 log_index,
@@ -145,7 +145,7 @@ impl ApplyObserver for CdcApplyObserver {
             );
         }
 
-        if wb.num_entries() == 0 {
+        if wb.cf_len(WRITE_CF) + wb.cf_len(LOCK_CF) == 0 {
             return;
         }
 
@@ -304,7 +304,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        debug!("{} add_txn_file_row", self.tag();
+        trace!("{} add_txn_file_row", self.tag();
             "key" => LogValue::key(key),
             "commit_ts" => value.version,
             "start_ts" => start_ts,
@@ -317,7 +317,7 @@ impl EventBuilder {
         self.tracked_locks
             .push((key.to_vec(), lock_ts.into_inner()));
 
-        debug!("{} track_txn_file_lock", self.tag();
+        trace!("{} track_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "lock_ts" => lock_ts,
             "log_index" => self.index,
@@ -328,7 +328,7 @@ impl EventBuilder {
     fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
         self.tracked_locks.push((key.to_vec(), 0));
 
-        debug!("{} untrack_txn_file_lock", self.tag();
+        trace!("{} untrack_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "start_ts" => start_ts,
             "log_index" => self.index,
@@ -364,6 +364,7 @@ impl EventBuilder {
 
 impl CdcApplyObserver {
     // Panic on error. Otherwise, events may be lost.
+    // TODO: Blacklist the keyspace.
     fn on_apply_txn_file(
         &mut self,
         region_id: u64,
@@ -387,7 +388,7 @@ impl CdcApplyObserver {
             tag
         );
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
-        info!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
+        debug!("{} on_apply_txn_file {:?}", tag, txn_file_ref; "log_index" => log_index);
 
         let is_locked = txn_file_ref.is_locked();
         let lock_prefix = is_locked.then(|| {
@@ -406,8 +407,8 @@ impl CdcApplyObserver {
         let mut event_builder = EventBuilder::new(snap_access, log_index);
         let task = async move {
             let prepare_task = runtime.spawn_blocking(move || {
-                // Set to false to handle the case when apply is slow and the prepared txn file
-                // is already GCed.
+                // Set `is_prepared` false to handle the case when apply is slow and the
+                // prepared txn file is already GCed.
                 let is_prepared = false;
                 txn_chunk_manager.load_txn_file_from_ref(
                     region_id,

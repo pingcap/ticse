@@ -28,7 +28,7 @@ use kvproto::{
     pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
-        Request, StatusCmdType, StatusResponse,
+        StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
@@ -40,8 +40,9 @@ use rand::{Rng, thread_rng};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info,
+    debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
+    sys::thread::StdThreadBuildWrapper,
     time::duration_to_sec,
     trace, warn,
 };
@@ -213,7 +214,7 @@ impl PeerFsm {
 }
 
 pub(crate) struct PeerMsgHandler<'a> {
-    fsm: &'a mut PeerFsm,
+    pub(crate) fsm: &'a mut PeerFsm,
     pub(crate) ctx: &'a mut RaftContext,
 }
 
@@ -657,7 +658,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     // return false means the message is invalid, and can be ignored.
-    fn validate_raft_msg(&mut self, msg: &RaftMessage) -> bool {
+    pub(crate) fn validate_raft_msg(&mut self, msg: &RaftMessage) -> bool {
         let region_id = msg.get_region_id();
         let to = msg.get_to_peer();
 
@@ -697,7 +698,7 @@ impl<'a> PeerMsgHandler<'a> {
     /// Checks if the message is sent to the correct peer.
     ///
     /// Returns true means that the message can be dropped silently.
-    fn check_msg(&mut self, msg: &RaftMessage) -> bool {
+    pub(crate) fn check_msg(&mut self, msg: &RaftMessage) -> bool {
         let from_epoch = msg.get_region_epoch();
         let from_store_id = msg.get_from_peer().get_store_id();
 
@@ -762,7 +763,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn handle_gc_peer_msg(&mut self, msg: &RaftMessage) {
+    pub(crate) fn handle_gc_peer_msg(&mut self, msg: &RaftMessage) {
         let from_epoch = msg.get_region_epoch();
         if !util::is_epoch_stale(self.fsm.peer.region().get_region_epoch(), from_epoch) {
             return;
@@ -824,7 +825,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Check if a request is valid if it has valid prepare_merge/commit_merge
     /// proposal.
-    fn check_merge_proposal(
+    pub(crate) fn check_merge_proposal(
         &mut self,
         msg: &RaftCmdRequest,
         store_meta: Option<&mut StoreMeta>,
@@ -1034,7 +1035,7 @@ impl<'a> PeerMsgHandler<'a> {
         Ok(())
     }
 
-    fn pre_propose_raft_command(
+    pub(crate) fn pre_propose_raft_command(
         &mut self,
         msg: &RaftCmdRequest,
     ) -> Result<Option<RaftCmdResponse>> {
@@ -1202,7 +1203,7 @@ impl<'a> PeerMsgHandler<'a> {
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(shard_meta.id);
             match convert_sst(kv, importer, &msg, shard_meta) {
                 Ok(cs) => {
@@ -1221,7 +1222,7 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
-    fn on_schedule_half_split_region(
+    pub(crate) fn on_schedule_half_split_region(
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
@@ -1494,7 +1495,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }
 
-    fn validate_split_region(
+    pub(crate) fn validate_split_region(
         &mut self,
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
@@ -1596,7 +1597,12 @@ impl<'a> PeerMsgHandler<'a> {
         Ok(())
     }
 
-    fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {
+    pub(crate) fn on_delete_prefix(
+        &mut self,
+        region_version: u64,
+        prefix: Vec<u8>,
+        callback: Callback,
+    ) {
         if !self.peer.is_leader() {
             // As delete prefix requests are sent to all stores, not leader error can be
             // ignored.
@@ -1624,7 +1630,12 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_manual_major_compact(&mut self, major_compact: bool, columnar: bool, callback: Callback) {
+    pub(crate) fn on_manual_major_compact(
+        &mut self,
+        major_compact: bool,
+        columnar: bool,
+        callback: Callback,
+    ) {
         if !self.peer.is_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
@@ -1661,7 +1672,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(req, callback, None);
     }
 
-    fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
+    pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
         if !self.peer.is_leader() {
             return;
         }
@@ -1783,7 +1794,7 @@ impl<'a> PeerMsgHandler<'a> {
         };
     }
 
-    fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {
+    pub(crate) fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {
         let mut resp = RaftCmdResponse::default();
         // If the peer is not leader or not applied to current term, return not_leader
         // error. The client should sleep and retry.
@@ -1848,7 +1859,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(change_set, Callback::None);
     }
 
-    fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
         if !self.peer.is_leader() {
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
@@ -2358,7 +2369,10 @@ impl<'a> PeerMsgHandler<'a> {
     /// If everything is ok, the answer should always be true because PD should
     /// ensure all target peers exist. So if not, error log will be printed
     /// and return false.
-    fn is_merge_target_region_stale(&self, target_region: &metapb::Region) -> Result<bool> {
+    pub(crate) fn is_merge_target_region_stale(
+        &self,
+        target_region: &metapb::Region,
+    ) -> Result<bool> {
         let target_peer_id = find_peer(target_region, self.ctx.store_id())
             .unwrap()
             .get_id();
@@ -2660,7 +2674,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
@@ -2772,20 +2786,6 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         }
     }
-}
-
-pub fn new_read_index_request(
-    region_id: u64,
-    region_epoch: RegionEpoch,
-    peer: metapb::Peer,
-) -> RaftCmdRequest {
-    let mut request = RaftCmdRequest::default();
-    request.mut_header().set_region_id(region_id);
-    request.mut_header().set_region_epoch(region_epoch);
-    request.mut_header().set_peer(peer);
-    let mut cmd = Request::default();
-    cmd.set_cmd_type(CmdType::ReadIndex);
-    request
 }
 
 pub fn new_admin_request(region_id: u64, peer: metapb::Peer) -> RaftCmdRequest {

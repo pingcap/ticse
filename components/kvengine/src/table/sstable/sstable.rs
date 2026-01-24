@@ -35,6 +35,32 @@ const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
 
+/// The SSTable format:
+/// +-------------------+
+/// | Current Data Block|
+/// |-------------------|
+/// | key3@v3 -> value3 |  // Latest version handled by block_builder
+/// | key4@v2 -> value2 |
+/// | key5@v1 -> value1 |
+/// +-------------------+
+/// | Old Data Block    |
+/// |-------------------|
+/// | key3@v2 -> value2 |  // Older version handled by old_builder
+/// | key3@v1 -> value1 |
+/// | key4@v1 -> value1 |
+/// +-------------------+
+/// | Index Block       |
+/// |-------------------|
+/// | key3 -> Current Data Block |
+/// | key3 -> Old Data Block     |
+/// | key4 -> Current Data Block |
+/// | key4 -> Old Data Block     |
+/// | key5 -> Current Data Block |
+/// +-------------------+
+/// | Bloom Filter      |
+/// +-------------------+
+/// | Footer            |
+/// +-------------------+
 #[derive(Clone)]
 pub struct SsTable {
     core: Arc<SsTableCore>,
@@ -975,7 +1001,10 @@ pub enum BlockCacheType {
 
 #[derive(Clone)]
 pub enum BlockCache {
+    /// Quick cache implementation, which uses a synchronous cache for storing
+    /// blocks.
     Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
+    /// No caching; all data will be read directly from the source.
     None,
 }
 
@@ -1246,7 +1275,9 @@ pub(crate) mod test_util {
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
             let value = &mut Value::decode(value_buf.as_slice());
-            sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), value, None);
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
@@ -1302,22 +1333,26 @@ pub(crate) mod test_util {
         let meta = 0u8;
         for (k, v) in kvs {
             let val_buf = Value::encode_buf(meta, &[0], 9, v.as_bytes());
-            sst_builder.add(
-                InnerKey::from_inner_buf(k.as_bytes()),
-                &Value::decode(val_buf.as_slice()),
-                None,
-            );
+            sst_builder
+                .add(
+                    InnerKey::from_inner_buf(k.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
             let mut r = rand::thread_rng();
             for i in (1..=8).rev() {
                 // A lower probability than 1/8 to generate more entries with no old version.
                 if r.gen_ratio(1, 10) {
                     let val_str = format!("{}_{}", v, i);
                     let val_buf = Value::encode_buf(meta, &[0], i, val_str.as_bytes());
-                    sst_builder.add(
-                        InnerKey::from_inner_buf(k.as_bytes()),
-                        &Value::decode(val_buf.as_slice()),
-                        None,
-                    );
+                    sst_builder
+                        .add(
+                            InnerKey::from_inner_buf(k.as_bytes()),
+                            &Value::decode(val_buf.as_slice()),
+                            None,
+                        )
+                        .unwrap();
                     all_cnt += 1;
                 }
             }
@@ -1403,6 +1438,7 @@ mod tests {
         for n in nums {
             let (t, _) = create_sst_table("key", *n).await;
             let mut it = t.new_iterator(false, true);
+            // Seek to the first element, if the iterator is not in reversed mode.
             it.rewind().await;
             assert!(it.valid());
             let v = it.value();
@@ -1845,7 +1881,9 @@ mod tests {
         for (k, v) in generate_key_values("k", 10) {
             let value_buf = Value::encode_buf(0u8, &[0], 0, v.as_bytes());
             let value = &mut Value::decode(value_buf.as_slice());
-            sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), value, None);
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());

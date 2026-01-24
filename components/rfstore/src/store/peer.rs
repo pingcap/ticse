@@ -2570,7 +2570,7 @@ impl PreprocessRef<'_> {
         }
     }
 
-    // External used by merged engine to preprocess txn file ref.
+    // External used by merged engine.
     #[doc(hidden)]
     pub fn preprocess_txn_file_ref(
         &mut self,
@@ -4335,7 +4335,6 @@ impl<'a> PreprocessContext<'a> {
         apply_ctx: &mut ApplyContext,
     ) {
         for msg in self.apply_msgs.msgs.drain(..) {
-            tikv_util::trace!("{} handle apply msg: {:?}", applier.tag(), msg);
             applier.handle_msg(apply_ctx, msg);
         }
     }

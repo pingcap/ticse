@@ -85,7 +85,10 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack, ensure_dir_exist},
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{SysQuota, register_memory_usage_high_water, thread::ThreadBuildWrapper},
+    sys::{
+        SysQuota, register_memory_usage_high_water,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
@@ -198,12 +201,14 @@ impl TikvServer {
                 .cq_count(grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
                 .after_start(move || {
-                    // Don't need to `add_thread_name_to_map`. See `grpc_load_stats` in
-                    // `Server::start`.
-                    tikv_alloc::add_thread_memory_accessor();
                     tikv_util::thread_group::set_properties(props.clone());
+                    // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    };
+                    tikv_alloc::thread_allocate_exclusive_arena().unwrap();
                 })
-                .before_stop(move || {
+                .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
                 })
                 .build(),
@@ -320,9 +325,12 @@ impl TikvServer {
         let resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
-        std::thread::spawn(move || {
-            overload_protector_worker.run();
-        });
+        std::thread::Builder::new()
+            .name("overload-protect-worker".into())
+            .spawn_wrapper(move || {
+                overload_protector_worker.run();
+            })
+            .unwrap();
         info!("created tikv server");
         TikvServer {
             config,
@@ -623,11 +631,12 @@ impl TikvServer {
             Builder::new_multi_thread()
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
-                .after_start_wrapper(move || {
-                    tikv_alloc::add_thread_memory_accessor();
-                    tikv_util::thread_group::set_properties(props.clone());
-                })
-                .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)
+                .with_sys_and_custom_hooks(
+                    move || {
+                        tikv_util::thread_group::set_properties(props.clone());
+                    },
+                    || {},
+                )
                 .build()
                 .unwrap(),
         );

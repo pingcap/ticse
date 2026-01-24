@@ -17,7 +17,7 @@ use kvengine::{
 use kvproto::metapb::{Region, Store};
 use pd_client::PdClient;
 use rand::seq::SliceRandom;
-use tikv_util::{HandyRwLock, debug, error, time::Instant, warn};
+use tikv_util::{HandyRwLock, debug, error, sys::thread::ThreadBuildWrapper, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 const PD_CLIENT_INTERVAL: Duration = Duration::from_secs(2);
@@ -36,9 +36,10 @@ pub struct BuiltinDfs {
 impl BuiltinDfs {
     pub fn new(pd: Arc<dyn PdClient>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("builtin_dfs")
+            .thread_name("builtin-dfs")
             .enable_all()
             .worker_threads(2)
+            .with_sys_hooks()// TODO: add IO type
             .build()
             .unwrap();
         Self {

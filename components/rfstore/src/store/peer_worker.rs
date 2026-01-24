@@ -274,7 +274,7 @@ impl RaftWorker {
             self.sent_aux_task.push(false);
             let props = tikv_util::thread_group::current_properties();
             let aux_handle = std::thread::Builder::new()
-                .name(format!("raftstore_{}", i + 1))
+                .name(format!("raft-aux-worker-{}", i + 1))
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     aux_worker.run()
@@ -718,9 +718,9 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
     if batch_duration > Duration::from_millis(50) {
         info!("raft worker batch loop takes {:?}", batch_duration);
     }
-    ctx.raft_metrics
-        .store_time
-        .observe(duration_to_sec(batch_duration));
+    let dur = duration_to_sec(batch_duration);
+    ctx.raft_metrics.store_time.observe(dur);
+    ctx.raft_metrics.process_ready.observe(dur);
     ctx.raft_metrics.maybe_flush();
     ctx.current_time = None;
     ctx.global.destroying.clear();
@@ -1132,6 +1132,6 @@ impl ApplyLogger {
         txn_file_refs
             .merge_from_bytes(txn_file_refs_bin)
             .unwrap_or_else(|err| panic!("{} failed to unmarshal TxnFileRefs: {:?}", tag, err));
-        debug!("{} on apppl txn file: {:?}", tag, txn_file_refs);
+        debug!("{} on apple txn file: {:?}", tag, txn_file_refs);
     }
 }

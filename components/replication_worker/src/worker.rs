@@ -114,6 +114,7 @@ macro_rules! try_force_stop_err {
 
 pub struct ReplicationWorker {
     ctx: MergedEngineContext,
+    pd_endpoints: Vec<String>,
     http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
@@ -171,6 +172,7 @@ impl Drop for ReplicationWorker {
 impl ReplicationWorker {
     pub fn new(
         pd: Arc<dyn PdClient>,
+        pd_endpoints: Vec<String>,
         fs: Arc<dyn Dfs>,
         data_dir: String,
         security: SecurityConfig,
@@ -276,6 +278,7 @@ impl ReplicationWorker {
         let mut worker = Self {
             config,
             ctx,
+            pd_endpoints,
             http_client: Arc::new(http_client),
             merged_engine,
             runtime: runtime.clone(),
@@ -326,7 +329,9 @@ impl ReplicationWorker {
             worker.merged_engine.get_kv(),
             tx.clone(),
             runtime.handle().clone(),
-        );
+            worker.pd_endpoints.clone(),
+            worker.ctx.security_config.as_ref().clone(),
+        )?;
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
@@ -1448,7 +1453,7 @@ impl ReplicationWorker {
                 stats.approximate_keys = 1000000;
                 stats.approximate_size = 100 * 1024 * 1024;
                 let res = rep_pd_cli
-                    .region_heartbeat(1, region, leader, stats, None)
+                    .region_heartbeat(1, region, leader, stats, None, None)
                     .await;
                 if let Err(err) = res {
                     if kv.get_keyspace_shards(keyspace_id).is_none() {
@@ -1859,7 +1864,7 @@ impl ReplicationWorker {
         stats.approximate_kv_size = 100 * 1024 * 1024;
         stats.approximate_keys = 1000000;
         stats.approximate_size = 100 * 1024 * 1024;
-        let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None);
+        let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None, None);
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("{} report_region_to_rep_pd failed", tag; "err" => ?err);

@@ -368,6 +368,7 @@ fn test_build_vector_index() {
 #[test]
 fn test_build_vector_index_with_all_rows_deleted() {
     test_util::init_log_for_test();
+    std::env::set_var("ALLOW_EMPTY_VECTOR_INDEX", "true");
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_build_vector_index_with_all_rows_deleted");
