@@ -1,5 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use bytes::Bytes;
 use engine_traits::{
     error_injection::{
         enable_deterministic_with_seed, failpoint_hits_by_name, reset_failpoint_hits,
@@ -171,6 +172,44 @@ fn test_s3fs_copy_object_error_hits() {
         let result = s3fs
             .get_runtime()
             .block_on(s3fs.copy_object(&file_key, &file_key, None, None));
+        let _ = result.unwrap_err();
+    }
+
+    let hits = failpoint_hits_by_name();
+    let count = hits.get(FAILPOINT).copied().unwrap_or(0);
+    assert!(
+        count >= TARGET_HITS,
+        "expected at least {} hits, got {}",
+        TARGET_HITS,
+        count
+    );
+
+    fail::remove(FAILPOINT);
+    set_failpoint_rate(FAILPOINT, 0.0);
+    oss.shutdown();
+}
+
+#[test]
+fn test_s3fs_put_wal_chunks_error_hits() {
+    const TARGET_HITS: u64 = 50;
+    const FAILPOINT: &str = "s3fs_put_wal_chunks_error";
+
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("s3_put_wal_chunks_error_hits");
+    let s3fs = S3Fs::new_from_config(dfs_config);
+
+    fail::cfg(FAILPOINT, "return").unwrap();
+    reset_failpoint_hits();
+    set_failpoint_rate(FAILPOINT, 1.0);
+    enable_deterministic_with_seed(1, 1.0);
+
+    for i in 0..TARGET_HITS {
+        let key = format!("{}/wal_chunks/test_{}.wal", s3fs.get_prefix(), i);
+        let result = s3fs.get_runtime().block_on(s3fs.put_object(
+            key.clone(),
+            Bytes::from_static(b"test"),
+            key,
+        ));
         let _ = result.unwrap_err();
     }
 

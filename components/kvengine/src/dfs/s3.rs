@@ -953,7 +953,8 @@ impl S3FsCore {
     ) -> crate::dfs::Result<()> {
         fail_point!(
             "s3fs_put_wal_chunks_error",
-            key.contains("wal_chunks"),
+            key.contains("wal_chunks")
+                && engine_traits::error_injection::should_inject("s3fs_put_wal_chunks_error"),
             |_| Err(Error::Other(
                 "s3fs_put_wal_chunks_error failpoint".to_string(),
             ))
