@@ -7,7 +7,7 @@ use engine_traits::{
     },
     ObjectStorage,
 };
-use kvengine::dfs::{Dfs, FileType, S3Fs};
+use kvengine::dfs::{Dfs, FileType, Options, S3Fs};
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
     alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs, ServerCluster,
@@ -135,6 +135,41 @@ fn test_s3fs_get_tagging_error_hits() {
 
     for _ in 0..TARGET_HITS {
         let result = s3fs.get_runtime().block_on(s3fs.is_removed(&file_key));
+        let _ = result.unwrap_err();
+    }
+
+    let hits = failpoint_hits_by_name();
+    let count = hits.get(FAILPOINT).copied().unwrap_or(0);
+    assert!(
+        count >= TARGET_HITS,
+        "expected at least {} hits, got {}",
+        TARGET_HITS,
+        count
+    );
+
+    fail::remove(FAILPOINT);
+    set_failpoint_rate(FAILPOINT, 0.0);
+    oss.shutdown();
+}
+
+#[test]
+fn test_s3fs_size_error_hits() {
+    const TARGET_HITS: u64 = 50;
+    const FAILPOINT: &str = "s3fs_size_error";
+
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("s3_size_error_hits");
+    let s3fs = S3Fs::new_from_config(dfs_config);
+
+    fail::cfg(FAILPOINT, "return").unwrap();
+    reset_failpoint_hits();
+    set_failpoint_rate(FAILPOINT, 1.0);
+    enable_deterministic_with_seed(1, 1.0);
+
+    for _ in 0..TARGET_HITS {
+        let result = s3fs
+            .get_runtime()
+            .block_on(s3fs.size(42, Options::default()));
         let _ = result.unwrap_err();
     }
 
