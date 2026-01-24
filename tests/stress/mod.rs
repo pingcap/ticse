@@ -205,9 +205,13 @@ impl StressTestStats {
     }
 }
 
+fn should_wait_for_worker_exit(config: &StressConfig) -> bool {
+    config.fault_mode.is_whitebox_only()
+}
+
 /// Run the stress test main loop (control process).
 ///
-/// Spawns worker subprocess, waits random interval, sends SIGKILL,
+/// Spawns worker subprocess, sends SIGKILL for crash modes,
 /// then verifies data consistency. Repeats until duration expires.
 pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
@@ -237,11 +241,12 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         let mut worker = spawn_worker(args, &config.data_dir)?;
         let worker_pid = worker.id();
         let mut sigkill_sent = false;
+        let wait_for_exit = should_wait_for_worker_exit(&config);
 
         info!("Worker spawned"; "pid" => worker_pid, "crash_count" => stats.crash_count);
 
         // Black-box: Send SIGKILL after random interval
-        if config.fault_mode.is_blackbox() {
+        if !wait_for_exit && config.fault_mode.is_blackbox() {
             if let Some(status) = worker.try_wait()? {
                 info!("Worker exited before crash injection"; "status" => ?status);
             } else {
@@ -270,35 +275,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
             }
         }
 
-        // White-box: failpoints should crash the worker. If not, enforce a max wait.
-        // Use max_blackbox_interval as the per-iteration timeout so multiple crash
-        // iterations fit within the overall test duration.
-        if config.fault_mode.is_whitebox() && !config.fault_mode.is_blackbox() {
-            let per_iteration_timeout = config.max_blackbox_interval;
-            let deadline = Instant::now() + per_iteration_timeout;
-            while Instant::now() < deadline {
-                if worker.try_wait()?.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if worker.try_wait()?.is_none() {
-                let result = unsafe { libc::kill(worker_pid as i32, libc::SIGKILL) };
-                if result != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ESRCH) {
-                        info!("Worker already exited before SIGKILL"; "error" => ?err);
-                    } else {
-                        anyhow::bail!("failed to send SIGKILL: {:?}", err);
-                    }
-                } else {
-                    sigkill_sent = true;
-                    info!("Worker killed with SIGKILL"; "timeout_ms" => per_iteration_timeout.as_millis() as u64);
-                }
-            }
-        }
-
-        // Wait for worker to exit (SIGKILL or failpoint crash)
+        // Wait for worker to exit. Whitebox-only runs to completion; crash modes
+        // exit via SIGKILL or failpoint-triggered crash.
         let status = worker.wait().context("failed to wait for worker")?;
         if config.fault_mode.is_blackbox() {
             if !sigkill_sent && !status.success() {
@@ -307,10 +285,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                     status
                 );
             }
-        } else if !status.success() {
-            if !sigkill_sent {
-                anyhow::bail!("worker exited with non-zero status: {:?}", status);
-            }
+        } else if !status.success() && !sigkill_sent {
+            anyhow::bail!("worker exited with non-zero status: {:?}", status);
         }
 
         // Restart cluster for verification
@@ -369,6 +345,28 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         read_worker_report(&config.data_dir),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wait_for_worker_exit;
+    use crate::config::{FaultMode, StressConfig};
+
+    #[test]
+    fn test_should_wait_for_worker_exit() {
+        let mut config = StressConfig::default();
+        config.fault_mode = FaultMode::whitebox_only();
+        assert!(should_wait_for_worker_exit(&config));
+
+        config.fault_mode = FaultMode::blackbox_only();
+        assert!(!should_wait_for_worker_exit(&config));
+
+        config.fault_mode = FaultMode::all();
+        assert!(!should_wait_for_worker_exit(&config));
+
+        config.fault_mode = FaultMode::none();
+        assert!(!should_wait_for_worker_exit(&config));
+    }
 }
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
