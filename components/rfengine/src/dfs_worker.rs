@@ -925,7 +925,12 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use engine_traits::error_injection::{
+        enable_deterministic_with_seed, failpoint_hits_by_name, reset_failpoint_hits,
+        set_failpoint_rate,
+    };
     use rand::{prelude::*, Rng};
+    use tempfile::tempdir;
 
     use super::*;
 
@@ -1047,6 +1052,68 @@ mod tests {
             assert_eq!(worker.overwritten_epoch(), overwritten_epoch);
             assert_eq!(worker.near_overwritten_epoch(), near_overwritten_epoch);
         }
+    }
+
+    #[test]
+    fn test_rfengine_wal_sync_io_error_hits() {
+        const TARGET_HITS: u64 = 50;
+        const FAILPOINT: &str = "rfengine_wal_sync_io_error";
+
+        if fail::cfg(FAILPOINT, "return").is_err() {
+            return;
+        }
+
+        let temp_dir = tempdir().unwrap();
+        let wal_path = wal_file_name(temp_dir.path(), 1);
+        fs::write(wal_path, vec![0u8; 4096]).unwrap();
+
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        let dfs_config = kvengine::dfs::DFSConfig::default();
+        let service_worker_epoch = Arc::new(AtomicU32::new(0));
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                temp_dir.path().to_path_buf(),
+                128,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                dfs_config,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                None,
+            ),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            rx,
+            tx,
+            service_worker_epoch,
+            Arc::new(DfsMeter::default()),
+        );
+
+        worker.handle_sync(1, 64).unwrap();
+
+        reset_failpoint_hits();
+        set_failpoint_rate(FAILPOINT, 1.0);
+        enable_deterministic_with_seed(1, 1.0);
+
+        let file_off = 320;
+        for _ in 0..TARGET_HITS {
+            let _ = worker.handle_sync(1, file_off);
+        }
+
+        let hits = failpoint_hits_by_name();
+        let count = hits.get(FAILPOINT).copied().unwrap_or(0);
+        assert!(
+            count >= TARGET_HITS,
+            "expected at least {} hits, got {}",
+            TARGET_HITS,
+            count
+        );
+
+        fail::remove(FAILPOINT);
+        set_failpoint_rate(FAILPOINT, 0.0);
     }
 
     fn generate_random_bytes(size: usize) -> Vec<u8> {
