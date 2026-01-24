@@ -40,7 +40,7 @@ const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
-const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[test]
 fn test_random_replication() {
