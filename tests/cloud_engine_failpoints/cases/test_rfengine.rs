@@ -153,6 +153,42 @@ fn test_s3fs_get_tagging_error_hits() {
 }
 
 #[test]
+fn test_s3fs_copy_object_error_hits() {
+    const TARGET_HITS: u64 = 50;
+    const FAILPOINT: &str = "s3fs_copy_object_error";
+
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("s3_copy_object_error_hits");
+    let s3fs = S3Fs::new_from_config(dfs_config);
+    let file_key = s3fs.file_key(42, FileType::Sst);
+
+    fail::cfg(FAILPOINT, "return").unwrap();
+    reset_failpoint_hits();
+    set_failpoint_rate(FAILPOINT, 1.0);
+    enable_deterministic_with_seed(1, 1.0);
+
+    for _ in 0..TARGET_HITS {
+        let result = s3fs
+            .get_runtime()
+            .block_on(s3fs.copy_object(&file_key, &file_key, None, None));
+        let _ = result.unwrap_err();
+    }
+
+    let hits = failpoint_hits_by_name();
+    let count = hits.get(FAILPOINT).copied().unwrap_or(0);
+    assert!(
+        count >= TARGET_HITS,
+        "expected at least {} hits, got {}",
+        TARGET_HITS,
+        count
+    );
+
+    fail::remove(FAILPOINT);
+    set_failpoint_rate(FAILPOINT, 0.0);
+    oss.shutdown();
+}
+
+#[test]
 fn test_s3fs_size_error_hits() {
     const TARGET_HITS: u64 = 50;
     const FAILPOINT: &str = "s3fs_size_error";
