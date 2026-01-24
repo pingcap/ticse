@@ -150,6 +150,23 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction type triggered",
         &["type"]
     ).unwrap();
+    pub static ref ENGINE_COMPACTION_INPUT_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_input_bytes_total",
+        "Total bytes of compaction input files selected",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_output_bytes_total",
+        "Total bytes of compaction output files generated",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_PENDING_COMPACTION_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_pending_compaction_bytes",
+        "Estimated bytes of pending compaction work",
+    )
+    .unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
