@@ -1,5 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use engine_traits::{
+    error_injection::{
+        enable_deterministic_with_seed, failpoint_hits_by_name, reset_failpoint_hits,
+        set_failpoint_rate,
+    },
+    ObjectStorage,
+};
+use kvengine::dfs::S3Fs;
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
     alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs, ServerCluster,
@@ -74,5 +82,38 @@ fn test_rfengine_recover_from_unhealthy() {
 
     client.verify_data_with_ref_store();
     cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_s3fs_list_objects_error_hits() {
+    const TARGET_HITS: u64 = 50;
+    const FAILPOINT: &str = "s3fs_list_objects_error";
+
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("s3_list_objects_error_hits");
+    let s3fs = S3Fs::new_from_config(dfs_config);
+
+    fail::cfg(FAILPOINT, "return").unwrap();
+    reset_failpoint_hits();
+    set_failpoint_rate(FAILPOINT, 1.0);
+    enable_deterministic_with_seed(1, 1.0);
+
+    for _ in 0..TARGET_HITS {
+        let result = s3fs.list_objects("", Some("wal_chunks"), None);
+        let _ = result.unwrap_err();
+    }
+
+    let hits = failpoint_hits_by_name();
+    let count = hits.get(FAILPOINT).copied().unwrap_or(0);
+    assert!(
+        count >= TARGET_HITS,
+        "expected at least {} hits, got {}",
+        TARGET_HITS,
+        count
+    );
+
+    fail::remove(FAILPOINT);
+    set_failpoint_rate(FAILPOINT, 0.0);
     oss.shutdown();
 }
