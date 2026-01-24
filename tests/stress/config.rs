@@ -343,6 +343,9 @@ impl Default for StressConfig {
 
 impl StressConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.threads == 0 {
+            anyhow::bail!("threads must be >= 1");
+        }
         if self.key_range == 0 {
             anyhow::bail!("key_range must be >= 1");
         }
@@ -392,6 +395,13 @@ impl StressConfig {
         {
             anyhow::bail!("whitebox failpoints require --features failpoints");
         }
+        if self.failpoint_error_rate < 0.0
+            || self.failpoint_error_rate > 1.0
+            || self.failpoint_error_rate.is_nan()
+        {
+            anyhow::bail!("failpoint_error_rate must be between 0.0 and 1.0");
+        }
+        self.failpoint_group_rates.validate()?;
         let op_mix_sum = self.op_mix_put_pct
             + self.op_mix_get_pct
             + self.op_mix_delete_pct
@@ -493,7 +503,7 @@ impl StressConfig {
     ///   cargo nextest run -p tests test_stress
     /// ```
     pub fn from_args() -> Self {
-        let mut args = stress_args_from_env();
+        let args = stress_args_from_env();
         let mut config = Self::default();
         let mut config_path = None;
 

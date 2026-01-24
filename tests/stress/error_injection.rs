@@ -128,6 +128,28 @@ impl FailpointGroupRates {
         }
     }
 
+    /// Validate that all group rates are in [0.0, 1.0] and not NaN.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let groups: [(&str, f64); 6] = [
+            ("kvengine_write", self.kvengine_write),
+            ("kvengine_read", self.kvengine_read),
+            ("kvengine_lifecycle", self.kvengine_lifecycle),
+            ("s3_metadata", self.s3_metadata),
+            ("s3_data", self.s3_data),
+            ("rfengine_write", self.rfengine_write),
+        ];
+        for (name, rate) in &groups {
+            if *rate < 0.0 || *rate > 1.0 || rate.is_nan() {
+                anyhow::bail!(
+                    "failpoint group rate '{}' must be between 0.0 and 1.0, got {}",
+                    name,
+                    rate
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Check if any group has non-zero rate.
     pub fn any_enabled(&self) -> bool {
         self.kvengine_write > 0.0

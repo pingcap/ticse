@@ -271,8 +271,11 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         }
 
         // White-box: failpoints should crash the worker. If not, enforce a max wait.
+        // Use max_blackbox_interval as the per-iteration timeout so multiple crash
+        // iterations fit within the overall test duration.
         if config.fault_mode.is_whitebox() && !config.fault_mode.is_blackbox() {
-            let deadline = Instant::now() + config.duration;
+            let per_iteration_timeout = config.max_blackbox_interval;
+            let deadline = Instant::now() + per_iteration_timeout;
             while Instant::now() < deadline {
                 if worker.try_wait()?.is_some() {
                     break;
@@ -290,7 +293,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
                     }
                 } else {
                     sigkill_sent = true;
-                    info!("Worker killed with SIGKILL"; "interval_ms" => config.duration.as_millis() as u64);
+                    info!("Worker killed with SIGKILL"; "timeout_ms" => per_iteration_timeout.as_millis() as u64);
                 }
             }
         }
@@ -522,7 +525,9 @@ pub fn stress_test_main(config: StressConfig) -> Result<()> {
         clear_pending_dir(&config.pending_dir);
 
         // Initialize clean cluster data dir
-        let _ = StressCluster::new_clean(&config);
+        if let Err(e) = StressCluster::new_clean(&config) {
+            warn!("failed to clean cluster data"; "error" => %e);
+        }
 
         run_stress_test(&args, config)
     }

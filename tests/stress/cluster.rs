@@ -18,7 +18,7 @@ use security::SecurityConfig;
 use serde::Serialize;
 use test_cloud_server::{
     alloc_node_id_vec,
-    client::{ClusterClient, ClusterTxnClient},
+    client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient},
     keyspace::CreateKeyspaceOptions,
     oss::ObjectStorageService,
     txn::lock_resolver::LockResolver,
@@ -298,10 +298,25 @@ impl StressCluster {
     /// ClusterTxnClient provides async methods like kv_unsafe_destroy_range
     /// and kv_scan that are not available on ClusterClient.
     pub async fn new_txn_client(&self) -> Result<ClusterTxnClient> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        // ServerCluster::new_txn_client() is async
-        Ok(cluster_ext.new_txn_client().await)
+        let (pd_endpoints, pd_client, cluster_client) = {
+            let guard = self.inner.lock().unwrap();
+            let cluster_ext = guard.as_ref().context("cluster not started")?;
+            (
+                cluster_ext.pd_endpoints().to_vec(),
+                cluster_ext.get_pure_pd_client(),
+                cluster_ext.new_client(),
+            )
+        };
+
+        let client = tikv_client::TransactionClient::new_with_codec(
+            pd_endpoints,
+            tikv_client::Config::default(),
+            ApiV2NoPrefixCodec::default(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to create txn client: {:?}", e))?;
+
+        Ok(ClusterTxnClient::new(client, pd_client, cluster_client))
     }
 
     /// Get the path to the TiKV log file.
@@ -480,9 +495,11 @@ impl StressCluster {
             return Ok(());
         }
 
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        let pd_client = cluster_ext.get_pd_client();
+        let pd_client = {
+            let guard = self.inner.lock().unwrap();
+            let cluster_ext = guard.as_ref().context("cluster not started")?;
+            cluster_ext.get_pd_client()
+        };
 
         // Encode, sort and deduplicate split keys
         let mut keys: Vec<Vec<u8>> = split_keys.iter().map(|k| encode_bytes(k)).collect();
@@ -531,12 +548,18 @@ impl StressCluster {
     /// Note: Current implementation is simplified for stress testing.
     /// In production, GC is triggered automatically by TiKV's GC worker.
     pub fn trigger_gc(&self) -> Result<()> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        let pd_client = cluster_ext.get_pd_client();
-        let keyspace_id = DEFAULT_KEYSPACE_ID;
+        let (pd_client, kvengine) = {
+            let guard = self.inner.lock().unwrap();
+            let cluster_ext = guard.as_ref().context("cluster not started")?;
+            (
+                cluster_ext.get_pd_client(),
+                cluster_ext.get_kvengine(NODE_ID),
+            )
+        };
 
+        let keyspace_id = DEFAULT_KEYSPACE_ID;
         info!("GC trigger requested"; "keyspace_id" => keyspace_id);
+
         let (txn_safe_point, gc_safe_point) = block_on(async {
             let target = pd_client.get_tso().await?;
             let (_, new_txn) = pd_client
@@ -545,10 +568,12 @@ impl StressCluster {
             let (_, new_gc) = pd_client
                 .advance_gc_safe_point(keyspace_id, new_txn)
                 .await?;
-            cluster_ext
-                .update_gc_states_immediately()
-                .await
-                .map_err(|e| anyhow::anyhow!("update_gc_states_immediately failed: {:?}", e))?;
+
+            // Inline update_gc_states_immediately logic to avoid holding
+            // the cluster lock during async operations.
+            let cluster_gc_states = pd_client.get_all_keyspaces_gc_states().await?;
+            kvengine.update_cluster_gc_states_cache(cluster_gc_states);
+
             Ok::<_, anyhow::Error>((new_txn, new_gc))
         })?;
 

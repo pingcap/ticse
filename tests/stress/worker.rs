@@ -1601,7 +1601,11 @@ impl OpExecutor {
         let refstore_start = Instant::now();
         let ref_result = self.refstore.put_batch(&batch_kvs);
         stats.add_refstore_write_time(refstore_start.elapsed());
-        ref_result?;
+        if let Err(e) = ref_result {
+            warn!("refstore put_batch failed after successful kv_mutate, keys remain pending";
+                  "error" => ?e, "key_count" => batch_kvs.len());
+            return Ok(());
+        }
 
         stats.add_write_keys(WriteKeyKind::Put, batch_kvs.len() as u64);
         Ok(())
@@ -1628,7 +1632,11 @@ impl OpExecutor {
         let refstore_start = Instant::now();
         let ref_result = self.refstore.delete_batch(&batch_keys);
         stats.add_refstore_write_time(refstore_start.elapsed());
-        ref_result?;
+        if let Err(e) = ref_result {
+            warn!("refstore delete_batch failed after successful kv_mutate, keys remain pending";
+                  "error" => ?e, "key_count" => batch_keys.len());
+            return Ok(());
+        }
 
         stats.add_write_keys(WriteKeyKind::Delete, batch_keys.len() as u64);
         Ok(())
@@ -1653,7 +1661,11 @@ impl OpExecutor {
         let refstore_start = Instant::now();
         let ref_result = self.refstore.put_batch(&kvs);
         stats.add_refstore_write_time(refstore_start.elapsed());
-        ref_result?;
+        if let Err(e) = ref_result {
+            warn!("refstore put_batch failed after successful ingest, keys remain pending";
+                  "error" => ?e, "key_count" => kvs.len());
+            return Ok(());
+        }
 
         stats.add_write_keys(WriteKeyKind::Ingest, kvs.len() as u64);
         Ok(())

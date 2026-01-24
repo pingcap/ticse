@@ -139,8 +139,9 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> Option<String> {
         file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
     }
 
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let mut buf = String::from_utf8_lossy(&bytes).into_owned();
 
     // Skip partial first line after seeking into the middle.
     if file_len > max_bytes {
