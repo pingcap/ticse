@@ -237,6 +237,7 @@ impl RegionProgress {
         }
     }
 
+    // NOTE: this method is NOT reentrant.
     pub fn upsert_entry<F>(&mut self, tag: ShardTag, log_index: u64, term: u32, or_insert: F)
     where
         F: FnOnce() -> RaftLogOpWithCounter,
@@ -1257,6 +1258,8 @@ impl MergedEngine {
             return Err(Error::StoreProgressNotFound(store_id));
         };
         let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        // Collect all write batches first, to avoid partial update if any error occurs.
+        // RegionProgress::upsert_entry is NOT reentrant.
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);

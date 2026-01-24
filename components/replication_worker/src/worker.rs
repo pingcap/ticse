@@ -1394,6 +1394,7 @@ impl ReplicationWorker {
                     self.send_fetch_request(RequestFetchPhase::Appended, None);
                 }
                 Err(err) => {
+                    error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
                     // Append failures can leave a partially-appended in-memory state. Persist it by
                     // retrying `sync_merged(advance_to=None)` in the next loop, and do not allow
                     // `WalFetcher` to emit the next batch until `sync_merged` succeeds.
@@ -1419,8 +1420,8 @@ impl ReplicationWorker {
                 Ok(())
             }
             Err(err) => {
-                // Keep the pending batch for retry. Step 1/2 has already been applied, and must
-                // not be re-applied on retry.
+                // Keep the pending batch for retry. WALs have already been applied, and must
+                // not be re-append on retry.
                 self.pending_wals_batch = Some(pending);
                 Err(err.into())
             }
@@ -1453,13 +1454,13 @@ impl ReplicationWorker {
         let start_time = Instant::now_coarse();
         let mut apply_bytes: u64 = 0;
 
-        // Apply step 1: update_wal + optional rotate_wal (single-threaded), then delete
-        // spools. Apply step 2: force advance store progress for tolerated
+        // Append step 1: update_wal + optional rotate_wal (single-threaded), then
+        // delete spools.
+        // Append step 2: force advance store progress for tolerated
         // errors.
         //
         // Note: this consumes the batch items to ensure spool files are deleted even
-        // when `sync_merged` later fails (the worker must not re-apply step 1/2
-        // on retry).
+        // when `sync_merged` later fails (the worker must not re-append on retry).
         let items = std::mem::take(&mut batch.items);
         let mut force_advances = Vec::new();
         for item in items {
@@ -1499,6 +1500,8 @@ impl ReplicationWorker {
             }
         }
         for (store_id, epoch, offset) in force_advances {
+            warn!("maybe_update_merged_engine: force advance";
+                "origin_store" => store_id, "epoch" => epoch, "offset" => offset);
             self.merged_engine
                 .update_store_progress(store_id, epoch, offset);
 
