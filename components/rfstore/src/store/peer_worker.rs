@@ -812,7 +812,20 @@ impl IoWorker {
                         "to_peer_id" => msg.get_to_peer().get_id(),
                     );
                     if let Err(err) = self.trans.send(msg) {
-                        error!("failed to send persist raft message {:?}", err);
+                        // Persisted raft messages are best-effort. Transport errors can be
+                        // transient (e.g. during startup) or expected (e.g. target store is
+                        // tombstoned). Avoid flooding error logs under large region counts.
+                        match err {
+                            e @ crate::Error::Transport(crate::DiscardReason::Full) => warn!(
+                                "failed to send persist raft message";
+                                "err" => ?e,
+                            ),
+                            e @ crate::Error::Transport(_) => debug!(
+                                "failed to send persist raft message";
+                                "err" => ?e,
+                            ),
+                            e => error!("failed to send persist raft message {:?}", e),
+                        }
                     }
                 }
                 let region_id = ready.region_id;

@@ -79,13 +79,27 @@ impl FlowStatsReporter {
 impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
     fn report_read_stats(&self, read_stats: ReadStats) {
         if let Err(e) = self.scheduler.schedule(PdTask::ReadStats { read_stats }) {
-            error!("Failed to send read flow statistics"; "err" => ?e);
+            match e {
+                tikv_util::worker::ScheduleError::Full(_) => {
+                    debug!("drop read flow statistics (pd-worker queue full)");
+                }
+                tikv_util::worker::ScheduleError::Stopped(_) => {
+                    error!("failed to send read flow statistics (pd-worker stopped)");
+                }
+            }
         }
     }
 
     fn report_write_stats(&self, write_stats: WriteStats) {
         if let Err(e) = self.scheduler.schedule(PdTask::WriteStats { write_stats }) {
-            error!("Failed to send write flow statistics"; "err" => ?e);
+            match e {
+                tikv_util::worker::ScheduleError::Full(_) => {
+                    debug!("drop write flow statistics (pd-worker queue full)");
+                }
+                tikv_util::worker::ScheduleError::Stopped(_) => {
+                    error!("failed to send write flow statistics (pd-worker stopped)");
+                }
+            }
         }
     }
 }

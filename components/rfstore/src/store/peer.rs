@@ -1376,10 +1376,16 @@ impl Peer {
             initial_status,
             txn_ext: self.txn_ext.clone(),
         }) {
-            error!(
-                "failed to update max ts";
-                "err" => ?e,
-            );
+            match e {
+                tikv_util::worker::ScheduleError::Full(_) => debug!(
+                    "failed to update max ts (pd-worker queue full)";
+                    "region_id" => self.region_id,
+                ),
+                tikv_util::worker::ScheduleError::Stopped(_) => error!(
+                    "failed to update max ts (pd-worker stopped)";
+                    "region_id" => self.region_id,
+                ),
+            }
         }
     }
 
@@ -1391,10 +1397,16 @@ impl Peer {
             keyspace_id,
             role,
         }) {
-            error!(
-                "failed to notify pd runner that peer's role has changed";
-                "err" => ?e,
-            );
+            match e {
+                tikv_util::worker::ScheduleError::Full(_) => debug!(
+                    "failed to notify pd runner that peer's role has changed (pd-worker queue full)";
+                    "region_id" => self.region_id,
+                ),
+                tikv_util::worker::ScheduleError::Stopped(_) => error!(
+                    "failed to notify pd runner that peer's role has changed (pd-worker stopped)";
+                    "region_id" => self.region_id,
+                ),
+            }
         }
     }
 
@@ -1629,12 +1641,18 @@ impl Peer {
             bucket_stat,
         });
         if let Err(e) = ctx.global.pd_scheduler.schedule(task) {
-            error!(
-                "failed to notify pd";
-                "tag" => self.tag(),
-                "peer_id" => self.peer.get_id(),
-                "err" => ?e,
-            );
+            match e {
+                tikv_util::worker::ScheduleError::Full(_) => debug!(
+                    "failed to notify pd (pd-worker queue full)";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer.get_id(),
+                ),
+                tikv_util::worker::ScheduleError::Stopped(_) => error!(
+                    "failed to notify pd (pd-worker stopped)";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer.get_id(),
+                ),
+            }
             return;
         }
         fail_point!("schedule_check_split");

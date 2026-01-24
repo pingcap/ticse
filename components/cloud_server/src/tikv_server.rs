@@ -595,7 +595,17 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
-        let pd_worker = LazyWorker::new("pd-worker");
+        // Bound pending tasks to avoid unbounded memory growth when a large number of
+        // regions start (e.g. leader elections + PD heartbeats) or PD is slow/unavailable.
+        //
+        // This worker is used by raftstore to schedule `PdTask` (region heartbeat, role
+        // change, max-ts sync, etc). Without a limit, tasks are queued in an unbounded
+        // channel and can grow GBs in extreme cases.
+        const PD_WORKER_PENDING_CAPACITY: usize = 40960;
+        let pd_worker = tikv_util::worker::Builder::new("pd-worker")
+            .pending_capacity(PD_WORKER_PENDING_CAPACITY)
+            .create()
+            .lazy_build("pd-worker");
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 

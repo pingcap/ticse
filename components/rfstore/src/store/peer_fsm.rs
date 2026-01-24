@@ -1363,7 +1363,14 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: Callback::None,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            warn!(
+                "failed to schedule ask split to pd";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "err" => ?e,
+            );
+        }
     }
 
     // TODO: support async (or split by block keys ?)
@@ -1439,7 +1446,33 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: cb,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            warn!(
+                "failed to schedule ask split to pd";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "source" => source,
+                "err" => ?e,
+            );
+            // Do not hang the RPC: return a "server is busy" error to the caller.
+            let (task, err) = match e {
+                tikv_util::worker::ScheduleError::Stopped(task) => (
+                    task,
+                    crate::Error::Transport(crate::DiscardReason::Disconnected),
+                ),
+                tikv_util::worker::ScheduleError::Full(task) => {
+                    (task, crate::Error::Transport(crate::DiscardReason::Full))
+                }
+            };
+            match task {
+                PdTask::AskBatchSplit { callback, .. } => {
+                    callback.invoke_with_response(new_error(err));
+                }
+                other => {
+                    error!("unexpected pd task type"; "task" => %other);
+                }
+            }
+        }
     }
 
     fn validate_split_region(
