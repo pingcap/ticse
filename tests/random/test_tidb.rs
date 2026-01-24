@@ -1110,6 +1110,7 @@ pub(crate) struct Switches {
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
+    pub rep_resolve_locks_fp_ratio: f64,
 }
 
 impl Switches {
@@ -1147,6 +1148,8 @@ impl Switches {
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 0);
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
+        let rep_resolve_locks_fp_ratio =
+            env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
@@ -1174,6 +1177,7 @@ impl Switches {
             enable_columnar_fulltext_workload,
             enable_blob,
             rep_log_level,
+            rep_resolve_locks_fp_ratio,
         }
     }
 }
