@@ -258,18 +258,20 @@ struct GcStat {
     permanently_removed: usize,
     in_used_and_removed: usize,
     retained: usize,
+    failed: usize,
 }
 
 impl fmt::Display for GcStat {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} files checked, {} files removed, {} files permanently removed, {} files in-used but removed, {} files retained",
+            "{} files checked, {} files removed, {} files permanently removed, {} files in-used but removed, {} files retained, {} files failed",
             self.checked,
             self.removed,
             self.permanently_removed,
             self.in_used_and_removed,
             self.retained,
+            self.failed,
         )
     }
 }
@@ -437,11 +439,8 @@ impl GcWorker {
 
             for _ in 0..objs_len {
                 let (file_id, exec_result) = rx.recv().await.unwrap();
-                if let Err(e) = exec_result {
-                    error!("{} exec_result error: {:?}", file_id, e);
-                    return Err(e);
-                }
-                stat.lock().await.checked += 1;
+                let mut guard = stat.lock().await;
+                record_exec_result(file_id, &exec_result, &mut guard);
             }
 
             if let Some(next_start_after) = next_start_after {
@@ -555,5 +554,43 @@ impl GcWorker {
             }
         }
         Ok(())
+    }
+}
+
+fn record_exec_result(file_id: u64, exec_result: &Result<()>, stat: &mut GcStat) {
+    stat.checked += 1;
+    if let Err(err) = exec_result {
+        error!("{} exec_result error: {:?}", file_id, err);
+        stat.failed += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_exec_result_counts_failure() {
+        let mut stat = GcStat::default();
+        let err = Error::DfsError(dfs::Error::Io(
+            "injected: kvengine_file_delete_error".to_string(),
+        ));
+        let exec_result = Err(err);
+
+        record_exec_result(42, &exec_result, &mut stat);
+
+        assert_eq!(stat.checked, 1);
+        assert_eq!(stat.failed, 1);
+    }
+
+    #[test]
+    fn test_record_exec_result_counts_success() {
+        let mut stat = GcStat::default();
+        let exec_result = Ok(());
+
+        record_exec_result(24, &exec_result, &mut stat);
+
+        assert_eq!(stat.checked, 1);
+        assert_eq!(stat.failed, 0);
     }
 }
