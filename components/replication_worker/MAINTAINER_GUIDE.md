@@ -50,8 +50,8 @@
 - It initializes `CdcApplyObserver` and wires it into the merged_engine apply
   pipeline.
 - It constructs `ServiceSafepointManager` with existing keyspaces and feeds.
-- It intentionally delays starting the WAL progress fetcher until `run()` so
-  that the runtime is ready.
+- It intentionally delays starting the WAL fetch pipeline (including target
+  fetching) until `run()` so that the runtime is ready.
 
 ## Main run loop summary
 - The loop is message-driven and time-driven.
@@ -60,7 +60,8 @@
 - When there are new events or a sync tick, it emits resolved-ts and attempts
   to advance merged_engine.
 - When a WAL target completes, it updates `last_update_ts` and notifies
-  `WalProgressFetcher` through `synced_target_ts`.
+  `WalFetcher` (via a `Synced` fetch request) so it can advance to the next
+  target.
 
 ## Threading and runtime model
 - The main loop is synchronous, but it spawns async tasks for IO and scans.
@@ -259,9 +260,9 @@
 
 ## WAL progress fetching and target selection
 ### Target queue
-- `WalProgressFetcher` runs in the background and appends targets to a shared
-  queue.
-- Each target is `(target_ts, StoreWalProgresses)`.
+- `WalTargetFetcher` runs in the background and appends targets to a shared
+  channel.
+- Each target is `(target_ts, StoreWalProgresses)` logically.
 - The queue is bounded (`MAX_PENDING_TARGETS`) to avoid unlimited lag.
 
 ### Choosing rfengine vs backup
@@ -294,17 +295,19 @@
 - This bounds memory and apply latency, and prevents long sync stalls.
 
 ### Fetching WAL from a store
-- For each store and epoch, the worker requests WAL chunks via the store HTTP
+- For each store and epoch, the WAL fetcher requests WAL chunks via the store HTTP
   endpoint `/rfengine/wal_chunk`.
 - The request includes `start_off` and `end_off`, where `end_off` may be zero
   (read to end) depending on epoch.
-- If the store responds `GONE`, the worker falls back to S3 for that epoch.
+- If the store responds `GONE`, the WAL fetcher falls back to DFS for that epoch.
 
-### Fetching WAL from S3
-- S3 retrieval is used when the store is unavailable or the epoch is too old.
-- The worker fetches a full epoch into `WalCache` and then slices ranges.
+### Fetching WAL from DFS
+- DFS retrieval is used when the store is unavailable, the epoch is too old, or
+  the store explicitly returns `GONE`.
+- The WAL fetcher assembles a full epoch into an in-memory `WalCache` and then
+  slices ranges using `range_reader`.
 - `WalCache` reduces repeated downloads when multiple ranges are needed.
-- The cache is cleared once the epoch is fully applied and rotated.
+- The cache is cleared once the epoch is known complete and rotated.
 
 ### Rotation rules
 - Rotation is triggered when the end offset reaches the end of an epoch.

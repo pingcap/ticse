@@ -1,12 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -305,25 +299,6 @@ impl ResolvedTsStats {
 
     pub(crate) fn record_unresolved_region(&mut self, _region_id: u64) {
         self.unresolved_regions += 1;
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ArcTimeStamp(Arc<AtomicU64>);
-
-impl ArcTimeStamp {
-    pub(crate) fn get(&self) -> TimeStamp {
-        TimeStamp::new(self.0.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn set(&self, ts: TimeStamp) {
-        self.0.store(ts.into_inner(), Ordering::Relaxed);
-    }
-}
-
-impl From<TimeStamp> for ArcTimeStamp {
-    fn from(ts: TimeStamp) -> Self {
-        ArcTimeStamp(Arc::new(AtomicU64::new(ts.into_inner())))
     }
 }
 
