@@ -16,10 +16,9 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
-use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
-use hyper::{StatusCode, http};
+use hyper::StatusCode;
 use kvengine::{
     Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
     dfs::Dfs,
@@ -37,19 +36,9 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{
-    ForceStop, MergedEngine, MergedEngineContext, StoreProgress, peer_is_skippable,
-};
-use native_br::{
-    common::{CollectWalChunksContext, assemble_wal_chunks, collect_wal_chunks_with_retry},
-    error::Error as BrError,
-    wal::AssembledWalData,
-};
-use pd_client::{
-    PdClient, RegionStat,
-    util::{check_resp_header, get_all_stores_except_tiflash},
-};
-use rfengine::{MIN_EPOCH_ROTATE_LEN, RfEngine, TRUNCATE_ALL_INDEX};
+use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, peer_is_skippable};
+use pd_client::{PdClient, RegionStat, util::check_resp_header};
+use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
@@ -80,26 +69,18 @@ use crate::{
     ticdc_util::TiCdcError,
     util::{
         ArcTimeStamp, DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc, send_request_to_store_with_writer,
+        keyspace_prefix_len, post_to_ticdc,
     },
-    wal::{
-        StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
-        WalProgressFetcher, WalProgressTargets,
-    },
+    wal::{WalProgressFetcher, WalProgressTargets},
     wal_fetcher::{
-        FetchedWalItem, FetchedWalsBatch, RequestFetch, RequestFetchPhase, WalFetcherHandle,
-        spawn_wal_fetcher,
+        FetchedWalData, FetchedWalItem, FetchedWalsBatch, RequestFetch, RequestFetchPhase,
+        WalFetcherHandle, spawn_wal_fetcher,
     },
-    wal_spool::{
-        TempLocalObjectWriter, cleanup_stale_wal_spool_dirs, create_temp_wal_spool_object,
-        spool_dir_for_store,
-    },
+    wal_spool::cleanup_stale_wal_spool_dirs,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
-const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACK_WAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
-const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
@@ -161,8 +142,6 @@ pub struct ReplicationWorker {
     wal_progress_targets: WalProgressTargets,
     wal_fetcher: Option<WalFetcherHandle>,
     pending_wals_batch: Option<PendingWalsBatch>,
-    wal_cache: WalCache,
-    update_stores_wal_size_limit: u64,
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
     working_dir: PathBuf,
@@ -263,7 +242,6 @@ impl ReplicationWorker {
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
         gc_worker.start_with_timer("rep-gc-worker", gc_runner);
         let interval = config.report_region_interval.0;
-        let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
@@ -318,8 +296,6 @@ impl ReplicationWorker {
             wal_progress_targets: WalProgressTargets::default(),
             wal_fetcher: None,
             pending_wals_batch: None,
-            wal_cache: WalCache::default(),
-            update_stores_wal_size_limit,
             incr_scan_concurrency_limit,
             working_dir: worker_dir,
             stop: false,
@@ -411,10 +387,6 @@ impl ReplicationWorker {
     #[inline]
     fn merged_store_id(&self) -> u64 {
         self.ctx.config.merged_store_id
-    }
-
-    fn tolerate_store_err(&self) -> usize {
-        self.config.tolerate_store_err as usize
     }
 
     #[inline]
@@ -1465,7 +1437,7 @@ impl ReplicationWorker {
         let mut force_advances = Vec::new();
         for item in items {
             match item {
-                FetchedWalItem::Spool {
+                FetchedWalItem::Wal {
                     store_id,
                     epoch,
                     start_off,
@@ -1473,21 +1445,32 @@ impl ReplicationWorker {
                     rotate,
                     size,
                     source: _source,
-                    mut spool,
+                    data,
                     ..
                 } => {
                     apply_bytes = apply_bytes.saturating_add(size);
                     let apply_res = (|| -> Result<()> {
-                        let file = box_try!(spool.file(true));
-                        let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
-                        self.merged_engine
-                            .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                        match data {
+                            FetchedWalData::Spool(mut spool) => {
+                                let file = box_try!(spool.file(true));
+                                let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+                                self.merged_engine
+                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                            }
+                            FetchedWalData::SharedSpool(wal_data) => {
+                                let reader = {
+                                    let mut wal_data = wal_data.lock();
+                                    box_try!(wal_data.range_reader(start_off, end_off))
+                                };
+                                self.merged_engine
+                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                            }
+                        }
                         if rotate {
                             self.merged_engine.rotate_wal(store_id, epoch, end_off)?;
                         }
                         Ok(())
                     })();
-                    drop(spool);
                     apply_res?;
                 }
                 FetchedWalItem::ForceAdvance {
@@ -1611,379 +1594,6 @@ impl ReplicationWorker {
             }
         };
         tokio::spawn(f)
-    }
-
-    fn update_stores_with_retry(
-        &mut self,
-        timeout: Duration,
-        targets: StoreWalProgresses,
-    ) -> Result<UpdateWalResult> {
-        let mut last_err: Option<Error> = None;
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            try_force_stop_err!(self);
-            match self.update_stores(&targets) {
-                Ok(x) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&["all", x.metric_label()])
-                        .inc();
-                    REP_UPDATE_STORE_DURATION
-                        .with_label_values(&["all"])
-                        .observe(start_time.saturating_elapsed().as_secs_f64());
-
-                    return Ok(x);
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        }
-        REP_UPDATE_STORE_COUNTER
-            .with_label_values(&["all", "error"])
-            .inc();
-        Err(last_err.unwrap())
-    }
-
-    fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<UpdateWalResult> {
-        let _enter = self.runtime.enter();
-        if targets.is_empty() {
-            return Ok(UpdateWalResult::Finished {
-                wal_size: 0,
-                errors: vec![],
-            });
-        }
-        let stores = get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        let wal_size_limit = self.update_stores_wal_size_limit / targets.len() as u64;
-        let mut total_wal_size = 0;
-        let mut finished = true;
-        let mut errors = vec![];
-        let targets_and_lags = self.get_decreasing_stores_lag(targets);
-        for (store_id, target_and_lag) in targets_and_lags {
-            debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
-            let target = target_and_lag.target;
-            let Some(target) = target else {
-                errors.push(UpdateWalError {
-                    err: Error::StoreUnhealthy { store_id },
-                    target: None,
-                });
-                continue;
-            };
-            let store_id_str = format!("{store_id}");
-            REP_UPDATE_STORE_EPOCH_LAG
-                .with_label_values(&[&store_id_str])
-                .set(target_and_lag.epoch_lag as i64);
-
-            let store = stores.iter().find(|s| s.id == store_id);
-            let start_time = Instant::now_coarse();
-            match self.update_store_wal(store_id, store, target, wal_size_limit) {
-                Ok(x) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, x.metric_label()])
-                        .inc();
-                    match x {
-                        UpdateWalResult::Finished { wal_size, .. } => total_wal_size += wal_size,
-                        UpdateWalResult::NotFinished { wal_size } => {
-                            total_wal_size += wal_size;
-                            finished = false;
-                        }
-                    }
-                }
-                Err(err @ Error::BrError(BrError::WalChunkIntegrityError(_))) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, "wal_integrity_error"])
-                        .inc();
-                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateWalError {
-                        err,
-                        target: Some(target),
-                    });
-                }
-                Err(err) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, "error"])
-                        .inc();
-                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateWalError { err, target: None });
-                }
-            }
-            REP_UPDATE_STORE_DURATION
-                .with_label_values(&[&store_id_str])
-                .observe(start_time.saturating_elapsed().as_secs_f64());
-
-            if total_wal_size >= self.update_stores_wal_size_limit {
-                finished = false;
-                break;
-            }
-        }
-        let res = if finished {
-            UpdateWalResult::Finished {
-                wal_size: total_wal_size,
-                errors,
-            }
-        } else {
-            // The `errors` are dropped.
-            // As the progress of stores with errors are not advanced,
-            // they will be retried in next round.
-            if !errors.is_empty() {
-                info!("update_stores: not finished with errors"; "errors" => ?errors);
-            }
-            UpdateWalResult::NotFinished {
-                wal_size: total_wal_size,
-            }
-        };
-        Ok(res)
-    }
-
-    fn get_decreasing_stores_lag(
-        &mut self,
-        targets: &StoreWalProgresses,
-    ) -> Vec<(
-        u64, // store_id
-        StoreTargetAndLag,
-    )> {
-        let mut lags = vec![];
-        for (store_id, target) in targets {
-            let target_and_lag = if let Some(target) = target {
-                let current = self.merged_engine.get_or_insert_store_progress(*store_id);
-                let epoch_lag = target.epoch.saturating_sub(current.epoch);
-                let offset_lag = target.offset as i64 - current.offset as i64;
-                StoreTargetAndLag {
-                    target: Some(*target),
-                    epoch_lag,
-                    offset_lag,
-                }
-            } else {
-                StoreTargetAndLag {
-                    target: None,
-                    epoch_lag: 0,
-                    offset_lag: 0,
-                }
-            };
-            lags.push((*store_id, target_and_lag))
-        }
-        lags.sort_by(|m, n| n.1.compare(&m.1)); // Decreasing sort.
-        lags
-    }
-
-    fn update_store_wal(
-        &mut self,
-        store_id: u64,
-        store: Option<&metapb::Store>,
-        target: StoreProgress,
-        wal_size_limit: u64,
-    ) -> Result<UpdateWalResult> {
-        let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
-        info!("update_store_wal";
-            "store" => store_id, "current" => %store_progress, "target" => %target);
-        if store_progress >= target {
-            debug!("update_store_wal: store is up-to-date"; "store" => store_id);
-            return Ok(UpdateWalResult::Finished {
-                wal_size: 0,
-                errors: vec![],
-            });
-        }
-
-        let get_end_off = |epoch: u32| {
-            debug_assert!(epoch <= target.epoch);
-            if epoch < target.epoch {
-                0 // Means read to end.
-            } else {
-                target.offset
-            }
-        };
-        let next_epoch_offset = |epoch: u32,
-                                 end_off: u64,
-                                 rotated: bool|
-         -> (u32 /* next_epoch */, u64 /* next_start_off */) {
-            if rotated {
-                (epoch + 1, 0)
-            } else {
-                (epoch, end_off)
-            }
-        };
-
-        let security_mgr = self.ctx.pd.get_security_mgr();
-        let mut total_wal_size = 0;
-        let mut epoch = store_progress.epoch;
-        let mut start_off = store_progress.offset;
-        while (epoch, start_off) < (target.epoch, target.offset) {
-            try_force_stop_err!(self);
-
-            if total_wal_size >= wal_size_limit {
-                return Ok(UpdateWalResult::NotFinished {
-                    wal_size: total_wal_size,
-                });
-            }
-
-            let end_off = get_end_off(epoch);
-            debug!("update_store_wal"; "store" => store_id, "epoch" => epoch,
-                "start" => start_off, "end" => end_off);
-
-            if store.is_none()
-                || epoch <= near_overwritten_epoch(target.epoch, MIN_EPOCH_ROTATE_LEN)
-            {
-                let (rotated, wal_size) =
-                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                total_wal_size += wal_size;
-                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
-                continue;
-            }
-
-            let store = store.unwrap();
-            let (status, mut spool_file) = self.fetch_store_wal_chunk_to_temp(
-                &security_mgr,
-                store,
-                store_id,
-                epoch,
-                start_off,
-                end_off,
-            )?;
-            if status == StatusCode::GONE {
-                drop(spool_file);
-                let (rotated, wal_size) =
-                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                total_wal_size += wal_size;
-                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
-                continue;
-            }
-            if !status.is_success() {
-                let data = box_try!(std::fs::read(spool_file.path.as_ref()));
-                let err_str = String::from_utf8_lossy(&data);
-                return Err(box_err!("{}", err_str));
-            }
-            let end_off = start_off + spool_file.len;
-            total_wal_size += spool_file.len;
-            let apply_res = (|| -> Result<()> {
-                let file = box_try!(spool_file.file(true));
-                let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
-                self.merged_engine
-                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
-                Ok(())
-            })();
-            drop(spool_file);
-            apply_res?;
-            let rotate = if epoch < target.epoch {
-                debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-                true
-            } else {
-                // OK: means there is no more data for this epoch.
-                status == StatusCode::OK
-            };
-            if rotate {
-                self.merged_engine.rotate_wal(store_id, epoch, end_off)?;
-            }
-            (epoch, start_off) = next_epoch_offset(epoch, end_off, rotate);
-        }
-        Ok(UpdateWalResult::Finished {
-            wal_size: total_wal_size,
-            errors: vec![],
-        })
-    }
-
-    fn fetch_store_wal_chunk_to_temp(
-        &self,
-        security_mgr: &security::SecurityManager,
-        store: &metapb::Store,
-        store_id: u64,
-        epoch_id: u32,
-        start_off: u64,
-        end_off: u64,
-    ) -> Result<(StatusCode, native_br::common::TempLocalObject)> {
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-                &store.status_address, epoch_id, start_off, end_off
-            ))
-            .unwrap();
-        let req = http::Request::get(uri).body(hyper::Body::empty()).unwrap();
-
-        let http_client = self.http_client.clone();
-        let spool_dir = spool_dir_for_store(&self.working_dir, store_id);
-        let (status, writer, _) = block_on(send_request_to_store_with_writer(
-            req,
-            &http_client,
-            FETCH_WAL_TIMEOUT,
-            || {
-                let obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
-                Ok(TempLocalObjectWriter::new(obj))
-            },
-        ))?;
-        let mut obj = writer.into_inner();
-        obj.close();
-        Ok((status, obj))
-    }
-
-    fn update_store_wal_from_s3(
-        &mut self,
-        store_id: u64,
-        epoch_id: u32,
-        start_off: u64,
-        target: StoreProgress,
-    ) -> Result<(bool /* rotated */, u64 /* wal_size */)> {
-        info!("update_store_wal_from_s3"; "store" => store_id,
-            "epoch" => epoch_id, "start" => start_off, "target" => %target);
-        let wal_data = match self.wal_cache.get_mut(store_id, epoch_id) {
-            Some(wal_data) => wal_data,
-            None => {
-                let wal_data = self.fetch_store_wal_complete_epoch_from_s3(store_id, epoch_id)?;
-                self.wal_cache.insert(store_id, epoch_id, wal_data);
-                self.wal_cache.get_mut(store_id, epoch_id).unwrap()
-            }
-        };
-        debug_assert!(wal_data.must_get_local_chunks().has_last_chunk());
-        let end_off = if epoch_id == target.epoch {
-            target.offset
-        } else {
-            wal_data.len()
-        };
-        let wal_size = end_off - start_off;
-        let reader = box_try!(wal_data.range_reader(start_off, end_off));
-        self.merged_engine
-            .update_wal(store_id, epoch_id, start_off, end_off, reader)?;
-        let rotate = end_off == wal_data.len(); // `wal_data` must be a complete epoch.
-        if rotate {
-            self.wal_cache.remove_cache(store_id);
-            self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
-        }
-        Ok((rotate, wal_size))
-    }
-
-    // Fetch the complete WAL of the epoch.
-    fn fetch_store_wal_complete_epoch_from_s3(
-        &mut self,
-        store_id: u64,
-        epoch_id: u32,
-    ) -> Result<AssembledWalData> {
-        info!("fetch_store_wal_from_s3"; "store" => store_id, "epoch" => epoch_id);
-        let cache_dir = self.store_working_dir(store_id).join("cache");
-        if !self.wal_cache.contains_store(store_id) {
-            box_try!(fs::create_dir_all(&cache_dir));
-        }
-
-        // Note: No retry for WAL chunk integrity error. Replication worker handle this
-        // error in other way.
-        let collect_ctx = CollectWalChunksContext {
-            pd_client: self.ctx.pd.clone(),
-            dfs: self.ctx.fs.clone(),
-            store_id,
-            complete_wal_chunks: true,
-            fetch_wal_timeout: FETCH_WAL_TIMEOUT,
-            cache_dir: Some(cache_dir),
-            wal_chunks_cache: None,
-            retry_for_wal_chunk_integrity_error: false,
-        };
-        let tag = format!("{}:{}", store_id, epoch_id);
-        // there is no online chunk for this epoch.
-        let (chunks, online_chunk, has_last_chunk) =
-            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id, u64::MAX)?;
-        debug_assert!(online_chunk.is_none());
-        debug_assert!(has_last_chunk);
-
-        // Assemble WAL chunks.
-        let mut epoch_wal = assemble_wal_chunks(chunks, false)?;
-        epoch_wal.freeze();
-        Ok(epoch_wal)
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
@@ -2518,10 +2128,6 @@ impl ReplicationWorker {
         }
     }
 
-    fn store_working_dir(&self, store_id: u64) -> PathBuf {
-        self.working_dir.join(store_id.to_string())
-    }
-
     fn report_metrics(&self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
@@ -2888,11 +2494,6 @@ impl ScanLocksHandler {
         REP_SCAN_LOCKS_DURATION_HISTOGRAM.observe(takes.as_secs_f64());
         Ok(())
     }
-}
-
-// Ref: ObjectStorageWorker::near_overwritten_epoch
-fn near_overwritten_epoch(current_epoch: u32, epoch_rotate_len: usize) -> u32 {
-    current_epoch.saturating_sub(epoch_rotate_len as u32 - 2)
 }
 
 struct Keyspace {

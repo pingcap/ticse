@@ -2,7 +2,6 @@
 
 use std::{
     cmp, io,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -30,13 +29,14 @@ use txn_types::TimeStamp;
 
 use crate::{
     Error, ReplicationWorkerConfig, Result,
+    error::error_label,
+    metrics::*,
     util::{ArcTimeStamp, send_request_to_store_with_writer},
-    wal::{StoreTargetAndLag, StoreWalProgresses, UpdateWalError, WalCache, WalProgressTargets},
+    wal::{StoreTargetAndLag, StoreWalProgresses, UpdateWalError, WalProgressTargets},
     wal_spool::{TempLocalObjectWriter, create_temp_wal_spool_object, spool_dir_for_store},
 };
 
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
-const APPLY_BATCH_CHANNEL_CAPACITY: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestFetchPhase {
@@ -55,20 +55,20 @@ pub(crate) struct RequestFetch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WalFetchSource {
     Store,
-    S3,
+    Dfs,
 }
 
 impl WalFetchSource {
     fn as_str(&self) -> &'static str {
         match self {
             WalFetchSource::Store => "store",
-            WalFetchSource::S3 => "s3",
+            WalFetchSource::Dfs => "dfs",
         }
     }
 }
 
 pub(crate) enum FetchedWalItem {
-    Spool {
+    Wal {
         store_id: u64,
         epoch: u32,
         start_off: u64,
@@ -76,7 +76,7 @@ pub(crate) enum FetchedWalItem {
         rotate: bool,
         size: u64,
         source: WalFetchSource,
-        spool: TempLocalObject,
+        data: FetchedWalData,
     },
     ForceAdvance {
         store_id: u64,
@@ -84,6 +84,13 @@ pub(crate) enum FetchedWalItem {
         offset: u64,
     },
 }
+
+pub(crate) enum FetchedWalData {
+    Spool(TempLocalObject),
+    SharedSpool(SharedWal),
+}
+
+pub(crate) type SharedWal = Arc<Mutex<AssembledWalData>>;
 
 pub(crate) struct FetchedWalsBatch {
     pub(crate) items: Vec<FetchedWalItem>,
@@ -178,15 +185,13 @@ trait WalFetcherIo: Send + Sync {
         spool_dir: &Path,
     ) -> Result<(StatusCode, TempLocalObject, u64 /* read_len */)>;
 
-    async fn fetch_from_s3(
+    async fn fetch_from_dfs(
         &self,
         store_id: u64,
         epoch_id: u32,
-        start_off: u64,
         target: StoreProgress,
-        spool_dir: &Path,
     ) -> Result<(
-        TempLocalObject,
+        SharedWal,
         u64,  // end_off
         bool, // rotate
     )>;
@@ -194,6 +199,39 @@ trait WalFetcherIo: Send + Sync {
 
 struct RealWalFetcherIo {
     inner: Arc<RealWalFetcherIoInner>,
+}
+
+#[derive(Default)]
+struct WalCache {
+    inner: HashMap<u64 /* store_id */, Option<(u32 /* epoch_id */, SharedWal)>>,
+}
+
+impl WalCache {
+    fn ensure_store(&mut self, store_id: u64) {
+        self.inner.entry(store_id).or_insert(None);
+    }
+
+    fn get(&self, store_id: u64, epoch: u32) -> Option<SharedWal> {
+        let entry = self.inner.get(&store_id)?.as_ref()?;
+        if entry.0 != epoch {
+            return None;
+        }
+        Some(entry.1.clone())
+    }
+
+    fn put(&mut self, store_id: u64, epoch: u32, wal_data: SharedWal) {
+        self.inner.insert(store_id, Some((epoch, wal_data)));
+    }
+
+    fn remove_cache(&mut self, store_id: u64) {
+        if let Some(entry) = self.inner.get_mut(&store_id) {
+            entry.take();
+        }
+    }
+
+    fn contains_store(&self, store_id: u64) -> bool {
+        self.inner.contains_key(&store_id)
+    }
 }
 
 impl RealWalFetcherIo {
@@ -221,39 +259,15 @@ impl RealWalFetcherIo {
             .join("cache")
     }
 
-    fn copy_reader_to_temp_obj<R: io::Read>(
-        mut reader: R,
-        mut obj: TempLocalObject,
-    ) -> Result<TempLocalObject> {
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| -> Error { box_err!("read wal chunk failed: {:?}", e) })?;
-            if n == 0 {
-                break;
-            }
-            obj.write_all(&buf[..n])
-                .map_err(|e| -> Error { box_err!("write wal spool failed: {:?}", e) })?;
-        }
-        obj.flush()
-            .map_err(|e| -> Error { box_err!("flush wal spool failed: {:?}", e) })?;
-        obj.close();
-        Ok(obj)
-    }
-
-    fn take_or_fetch_epoch_wal_from_s3(
-        &self,
-        store_id: u64,
-        epoch_id: u32,
-    ) -> Result<AssembledWalData> {
-        if let Some(wal) = self.inner.wal_cache.lock().take(store_id, epoch_id) {
+    fn take_or_fetch_epoch_wal_from_dfs(&self, store_id: u64, epoch_id: u32) -> Result<SharedWal> {
+        if let Some(wal) = self.inner.wal_cache.lock().get(store_id, epoch_id) {
             return Ok(wal);
         }
 
         let cache_dir = self.store_cache_dir(store_id);
         if !self.inner.wal_cache.lock().contains_store(store_id) {
             box_try!(std::fs::create_dir_all(&cache_dir));
+            self.inner.wal_cache.lock().ensure_store(store_id);
         }
 
         let collect_ctx = CollectWalChunksContext {
@@ -274,7 +288,12 @@ impl RealWalFetcherIo {
 
         let mut epoch_wal = assemble_wal_chunks(chunks, false)?;
         epoch_wal.freeze();
-        Ok(epoch_wal)
+        let wal_data = Arc::new(Mutex::new(epoch_wal));
+        self.inner
+            .wal_cache
+            .lock()
+            .put(store_id, epoch_id, wal_data.clone());
+        Ok(wal_data)
     }
 }
 
@@ -322,52 +341,34 @@ impl WalFetcherIo for RealWalFetcherIo {
         Ok((status, obj, read_len))
     }
 
-    async fn fetch_from_s3(
+    async fn fetch_from_dfs(
         &self,
         store_id: u64,
         epoch_id: u32,
-        start_off: u64,
         target: StoreProgress,
-        spool_dir: &Path,
-    ) -> Result<(TempLocalObject, u64, bool)> {
+    ) -> Result<(SharedWal, u64, bool)> {
         let inner = self.inner.clone();
-        let spool_dir = spool_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(TempLocalObject, u64, bool)> {
+        tokio::task::spawn_blocking(move || -> Result<(SharedWal, u64, bool)> {
             let io = RealWalFetcherIo { inner };
 
-            let mut wal_data = io.take_or_fetch_epoch_wal_from_s3(store_id, epoch_id)?;
+            let wal_data = io.take_or_fetch_epoch_wal_from_dfs(store_id, epoch_id)?;
+            let wal_len = { wal_data.lock().len() };
             let end_off = if epoch_id == target.epoch {
                 target.offset
             } else {
-                wal_data.len()
+                wal_len
             };
-            let rotate = end_off == wal_data.len(); // `wal_data` must be a complete epoch.
-            let res = (|| -> Result<TempLocalObject> {
-                let reader = wal_data.range_reader(start_off, end_off)?;
-                let obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
-                RealWalFetcherIo::copy_reader_to_temp_obj(reader, obj)
-            })();
+            let rotate = end_off == wal_len; // `wal_data` must be a complete epoch.
 
-            // Keep the per-store epoch cache unless we have successfully spooled and
-            // observed that this epoch is complete.
-            let mut cache = io.inner.wal_cache.lock();
-            match (res, rotate) {
-                (Ok(obj), true) => {
-                    cache.remove_cache(store_id);
-                    Ok((obj, end_off, rotate))
-                }
-                (Ok(obj), false) => {
-                    cache.put(store_id, epoch_id, wal_data);
-                    Ok((obj, end_off, rotate))
-                }
-                (Err(err), _) => {
-                    cache.put(store_id, epoch_id, wal_data);
-                    Err(err)
-                }
+            // Keep the per-store epoch cache unless we are sure this epoch is complete.
+            if rotate {
+                io.inner.wal_cache.lock().remove_cache(store_id);
             }
+
+            Ok((wal_data, end_off, rotate))
         })
         .await
-        .map_err(|e| -> Error { box_err!("fetch wal from s3 task join failed: {:?}", e) })?
+        .map_err(|e| -> Error { box_err!("fetch wal from dfs task join failed: {:?}", e) })?
     }
 }
 
@@ -659,7 +660,7 @@ impl WalFetcher {
             match task {
                 Ok(Ok(item)) => {
                     // Update predicted progress for finish decision.
-                    if let FetchedWalItem::Spool {
+                    if let FetchedWalItem::Wal {
                         store_id,
                         epoch,
                         end_off,
@@ -755,6 +756,16 @@ async fn fetch_one_store(
     });
     let start_time = tikv_util::time::Instant::now_coarse();
 
+    let store_id_str = store_id.to_string();
+    let record_store_metrics = |result: &'static str| {
+        crate::metrics::REP_UPDATE_STORE_COUNTER
+            .with_label_values(&[&store_id_str, result])
+            .inc();
+        crate::metrics::REP_UPDATE_STORE_DURATION
+            .with_label_values(&[&store_id_str])
+            .observe(start_time.saturating_elapsed().as_secs_f64());
+    };
+
     let (epoch_id, start_off) = (current.epoch, current.offset);
     let end_off = if epoch_id < target.epoch {
         0
@@ -762,39 +773,39 @@ async fn fetch_one_store(
         target.offset
     };
 
-    // Use S3/DFS when store is missing or WAL is near overwritten.
+    // Use DFS when store is missing or WAL is near overwritten.
     if store_status_addr.is_none()
         || epoch_id <= near_overwritten_epoch(target.epoch, MIN_EPOCH_ROTATE_LEN)
     {
-        return match io
-            .fetch_from_s3(store_id, epoch_id, start_off, target, &spool_dir)
-            .await
-        {
-            Ok((spool, effective_end_off, rotate)) => {
+        return match io.fetch_from_dfs(store_id, epoch_id, target).await {
+            Ok((wal_data, effective_end_off, rotate)) => {
                 let size = effective_end_off.saturating_sub(start_off);
                 crate::metrics::REP_UPDATE_STORE_FETCH_DURATION
-                    .with_label_values(&[WalFetchSource::S3.as_str()])
+                    .with_label_values(&[WalFetchSource::Dfs.as_str()])
                     .observe(start_time.saturating_elapsed().as_secs_f64());
                 crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
-                    .with_label_values(&[WalFetchSource::S3.as_str()])
+                    .with_label_values(&[WalFetchSource::Dfs.as_str()])
                     .inc_by(size);
-                Ok(FetchedWalItem::Spool {
+                Ok(FetchedWalItem::Wal {
                     store_id,
                     epoch: epoch_id,
                     start_off,
                     end_off: effective_end_off,
                     rotate,
                     size,
-                    source: WalFetchSource::S3,
-                    spool,
+                    source: WalFetchSource::Dfs,
+                    data: FetchedWalData::SharedSpool(wal_data),
                 })
             }
-            Err(err) => Err((store_id, target, err)),
+            Err(err) => {
+                record_store_metrics(error_label(&err));
+                Err((store_id, target, err))
+            }
         };
     }
 
     let status_addr = store_status_addr.unwrap();
-    let (status, spool, read_len) = io
+    let (status, spool, read_len) = match io
         .fetch_from_store(
             store_id,
             &status_addr,
@@ -804,30 +815,40 @@ async fn fetch_one_store(
             &spool_dir,
         )
         .await
-        .map_err(|err| (store_id, target, err))?;
+    {
+        Ok(res) => res,
+        Err(err) => {
+            record_store_metrics(error_label(&err));
+            return Err((store_id, target, err));
+        }
+    };
 
     if status == StatusCode::GONE {
         drop(spool);
-        let (spool, effective_end_off, rotate) = io
-            .fetch_from_s3(store_id, epoch_id, start_off, target, &spool_dir)
-            .await
-            .map_err(|err| (store_id, target, err))?;
+        let (wal_data, effective_end_off, rotate) =
+            match io.fetch_from_dfs(store_id, epoch_id, target).await {
+                Ok(res) => res,
+                Err(err) => {
+                    record_store_metrics(error_label(&err));
+                    return Err((store_id, target, err));
+                }
+            };
         let size = effective_end_off.saturating_sub(start_off);
         crate::metrics::REP_UPDATE_STORE_FETCH_DURATION
-            .with_label_values(&[WalFetchSource::S3.as_str()])
+            .with_label_values(&[WalFetchSource::Dfs.as_str()])
             .observe(start_time.saturating_elapsed().as_secs_f64());
         crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
-            .with_label_values(&[WalFetchSource::S3.as_str()])
+            .with_label_values(&[WalFetchSource::Dfs.as_str()])
             .inc_by(size);
-        return Ok(FetchedWalItem::Spool {
+        return Ok(FetchedWalItem::Wal {
             store_id,
             epoch: epoch_id,
             start_off,
             end_off: effective_end_off,
             rotate,
             size,
-            source: WalFetchSource::S3,
-            spool,
+            source: WalFetchSource::Dfs,
+            data: FetchedWalData::SharedSpool(wal_data),
         });
     }
 
@@ -836,6 +857,7 @@ async fn fetch_one_store(
         let err_prefix = read_file_prefix(spool.path.as_ref(), 8 * 1024)
             .unwrap_or_else(|_| "<failed to read error body>".to_string());
         drop(spool);
+        record_store_metrics("error");
         return Err((
             store_id,
             target,
@@ -856,7 +878,7 @@ async fn fetch_one_store(
     crate::metrics::REP_UPDATE_STORE_FETCH_BYTES
         .with_label_values(&[WalFetchSource::Store.as_str()])
         .inc_by(read_len);
-    Ok(FetchedWalItem::Spool {
+    Ok(FetchedWalItem::Wal {
         store_id,
         epoch: epoch_id,
         start_off,
@@ -864,7 +886,7 @@ async fn fetch_one_store(
         rotate,
         size: read_len,
         source: WalFetchSource::Store,
-        spool,
+        data: FetchedWalData::Spool(spool),
     })
 }
 
@@ -900,13 +922,11 @@ fn get_decreasing_stores_lag(
             let epoch_lag = target.epoch.saturating_sub(current.epoch);
             let offset_lag = target.offset as i64 - current.offset as i64;
             StoreTargetAndLag {
-                target: Some(*target),
                 epoch_lag,
                 offset_lag,
             }
         } else {
             StoreTargetAndLag {
-                target: None,
                 epoch_lag: 0,
                 offset_lag: 0,
             }
@@ -914,6 +934,17 @@ fn get_decreasing_stores_lag(
         lags.push((store_id, target_and_lag));
     }
     lags.sort_by(|m, n| n.1.compare(&m.1)); // Decreasing sort.
+
+    // Report lags.
+    for (store_id, lag) in &lags {
+        if targets.get(store_id).is_some_and(|t| t.is_some()) {
+            let store_id_str = store_id.to_string();
+            REP_UPDATE_STORE_EPOCH_LAG
+                .with_label_values(&[&store_id_str])
+                .set(lag.epoch_lag as i64);
+        }
+    }
+
     lags
 }
 
@@ -1169,15 +1200,13 @@ mod tests {
             Ok((StatusCode::PARTIAL_CONTENT, obj, read_len))
         }
 
-        async fn fetch_from_s3(
+        async fn fetch_from_dfs(
             &self,
             _store_id: u64,
             _epoch_id: u32,
-            _start_off: u64,
             _target: StoreProgress,
-            _spool_dir: &Path,
-        ) -> Result<(TempLocalObject, u64, bool)> {
-            Err(box_err!("unexpected s3 fetch in test"))
+        ) -> Result<(SharedWal, u64, bool)> {
+            Err(box_err!("unexpected dfs fetch in test"))
         }
     }
 

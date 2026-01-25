@@ -14,9 +14,7 @@ use collections::{HashMap, HashMapExt, HashSet};
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use merged_engine::StoreProgress;
-use native_br::{
-    backup::IncrementalBackupFile, common::get_all_incremental_backups, wal::AssembledWalData,
-};
+use native_br::{backup::IncrementalBackupFile, common::get_all_incremental_backups};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use protobuf::Message;
 use rfengine::service_worker::WalProgress;
@@ -38,18 +36,11 @@ const MAX_PENDING_TARGETS: usize = 64;
 
 const SEARCH_BACKUPS_LIMIT: usize = 50;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StoreEpochId {
-    pub(crate) store_id: u64,
-    pub(crate) epoch: u32,
-}
-
 // None: When the store is not ready.
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
 
 #[derive(Debug)]
 pub(crate) struct StoreTargetAndLag {
-    pub(crate) target: Option<StoreProgress>,
     pub(crate) epoch_lag: u32,
     pub(crate) offset_lag: i64, // Can be negative.
 }
@@ -514,76 +505,10 @@ impl WalProgressFetcher {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct WalCache {
-    inner: HashMap<u64 /* store_id */, Option<(u32 /* epoch_id */, AssembledWalData)>>,
-}
-
-impl WalCache {
-    pub(crate) fn get_mut(&mut self, store_id: u64, epoch: u32) -> Option<&mut AssembledWalData> {
-        let entry = self.inner.get_mut(&store_id)?.as_mut()?;
-        if entry.0 != epoch {
-            debug_assert!(false);
-            None
-        } else {
-            Some(&mut entry.1)
-        }
-    }
-
-    pub(crate) fn take(&mut self, store_id: u64, epoch: u32) -> Option<AssembledWalData> {
-        let slot = self.inner.get_mut(&store_id)?;
-        let taken = slot.take()?;
-        if taken.0 != epoch {
-            // Put it back for later epochs.
-            *slot = Some(taken);
-            return None;
-        }
-        Some(taken.1)
-    }
-
-    pub(crate) fn insert(&mut self, store_id: u64, epoch: u32, wal_data: AssembledWalData) {
-        self.inner.insert(store_id, Some((epoch, wal_data)));
-    }
-
-    pub(crate) fn put(&mut self, store_id: u64, epoch: u32, wal_data: AssembledWalData) {
-        self.insert(store_id, epoch, wal_data);
-    }
-
-    pub(crate) fn remove_cache(&mut self, store_id: u64) {
-        if let Some(entry) = self.inner.get_mut(&store_id) {
-            entry.take();
-        }
-    }
-
-    pub(crate) fn contains_store(&self, store_id: u64) -> bool {
-        self.inner.contains_key(&store_id)
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct UpdateWalError {
     pub(crate) err: Error,
     pub(crate) target: Option<StoreProgress>,
-}
-
-#[derive(Debug)]
-pub(crate) enum UpdateWalResult {
-    Finished {
-        wal_size: u64,
-        errors: Vec<UpdateWalError>, // Finished with errors when not empty.
-    },
-    NotFinished {
-        wal_size: u64,
-    },
-}
-
-impl UpdateWalResult {
-    pub(crate) fn metric_label(&self) -> &'static str {
-        match self {
-            Self::Finished { .. } => "finished",
-            Self::NotFinished { .. } => "not_finished",
-        }
-    }
 }
 
 fn filter_stores(
