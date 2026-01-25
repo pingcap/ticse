@@ -23,15 +23,14 @@ use rfengine::service_worker::WalProgress;
 use security::HttpClient;
 use tikv_util::{box_err, box_try, box_try_join, debug, error, info, time::Instant, trace, warn};
 use tokio::{
-    sync::{Mutex, mpsc},
+    sync::{mpsc, watch},
     task::JoinSet,
 };
 use txn_types::TimeStamp;
 
 use crate::{
-    Error, ReplicationWorkerConfig, Result,
-    metrics::REP_FEATCH_WAL_TARGET_COUNTER,
-    util::{ArcTimeStamp, send_request_to_store},
+    Error, ReplicationWorkerConfig, Result, metrics::REP_FEATCH_WAL_TARGET_COUNTER,
+    util::send_request_to_store,
 };
 
 const MAX_PENDING_TARGETS: usize = 64;
@@ -46,6 +45,12 @@ pub(crate) struct StoreEpochId {
 
 // None: When the store is not ready.
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
+
+#[derive(Debug)]
+pub(crate) struct WalTarget {
+    pub(crate) ts: TimeStamp,
+    pub(crate) store_targets: StoreWalProgresses,
+}
 
 #[derive(Debug)]
 pub(crate) struct StoreTargetAndLag {
@@ -63,19 +68,35 @@ impl StoreTargetAndLag {
 }
 
 #[derive(Clone)]
-pub(crate) struct WalProgressTargets {
-    tx: mpsc::UnboundedSender<(TimeStamp, StoreWalProgresses)>,
-    rx: Arc<Mutex<mpsc::UnboundedReceiver<(TimeStamp, StoreWalProgresses)>>>,
+pub(crate) struct WalTargetSender {
+    tx: mpsc::UnboundedSender<WalTarget>,
     pending_count: Arc<AtomicUsize>,
 }
 
-impl WalProgressTargets {
-    pub(crate) fn push_back(
+pub(crate) struct WalTargetReceiver {
+    rx: mpsc::UnboundedReceiver<WalTarget>,
+    pending_count: Arc<AtomicUsize>,
+}
+
+pub(crate) fn wal_target_channel() -> (WalTargetSender, WalTargetReceiver) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let pending_count = Arc::new(AtomicUsize::new(0));
+    (
+        WalTargetSender {
+            tx,
+            pending_count: pending_count.clone(),
+        },
+        WalTargetReceiver { rx, pending_count },
+    )
+}
+
+impl WalTargetSender {
+    pub(crate) fn send(
         &self,
-        target: (TimeStamp, StoreWalProgresses),
-    ) -> std::result::Result<(), mpsc::error::SendError<(TimeStamp, StoreWalProgresses)>> {
+        item: WalTarget,
+    ) -> std::result::Result<(), mpsc::error::SendError<WalTarget>> {
         self.pending_count.fetch_add(1, Ordering::Relaxed);
-        match self.tx.send(target) {
+        match self.tx.send(item) {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.pending_count.fetch_sub(1, Ordering::Relaxed);
@@ -84,13 +105,12 @@ impl WalProgressTargets {
         }
     }
 
-    pub(crate) async fn pop_front(&self) -> Option<(TimeStamp, StoreWalProgresses)> {
-        let mut rx = self.rx.lock().await;
-        let item = rx.recv().await;
-        if item.is_some() {
-            self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        }
-        item
+    pub(crate) fn send_target(
+        &self,
+        ts: TimeStamp,
+        store_targets: StoreWalProgresses,
+    ) -> std::result::Result<(), mpsc::error::SendError<WalTarget>> {
+        self.send(WalTarget { ts, store_targets })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -98,21 +118,33 @@ impl WalProgressTargets {
     }
 }
 
-impl Default for WalProgressTargets {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Self {
-            tx,
-            rx: Arc::new(Mutex::new(rx)),
-            pending_count: Arc::new(AtomicUsize::new(0)),
+impl WalTargetReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<WalTarget> {
+        let item = self.rx.recv().await;
+        if item.is_some() {
+            self.pending_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        item
+    }
+}
+
+pub(crate) struct WalTargetFetcherHandle {
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
+impl WalTargetFetcherHandle {
+    pub(crate) async fn wait(self) {
+        if let Err(err) = self.join_handle.await
+            && err.is_panic()
+        {
+            panic!("WalTargetFetcher panic: {err:?}");
         }
     }
 }
 
-pub(crate) struct WalProgressFetcher {
+pub(crate) struct WalTargetFetcher {
     pd: Arc<dyn PdClient>,
-    synced_target_ts: ArcTimeStamp,
-    timeout: Duration,
+    track_wal_progress_timeout: Duration,
     tolerate_store_err: bool,
     thread_pool: tokio::runtime::Handle,
     fs: Arc<dyn Dfs>,
@@ -133,21 +165,20 @@ pub(crate) struct WalProgressFetcher {
     fetch_wal_target_from_backup: bool,
 }
 
-impl WalProgressFetcher {
-    pub(crate) fn run(
+impl WalTargetFetcher {
+    pub(crate) fn spawn(
         pd: Arc<dyn PdClient>,
-        synced_target_ts: ArcTimeStamp,
-        timeout: Duration,
+        synced_target_ts: TimeStamp,
         config: &ReplicationWorkerConfig,
         thread_pool: tokio::runtime::Handle,
         fs: Arc<dyn Dfs>,
-        targets: WalProgressTargets,
-    ) {
+        target_tx: WalTargetSender,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> WalTargetFetcherHandle {
         let interval = config.sync_interval.0;
         let fetcher = Arc::new(Self::new(
             pd.clone(),
-            synced_target_ts,
-            timeout,
+            config.track_wal_progress_timeout.0,
             config.tolerate_store_err,
             thread_pool.clone(),
             fs.clone(),
@@ -156,32 +187,45 @@ impl WalProgressFetcher {
             config.max_wal_target_time_span.0,
             config.fetch_wal_target_from_backup,
         ));
-        let mut last_target_ts = None;
+        let mut last_target_ts = synced_target_ts;
         let mut skipped_stores = SkippedStores::new(
             pd,
             config.skip_store_addr_keywords.clone(),
             config.min_wal_target_time_span.0,
         );
-        thread_pool.spawn(async move {
+        let join_handle = thread_pool.spawn(async move {
             loop {
+                if *stop_rx.borrow() {
+                    info!("WalTargetFetcher: stop requested, exit");
+                    return;
+                }
+
                 let start_time = Instant::now_coarse();
 
-                match fetcher
-                    .fetch_target_ts_and_progress(&targets, last_target_ts, &mut skipped_stores)
-                    .await
-                {
-                    Ok(Some((ts, progress))) => {
-                        if let Err(mpsc::error::SendError((_ts, _progress))) =
-                            targets.push_back((ts, progress))
-                        {
-                            info!("WalProgressFetcher: targets channel closed, exit");
+                let fetch_res = tokio::select! {
+                    res = fetcher.fetch_target_ts_and_progress(&target_tx, last_target_ts, &mut skipped_stores) => res,
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            info!("WalTargetFetcher: stop requested, exit");
                             return;
                         }
-                        last_target_ts = Some(ts);
+                        continue;
+                    }
+                };
+
+                match fetch_res {
+                    Ok(Some((ts, targets))) => {
+                        if let Err(mpsc::error::SendError(_item)) =
+                            target_tx.send_target(ts, targets)
+                        {
+                            info!("WalTargetFetcher: targets channel closed, exit");
+                            return;
+                        }
+                        last_target_ts = ts;
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        error!("WalProgressFetcher: fetch target failed: {:?}", err);
+                        error!("WalTargetFetcher: fetch target failed: {:?}", err);
                         REP_FEATCH_WAL_TARGET_COUNTER
                             .with_label_values(&["error", ""])
                             .inc();
@@ -189,15 +233,23 @@ impl WalProgressFetcher {
                 }
 
                 let elapsed = start_time.saturating_elapsed();
-                tokio::time::sleep(interval.saturating_sub(elapsed)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(interval.saturating_sub(elapsed)) => {}
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            info!("WalTargetFetcher: stop requested, exit");
+                            return;
+                        }
+                    }
+                }
             }
         });
+        WalTargetFetcherHandle { join_handle }
     }
 
     fn new(
         pd: Arc<dyn PdClient>,
-        synced_target_ts: ArcTimeStamp,
-        timeout: Duration,
+        track_wal_progress_timeout: Duration,
         tolerate_store_err: bool,
         thread_pool: tokio::runtime::Handle,
         fs: Arc<dyn Dfs>,
@@ -212,8 +264,7 @@ impl WalProgressFetcher {
             .unwrap();
         Self {
             pd,
-            synced_target_ts,
-            timeout,
+            track_wal_progress_timeout,
             tolerate_store_err,
             http_client,
             thread_pool,
@@ -231,14 +282,14 @@ impl WalProgressFetcher {
 
     async fn fetch_target_ts_and_progress(
         self: &Arc<Self>,
-        targets: &WalProgressTargets,
-        last_target_ts: Option<TimeStamp>,
+        target_tx: &WalTargetSender,
+        last_target_ts: TimeStamp,
         skipped_stores: &mut SkippedStores,
     ) -> Result<Option<(TimeStamp, StoreWalProgresses)>> {
-        if targets.len() >= MAX_PENDING_TARGETS {
+        if target_tx.len() >= MAX_PENDING_TARGETS {
             debug!(
-                "WalProgressFetcher: skip fetch, too many pending targets: {}",
-                targets.len()
+                "WalTargetFetcher: skip fetch, too many pending targets: {}",
+                target_tx.len()
             );
             REP_FEATCH_WAL_TARGET_COUNTER
                 .with_label_values(&["warn", "too_many_pending"])
@@ -246,7 +297,6 @@ impl WalProgressFetcher {
             return Ok(None);
         }
 
-        let last_target_ts = last_target_ts.unwrap_or_else(|| self.synced_target_ts.get());
         debug_assert!(!last_target_ts.is_zero());
 
         if self.should_fetch_from_backup(last_target_ts) {
@@ -312,7 +362,7 @@ impl WalProgressFetcher {
                     );
                 }
                 Err(err) => {
-                    warn!("WalProgressFetcher: fetch from rfengine failed: {:?}", err; "store" => store_id);
+                    warn!("WalTargetFetcher: fetch from rfengine failed: {:?}", err; "store" => store_id);
                     progresses.insert(store_id, None);
                     errors.push(err);
                 }
@@ -323,7 +373,7 @@ impl WalProgressFetcher {
             return Err(errors.pop().unwrap());
         }
 
-        debug!("WalProgressFetcher: fetched from rfengine";
+        debug!("WalTargetFetcher: fetched from rfengine";
             "target_ts" => ?target_ts,
             "progresses" => ?progresses,
             "last_target_ts" => ?last_target_ts,
@@ -352,7 +402,8 @@ impl WalProgressFetcher {
         let req = http::Request::post(&uri)
             .body(serde_json::to_vec(&track_req).unwrap().into())
             .unwrap();
-        let (status, data) = send_request_to_store(req, &self.http_client, self.timeout).await?;
+        let (status, data) =
+            send_request_to_store(req, &self.http_client, self.track_wal_progress_timeout).await?;
         if !status.is_success() {
             let err_str = String::from_utf8_lossy(&data);
             return Err(box_err!(
@@ -422,7 +473,7 @@ impl WalProgressFetcher {
             );
         }
 
-        info!("WalProgressFetcher: fetched from backup";
+        info!("WalTargetFetcher: fetched from backup";
             "target_ts" => ?target_ts,
             "progresses" => ?progresses,
             "last_target_ts" => ?last_target_ts,
@@ -458,7 +509,7 @@ impl WalProgressFetcher {
             )
             .await
         );
-        debug!("WalProgressFetcher: search_for_valid_backup, candidates: {:?}", files;
+        debug!("WalTargetFetcher: search_for_valid_backup, candidates: {:?}", files;
             "start_datetime" => ?start_datetime, "max_backup" => ?max_backup);
         let mut candidates = 0;
         for backup_file in files {
@@ -484,7 +535,7 @@ impl WalProgressFetcher {
                 return Ok((backup_file, backup_meta));
             }
 
-            debug!("WalProgressFetcher: backup is invalid";
+            debug!("WalTargetFetcher: backup is invalid";
                 "meta" => %backup_meta, "last_target_ts" => ?last_target_ts);
             REP_FEATCH_WAL_TARGET_COUNTER
                 .with_label_values(&["info", "invalid_backup"])
@@ -493,7 +544,7 @@ impl WalProgressFetcher {
 
         // No valid backup, the replication will stop.
         // Should send an alarm.
-        error!("WalProgressFetcher: no valid backup";
+        error!("WalTargetFetcher: no valid backup";
             "last_target_ts" => ?last_target_ts, "start_datetime" => ?start_datetime,
             "candidates" => candidates);
         REP_FEATCH_WAL_TARGET_COUNTER

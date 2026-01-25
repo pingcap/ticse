@@ -25,18 +25,23 @@ use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rfengine::MIN_EPOCH_ROTATE_LEN;
 use tikv_util::{box_err, box_try, info, warn};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::sync::{
+    mpsc::{self, error::TryRecvError},
+    watch,
+};
 use txn_types::TimeStamp;
 
 use crate::{
     Error, ReplicationWorkerConfig, Result,
-    util::{ArcTimeStamp, send_request_to_store_with_writer},
-    wal::{StoreTargetAndLag, StoreWalProgresses, UpdateWalError, WalCache, WalProgressTargets},
+    util::send_request_to_store_with_writer,
+    wal::{
+        StoreTargetAndLag, StoreWalProgresses, UpdateWalError, WalCache, WalTarget,
+        WalTargetFetcher, WalTargetFetcherHandle, WalTargetReceiver, wal_target_channel,
+    },
     wal_spool::{TempLocalObjectWriter, create_temp_wal_spool_object, spool_dir_for_store},
 };
 
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
-const APPLY_BATCH_CHANNEL_CAPACITY: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestFetchPhase {
@@ -46,10 +51,13 @@ pub(crate) enum RequestFetchPhase {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RequestFetch {
-    pub(crate) phase: RequestFetchPhase,
-    pub(crate) store_progresses: Vec<StoreProgress>,
-    pub(crate) advanced_target_ts: Option<TimeStamp>,
+pub(crate) enum WalFetcherRequest {
+    Fetch {
+        phase: RequestFetchPhase,
+        store_progresses: Vec<StoreProgress>,
+        advanced_target_ts: Option<TimeStamp>,
+    },
+    Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,22 +99,39 @@ pub(crate) struct FetchedWalsBatch {
 }
 
 pub(crate) struct WalFetcherHandle {
-    request_tx: mpsc::UnboundedSender<RequestFetch>,
-    apply_batch_rx: mpsc::UnboundedReceiver<FetchedWalsBatch>,
+    request_tx: mpsc::UnboundedSender<WalFetcherRequest>,
+    wals_batch_rx: mpsc::UnboundedReceiver<FetchedWalsBatch>,
+    join_handle: tokio::task::JoinHandle<()>,
+
+    target_stop_tx: watch::Sender<bool>,
+    target_fetcher: WalTargetFetcherHandle,
 }
 
 impl WalFetcherHandle {
-    pub(crate) fn request_tx(&self) -> &mpsc::UnboundedSender<RequestFetch> {
+    pub(crate) fn request_tx(&self) -> &mpsc::UnboundedSender<WalFetcherRequest> {
         &self.request_tx
     }
 
     pub(crate) fn try_recv_batch(&mut self) -> Result<Option<FetchedWalsBatch>> {
-        match self.apply_batch_rx.try_recv() {
+        match self.wals_batch_rx.try_recv() {
             Ok(batch) => Ok(Some(batch)),
-            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                Err(Error::Stopped("WAL fetcher stopped".into()))
-            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Error::Stopped("WalFetcher stopped".into())),
+        }
+    }
+
+    pub(crate) async fn shutdown(self) {
+        let _ = self.request_tx.send(WalFetcherRequest::Stop);
+        let _ = self.target_stop_tx.send(true);
+
+        let join_res = self.join_handle.await;
+
+        self.target_fetcher.wait().await;
+
+        if let Err(err) = join_res
+            && err.is_panic()
+        {
+            panic!("WalFetcher panic: {err:?}");
         }
     }
 }
@@ -116,13 +141,24 @@ pub(crate) fn spawn_wal_fetcher(
     fs: Arc<dyn Dfs>,
     http_client: Arc<security::HttpClient>,
     worker_dir: PathBuf,
-    targets: WalProgressTargets,
-    synced_target_ts: ArcTimeStamp,
+    synced_target_ts: TimeStamp,
     config: &ReplicationWorkerConfig,
     handle: tokio::runtime::Handle,
 ) -> WalFetcherHandle {
     let (request_tx, request_rx) = mpsc::unbounded_channel();
-    let (apply_batch_tx, apply_batch_rx) = mpsc::unbounded_channel();
+    let (wals_batch_tx, wals_batch_rx) = mpsc::unbounded_channel();
+
+    let (target_tx, target_rx) = wal_target_channel();
+    let (target_stop_tx, target_stop_rx) = watch::channel(false);
+    let target_fetcher = WalTargetFetcher::spawn(
+        pd.clone(),
+        synced_target_ts,
+        config,
+        handle.clone(),
+        fs.clone(),
+        target_tx,
+        target_stop_rx,
+    );
 
     let io = Arc::new(RealWalFetcherIo::new(
         pd.clone(),
@@ -135,26 +171,28 @@ pub(crate) fn spawn_wal_fetcher(
         io,
         pd,
         worker_dir,
-        targets,
-        synced_target_ts,
+        target_rx,
         config.tolerate_store_err as usize,
         config.update_stores_wal_size_limit.as_memory_size(),
         config.tikv_rfengine_wal_size.0,
         config.max_fetch_concurrency,
-        apply_batch_tx,
+        wals_batch_tx,
         request_rx,
     );
-    handle.spawn(fetcher.run());
+    let join_handle = handle.spawn(fetcher.run());
 
     WalFetcherHandle {
         request_tx,
-        apply_batch_rx,
+        wals_batch_rx,
+        join_handle,
+        target_stop_tx,
+        target_fetcher,
     }
 }
 
 struct ActiveTarget {
     ts: TimeStamp,
-    targets: StoreWalProgresses,
+    store_targets: StoreWalProgresses,
     rr_cursor: usize,
     store_status_addr: HashMap<u64, String>,
     errors: HashMap<u64, UpdateWalError>,
@@ -162,7 +200,7 @@ struct ActiveTarget {
 
 impl ActiveTarget {
     fn store_count(&self) -> usize {
-        self.targets.len()
+        self.store_targets.len()
     }
 }
 
@@ -375,16 +413,15 @@ struct WalFetcher {
     io: Arc<dyn WalFetcherIo>,
     pd: Arc<dyn PdClient>,
     worker_dir: PathBuf,
-    targets: WalProgressTargets,
-    synced_target_ts: ArcTimeStamp,
+    target_rx: WalTargetReceiver,
 
     tolerate_store_err: usize,
     max_bytes_per_batch: u64,
     max_single_fetch_bytes: u64,
     max_fetch_concurrency: usize,
 
-    apply_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
-    request_rx: mpsc::UnboundedReceiver<RequestFetch>,
+    wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
+    request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
 
     active: Option<ActiveTarget>,
     /// True once a batch has been emitted and must not be followed by another
@@ -405,26 +442,24 @@ impl WalFetcher {
         io: Arc<dyn WalFetcherIo>,
         pd: Arc<dyn PdClient>,
         worker_dir: PathBuf,
-        targets: WalProgressTargets,
-        synced_target_ts: ArcTimeStamp,
+        target_rx: WalTargetReceiver,
         tolerate_store_err: usize,
         max_bytes_per_batch: u64,
         max_single_fetch_bytes: u64,
         max_fetch_concurrency: usize,
-        apply_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
-        request_rx: mpsc::UnboundedReceiver<RequestFetch>,
+        wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
+        request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
     ) -> Self {
         Self {
             io,
             pd,
             worker_dir,
-            targets,
-            synced_target_ts,
+            target_rx,
             tolerate_store_err,
             max_bytes_per_batch,
             max_single_fetch_bytes,
             max_fetch_concurrency: max_fetch_concurrency.max(1),
-            apply_batch_tx,
+            wals_batch_tx,
             request_rx,
             active: None,
             batch_inflight: false,
@@ -434,33 +469,50 @@ impl WalFetcher {
 
     async fn run(mut self) {
         while let Some(req) = self.request_rx.recv().await {
-            match self.handle_request(req).await {
-                Ok(()) => {}
-                Err(Error::Stopped(msg)) => {
-                    info!("WalFetch exit"; "cause" => msg);
+            match req {
+                WalFetcherRequest::Fetch {
+                    phase,
+                    store_progresses,
+                    advanced_target_ts,
+                } => match self
+                    .handle_fetch_request(phase, store_progresses, advanced_target_ts)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(Error::Stopped(msg)) => {
+                        info!("WalFetcher exit"; "cause" => msg);
+                        return;
+                    }
+                    Err(err) => {
+                        warn!("WalFetcher: handle request failed: {:?}", err);
+                    }
+                },
+                WalFetcherRequest::Stop => {
+                    info!("WalFetcher exit");
                     return;
-                }
-                Err(err) => {
-                    warn!("WalFetcher: handle request failed: {:?}", err);
                 }
             }
         }
     }
 
-    async fn handle_request(&mut self, req: RequestFetch) -> Result<()> {
-        self.merge_store_progresses(req.store_progresses);
+    async fn handle_fetch_request(
+        &mut self,
+        phase: RequestFetchPhase,
+        store_progresses: Vec<StoreProgress>,
+        advanced_target_ts: Option<TimeStamp>,
+    ) -> Result<()> {
+        self.merge_store_progresses(store_progresses);
 
-        if req.phase == RequestFetchPhase::Synced {
+        if phase == RequestFetchPhase::Synced {
             self.batch_inflight = false;
-            if let Some(ts) = req.advanced_target_ts {
-                self.synced_target_ts.set(ts);
+            if let Some(ts) = advanced_target_ts {
                 if self.active.as_ref().is_some_and(|t| t.ts == ts) {
                     self.active = None;
                 }
             }
         }
 
-        match req.phase {
+        match phase {
             RequestFetchPhase::Init => {
                 if self.batch_inflight {
                     return Ok(());
@@ -498,21 +550,27 @@ impl WalFetcher {
             return Ok(());
         }
         loop {
-            match timeout(Duration::from_secs(10), self.targets.pop_front()).await {
-                Ok(Some((ts, targets))) => {
-                    let store_status_addr = self.refresh_store_status_address_map().await?;
-                    self.active = Some(ActiveTarget {
-                        ts,
-                        targets,
-                        rr_cursor: 0,
-                        store_status_addr,
-                        errors: HashMap::default(),
-                    });
-                    return Ok(());
+            tokio::select! {
+                item = self.target_rx.recv() => {
+                    match item {
+                        Some(WalTarget { ts, store_targets }) => {
+                            let store_status_addr = self.refresh_store_status_address_map().await?;
+                            self.active = Some(ActiveTarget {
+                                ts,
+                                store_targets,
+                                rr_cursor: 0,
+                                store_status_addr,
+                                errors: HashMap::default(),
+                            });
+                            return Ok(());
+                        }
+                        None => return Err(Error::Stopped("WalTargetFetcher stopped".into())),
+                    }
                 }
-                Ok(None) => return Err(Error::Stopped("target fetcher stopped".into())),
-                Err(_) => warn!("WalFetcher: waiting for next target timeout, retry"),
-            }
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                    warn!("WalFetcher: no target");
+                }
+            };
         }
     }
 
@@ -569,7 +627,7 @@ impl WalFetcher {
         };
 
         if let Err(err) = self
-            .apply_batch_tx
+            .wals_batch_tx
             .send(FetchedWalsBatch { items, advance_to })
         {
             return Err(Error::Stopped(format!("send apply batch failed: {err}")));
@@ -584,7 +642,7 @@ impl WalFetcher {
         &mut self,
         active: &mut ActiveTarget,
     ) -> Result<(Vec<FetchedWalItem>, TargetDecision)> {
-        if active.targets.is_empty() {
+        if active.store_targets.is_empty() {
             // All stores are filter out.
             return Ok((Vec::new(), TargetDecision::Advance(active.ts)));
         }
@@ -595,12 +653,13 @@ impl WalFetcher {
         }
 
         let effective_concurrency = self.effective_concurrency(active.store_count());
-        let targets_and_lags = get_decreasing_stores_lag(&active.targets, &self.store_progresses);
+        let targets_and_lags =
+            get_decreasing_stores_lag(&active.store_targets, &self.store_progresses);
         let selected = select_round_robin_stores(
             &targets_and_lags,
             effective_concurrency,
             &self.store_progresses,
-            &active.targets,
+            &active.store_targets,
             &mut active.rr_cursor,
         );
 
@@ -608,7 +667,7 @@ impl WalFetcher {
         predicted.extend(self.store_progresses.iter().map(|(&k, &v)| (k, v)));
 
         // Pre-fill target-none errors.
-        for (&store_id, target) in &active.targets {
+        for (&store_id, target) in &active.store_targets {
             if target.is_none() {
                 active.errors.insert(
                     store_id,
@@ -622,7 +681,11 @@ impl WalFetcher {
 
         // Target-level drop: store-unhealthy beyond tolerance cannot be recovered for
         // this target.
-        let unhealthy_cnt = active.targets.values().filter(|t| t.is_none()).count();
+        let unhealthy_cnt = active
+            .store_targets
+            .values()
+            .filter(|t| t.is_none())
+            .count();
         if unhealthy_cnt > self.tolerate_store_err {
             // WAL target fetcher should not return such target.
             debug_assert!(false);
@@ -632,7 +695,7 @@ impl WalFetcher {
         let spool_dir_base = &self.worker_dir;
         let mut join_set = tokio::task::JoinSet::new();
         for store_id in selected {
-            let Some(target) = active.targets.get(&store_id).copied().flatten() else {
+            let Some(target) = active.store_targets.get(&store_id).copied().flatten() else {
                 continue;
             };
 
@@ -707,7 +770,7 @@ impl WalFetcher {
         // Decide whether the target can be advanced after applying this batch.
         let decision = decide_advance_to(
             active.ts,
-            &active.targets,
+            &active.store_targets,
             &predicted,
             &mut active.errors,
             self.tolerate_store_err,
@@ -1190,8 +1253,8 @@ mod tests {
         let start_off = 32 * 1024;
         let end_off = 96 * 1024;
 
-        let mut targets = StoreWalProgresses::default();
-        targets.insert(
+        let mut store_targets = StoreWalProgresses::default();
+        store_targets.insert(
             store_id,
             Some(StoreProgress {
                 store_id,
@@ -1200,8 +1263,10 @@ mod tests {
             }),
         );
 
-        let wal_targets = WalProgressTargets::default();
-        wal_targets.push_back((target_ts, targets.clone())).unwrap();
+        let (wal_targets_tx, wal_targets_rx) = wal_target_channel();
+        wal_targets_tx
+            .send_target(target_ts, store_targets.clone())
+            .unwrap();
 
         let (apply_batch_tx, mut apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
@@ -1210,8 +1275,7 @@ mod tests {
             Arc::new(FakeIo),
             Arc::new(TestPdClient::new(1, false)),
             dir.path().to_path_buf(),
-            wal_targets,
-            ArcTimeStamp::from(TimeStamp::new(1)),
+            wal_targets_rx,
             // tolerate_store_err
             0,
             // max_bytes_per_batch
@@ -1230,7 +1294,7 @@ mod tests {
         store_status_addr.insert(store_id, "http://127.0.0.1:0".to_string());
         fetcher.active = Some(ActiveTarget {
             ts: target_ts,
-            targets,
+            store_targets,
             rr_cursor: 0,
             store_status_addr,
             errors: HashMap::default(),
@@ -1238,15 +1302,15 @@ mod tests {
 
         // First Init => emit one batch.
         fetcher
-            .handle_request(RequestFetch {
-                phase: RequestFetchPhase::Init,
-                store_progresses: vec![StoreProgress {
+            .handle_fetch_request(
+                RequestFetchPhase::Init,
+                vec![StoreProgress {
                     store_id,
                     epoch: 1,
                     offset: start_off,
                 }],
-                advanced_target_ts: None,
-            })
+                None,
+            )
             .await
             .unwrap();
         let _batch1 = apply_batch_rx.recv().await.unwrap();
@@ -1255,15 +1319,15 @@ mod tests {
         // apply channel has been drained (the worker "received" the first batch
         // but hasn't synced yet).
         fetcher
-            .handle_request(RequestFetch {
-                phase: RequestFetchPhase::Init,
-                store_progresses: vec![StoreProgress {
+            .handle_fetch_request(
+                RequestFetchPhase::Init,
+                vec![StoreProgress {
                     store_id,
                     epoch: 1,
                     offset: start_off,
                 }],
-                advanced_target_ts: None,
-            })
+                None,
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -1275,7 +1339,7 @@ mod tests {
     #[test]
     fn test_merge_store_progresses_never_regresses() {
         let dir = test_util::temp_dir(Some("wal_fetcher_merge_progress"), false);
-        let wal_targets = WalProgressTargets::default();
+        let (_wal_targets_tx, wal_targets_rx) = wal_target_channel();
         let (apply_batch_tx, _apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
 
@@ -1283,8 +1347,7 @@ mod tests {
             Arc::new(FakeIo),
             Arc::new(TestPdClient::new(1, false)),
             dir.path().to_path_buf(),
-            wal_targets,
-            ArcTimeStamp::from(TimeStamp::new(1)),
+            wal_targets_rx,
             0,
             1,
             1,

@@ -115,12 +115,13 @@ pub struct ReplicationWorkerConfig {
     pub skip_store_addr_keywords: Vec<String>,
 
     /// The min/max time span of a WAL target since the last one. Ref:
-    /// WalProgressFetcher.
+    /// WalTargetFetcher.
     pub min_wal_target_time_span: ReadableDuration,
     pub max_wal_target_time_span: ReadableDuration,
     /// Whether to fetch WAL target from backup. Used to work around broken
     /// backups or bugs.
     pub fetch_wal_target_from_backup: bool,
+    pub track_wal_progress_timeout: ReadableDuration,
 
     pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
@@ -147,6 +148,7 @@ impl Default for ReplicationWorkerConfig {
             min_wal_target_time_span: ReadableDuration::minutes(5),
             max_wal_target_time_span: ReadableDuration::minutes(20),
             fetch_wal_target_from_backup: true,
+            track_wal_progress_timeout: ReadableDuration::secs(30),
             safepoint: Default::default(),
             merged_engine: Default::default(),
         }
