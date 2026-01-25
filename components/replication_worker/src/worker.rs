@@ -68,8 +68,8 @@ use crate::{
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
-        DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace, keyspace_prefix_len,
-        post_to_ticdc,
+        DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
+        keyspace_prefix_len, post_to_ticdc,
     },
     wal_fetcher::{
         FetchedWalData, FetchedWalItem, FetchedWalsBatch, RequestFetchPhase, WalFetcherHandle,
