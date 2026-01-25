@@ -616,6 +616,14 @@ fn compute_term_aligned_sub_offsets(
     dir: &super::BytesDirRO,
     sub_size: usize,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
+    // NOTE: Tantivy `.idx` (postings) starts with an 8-byte u64 header
+    // `total_num_tokens`. `term_info.postings_range` is relative to the
+    // postings body (see tantivy `InvertedIndexReader::new`), so we need to add
+    // the header length back to get offsets in the raw `.idx` file.
+    // The file format has been covered in e2e test, in case of future changes:
+    // test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub
+    const TANTIVY_IDX_HEADER_LEN: usize = 8;
+
     let idx_len = dir.idx.len();
     let pos_len = dir.pos.len();
 
@@ -646,15 +654,15 @@ fn compute_term_aligned_sub_offsets(
     let mut pos_offsets = if pos_len > 0 { vec![0u64] } else { Vec::new() };
     let mut idx_sub_start = 0usize;
     let mut pos_sub_start = 0usize;
-    let mut last_idx_term_end = 8usize;
+    let mut last_idx_term_end = TANTIVY_IDX_HEADER_LEN;
     let mut last_pos_term_end = 0usize;
 
     let mut stream = inv.terms().stream()?;
     while stream.advance() {
         let term_info = stream.value();
 
-        let idx_term_start = 8 + term_info.postings_range.start;
-        let idx_term_end = 8 + term_info.postings_range.end;
+        let idx_term_start = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start;
+        let idx_term_end = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end;
         if idx_term_start < last_idx_term_end
             || idx_term_end < idx_term_start
             || idx_term_start > idx_len
