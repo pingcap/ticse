@@ -68,19 +68,17 @@ use crate::{
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
-        ArcTimeStamp, DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc,
+        DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace, keyspace_prefix_len,
+        post_to_ticdc,
     },
-    wal::{WalProgressFetcher, WalProgressTargets},
     wal_fetcher::{
-        FetchedWalData, FetchedWalItem, FetchedWalsBatch, RequestFetch, RequestFetchPhase,
-        WalFetcherHandle, spawn_wal_fetcher,
+        FetchedWalData, FetchedWalItem, FetchedWalsBatch, RequestFetchPhase, WalFetcherHandle,
+        WalFetcherRequest, spawn_wal_fetcher,
     },
     wal_spool::cleanup_stale_wal_spool_dirs,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
-const TRACK_WAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
@@ -132,14 +130,9 @@ pub struct ReplicationWorker {
 
     last_update_ts: TimeStamp,
 
-    /// `synced_target_ts` used for notify `WalProgressFetcher` to get next
-    /// target from rfengine or backup (for the constraint of
-    /// `max_wal_target_time_span`).
-    ///
-    /// `last_update_ts` is not used for the notification because the advance of
-    /// `last_update_ts` depends on WAL targets.
-    synced_target_ts: ArcTimeStamp,
-    wal_progress_targets: WalProgressTargets,
+    /// Synced target timestamp of last run for initializing the
+    /// WalTargetFetcher.
+    init_target_ts: TimeStamp,
     wal_fetcher: Option<WalFetcherHandle>,
     pending_wals_batch: Option<PendingWalsBatch>,
     incr_scan_concurrency_limit: Arc<Semaphore>,
@@ -196,7 +189,7 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
-        let synced_target_ts = merged_engine.get_synced_target_ts();
+        let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -292,8 +285,7 @@ impl ReplicationWorker {
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
             last_update_ts: TimeStamp::zero(),
-            synced_target_ts: ArcTimeStamp::from(synced_target_ts),
-            wal_progress_targets: WalProgressTargets::default(),
+            init_target_ts,
             wal_fetcher: None,
             pending_wals_batch: None,
             incr_scan_concurrency_limit,
@@ -343,6 +335,10 @@ impl ReplicationWorker {
 
     // Note: `shutdown` will be called more than once.
     fn shutdown(&mut self) {
+        if let Some(wal_fetcher) = self.wal_fetcher.take() {
+            self.runtime.block_on(wal_fetcher.shutdown());
+        }
+
         // grpc_server should be dropped before merged_engine.
         let _ = self.grpc_server.take();
         if let Some(health_service) = self.health_service.take() {
@@ -416,21 +412,11 @@ impl ReplicationWorker {
                 self.ctx.fs.clone(),
                 self.http_client.clone(),
                 self.working_dir.clone(),
-                self.wal_progress_targets.clone(),
-                self.synced_target_ts.clone(),
+                self.init_target_ts,
                 &self.config,
                 self.runtime.handle().clone(),
             ));
         }
-        WalProgressFetcher::run(
-            self.ctx.pd.clone(),
-            self.synced_target_ts.clone(),
-            TRACK_WAL_PROGRESS_TIMEOUT,
-            &self.config,
-            self.runtime.handle().clone(),
-            self.ctx.fs.clone(),
-            self.wal_progress_targets.clone(),
-        );
         self.send_fetch_request(RequestFetchPhase::Init, None);
 
         loop {
@@ -1412,7 +1398,7 @@ impl ReplicationWorker {
         let mut store_progresses = Vec::new();
         self.merged_engine
             .collect_store_progresses(&mut store_progresses);
-        if let Err(err) = wal_fetcher.request_tx().send(RequestFetch {
+        if let Err(err) = wal_fetcher.request_tx().send(WalFetcherRequest::Fetch {
             phase,
             store_progresses,
             advanced_target_ts,
