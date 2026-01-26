@@ -1435,6 +1435,10 @@ impl ReplicationWorker {
                     ..
                 } => {
                     apply_bytes = apply_bytes.saturating_add(size);
+                    // New stores may appear in WAL targets before merged_engine has a persisted
+                    // progress entry. Keep the old `update_stores` behavior by inserting a
+                    // default progress (epoch=1, offset=0) on first encounter.
+                    self.merged_engine.get_or_insert_store_progress(store_id);
                     let apply_res = (|| -> Result<()> {
                         match data {
                             FetchedWalData::Spool(mut spool) => {

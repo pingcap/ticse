@@ -287,6 +287,9 @@
 - `get_decreasing_stores_lag` sorts stores by lag (epoch, then offset).
 - The worker pulls the most lagging stores first to converge faster.
 - Lag is computed against merged_engine's stored progress, not PD.
+- If a store appears in a fetched target but does not yet exist in the merged_engine
+  manifest (e.g. scale-out), the worker initializes its progress to `(epoch=1,
+  offset=0)` on first apply so `MergedEngine::update_wal` has a baseline.
 
 ### Global WAL size limit
 - `update_stores_wal_size_limit` caps total WAL bytes applied per sync cycle.
