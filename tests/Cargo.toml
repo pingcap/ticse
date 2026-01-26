@@ -39,6 +39,11 @@ name = "rfstore"
 path = "rfstore/mod.rs"
 required-features = ["testexport"]
 
+[[test]]
+name = "stress"
+path = "stress/mod.rs"
+required-features = ["testexport"]
+
 [[bench]]
 name = "raftstore"
 harness = false
@@ -137,6 +142,7 @@ cloud_worker = { workspace = true }
 collections = { workspace = true }
 crc64fast = "0.1"
 crossbeam = "0.8"
+cse-ctl = { path = "../cmd/cse-ctl" }
 dashmap = "4.0"
 encryption = { workspace = true }
 engine_rocks_helper = { workspace = true }
@@ -173,6 +179,7 @@ replication_worker = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", package = "rocksdb" }
 schema = { workspace = true }
 slog = { version = "2.3", features = [
     "max_level_trace",
@@ -202,6 +209,7 @@ tipb = { workspace = true }
 toml = "0.5"
 txn_types = { workspace = true }
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
+zipf = "7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }

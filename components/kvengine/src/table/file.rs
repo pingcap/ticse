@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use fail::fail_point;
 use memmap2::Mmap;
 
 use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
@@ -147,6 +148,27 @@ impl LocalFile {
         self.fd
             .get(|| std::fs::File::open(self.path.as_path()).table_ctx(self.id, "local.get_file"))
     }
+
+    fn is_sst_file(&self) -> bool {
+        self.path.extension().and_then(|ext| ext.to_str()) == Some("sst")
+    }
+
+    fn maybe_inject_sst_read_error(&self) -> table::Result<()> {
+        if !self.is_sst_file() {
+            return Ok(());
+        }
+
+        let name = "kvengine_sst_read_io_error";
+        fail_point!(
+            name,
+            engine_traits::error_injection::should_inject(name),
+            |_| {
+                error!("failpoint triggered"; "name" => name, "file_id" => self.id());
+                Err(table::Error::Io(format!("injected: {}", name)))
+            }
+        );
+        Ok(())
+    }
 }
 
 impl File for LocalFile {
@@ -163,6 +185,7 @@ impl File for LocalFile {
     }
 
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        self.maybe_inject_sst_read_error()?;
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
         fd.read_exact_at(&mut buf, off)
@@ -171,6 +194,7 @@ impl File for LocalFile {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        self.maybe_inject_sst_read_error()?;
         let fd = self.get_file()?;
         fd.read_exact_at(buf, offset)
             .table_ctx(self.id(), "local.read_at")?;
@@ -378,5 +402,41 @@ mod tests {
                 black_box(cache.get(|| Ok(1)).unwrap());
             }
         });
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod failpoint_tests {
+    use super::{File, LocalFile};
+
+    #[test]
+    fn test_local_file_injects_sst_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0000000000000001.sst");
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let file = LocalFile::open(1, &path, false).unwrap();
+        fail::cfg("kvengine_sst_read_io_error", "return").unwrap();
+
+        let mut buf = [0u8; 3];
+        let err = file.read_at(&mut buf, 0).unwrap_err();
+
+        fail::remove("kvengine_sst_read_io_error");
+        assert!(err.to_string().contains("injected"));
+    }
+
+    #[test]
+    fn test_local_file_skips_non_sst() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0000000000000002.blob");
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let file = LocalFile::open(2, &path, false).unwrap();
+        fail::cfg("kvengine_sst_read_io_error", "return").unwrap();
+
+        let mut buf = [0u8; 3];
+        file.read_at(&mut buf, 0).unwrap();
+
+        fail::remove("kvengine_sst_read_io_error");
     }
 }

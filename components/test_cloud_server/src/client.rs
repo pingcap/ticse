@@ -28,7 +28,7 @@ use kvengine::ShardTag;
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
-        CommitRequest, Context, GetRequest, IsolationLevel, Op, PrewriteRequest,
+        BatchGetRequest, CommitRequest, Context, GetRequest, IsolationLevel, Op, PrewriteRequest,
         PrewriteRequestPessimisticAction, SplitRegionRequest,
     },
     metapb,
@@ -2425,6 +2425,99 @@ impl ClusterClient {
             store_id_errors
         ))
     }
+
+    pub fn kv_batch_get(&mut self, keys: &[Vec<u8>], ts: u64) -> Result<Vec<Option<Vec<u8>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = vec![None; keys.len()];
+        let mut grouped: HashMap<u64, Vec<(usize, Vec<u8>)>> = HashMap::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let region_id = self.get_region_id(key);
+            grouped
+                .entry(region_id)
+                .or_default()
+                .push((idx, key.clone()));
+        }
+
+        for (region_id, entries) in grouped {
+            let start_time = Instant::now();
+            let timeout = Duration::from_secs(15);
+            let mut last_err: Option<Error> = None;
+
+            while start_time.saturating_elapsed() < timeout {
+                let ctx = match self.new_rpc_ctx(region_id, &entries[0].1) {
+                    Some(ctx) => ctx,
+                    None => {
+                        sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                let tag = Self::tag_from_ctx(&ctx);
+                let store_id = ctx.get_peer().get_store_id();
+                let client = self.get_kv_client(store_id);
+                let mut req = BatchGetRequest::default();
+                req.set_context(ctx);
+                req.set_keys(
+                    entries
+                        .iter()
+                        .map(|(_, key)| key.clone())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                req.version = ts;
+
+                let result = client.kv_batch_get(&req);
+                if let Err(err) = result {
+                    last_err = Some(err.into());
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+                let mut resp = result.unwrap();
+                if resp.has_region_error() {
+                    let region_err = resp.take_region_error();
+                    if self.handle_retryable_error(&tag, &region_err) {
+                        last_err = Some(Error::RegionError(region_err));
+                        sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                        last_err = Some(Error::RegionError(region_err));
+                        sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    return Err(Error::RegionError(region_err));
+                }
+                if resp.has_error() {
+                    return Err(Error::KeyError(resp.take_error()));
+                }
+
+                let mut pair_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+                for mut pair in resp.take_pairs().into_iter() {
+                    if pair.has_error() {
+                        return Err(Error::KeyError(pair.take_error()));
+                    }
+                    pair_map.insert(pair.take_key(), pair.take_value());
+                }
+
+                for (idx, key) in entries {
+                    if let Some(value) = pair_map.get(&key) {
+                        results[idx] = Some(value.clone());
+                    }
+                }
+                last_err = None;
+                break;
+            }
+
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+
+        Ok(results)
+    }
 }
 
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
@@ -2622,6 +2715,54 @@ impl ClusterTxnClient {
                 }
                 Err(elapsed) => {
                     let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
+                    error!("{}", err_msg);
+                    return Err(tikv_client::Error::StringError(err_msg));
+                }
+            }
+        }
+        Err(last_error.unwrap())
+    }
+
+    pub async fn kv_scan_reverse(
+        &self,
+        range: Option<(&[u8], &[u8])>,
+        limit: usize,
+        timeout: Duration,
+    ) -> tikv_client::Result<impl Iterator<Item = tikv_client::KvPair>> {
+        let start_ts = self.inner.current_timestamp().await?;
+        let scan_range = if let Some(range) = range {
+            (range.0, range.1)
+        } else {
+            (MIN_TXN_KEY, MAX_TXN_KEY)
+        };
+        let tag = self.tag_from_key("kv_scan_reverse", scan_range.0);
+
+        let mut snapshot = self
+            .inner
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match tokio::time::timeout(
+                timeout,
+                snapshot.scan_reverse(scan_range.into_owned(), limit as u32),
+            )
+            .await
+            {
+                Ok(Ok(kvs)) => return Ok(kvs),
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err) => {
+                    self.log_kv_error(&tag, &err);
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    self.log_kv_error(&tag, &err);
+                    return Err(err);
+                }
+                Err(elapsed) => {
+                    let err_msg = format!("{} kv_scan_reverse timeout: {:?}", tag, elapsed);
                     error!("{}", err_msg);
                     return Err(tikv_client::Error::StringError(err_msg));
                 }

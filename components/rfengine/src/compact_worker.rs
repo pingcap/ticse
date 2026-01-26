@@ -21,7 +21,8 @@ use std::{
 use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use engine_traits::ObjectStorage;
+use engine_traits::{error_injection, ObjectStorage};
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
@@ -436,6 +437,14 @@ impl CompactWorker {
             self.buf.put_u32_le(checksum);
         }
         let mut file = fs::File::create(filename)?;
+        fail_point!(
+            "rfengine_rlog_write_error",
+            error_injection::should_inject("rfengine_rlog_write_error"),
+            |_| {
+                error!("failpoint triggered"; "name" => "rfengine_rlog_write_error");
+                return Err(Error::Other("injected rlog write error".to_string()));
+            }
+        );
         let synced_size = file_system::write_all_with_rate_limiter(
             &mut file,
             &self.buf,

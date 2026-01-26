@@ -6,7 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -94,6 +94,7 @@ pub(crate) struct ServiceWorker {
     engine_id: Arc<AtomicU64>,
     epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
+    async_wal_healthy: Arc<AtomicBool>,
     compact_wb: Option<WriteBatch>,
     // number of pending WriteBatch cached for compaction.
     pending_compact_wb_count: Arc<AtomicUsize>,
@@ -111,6 +112,7 @@ impl ServiceWorker {
         dir: PathBuf,
         epoch_id: u32,
         async_wal_writer: Option<WalWriter>,
+        async_wal_healthy: Arc<AtomicBool>,
         rx: Receiver<ServiceTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
@@ -182,6 +184,7 @@ impl ServiceWorker {
             engine_id,
             epoch_id: service_worker_epoch,
             async_wal_writer,
+            async_wal_healthy,
             compact_wb: None,
             pending_compact_wb_count,
             bytes_since_last_sync: 0,
@@ -245,10 +248,34 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
+    fn mark_async_wal_unhealthy<E>(&self, ctx: &str, err: E)
+    where
+        E: std::fmt::Debug,
+    {
+        if !self.async_wal_healthy.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        error!(
+            "rfengine async wal failed";
+            "engine_id" => self.get_engine_id(),
+            "context" => ctx,
+            "error" => ?err,
+        );
+    }
+
     fn handle_write(&mut self, wb: Vec<PeerBatch>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
+            if !self.async_wal_healthy.load(Ordering::SeqCst) {
+                return;
+            }
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
+            let (epoch_id, file_off, rotated) = match wal_writer.write_batch(&wb, false) {
+                Ok(result) => result,
+                Err(err) => {
+                    self.mark_async_wal_unhealthy("write_batch", err);
+                    return;
+                }
+            };
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -256,7 +283,10 @@ impl ServiceWorker {
                 self.bytes_since_last_sync += file_off - old_file_off;
             }
             if self.bytes_since_last_sync > ASYNC_WRITER_SYNC_SIZE {
-                wal_writer.file().sync_data().unwrap();
+                if let Err(err) = wal_writer.file().sync_data() {
+                    self.mark_async_wal_unhealthy("sync_data", err);
+                    return;
+                }
                 self.bytes_since_last_sync = 0;
             }
             if self.is_lightweight_enabled() {

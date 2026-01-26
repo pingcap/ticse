@@ -3,14 +3,18 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    env,
     fmt::{Display, Formatter},
     fs,
     fs::{create_dir_all, File, OpenOptions},
     ops::{Deref, DerefMut},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::{
+        fs::{FileExt, MetadataExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread::JoinHandle,
@@ -51,6 +55,28 @@ pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 const RAFT_INIT_LOG_INDEX: u64 = 5;
 const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
+
+fn lock_owner_pid(lock_path: &Path) -> Option<u32> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(lock_path)
+        .ok()?;
+    let fd = file.as_raw_fd();
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    let rc = unsafe { libc::fcntl(fd, libc::F_GETLK, &mut lock) };
+    if rc == -1 || lock.l_type == libc::F_UNLCK as libc::c_short || lock.l_pid <= 0 {
+        return None;
+    }
+    Some(lock.l_pid as u32)
+}
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -194,6 +220,8 @@ pub struct RfEngineCore {
     pub(crate) dfs_statistics: Arc<DfsMeter>,
 
     pub(crate) dfs_worker_healthy: Healthy,
+    // Stop accepting writes after async WAL failure to avoid losing recovery data.
+    pub(crate) async_wal_healthy: Arc<AtomicBool>,
 
     /// unix mill of last rotate.
     pub(crate) last_rotate_time: Arc<AtomicI64>,
@@ -236,8 +264,33 @@ impl RfEngineCore {
         // Lock the rfengine directory to prevent concurrent opening.
         let lock_path = dir.join("LOCK");
         let mut lock = fslock::LockFile::open(&lock_path)?;
-        if !lock.try_lock()? {
-            panic!("rfengine lock failed, maybe already used by another process");
+        let lock_start = Instant::now();
+        let mut warned = false;
+        while !lock.try_lock()? {
+            let elapsed = lock_start.saturating_elapsed();
+            if !warned && elapsed >= Duration::from_secs(5) {
+                if env::var("RFENGINE_LOCK_DIAG").is_ok() {
+                    let holder_pid = lock_owner_pid(&lock_path);
+                    warn!(
+                        "rfengine lock busy, waiting";
+                        "path" => ?lock_path,
+                        "elapsed" => ?elapsed,
+                        "holder_pid" => ?holder_pid,
+                        "self_pid" => std::process::id(),
+                    );
+                } else {
+                    warn!(
+                        "rfengine lock busy, waiting";
+                        "path" => ?lock_path,
+                        "elapsed" => ?elapsed,
+                    );
+                }
+                warned = true;
+            }
+            if elapsed >= Duration::from_secs(30) {
+                panic!("rfengine lock failed, maybe already used by another process");
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         let engine_id = Arc::new(AtomicU64::new(0));
@@ -268,6 +321,7 @@ impl RfEngineCore {
             )?)
         };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
+        let async_wal_healthy = Arc::new(AtomicBool::new(true));
         let peer_rlog_files = Arc::new(ArcSwap::from_pointee(manifest.peer_rlog_files()));
         let mut en = Self {
             dir: dir.to_owned(),
@@ -286,6 +340,7 @@ impl RfEngineCore {
             _lock: lock,
             dfs_statistics: Arc::default(),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
+            async_wal_healthy: async_wal_healthy.clone(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
         };
@@ -338,6 +393,7 @@ impl RfEngineCore {
                 dir.to_owned(),
                 epoch_id,
                 async_wal_writer,
+                async_wal_healthy.clone(),
                 service_rx,
                 manifest,
                 compacted_epoch.clone(),
@@ -426,6 +482,9 @@ impl RfEngineCore {
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now_coarse();
         let wb = Arc::new(wb.into_vector());
+        if self.is_async_wal_enabled() && !self.async_wal_healthy.load(Ordering::SeqCst) {
+            return Err(Error::Other("async wal writer is unhealthy".to_owned()));
+        }
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
 

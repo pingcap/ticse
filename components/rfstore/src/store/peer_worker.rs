@@ -292,7 +292,9 @@ impl RaftWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            persist_states(&mut self.ctx, &self.io_sender);
+            if !persist_states(&mut self.ctx, &self.io_sender) {
+                return;
+            }
             batch_end(&mut self.ctx, loop_start.saturating_elapsed());
             self.update_active_aux_count();
         }
@@ -652,16 +654,19 @@ impl RaftAuxWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            persist_states(&mut self.ctx, &self.io_sender);
+            if !persist_states(&mut self.ctx, &self.io_sender) {
+                let _ = self.result_tx.send(());
+                return;
+            }
             self.result_tx.send(()).unwrap();
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }
     }
 }
 
-fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
+fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) -> bool {
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
-        return;
+        return true;
     }
     let mut raft_wb = mem::take(&mut ctx.raft_wb);
     let remove_dependents = mem::take(&mut ctx.remove_dependents);
@@ -675,7 +680,16 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         raft_wb_entry_trackers,
         send_time: Instant::now(),
     };
-    io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
+    if let Err(err) = io_sender.send(Some(IoWorkerTask::IoTask(io_task))) {
+        error!(
+            "raft io worker channel closed, stopping store";
+            "store_id" => ctx.store_id(),
+            "error" => ?err,
+        );
+        ctx.global.router.send_store(StoreMsg::Stop);
+        return false;
+    }
+    true
 }
 
 fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
@@ -780,7 +794,9 @@ impl IoWorker {
                         }
                     }
 
-                    self.handle_tasks(tasks);
+                    if !self.handle_tasks(tasks) {
+                        return;
+                    }
                 }
                 IoWorkerTask::UpdateConfig {
                     max_batch_size,
@@ -806,8 +822,10 @@ impl IoWorker {
         }
     }
 
-    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
-        fail_point!("rfstore_before_save_on_store_1", self.store_id == 1, |_| {});
+    fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) -> bool {
+        fail_point!("rfstore_before_save_on_store_1", self.store_id == 1, |_| {
+            true
+        });
 
         let now = StdInstant::now();
         for task in &mut tasks {
@@ -832,7 +850,20 @@ impl IoWorker {
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
-            let write_size = self.engine.persist(wb).unwrap();
+            let write_size = match self.engine.persist(wb) {
+                Ok(size) => size,
+                Err(e) => {
+                    // RocksDB treats WAL write failures as fatal; stop to avoid
+                    // acknowledging unpersisted entries.
+                    error!(
+                        "rfengine persist failed, stopping store";
+                        "store_id" => self.store_id,
+                        "error" => ?e,
+                    );
+                    self.router.send_store(StoreMsg::Stop);
+                    return false;
+                }
+            };
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {
@@ -894,6 +925,7 @@ impl IoWorker {
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
         self.metrics.flush();
+        true
     }
 }
 

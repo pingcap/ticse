@@ -26,6 +26,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::Config as DFSConfig;
+use engine_traits::{inject_io_error, inject_io_error_return};
+use fail::fail_point;
 use file_system;
 use metrics::*;
 use moka::future::ConcurrentCacheExt;
@@ -441,8 +443,14 @@ impl Dfs for LocalFs {
     }
 
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        inject_io_error!("kvengine_sst_read_io_error", file_id => file_id);
+
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
+        let is_partial_read = opts.end_off.is_some() || opts.start_off > 0;
+        if is_partial_read {
+            inject_io_error!("kvengine_local_read_error", file_id => file_id);
+        }
         let buf = if let Some(end_off) = opts.end_off {
             let mut buf = vec![0; (end_off - opts.start_off) as usize];
             fd.read_exact_at(&mut buf, opts.start_off)
@@ -467,6 +475,8 @@ impl Dfs for LocalFs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
+        inject_io_error!("kvengine_sst_write_io_error", file_id => file_id);
+
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let tmp_file_name = self.tmp_file_path(file_id);
         let mut file = std::fs::File::create(&tmp_file_name)?;
@@ -475,10 +485,16 @@ impl Dfs for LocalFs {
         while start_off < data.len() {
             let end_off = std::cmp::min(start_off + write_batch_size, data.len());
             file.write_all(&data[start_off..end_off])?;
+
+            inject_io_error!("kvengine_sst_sync_io_error", file_id => file_id);
             file.sync_data()?;
             start_off = end_off;
         }
+
+        inject_io_error!("kvengine_file_rename_error", file_id => file_id);
         std::fs::rename(&tmp_file_name, local_file_name)?;
+
+        inject_io_error!("kvengine_sync_dir_error", file_id => file_id);
         file_system::sync_dir(&self.dir)?;
         KVENGINE_DFS_THROUGHPUT
             .local
@@ -489,6 +505,7 @@ impl Dfs for LocalFs {
     }
 
     async fn remove(&self, file_id: u64, _file_len: Option<u64>, opts: Options) {
+        inject_io_error_return!("kvengine_file_delete_error", file_id => file_id);
         let local_file_path = self.local_file_path(file_id, opts.file_type);
         if let Err(err) = std::fs::remove_file(local_file_path) {
             error!("failed to remove local file {:?}", err);
@@ -634,7 +651,7 @@ mod tests {
 
     #[test]
     fn test_local_fs() {
-        ::test_util::init_log_for_test();
+        // ::test_util::init_log_for_test();
 
         let local_dir = tempfile::tempdir().unwrap();
         let file_data = "abcdefgh".to_string().into_bytes();
@@ -795,5 +812,58 @@ mod tests {
         };
         localfs.runtime.spawn(f_size_after_remove);
         assert!(rx.recv().unwrap());
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod failpoint_tests {
+    use super::{Dfs, LocalFs, Options};
+
+    #[test]
+    fn test_local_fs_injects_local_read_error_on_range() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let localfs = LocalFs::new(local_dir.path());
+        let data = bytes::Bytes::from_static(b"abcdefgh");
+        let file_id = 1001u64;
+
+        localfs
+            .get_runtime()
+            .block_on(localfs.create(file_id, data, Options::default()))
+            .unwrap();
+
+        fail::cfg("kvengine_local_read_error", "return").unwrap();
+
+        let opts = Options::default().with_start_off(1).with_end_off(4);
+        let err = localfs
+            .get_runtime()
+            .block_on(localfs.read_file(file_id, opts))
+            .unwrap_err();
+
+        fail::remove("kvengine_local_read_error");
+        assert!(err.to_string().contains("injected"));
+    }
+
+    #[test]
+    fn test_local_fs_injects_local_read_error_on_offset() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let localfs = LocalFs::new(local_dir.path());
+        let data = bytes::Bytes::from_static(b"abcdefgh");
+        let file_id = 1002u64;
+
+        localfs
+            .get_runtime()
+            .block_on(localfs.create(file_id, data, Options::default()))
+            .unwrap();
+
+        fail::cfg("kvengine_local_read_error", "return").unwrap();
+
+        let opts = Options::default().with_start_off(2);
+        let err = localfs
+            .get_runtime()
+            .block_on(localfs.read_file(file_id, opts))
+            .unwrap_err();
+
+        fail::remove("kvengine_local_read_error");
+        assert!(err.to_string().contains("injected"));
     }
 }

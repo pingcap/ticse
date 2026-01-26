@@ -3013,6 +3013,7 @@ dependencies = [
  "protobuf 2.8.0",
  "quick_cache",
  "raft",
+ "rand 0.8.5",
  "serde",
  "serde_derive",
  "slog",
@@ -9601,6 +9602,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
+ "cse-ctl",
  "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
@@ -9649,6 +9651,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rocksdb",
  "rstest",
  "schema",
  "security",
@@ -9689,6 +9692,7 @@ dependencies = [
  "toml",
  "txn_types",
  "uuid 0.8.2",
+ "zipf 7.0.0",
 ]
 
 [[package]]

@@ -14,7 +14,10 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
+use engine_traits::{
+    inject_io_error, inject_s3_error, GetObjectOptions, ListObjectContent, ObjectCacheWithHook,
+    ObjectStorage,
+};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -475,6 +478,8 @@ impl S3FsCore {
         bool,           // has_more. Deprecated, use `next_start_after`
         Option<String>, // next_start_after
     )> {
+        inject_io_error!("s3fs_list_objects_error");
+
         let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
         let start_after = format!("{}{}", prefix, start_after);
         let mut retry_cnt = 0;
@@ -542,6 +547,8 @@ impl S3FsCore {
         prefix: &str,
         delimiter: Option<&str>,
     ) -> crate::dfs::Result<Vec<String>> {
+        inject_io_error!("s3fs_list_folders_error");
+
         let prefix = format!("{}/{}", self.prefix.clone(), prefix);
         let delimiter = delimiter.unwrap_or("/");
         let mut retry_cnt = 0;
@@ -603,6 +610,8 @@ impl S3FsCore {
     }
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
+        inject_s3_error!("s3fs_get_tagging_error", file_key => file_key);
+
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
@@ -668,6 +677,8 @@ impl S3FsCore {
     }
 
     pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
+        inject_io_error!("kvengine_sst_read_io_error", file => file_name.as_str());
+
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now();
@@ -844,6 +855,8 @@ impl S3FsCore {
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
     {
+        inject_io_error!("s3fs_get_object_error", file => file_name.as_str());
+
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -940,11 +953,14 @@ impl S3FsCore {
     ) -> crate::dfs::Result<()> {
         fail_point!(
             "s3fs_put_wal_chunks_error",
-            key.contains("wal_chunks"),
+            key.contains("wal_chunks")
+                && engine_traits::error_injection::should_inject("s3fs_put_wal_chunks_error"),
             |_| Err(Error::Other(
                 "s3fs_put_wal_chunks_error failpoint".to_string(),
             ))
         );
+
+        inject_io_error!("kvengine_sst_write_io_error", file => file_name.as_str());
 
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
@@ -984,6 +1000,8 @@ impl S3FsCore {
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             let result = self.dispatch(req, PutObjectError::from_response).await;
             if result.is_ok() {
+                inject_io_error!("kvengine_sst_sync_io_error", file => file_name.as_str());
+
                 info!(
                     "create file {}, size {}, takes {:?}, retry {}",
                     &file_name,
@@ -1038,6 +1056,8 @@ impl S3FsCore {
 
     // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
     pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
+        inject_io_error!("kvengine_file_delete_error", file => file_name.as_str());
+
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -1137,6 +1157,8 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
+        inject_s3_error!("s3fs_copy_object_error", target => target_key);
+
         let start_time_with_retry = Instant::now();
         let file_type = self.get_file_type_from_key(target_key);
         let mut retry_cnt = 0;
@@ -1443,6 +1465,8 @@ impl Dfs for S3Fs {
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        inject_io_error!("s3fs_size_error", file_id => file_id);
+
         // Use HEAD to check and get size from Content-Length where possible
         let key = self.file_key(file_id, opts.file_type);
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
@@ -1753,7 +1777,7 @@ mod tests {
 
     #[test]
     fn test_s3() {
-        ::test_util::init_log_for_test();
+        // ::test_util::init_log_for_test();
 
         let local_dir = tempfile::tempdir().unwrap();
         let file_data = "abcdefgh".to_string().into_bytes();
@@ -1892,7 +1916,7 @@ mod tests {
 
     #[test]
     fn test_s3_schema_file() {
-        ::test_util::init_log_for_test();
+        // ::test_util::init_log_for_test();
 
         let local_dir = tempfile::tempdir().unwrap();
         let file_data = "abcdefgh".to_string().into_bytes();
