@@ -156,7 +156,6 @@ impl Monitor {
             .name(thd_name!("time-monitor"))
             .spawn_wrapper(move || {
                 crate::thread_group::set_properties(props);
-                tikv_alloc::add_thread_memory_accessor();
                 while rx.try_recv().is_err() {
                     let before = now();
                     thread::sleep(Duration::from_millis(DEFAULT_WAIT_MS));
@@ -172,7 +171,6 @@ impl Monitor {
                         on_jumped()
                     }
                 }
-                tikv_alloc::remove_thread_memory_accessor();
             })
             .unwrap();
 
@@ -284,7 +282,7 @@ mod inner {
 /// A measurement of a monotonically increasing clock.
 /// It's similar and meant to replace `std::time::Instant`,
 /// for providing extra features.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Eq)]
 pub enum Instant {
     Monotonic(Timespec),
     MonotonicCoarse(Timespec),
@@ -530,7 +528,7 @@ pub struct ThreadReadId {
     pub create_time: Timespec,
 }
 
-thread_local!(static READ_SEQUENCE: RefCell<u64> = RefCell::new(0));
+thread_local!(static READ_SEQUENCE: RefCell<u64> = const { RefCell::new(0) });
 
 impl ThreadReadId {
     pub fn new() -> ThreadReadId {
@@ -557,8 +555,8 @@ mod tests {
     use std::{
         ops::Sub,
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         },
         thread,
         time::{Duration, SystemTime},

@@ -96,7 +96,9 @@ impl DataResolverManager {
             .name("cleanup_lock".to_string())
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
 
                 worker
                     .cleanup_lock(&mut wb)
@@ -123,7 +125,9 @@ impl DataResolverManager {
             .name("resolve_write".to_string())
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
 
                 if let Err(e) = worker.resolve_write(&mut wb) {
                     error!("failed to resolve write cf"; 

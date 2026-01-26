@@ -6,30 +6,56 @@ use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
 
-use crate::*;
-
 make_static_metric! {
-    pub label_enum LogQueueKind {
-        rewrite,
-        append,
+    pub label_enum SeekType {
+        seek,
+        next,
+        prev,
     }
 
-    pub struct LogQueueHistogramVec: Histogram {
-        "type" => LogQueueKind,
+    pub label_enum WriteFlowType {
+        keys,
+        bytes,
     }
 
-    pub struct LogQueueCounterVec: IntCounter {
-        "type" => LogQueueKind,
+    pub struct SeekDurationVec: Histogram {
+        "type" => SeekType,
     }
 
-    pub struct LogQueueGaugeVec: IntGauge {
-        "type" => LogQueueKind,
+    pub struct WriteFlowVec: Histogram {
+        "type" => WriteFlowType,
     }
 }
 
-pub fn flush_engine_properties(_engine: &Engine, _name: &str) {}
-
 lazy_static! {
+    pub static ref ENGINE_GET_DURATION: Histogram = register_histogram!(
+        "kv_engine_get_duration_seconds",
+        "Bucketed histogram of KV Engine get duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_SEEK_DURATION: SeekDurationVec = register_static_histogram_vec!(
+        SeekDurationVec,
+        "kv_engine_seek_duration_seconds",
+        "Bucketed histogram of KV Engine seek duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_WRITE_DURATION: Histogram = register_histogram!(
+        "kv_engine_write_duration_seconds",
+        "Bucketed histogram of KV Engine write duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_WRITE_FLOW: WriteFlowVec = register_static_histogram_vec!(
+        WriteFlowVec,
+        "kv_engine_write_flow",
+        "Bucketed histogram of KV Engine write flow",
+        &["type"],
+        exponential_buckets(8.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_ARENA_GROW_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_arena_grow_duration_seconds",
         "Bucketed histogram of KV Engine arena grow duration",
@@ -74,6 +100,11 @@ lazy_static! {
         "kv_engine_free_mem_bytes",
         "Histogram of free mem bytes",
         exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap() // 1MB ~ 1TB
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE: IntGauge = register_int_gauge!(
+        "kv_engine_ia_manager_segments_disk_size",
+        "Total disk usage size of IA manager segments",
     )
     .unwrap();
     pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE: IntGauge = register_int_gauge!(
@@ -192,4 +223,56 @@ pub(crate) fn elapsed_secs(t: Instant) -> f64 {
     let d = Instant::now().saturating_duration_since(t);
     let nanos = f64::from(d.subsec_nanos());
     d.as_secs() as f64 + (nanos / 1_000_000_000.0)
+}
+
+make_static_metric! {
+    pub label_enum PrepareMetric {
+        total_files,
+        local_files,
+        local_ia_files,
+        local_auto_ia_files,
+        remote_files,
+        remote_ia_files,
+        remote_auto_ia_files,
+        tiny_meta_hit,
+        tiny_meta_segment_offsets_hit,
+        load_parent_shards,
+        load_shards,
+    }
+
+    pub struct PrepareCounterVec: IntCounter {
+        "metric" => PrepareMetric,
+    }
+
+    pub label_enum MetaPackActionMetric {
+        pack,
+        compact,
+    }
+
+    pub struct MetaPackActionCounterVec: IntCounter {
+        "metric" => MetaPackActionMetric,
+    }
+}
+
+lazy_static! {
+    pub static ref PREPARE_COUNTER_VEC: PrepareCounterVec = register_static_int_counter_vec!(
+        PrepareCounterVec,
+        "kv_engine_prepare_counter",
+        "Total number of prepare table file operations",
+        &["metric"]
+    )
+    .unwrap();
+    pub static ref META_PACK_ACTION_COUNTER_VEC: MetaPackActionCounterVec =
+        register_static_int_counter_vec!(
+            MetaPackActionCounterVec,
+            "kv_engine_meta_packer_action_counter",
+            "Total number of meta pack operations",
+            &["metric"]
+        )
+        .unwrap();
+    pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
+        "kv_engine_meta_packer_metas_count",
+        "Number of metas in meta packer",
+    )
+    .unwrap();
 }

@@ -14,19 +14,18 @@ use file_system::IoType;
 use kvenginepb as pb;
 use kvenginepb::L0Create;
 use tikv_util::{
-    info, mpsc,
-    sys::{thread::ThreadBuildWrapper, SysQuota},
+    Either, info, mpsc,
+    sys::{SysQuota, thread::ThreadBuildWrapper},
     time::{monotonic_raw_now, timespec_to_ns},
-    Either,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender as Sender};
+use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
     table::{
-        memtable, memtable::CfTable, sstable, sstable::Builder, BoundedDataSet, InnerKey,
-        SnapVersion, NO_COMPRESSION,
+        BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
+        sstable, sstable::Builder,
     },
-    util::{new_l0_create_pb, TxnFileRefPropertyHelper},
+    util::{TxnFileRefPropertyHelper, new_l0_create_pb},
     *,
 };
 
@@ -168,7 +167,7 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let results = self.build_l0_tables(m, &task).await;
+        let results = self.build_l0_tables(m, &task).await?;
         if results.is_empty() {
             return Ok(cs);
         }
@@ -313,9 +312,71 @@ impl Engine {
                             .mut_vector_indexes()
                             .push(vec_idx.to_vector_index_pb());
                     }
+
+                    initial_flush.set_fts_indexes(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_indexes()
+                            .flat_map(|(table_id, index_ids)| {
+                                index_ids
+                                    .iter()
+                                    .map(|index_id| {
+                                        let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
+                                        tbl_idx_id.set_table_id(*table_id);
+                                        tbl_idx_id.set_index_id(*index_id);
+                                        tbl_idx_id
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_pending_l0_ids(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .pending_columnar_l0_ids()
+                            .to_vec(),
+                    );
+                    initial_flush.set_fts_l0_snap_version(
+                        flush.shard_data.fts_levels.l0_snap_version.into_inner(),
+                    );
+                    initial_flush.set_fts_l0_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l0()
+                            .iter()
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l1_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l1()
+                            .iter()
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l2_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l2()
+                            .values()
+                            .flat_map(|files| files.iter())
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
                 }
             }
         }
+
         // If the shard is restored, we need to retain the restore version.
         if flush.shard_data.restore_version > 0 {
             let schema_meta = initial_flush.mut_schema_meta();
@@ -325,7 +386,7 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let results = self.build_l0_tables(m, &task).await;
+            let results = self.build_l0_tables(m, &task).await?;
             for (l0_create, data) in results {
                 self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
@@ -358,7 +419,7 @@ impl Engine {
         &self,
         m: &CfTable,
         task: &FlushTask,
-    ) -> Vec<(L0Create, Bytes)> {
+    ) -> Result<Vec<(L0Create, Bytes)>> {
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;
@@ -419,7 +480,7 @@ impl Engine {
                     write_cf_builder.reset(next_fid);
                 }
                 let v = it.value();
-                write_cf_builder.add(key, &v, None);
+                write_cf_builder.add(key, &v, None)?;
                 it.next_all_version();
             }
             if !write_cf_builder.is_empty() {
@@ -453,7 +514,7 @@ impl Engine {
                     // versions.
                 } else {
                     let v = it.value();
-                    l0_builder.add(cf, key, &v, None);
+                    l0_builder.add(cf, key, &v, None)?;
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(key.deref());
@@ -469,7 +530,7 @@ impl Engine {
             let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
             info!("{} flush split to {} files", tag, l0s.len());
         }
-        l0s
+        Ok(l0s)
     }
 
     fn finish_builder_for_l0(builder: &mut Builder) -> (L0Create, Bytes) {

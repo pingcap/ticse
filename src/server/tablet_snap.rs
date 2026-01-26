@@ -335,7 +335,7 @@ impl<R: RaftExtension> TabletRunner<R> {
             pool: RuntimeBuilder::new_multi_thread()
                 .thread_name(thd_name!("tablet-snap-sender"))
                 .worker_threads(DEFAULT_POOL_SIZE)
-                .after_start_wrapper(tikv_alloc::add_thread_memory_accessor)
+                .after_start_wrapper(|| unsafe { tikv_alloc::add_thread_memory_accessor() })
                 .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)
                 .build()
                 .unwrap(),

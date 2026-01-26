@@ -37,26 +37,26 @@ impl Etcd {
 
     pub fn get_key(&self, keys: Keys) -> (Vec<KeyValue>, i64) {
         let (start_key, end_key) = keys.into_bound();
-        let kvs = self
+        let mut kvs = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
+        
+        let mut items = self
             .items
             .range((
                 Bound::Included(&Key(start_key, 0)),
                 Bound::Excluded(&Key(end_key, self.revision)),
             ))
-            .collect::<Vec<_>>()
-            .as_slice()
-            .group_by(|item1, item2| item1.0.0 == item2.0.0)
-            .filter_map(|group| {
-                let (k, v) = group.last()?;
-                match v {
-                    Value::Val(val) => Some(KeyValue(MetaKey(k.0.clone()), val.clone())),
-                    Value::Del(_) => None,
+            .collect::<Vec<_>>();
+        items.sort_by_key(|(k, _)| k.0.as_slice());
+        
+        for (k, v) in items {
+            if last_key.as_ref() != Some(&k.0) {
+                last_key = Some(k.0.clone());
+                if let Value::Val(val) = v {
+                    kvs.push(KeyValue(MetaKey(k.0.clone()), val.clone()));
                 }
-            })
-            .fold(Vec::new(), |mut items, item| {
-                items.push(item);
-                items
-            });
+            }
+        }
 
         (kvs, self.get_revision())
     }

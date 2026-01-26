@@ -5,8 +5,8 @@ use std::{
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering, Ordering::*},
         Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering, Ordering::*},
     },
 };
 
@@ -14,12 +14,11 @@ use bytes::{Buf, BytesMut};
 
 use super::arena::*;
 use crate::{
-    table::{
-        is_deleted,
-        table::{Iterator, Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
-        InnerKey,
-    },
     SnapAccess,
+    table::{
+        InnerKey, is_deleted,
+        table::{Iterator, VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
+    },
 };
 
 pub const MAX_HEIGHT: usize = 14;
@@ -68,6 +67,14 @@ impl WriteBatch {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn size(&self) -> usize {
+        let mut total_size = 0;
+        for e in &self.entries {
+            total_size += e.encoded_full_size();
+        }
+        total_size
     }
 
     pub fn is_empty(&self) -> bool {

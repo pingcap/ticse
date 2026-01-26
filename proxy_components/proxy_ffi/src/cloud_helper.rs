@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
+use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
@@ -15,14 +15,17 @@ use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use keys::next_key;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    CloudColumnarReaders, GLOBAL_SHARD_END_KEY, IdVer, Shard, SnapAccess, TableCtx, UserMeta,
+    context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
+    prepare,
     table::{
         columnar::{
-            filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
+            ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache, filter::TableScanCtx,
         },
         file::{FdCache, File},
+        fts::{FtsCache, FtsDeltaCache},
         is_deleted,
         schema_file::SchemaFile,
         sstable::BlockCache,
@@ -30,7 +33,6 @@ use kvengine::{
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -40,14 +42,14 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::Message;
 use quick_cache::{
-    sync::{Cache, DefaultLifecycle},
     DefaultHashBuilder,
+    sync::{Cache, DefaultLifecycle},
 };
 use security::SecurityManager;
 use thiserror::Error;
 use tikv_util::{
     codec::{
-        bytes::{encode_bytes, BytesEncoder},
+        bytes::{BytesEncoder, encode_bytes},
         number::NumberEncoder,
     },
     error, info,
@@ -59,9 +61,9 @@ use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
 
 use crate::{
+    RaftStoreProxyEngineTrait,
     interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
     metrics::{COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER},
-    RaftStoreProxyEngineTrait,
 };
 
 const CF_WRITE_IDX: usize = 0;
@@ -286,6 +288,8 @@ impl CloudHelper {
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
                 columnar_file_cache: None,
+                fts_cache: FtsCache::disabled(),
+                fts_delta_cache: FtsDeltaCache::disabled(),
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
@@ -400,6 +404,7 @@ impl CloudHelper {
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
@@ -423,6 +428,7 @@ impl CloudHelper {
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
         let tables_clone = tables.clone();
+        let fts_query_info_clone = fts_query_info.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -439,6 +445,7 @@ impl CloudHelper {
                 shard_ver,
                 &tables_clone,
                 &master_key_clone.unwrap(),
+                fts_query_info_clone,
             )
             .await;
             tx.send(snap).unwrap();
@@ -455,11 +462,12 @@ impl CloudHelper {
                     tables,
                     columns.to_vec(),
                     scan_ctx,
-                    ann_query_info,
+                    Some(ann_query_info),
+                    Some(fts_query_info),
                     self.ia_ctx.clone(),
                     start_ts,
                     self.read_concurrency,
-                );
+                )?;
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
                 COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
@@ -511,6 +519,7 @@ async fn request_snapshot_from_leader(
     shard_ver: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
+    fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
     let mut leader_changed = true;
@@ -631,17 +640,26 @@ async fn request_snapshot_from_leader(
                     cs.get_snapshot(),
                 );
 
+                let prepare_type =
+                    if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
+                        PrepareType::ColumnarOnly
+                    } else {
+                        PrepareType::All
+                    };
+
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
+                    fts_cache: FtsCache::disabled(),
+                    fts_delta_cache: FtsDeltaCache::disabled(),
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    prepare_type: PrepareType::ColumnarOnly,
+                    prepare_type,
                     read_columnar: true,
                     columnar_meta_cache: ColumnarMetaCache::default(),
                 };

@@ -2,14 +2,12 @@
 
 #![cfg_attr(test, feature(test))]
 #![feature(cell_update)]
-#![feature(div_duration)]
 #![feature(min_specialization)]
 #![feature(box_patterns)]
 #![feature(let_chains)]
 #![feature(assert_matches)]
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
-#![feature(hash_extract_if)]
 #![recursion_limit = "256"]
 
 #[cfg(test)]

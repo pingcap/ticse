@@ -4,25 +4,25 @@ use std::{
     convert::TryFrom,
     future::Future,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::SyncSender,
-        Arc, Mutex,
     },
     time::Duration,
 };
 
-use file_system::{set_io_type, IoType};
+use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::{errorpb, kvrpcpb::CommandPri};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
-use prometheus::{core::Metric, Histogram, IntCounter, IntGauge};
+use prometheus::{Histogram, IntCounter, IntGauge, core::Metric};
 use resource_control::{ControlledFuture, ResourceController};
 use thiserror::Error;
 use tikv_util::{
-    sys::{cpu_time::ProcessStat, SysQuota},
+    sys::{SysQuota, cpu_time::ProcessStat},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
-    yatp_pool::{self, CleanupMethod, FuturePool, PoolTicker, YatpPoolBuilder},
+    yatp_pool::{self, FuturePool, PoolTicker, YatpPoolBuilder},
 };
 use tracker::TrackedFuture;
 use yatp::{
@@ -31,8 +31,8 @@ use yatp::{
 
 use self::metrics::*;
 use crate::{
-    config::{UnifiedReadPoolConfig, UNIFIED_READPOOL_MIN_CONCURRENCY},
-    storage::kv::{destroy_tls_engine, set_tls_engine, Engine, FlowStatsReporter},
+    config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
+    storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
 };
 
 // the duration to check auto-scale unified-thread-pool's thread
@@ -411,7 +411,8 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
 ) -> ReadPool {
     let unified_read_pool_name = get_unified_read_pool_name();
     let raftkv = Arc::new(Mutex::new(engine));
-    let builder = YatpPoolBuilder::new(ReporterTicker { reporter })
+    let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
+    builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
         .thread_count(

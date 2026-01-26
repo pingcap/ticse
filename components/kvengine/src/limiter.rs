@@ -10,7 +10,7 @@ use prometheus::{IntCounter, IntGauge};
 use tikv_util::time::{Instant, Limiter};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{metrics::ENGINE_LIMITER_THROTTLE_COUNTER, KvEngineConfig, ShardTag};
+use crate::{KvEngineConfig, ShardTag, metrics::ENGINE_LIMITER_THROTTLE_COUNTER};
 
 /// All members are in bytes.
 #[derive(Clone, Default, Debug)]
@@ -161,7 +161,6 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
     }
 
     fn update_speed_limit(&self, throttle: f64) {
-        self.limiter.speed_limit();
         self.limiter.set_speed_limit(throttle);
         self.update_statistics();
     }

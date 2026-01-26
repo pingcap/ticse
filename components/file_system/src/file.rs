@@ -177,7 +177,7 @@ impl File {
     }
 
     pub fn try_lock_shared(&self) -> io::Result<()> {
-        self.inner.try_lock_shared()
+        fs2::FileExt::try_lock_shared(&self.inner)
     }
 
     pub fn try_lock_exclusive(&self) -> io::Result<()> {
@@ -185,7 +185,7 @@ impl File {
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        self.inner.unlock()
+        fs2::FileExt::unlock(&self.inner)
     }
 }
 

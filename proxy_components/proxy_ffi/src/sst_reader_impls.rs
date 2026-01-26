@@ -146,6 +146,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     table_scan: BaseBuffView,
     filter_conditions: BaseBuffView,
     ann_query_info: BaseBuffView,
+    fts_query_info: BaseBuffView,
     proxy_ptr: RaftStoreProxyPtr,
 ) -> ColumnarReaderPtr {
     let cols = columns.to_slice();
@@ -228,6 +229,9 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         .merge_from_bytes(ann_query_info.to_slice())
         .unwrap();
 
+    let mut fts_query_info_pb = tipb::FtsQueryInfo::default();
+    fts_query_info_pb.merge_from_bytes(fts_query_info.to_slice()).unwrap();
+
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let master_key = proxy_ptr.as_ref().master_key.clone();
     let reader = cloud_helper.make_columnar_reader(
@@ -239,6 +243,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         table_scan_pb,
         filter_conditions_pb,
         ann_query_info_pb,
+        fts_query_info_pb,
         master_key,
     );
 

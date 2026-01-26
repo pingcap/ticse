@@ -6,9 +6,9 @@ use std::{
     fmt::{self, Display, Formatter},
     io, mem,
     sync::{
+        Arc,
         atomic::Ordering,
         mpsc::{self, Receiver, Sender},
-        Arc,
     },
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{KvEngine, RaftEngine};
 use fail::fail_point;
-use futures::{compat::Future01CompatExt, FutureExt};
+use futures::{FutureExt, compat::Future01CompatExt};
 use grpcio_health::{HealthService, ServingStatus};
 use kvproto::{
     kvrpcpb::DiskFullOpt,
@@ -32,7 +32,7 @@ use kvproto::{
     replication_modepb::{RegionReplicationStatus, StoreDrAutoSyncStatus},
 };
 use ordered_float::OrderedFloat;
-use pd_client::{metrics::*, BucketStat, Error, PdClient, RegionStat};
+use pd_client::{BucketStat, Error, PdClient, RegionStat, metrics::*};
 use prometheus::local::LocalHistogram;
 use raft::eraftpb::ConfChangeType;
 use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords};
@@ -56,17 +56,17 @@ use crate::{
     coprocessor::CoprocessorHost,
     router::RaftStoreRouter,
     store::{
+        Callback, CasualMessage, Config, PeerMsg, RaftCmdExtraOpts, RaftCommand, RaftRouter,
+        RegionReadProgressRegistry, SignificantMsg, SnapManager, StoreInfo, StoreMsg, TxnExt,
         cmd_resp::new_error,
         metrics::*,
         peer::{UnsafeRecoveryExecutePlanSyncer, UnsafeRecoveryForceLeaderSyncer},
         transport::SignificantRouter,
-        util::{is_epoch_stale, KeysInfoFormatter, LatencyInspector, RaftstoreDuration},
+        util::{KeysInfoFormatter, LatencyInspector, RaftstoreDuration, is_epoch_stale},
         worker::{
-            split_controller::{SplitInfo, TOP_N},
             AutoSplitController, ReadStats, SplitConfigChange, WriteStats,
+            split_controller::{SplitInfo, TOP_N},
         },
-        Callback, CasualMessage, Config, PeerMsg, RaftCmdExtraOpts, RaftCommand, RaftRouter,
-        RegionReadProgressRegistry, SignificantMsg, SnapManager, StoreInfo, StoreMsg, TxnExt,
     },
 };
 
@@ -618,7 +618,9 @@ where
             .name(thd_name!("stats-monitor"))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
@@ -2006,7 +2008,10 @@ where
                 let f = async move {
                     for split_info in split_infos {
                         let Ok(Some(region)) =
-                            pd_client.get_region_by_id(split_info.region_id).await else { continue };
+                            pd_client.get_region_by_id(split_info.region_id).await
+                        else {
+                            continue;
+                        };
                         // Try to split the region with the given split key.
                         if let Some(split_key) = split_info.split_key {
                             Self::handle_ask_batch_split(
@@ -2521,7 +2526,7 @@ mod tests {
     use std::thread::sleep;
 
     use kvproto::{kvrpcpb, pdpb::QueryKind};
-    use pd_client::{new_bucket_stats, BucketMeta};
+    use pd_client::{BucketMeta, new_bucket_stats};
 
     use super::*;
 

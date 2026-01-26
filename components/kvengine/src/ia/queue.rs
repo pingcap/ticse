@@ -8,8 +8,8 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicI64, Ordering},
         Arc,
+        atomic::{AtomicI64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -27,6 +27,7 @@ use crate::{
         manager::SegmentDataContext,
         types::{FileSegmentData, FileSegmentIdent},
     },
+    metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
 };
 
@@ -312,6 +313,7 @@ impl S3Fifo {
         } else {
             warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
         }
+        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.main_queue.total_size);
     }
 
     fn evict_main(&mut self, ident: FileSegmentIdent) {
@@ -336,9 +338,7 @@ impl S3Fifo {
     fn is_in_ghost(&self, ident: FileSegmentIdent) -> bool {
         let fingerprint = ident.fingerprint();
         let idx = fingerprint as usize % self.ghost_queue.len();
-        self.ghost_queue[idx]
-            .as_ref()
-            .map_or(false, |&x| x == ident)
+        self.ghost_queue[idx].as_ref().is_some_and(|&x| x == ident)
     }
 
     fn insert_ghost(&mut self, ident: FileSegmentIdent) {

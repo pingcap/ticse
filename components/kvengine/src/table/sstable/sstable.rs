@@ -19,14 +19,15 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
+    IoContext, WRITE_CF,
+    ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
         table::{Iterator, Result},
+        tiny_meta::SstTinyMeta,
         *,
     },
-    IoContext, WRITE_CF,
 };
 
 // higher level ttl is longer than lower level.
@@ -34,6 +35,32 @@ const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
 
+/// The SSTable format:
+/// +-------------------+
+/// | Current Data Block|
+/// |-------------------|
+/// | key3@v3 -> value3 |  // Latest version handled by block_builder
+/// | key4@v2 -> value2 |
+/// | key5@v1 -> value1 |
+/// +-------------------+
+/// | Old Data Block    |
+/// |-------------------|
+/// | key3@v2 -> value2 |  // Older version handled by old_builder
+/// | key3@v1 -> value1 |
+/// | key4@v1 -> value1 |
+/// +-------------------+
+/// | Index Block       |
+/// |-------------------|
+/// | key3 -> Current Data Block |
+/// | key3 -> Old Data Block     |
+/// | key4 -> Current Data Block |
+/// | key4 -> Old Data Block     |
+/// | key5 -> Current Data Block |
+/// +-------------------+
+/// | Bloom Filter      |
+/// +-------------------+
+/// | Footer            |
+/// +-------------------+
 #[derive(Clone)]
 pub struct SsTable {
     core: Arc<SsTableCore>,
@@ -68,8 +95,18 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
+        let mut ctx = NewSsTableCtx::default();
+        Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
+    }
+
+    pub fn new_with_ctx(
+        file: Arc<dyn File>,
+        cache: BlockCache,
+        encryption_key: Option<EncryptionKey>,
+        ctx: &mut NewSsTableCtx,
+    ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key)?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_key, ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -83,7 +120,8 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key)?;
+        let mut ctx = NewSsTableCtx::default();
+        let core = SsTableCore::new(file, start, end, cache, encryption_key, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -298,29 +336,28 @@ impl SsTableCore {
         end_off: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
         let size = end_off - start_off;
-        let mut footer = Footer::default();
-        let footer_data = if end_off == file.size() {
-            file.read_footer(FOOTER_SIZE)?
-        } else {
-            if size < FOOTER_SIZE as u64 {
-                return Err(table::Error::InvalidFileSize);
+
+        let (footer, props_data) = match ctx.take_footer_and_properties() {
+            Some(x) => x,
+            None => {
+                let (footer, props_data) = Self::read_footer_and_properties_from_file(
+                    file.as_ref(),
+                    start_off,
+                    end_off,
+                    encryption_key.as_ref(),
+                )?;
+                if end_off == file.size() {
+                    // Handle normal SST (not L0) only by now.
+                    ctx.put_footer_and_properties(footer, props_data.clone());
+                }
+                (footer, props_data)
             }
-            // It's a L0 sst, and must be sync.
-            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
         };
-        footer.unmarshal(footer_data.chunk());
-        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
-            return Err(table::Error::InvalidMagicNumber);
-        }
-        let props_data = file.read_table_meta(
-            start_off + footer.properties_offset as u64,
-            footer.properties_len(size as usize),
-        )?;
-        let mut prop_slice = props_data.chunk();
-        validate_checksum_with_fix(prop_slice, &footer, file.as_ref(), encryption_key.as_ref())?;
-        prop_slice = &prop_slice[4..];
+
+        let mut prop_slice = &props_data.chunk()[4..]; // Trim checksum.
         let mut smallest_buf = Bytes::new();
         let mut biggest_buf = Bytes::new();
         let mut max_ts = 0;
@@ -384,6 +421,38 @@ impl SsTableCore {
         Ok(core)
     }
 
+    fn read_footer_and_properties_from_file(
+        file: &dyn File,
+        start_off: u64,
+        end_off: u64,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Result<(Footer, Bytes)> {
+        let size = end_off - start_off;
+
+        let mut footer = Footer::default();
+        let footer_data = if end_off == file.size() {
+            file.read_footer(FOOTER_SIZE)?
+        } else {
+            if size < FOOTER_SIZE as u64 {
+                return Err(table::Error::InvalidFileSize);
+            }
+            // It's a L0 sst, and must be sync.
+            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
+        };
+        footer.unmarshal(footer_data.chunk());
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
+            return Err(table::Error::InvalidMagicNumber);
+        }
+        let props_data = file.read_table_meta(
+            start_off + footer.properties_offset as u64,
+            footer.properties_len(size as usize),
+        )?;
+        let prop_slice = props_data.chunk();
+        validate_checksum_with_fix(prop_slice, &footer, file, encryption_key)?;
+
+        Ok((footer, props_data))
+    }
+
     // Support max_ts only.
     // TODO: Support other properties.
     pub fn extract_property_from_table_meta_file(
@@ -428,6 +497,10 @@ impl SsTableCore {
             "property not found: {:?}",
             prop_key
         )))
+    }
+
+    pub fn footer(&self) -> Footer {
+        self.footer
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
@@ -609,7 +682,7 @@ impl SsTableCore {
             .get(|| {
                 let filter_data = self.read_filter_data_from_file()?;
                 let filter = self.decode_filter(&filter_data)?;
-                Ok(filter)
+                Ok::<_, Error>(filter)
             })
             .expect("load filter")
     }
@@ -636,6 +709,10 @@ impl SsTableCore {
 
     pub fn file(&self) -> &Arc<dyn File> {
         &self.file
+    }
+
+    pub fn try_get_ia_file(&self) -> Option<Arc<IaFile>> {
+        self.file.clone().as_any().downcast::<IaFile>().ok()
     }
 
     pub fn try_get_auto_ia_file(&self) -> Option<Arc<IaAutoFile>> {
@@ -924,7 +1001,10 @@ pub enum BlockCacheType {
 
 #[derive(Clone)]
 pub enum BlockCache {
+    /// Quick cache implementation, which uses a synchronous cache for storing
+    /// blocks.
     Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
+    /// No caching; all data will be read directly from the source.
     None,
 }
 
@@ -1050,7 +1130,7 @@ impl quick_cache::Weighter<BlockCacheKey, Bytes> for BlockWeighter {
     }
 }
 
-fn validate_checksum(file: &dyn File, data: &[u8], footer: &Footer) -> Result<()> {
+pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
@@ -1062,7 +1142,7 @@ fn validate_checksum(file: &dyn File, data: &[u8], footer: &Footer) -> Result<()
     let got_checksum = checksum_type.checksum(content);
     if checksum != got_checksum {
         error!("checksum mismatch";
-            "file" => file.id(),
+            "file" => file_id,
             "expect" => checksum,
             "got" => got_checksum,
             "footer" => ?footer,
@@ -1082,7 +1162,7 @@ pub(crate) fn validate_checksum_with_fix(
     file: &dyn File,
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<()> {
-    match validate_checksum(file, data, footer) {
+    match validate_checksum(file.id(), data, footer) {
         Ok(()) => Ok(()),
         Err(err) => {
             if let Some(file_path) = file.path() {
@@ -1136,16 +1216,36 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
     dir.join(id_to_filename(id))
 }
 
+#[derive(Default)]
+pub struct NewSsTableCtx {
+    // Input
+    pub(crate) tiny_meta: Option<SstTinyMeta>,
+
+    // Output
+    pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
+}
+
+impl NewSsTableCtx {
+    pub fn take_footer_and_properties(&mut self) -> Option<(Footer, Bytes)> {
+        self.tiny_meta
+            .take()
+            .and_then(|x| x.get_footer_and_properties().ok())
+    }
+
+    pub fn put_footer_and_properties(&mut self, footer: Footer, props_data: Bytes) {
+        self.footer_and_properties_data = Some((footer, props_data));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_util {
-    use std::sync::{atomic::Ordering, Arc};
+    use std::sync::{Arc, atomic::Ordering};
 
     use rand::Rng;
 
     use crate::table::{
-        file,
+        ChecksumType, InnerKey, NO_COMPRESSION, Value, file,
         sstable::{BlockCache, BlockCacheType, Builder, SsTable},
-        ChecksumType, InnerKey, Value, NO_COMPRESSION,
     };
 
     pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
@@ -1175,7 +1275,9 @@ pub(crate) mod test_util {
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
             let value = &mut Value::decode(value_buf.as_slice());
-            sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), value, None);
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
@@ -1231,22 +1333,26 @@ pub(crate) mod test_util {
         let meta = 0u8;
         for (k, v) in kvs {
             let val_buf = Value::encode_buf(meta, &[0], 9, v.as_bytes());
-            sst_builder.add(
-                InnerKey::from_inner_buf(k.as_bytes()),
-                &Value::decode(val_buf.as_slice()),
-                None,
-            );
+            sst_builder
+                .add(
+                    InnerKey::from_inner_buf(k.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
             let mut r = rand::thread_rng();
             for i in (1..=8).rev() {
                 // A lower probability than 1/8 to generate more entries with no old version.
                 if r.gen_ratio(1, 10) {
                     let val_str = format!("{}_{}", v, i);
                     let val_buf = Value::encode_buf(meta, &[0], i, val_str.as_bytes());
-                    sst_builder.add(
-                        InnerKey::from_inner_buf(k.as_bytes()),
-                        &Value::decode(val_buf.as_slice()),
-                        None,
-                    );
+                    sst_builder
+                        .add(
+                            InnerKey::from_inner_buf(k.as_bytes()),
+                            &Value::decode(val_buf.as_slice()),
+                            None,
+                        )
+                        .unwrap();
                     all_cnt += 1;
                 }
             }
@@ -1271,7 +1377,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{test_util::*, *};
-    use crate::{next, next_async, Iterator};
+    use crate::{Iterator, next, next_async};
 
     #[maybe_async::test]
     async fn test_table_iterator() {
@@ -1332,6 +1438,7 @@ mod tests {
         for n in nums {
             let (t, _) = create_sst_table("key", *n).await;
             let mut it = t.new_iterator(false, true);
+            // Seek to the first element, if the iterator is not in reversed mode.
             it.rewind().await;
             assert!(it.valid());
             let v = it.value();
@@ -1774,7 +1881,9 @@ mod tests {
         for (k, v) in generate_key_values("k", 10) {
             let value_buf = Value::encode_buf(0u8, &[0], 0, v.as_bytes());
             let value = &mut Value::decode(value_buf.as_slice());
-            sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), value, None);
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
