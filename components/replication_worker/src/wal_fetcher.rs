@@ -111,7 +111,7 @@ pub(crate) struct WalFetcherHandle {
     wals_batch_rx: mpsc::UnboundedReceiver<FetchedWalsBatch>,
     join_handle: tokio::task::JoinHandle<()>,
 
-    target_stop_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
     target_fetcher: WalTargetFetcherHandle,
 }
 
@@ -130,7 +130,7 @@ impl WalFetcherHandle {
 
     pub(crate) async fn shutdown(self) {
         let _ = self.request_tx.send(WalFetcherRequest::Stop);
-        let _ = self.target_stop_tx.send(true);
+        let _ = self.stop_tx.send(true);
 
         let join_res = self.join_handle.await;
 
@@ -157,7 +157,7 @@ pub(crate) fn spawn_wal_fetcher(
     let (wals_batch_tx, wals_batch_rx) = mpsc::unbounded_channel();
 
     let (target_tx, target_rx) = wal_target_channel();
-    let (target_stop_tx, target_stop_rx) = watch::channel(false);
+    let (stop_tx, stop_rx) = watch::channel(false);
     let target_fetcher = WalTargetFetcher::spawn(
         pd.clone(),
         init_target_ts,
@@ -165,7 +165,7 @@ pub(crate) fn spawn_wal_fetcher(
         handle.clone(),
         fs.clone(),
         target_tx,
-        target_stop_rx,
+        stop_rx.clone(),
     );
 
     let io = Arc::new(RealWalFetcherIo::new(
@@ -183,6 +183,7 @@ pub(crate) fn spawn_wal_fetcher(
         config.wal.clone(),
         wals_batch_tx,
         request_rx,
+        stop_rx,
     );
     let join_handle = handle.spawn(fetcher.run());
 
@@ -190,7 +191,7 @@ pub(crate) fn spawn_wal_fetcher(
         request_tx,
         wals_batch_rx,
         join_handle,
-        target_stop_tx,
+        stop_tx,
         target_fetcher,
     }
 }
@@ -419,6 +420,7 @@ struct WalFetcher {
 
     wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
     request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
+    stop_rx: watch::Receiver<bool>,
 
     active: Option<ActiveTarget>,
     /// True once a batch has been emitted and must not be followed by another
@@ -443,6 +445,7 @@ impl WalFetcher {
         config: WalConfig,
         wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
         request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
+        stop_rx: watch::Receiver<bool>,
     ) -> Self {
         let fetch_concurrency = config.calc_fetch_wal_concurrency();
         Self {
@@ -454,6 +457,7 @@ impl WalFetcher {
             fetch_concurrency,
             wals_batch_tx,
             request_rx,
+            stop_rx,
             active: None,
             batch_inflight: false,
             store_progresses: HashMap::default(),
@@ -572,12 +576,50 @@ impl WalFetcher {
     }
 
     async fn refresh_store_status_address_map(&self) -> Result<HashMap<u64, String>> {
-        let stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
-        let mut map = HashMap::with_capacity(stores.len());
-        for store in stores {
-            map.insert(store.id, store.status_address);
+        let mut stop_rx = self.stop_rx.clone();
+        let mut retry_backoff = Duration::from_millis(200);
+        let max_backoff = Duration::from_secs(5);
+        loop {
+            if *stop_rx.borrow() {
+                return Err(Error::Stopped("WalFetcher stopped".into()));
+            }
+
+            let stores = tokio::select! {
+                res = get_all_stores_except_tiflash_async(self.pd.as_ref(), true) => res,
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        return Err(Error::Stopped("WalFetcher stopped".into()));
+                    }
+                    continue;
+                }
+            };
+
+            match stores {
+                Ok(stores) => {
+                    let mut map = HashMap::with_capacity(stores.len());
+                    for store in stores {
+                        map.insert(store.id, store.status_address);
+                    }
+                    return Ok(map);
+                }
+                Err(err) => {
+                    warn!(
+                        "WalFetcher: refresh store status address map failed: {:?}",
+                        err
+                    );
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(retry_backoff) => {}
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        return Err(Error::Stopped("WalFetcher stopped".into()));
+                    }
+                }
+            }
+            retry_backoff = retry_backoff.saturating_mul(2).min(max_backoff);
         }
-        Ok(map)
     }
 
     fn effective_concurrency(&self, store_count: usize) -> usize {
@@ -637,11 +679,6 @@ impl WalFetcher {
         if active.store_targets.is_empty() {
             // All stores are filter out.
             return Ok((Vec::new(), TargetDecision::Advance(active.ts)));
-        }
-
-        // Refresh store address map best-effort when it is empty (e.g. PD hiccup).
-        if active.store_status_addr.is_empty() {
-            active.store_status_addr = self.refresh_store_status_address_map().await?;
         }
 
         let effective_concurrency = self.effective_concurrency(active.store_count());
@@ -1258,6 +1295,7 @@ mod tests {
         let (apply_batch_tx, mut apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
 
+        let (_stop_tx, stop_rx) = watch::channel(false);
         let wal_config = WalConfig {
             tolerate_store_err: false,
             tikv_rfengine_wal_size: ReadableSize(1024 * 1024),
@@ -1273,6 +1311,7 @@ mod tests {
             wal_config,
             apply_batch_tx,
             request_rx,
+            stop_rx,
         );
 
         // Pre-seed an active target and store address map to avoid PD calls in unit
@@ -1330,6 +1369,7 @@ mod tests {
         let (apply_batch_tx, _apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
 
+        let (_stop_tx, stop_rx) = watch::channel(false);
         let wal_config = WalConfig {
             tolerate_store_err: false,
             tikv_rfengine_wal_size: ReadableSize(1),
@@ -1345,6 +1385,7 @@ mod tests {
             wal_config,
             apply_batch_tx,
             request_rx,
+            stop_rx,
         );
 
         fetcher.merge_store_progresses(vec![StoreProgress {
