@@ -164,5 +164,11 @@ message DedFilePropBlock {
 
   // Location information of all Tantivy index files within the Data Block.
   TantivyIndexLayout tantivy_layout = 30;
+
+  // sub_offsets are relative to the corresponding file start inside Tantivy Data Block
+  // must be strictly increasing
+  // must contain 0 and file_len
+  repeated uint64 idx_sub_offsets = 31;
+  repeated uint64 pos_sub_offsets = 32;
 }
 // ----------------- DedicatedFile -----------------
