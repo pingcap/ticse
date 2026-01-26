@@ -2,7 +2,7 @@
 
 use std::{
     collections::{hash_map::Entry, HashMap as StdHashMap},
-    fs, mem,
+    env, fs, mem,
     net::SocketAddr,
     ops,
     ops::Deref,
@@ -23,7 +23,7 @@ use hyper::{http, StatusCode};
 use kvengine::{
     dfs::S3Fs,
     table::{tiny_meta, InnerKey, SnapVersion},
-    Engine, IdVer, ShardMeta, ShardTag, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
+    Engine, IdVer, MetaIterator, ShardMeta, ShardTag, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvproto::{
     cdcpb,
@@ -49,7 +49,7 @@ use pd_client::{
     PdClient, RegionStat,
 };
 use rfengine::{RfEngine, MIN_EPOCH_ROTATE_LEN, TRUNCATE_ALL_INDEX};
-use rfstore::store::{ApplyContext, GcRunner};
+use rfstore::store::{ApplyContext, GcRunner, RecoverHandler};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{json, Value};
 use tikv_util::{
@@ -91,6 +91,12 @@ const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACK_WAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShardPrepareState {
+    ver: u64,
+    seq: u64,
+}
 
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
@@ -1873,6 +1879,7 @@ impl ReplicationWorker {
         let runtime = self.runtime.handle().clone();
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
+        let recover_handler = self.merged_engine.recover_handler.clone();
         // Pause meta pack compaction during prepare shards. Otherwise, the prepared
         // files may be compacted before load shards into kvengine.
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
@@ -1899,19 +1906,38 @@ impl ReplicationWorker {
             let compact_guard: Option<tiny_meta::CompactPauseGuard> =
                 meta_pack_compact_keeper.map(|x| x.pause());
             {
-                let scheduler = scheduler.clone();
                 let kv = kv.clone();
+                let recover_handler = recover_handler.clone();
+                let prepare_runtime = runtime.clone();
                 let prepare_res = runtime
                     .spawn_blocking(move || {
-                        let mut metas = HashMap::default();
+                        let mut prepared_shards: HashMap<
+                            u64, // region_id
+                            ShardPrepareState,
+                        > = HashMap::default();
+                        let mut prepared_parents: HashSet<IdVer> = HashSet::default();
+
+                        let runtime = prepare_runtime;
+                        let mut recoverer = recover_handler.clone();
+                        let runtime = runtime.clone();
                         Self::prepare_keyspace_shard_metas(
                             keyspace_id,
-                            &scheduler,
+                            &runtime,
                             &kv,
-                            &mut metas,
+                            &mut recoverer,
+                            &mut prepared_shards,
+                            &mut prepared_parents,
                         )?;
                         // Prepare again in case some shards are changed during last prepare.
-                        Self::prepare_keyspace_shard_metas(keyspace_id, &scheduler, &kv, &mut metas)
+                        let mut recoverer = recover_handler;
+                        Self::prepare_keyspace_shard_metas(
+                            keyspace_id,
+                            &runtime,
+                            &kv,
+                            &mut recoverer,
+                            &mut prepared_shards,
+                            &mut prepared_parents,
+                        )
                     })
                     .await;
                 match prepare_res {
@@ -1953,59 +1979,125 @@ impl ReplicationWorker {
         }));
     }
 
-    fn upsert_keyspace_shard_metas(
-        keyspace_id: u32,
-        scheduler: &ReplicationScheduler,
-        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
-    ) -> Result<()> {
-        let (cb, fut) = tikv_util::mpsc::paired_callback();
-        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
-        let new_metas = fut
-            .recv()
-            .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
-            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })?;
-
-        for (region_id, meta) in new_metas {
-            match metas.entry(region_id) {
-                Entry::Vacant(e) => {
-                    e.insert(meta);
-                }
-                Entry::Occupied(mut e) => {
-                    let exist_meta = e.get_mut();
-                    if exist_meta.seq < meta.seq {
-                        *exist_meta = meta;
-                    } else {
-                        debug_assert_eq!(exist_meta.seq, meta.seq);
-                        e.remove();
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     fn prepare_keyspace_shard_metas(
         keyspace_id: u32,
-        scheduler: &ReplicationScheduler,
+        runtime: &tokio::runtime::Handle,
         kv: &Engine,
-        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+        recoverer: &mut RecoverHandler,
+        prepared_shards: &mut HashMap<u64 /* region_id */, ShardPrepareState>,
+        prepared_parents: &mut HashSet<IdVer>,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
-        Self::upsert_keyspace_shard_metas(keyspace_id, scheduler, metas)?;
 
-        let prepare_time = Instant::now_coarse();
-        if !metas.is_empty() {
-            kv.prepare_shards(metas)
-                .map_err(|e| -> Error { box_err!("prepare keyspace metas failed: {:?}", e) })?;
-        }
+        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
+            .unwrap_or_else(|_| {
+                std::cmp::min(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        * 4,
+                    64,
+                )
+            });
+        info!("prepare concurrency {}", concurrency);
 
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
+        let mut in_flight = 0usize;
+        let mut schedule_prepare = |cs: kvenginepb::ChangeSet| -> Result<()> {
+            let kv = kv.clone();
+            let result_tx = result_tx.clone();
+            let task = move || -> Result<()> {
+                tikv_util::set_current_region(cs.shard_id);
+                kv.prepare_change_set(cs, kvengine::PrepareOpts::default())
+                    .map(|_| ())
+                    .map_err(|e| -> Error { box_err!("prepare shard failed: {:?}", e) })?;
+                Ok(())
+            };
+            runtime.spawn_blocking(move || {
+                let _ = result_tx.send(tikv_util::init_task_local_sync(task));
+            });
+
+            if in_flight < concurrency {
+                in_flight += 1;
+            } else {
+                result_rx.recv().unwrap()?;
+            }
+            Ok(())
+        };
+
+        let mut total_shards = 0usize;
+        let mut scheduled_shards = 0usize;
+        let mut scheduled_parents = 0usize;
+        let mut prepare_err: Option<Error> = None;
+        recoverer
+            .iterate(|mut cs| {
+                if prepare_err.is_some() {
+                    return;
+                }
+                if !cs.has_snapshot() {
+                    return;
+                }
+
+                let snap = cs.get_snapshot();
+                let cs_keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
+                if cs_keyspace_id != keyspace_id {
+                    return;
+                }
+                total_shards += 1;
+
+                let state = ShardPrepareState {
+                    ver: cs.shard_ver,
+                    seq: cs.sequence,
+                };
+                if prepared_shards.get(&cs.shard_id) == Some(&state) {
+                    return;
+                }
+                prepared_shards.insert(cs.shard_id, state);
+
+                if cs.has_parent() {
+                    // Do not keep parent meta in the child cs, as it is not used by
+                    // kvengine's `prepare_change_set` but may be large.
+                    let parent = cs.take_parent();
+                    let parent_idver = IdVer::new(parent.shard_id, parent.shard_ver);
+                    if prepared_parents.insert(parent_idver) {
+                        scheduled_parents += 1;
+                        if let Err(err) = schedule_prepare(parent) {
+                            prepare_err = Some(err);
+                            return;
+                        }
+                    }
+                }
+
+                scheduled_shards += 1;
+                if let Err(err) = schedule_prepare(cs) {
+                    prepare_err = Some(err);
+                }
+            })
+            .map_err(|e| -> Error {
+                box_err!("prepare_keyspace_shard_metas: iterate error: {:?}", e)
+            })?;
+
+        // Ensure all in-flight prepares are finished before returning.
+        let finish_res = (|| -> Result<()> {
+            for _ in 0..in_flight {
+                result_rx.recv().unwrap()?;
+            }
+            Ok(())
+        })();
         let end_time = Instant::now_coarse();
+
+        if let Some(err) = prepare_err {
+            return Err(err);
+        }
+        finish_res?;
+
         info!("prepare_keyspace_shard_metas";
             "keyspace" => keyspace_id,
-            "count" => metas.len(),
-            "load" => ?prepare_time.saturating_duration_since(start_time),
-            "prepare" => ?end_time.saturating_duration_since(prepare_time),
+            "total_shards" => total_shards,
+            "scheduled_shards" => scheduled_shards,
+            "scheduled_parents" => scheduled_parents,
+            "takes" => ?end_time.saturating_duration_since(start_time),
         );
         Ok(())
     }

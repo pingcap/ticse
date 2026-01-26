@@ -6710,6 +6710,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",
