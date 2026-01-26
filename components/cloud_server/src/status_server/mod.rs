@@ -90,6 +90,7 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
+    time::InstantExt,
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
@@ -2916,15 +2917,24 @@ impl StatusServer {
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
                             }
                         };
-                        // Using "unknown" for unknown paths to void creating high cardinality.
+                        let dur = start.saturating_elapsed();
+                        // Using a first-segment path label (or "unknown") to avoid high cardinality.
                         let path_label = if is_unknown_path {
-                            "unknown".to_owned()
+                            "unknown"
                         } else {
-                            path
+                            get_first_path_segment(path.as_str())
                         };
                         STATUS_REQUEST_DURATION
-                            .with_label_values(&[method.as_str(), &path_label])
-                            .observe(start.elapsed().as_secs_f64());
+                            .with_label_values(&[method.as_str(), path_label])
+                            .observe(dur.as_secs_f64());
+                        if dur > Duration::from_millis(100) {
+                            info!(
+                                "slow status request";
+                                "path" => %path,
+                                "method" => ?method,
+                                "elapsed" => ?dur,
+                            );
+                        }
                         resp
                     })
                 }))
@@ -3401,6 +3411,10 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
     )
 }
 
+fn get_first_path_segment(path: &str) -> &str {
+    path.trim_start_matches('/').split('/').next().unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -3608,5 +3622,21 @@ mod tests {
         );
 
         status_server.stop();
+    }
+
+    #[test]
+    fn test_get_first_path_segment() {
+        let cases = [
+            ("/", ""),
+            ("/kvengine/snapshot/123", "kvengine"),
+            ("/dfs/path/to/file", "dfs"),
+            ("/region", "region"),
+            ("/region/", "region"),
+            ("kvengine/snapshot", "kvengine"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(super::get_first_path_segment(input), expected);
+        }
     }
 }
