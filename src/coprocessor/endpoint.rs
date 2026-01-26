@@ -642,9 +642,12 @@ impl<E: Engine> Endpoint<E> {
             } else {
                 keyspace_read_limiter.wait().await
             };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
+            if !wait_time.is_zero() {
+                REQUEST_WAIT_HISTOGRAM_VEC
+                    .with_label_values(&["read"])
+                    .observe(wait_time.as_secs_f64());
+            }
+
             if *debug && !wait_time.is_zero() {
                 let keyspace_id = tracker.req_ctx.context.keyspace_id;
                 let region_id = tracker.req_ctx.context.region_id;
