@@ -20,6 +20,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
     EvalType, FieldTypeAccessor,
 };
+use tikv_util::error;
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
@@ -48,6 +49,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
+        let table_scan_req = table_scan.clone();
         let columnar_scanner = match build_columnar_scanner(
             snap.as_ref(),
             &key_ranges,
@@ -112,6 +114,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             handle_indices,
             primary_column_ids,
             is_column_filled,
+            original_table_scan: table_scan_req,
         };
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
@@ -163,6 +166,7 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
     }
 }
 
+#[derive(Debug)]
 struct TableScanExecutorImpl {
     /// Note: Although called `EvalContext`, it is some kind of execution
     /// context instead.
@@ -191,6 +195,8 @@ struct TableScanExecutorImpl {
     /// `next_batch`. It is a struct level field in order to prevent repeated
     /// memory allocations since its length is fixed for each `next_batch` call.
     is_column_filled: Vec<bool>,
+
+    original_table_scan: TableScan,
 }
 
 impl TableScanExecutorImpl {
@@ -438,6 +444,13 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                     // NULL is allowed, use NULL
                     datum::DATUM_DATA_NULL
                 } else {
+                    error!("dbg corrupted data: missing data for NOT NULL column";
+                        "column_index" => i,
+                        "table_scan_executor" => ?self,
+                        "table_scan_request" => ?self.original_table_scan,
+                        "key" => log_wrappers::Value::key(key), // may be redacted.
+                        "value" => log_wrappers::Value::value(value), // may be redacted.
+                    );
                     return Err(other_err!(
                         "Data is corrupted, missing data for NOT NULL column (offset = {})",
                         i
