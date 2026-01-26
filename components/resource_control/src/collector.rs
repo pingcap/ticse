@@ -79,7 +79,7 @@ impl ResourceCollector {
             (CpuType::StatusServer, "status_server".to_string()),
             (CpuType::PdWorker, "pd_worker_".to_string()),
             (CpuType::GrpcServer, "grpc_server_".to_string()),
-            (CpuType::UnifiedReadPool, "unified_read_pool_".to_string()),
+            (CpuType::UnifiedReadPool, "unified-read-pool".to_string()),
             (CpuType::RemoteCoprocessor, "remote_coproces".to_string()),
         ];
         for (cpu_type, thread_prefix) in thread_prefixes {
