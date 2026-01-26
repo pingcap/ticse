@@ -39,6 +39,7 @@ Write a production-critical review that explains the problem, the solution mecha
 5. Identify costs and negative impacts
    - Evaluate and document impacts for:
      - correctness
+     - security
      - robustness and failure modes
      - compatibility breaking changes or behavioral shifts
      - non-trivial extra CPU usage
@@ -72,6 +73,7 @@ Write a production-critical review that explains the problem, the solution mecha
 
 ## Costs and Negative Impacts
 - Correctness:
+- Security:
 - Compatibility:
 - Robustness:
 - Cognitive Load:
