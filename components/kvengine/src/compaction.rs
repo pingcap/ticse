@@ -54,6 +54,7 @@ use crate::{
     dfs::FileType,
     metrics::{
         ENGINE_COMPACTION_INPUT_BYTES_TOTAL, ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL,
+        ENGINE_COMPACTION_INPUT_ENTRIES_TOTAL, ENGINE_COMPACTION_OUTPUT_ENTRIES_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER,
         ENGINE_PENDING_COMPACTION_BYTES,
     },
@@ -4983,6 +4984,8 @@ async fn compact_for_cf(
     };
     let mut cnt = 0;
     let mut last_key = BytesMut::new();
+    let mut input_entries: u64 = 0;
+    let mut output_entries: u64 = 0;
     // Whether to skip the entry if it has the same key as the last entry iterated.
     // This will be set to true when:
     //   * The last entry is the latest version of a key that is before the GC safe
@@ -4991,6 +4994,7 @@ async fn compact_for_cf(
     let mut skip_same_key = false;
     iter.seek(start);
     while iter.valid() && iter.key() < end {
+        input_entries = input_entries.saturating_add(1);
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
@@ -5074,6 +5078,7 @@ async fn compact_for_cf(
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
                 if blob_tables.is_empty() {
+                    output_entries = output_entries.saturating_add(1);
                     sst_builder.add(key, &val, None);
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
@@ -5124,21 +5129,26 @@ async fn compact_for_cf(
                             Some(blob_ref.original_len),
                             need_re_encrypt,
                         );
+                        output_entries = output_entries.saturating_add(1);
                         sst_builder.add(key, &val, Some(new_blob_ref));
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
+                        output_entries = output_entries.saturating_add(1);
                         sst_builder.add(key, &val, None);
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
                 let blob_ref = bt_builder.add(key, &val);
                 val.set_blob_ref();
+                output_entries = output_entries.saturating_add(1);
                 sst_builder.add(key, &val, Some(blob_ref));
             } else {
+                output_entries = output_entries.saturating_add(1);
                 sst_builder.add(key, &val, None);
             }
         } else {
             // If we are not building blob tables, we can write to the SST blindly.
+            output_entries = output_entries.saturating_add(1);
             sst_builder.add(key, &val, None);
         }
         iter.next_all_version();
@@ -5186,6 +5196,12 @@ async fn compact_for_cf(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    ENGINE_COMPACTION_INPUT_ENTRIES_TOTAL
+        .with_label_values(&[compaction_type_label])
+        .inc_by(input_entries);
+    ENGINE_COMPACTION_OUTPUT_ENTRIES_TOTAL
+        .with_label_values(&[compaction_type_label])
+        .inc_by(output_entries);
     Ok((sst_creates, blob_table_creates))
 }
 

@@ -162,6 +162,18 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref ENGINE_COMPACTION_INPUT_ENTRIES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_input_entries_total",
+        "Total entries scanned as compaction input",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACTION_OUTPUT_ENTRIES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_output_entries_total",
+        "Total entries written as compaction output",
+        &["type"]
+    )
+    .unwrap();
     pub static ref ENGINE_PENDING_COMPACTION_BYTES: IntGauge = register_int_gauge!(
         "kv_engine_pending_compaction_bytes",
         "Estimated bytes of pending compaction work",
