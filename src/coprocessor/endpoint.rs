@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+// TODO: Add cpu_time crate to Cargo.toml to enable CPU time tracking
+// use cpu_time::ThreadTime;
+
 use ::tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token, with_tls_tracker,
@@ -37,8 +40,8 @@ use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
-    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity,
+    CpuTokenHandle, KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter,
+    Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
 use security::SecurityManager;
@@ -576,6 +579,7 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<(
             KeyspaceReadLimiter,
             bool, // dry_run
@@ -656,8 +660,92 @@ impl<E: Engine> Endpoint<E> {
             }
         }
 
+        // Step 1: Try to allocate CPU tokens
+        let mut cpu_token_handle: Option<CpuTokenHandle> = None;
+        if let Some(ref limiter) = read_limiter
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+        {
+            let keyspace_id = tracker.req_ctx.context.keyspace_id;
+            // TODO: estimated_cpu_us should come from config
+            let estimated_cpu_us = 1000; // 1ms estimate
+            let request_deadline = tracker.req_ctx.deadline.to_std_instant();
+            let (dry_run, debug) = keyspace_read_limiter
+                .as_ref()
+                .map(|(_, dry, dbg)| (*dry, *dbg))
+                .unwrap_or((false, false));
+
+            match limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline) {
+                Ok(handle) => {
+                    cpu_token_handle = Some(handle);
+                    if debug {
+                        info!(
+                            "CPU token allocated for keyspace {}, estimated_cpu_us: {}",
+                            keyspace_id, estimated_cpu_us
+                        );
+                    }
+                }
+                Err(ThrottleError::GlobalCpuExhausted) => {
+                    if !dry_run {
+                        return Err(Error::CpuThrottled("Global CPU quota exhausted".to_string()));
+                    }
+                    if debug {
+                        info!("CPU throttle (dry_run): Global CPU quota exhausted for keyspace {}", keyspace_id);
+                    }
+                }
+                Err(ThrottleError::KeyspaceCpuExhausted) => {
+                    if !dry_run {
+                        return Err(Error::CpuThrottled(format!(
+                            "Keyspace {} CPU quota exhausted",
+                            keyspace_id
+                        )));
+                    }
+                    if debug {
+                        info!("CPU throttle (dry_run): Keyspace {} CPU quota exhausted", keyspace_id);
+                    }
+                }
+                Err(ThrottleError::KeyspaceFairShareExceeded) => {
+                    if !dry_run {
+                        return Err(Error::CpuThrottled(format!(
+                            "Keyspace {} exceeded fair share allocation",
+                            keyspace_id
+                        )));
+                    }
+                    if debug {
+                        info!("CPU throttle (dry_run): Keyspace {} exceeded fair share", keyspace_id);
+                    }
+                }
+                Err(ThrottleError::KeyspaceCpuExhaustedNoBurst) => {
+                    if !dry_run {
+                        return Err(Error::CpuThrottled(format!(
+                            "Keyspace {} CPU quota exhausted and burst not allowed",
+                            keyspace_id
+                        )));
+                    }
+                    if debug {
+                        info!("CPU throttle (dry_run): Keyspace {} burst not allowed", keyspace_id);
+                    }
+                }
+                Err(ThrottleError::RequestTimeout) => {
+                    // This shouldn't happen during initial allocation, but handle it
+                    if !dry_run {
+                        return Err(Error::CpuThrottled(format!(
+                            "Keyspace {} request timeout during CPU token allocation",
+                            keyspace_id
+                        )));
+                    }
+                    if debug {
+                        info!("CPU throttle (dry_run): Keyspace {} request timeout", keyspace_id);
+                    }
+                }
+            }
+        }
+
         tracker.on_begin_all_items();
 
+        // Step 2: Execute request with CPU time tracking
+        // TODO: Enable CPU time tracking when cpu_time crate is added
+        // let cpu_start_time = ThreadTime::now();
         let deadline = tracker.req_ctx.deadline;
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
@@ -667,6 +755,32 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handle_request_future.await
         };
+
+        // Step 3: Record actual CPU usage
+        // TODO: Enable CPU usage recording when cpu_time crate is added
+        // let cpu_elapsed = cpu_start_time.elapsed();
+        // if let Some(ref mut handle) = cpu_token_handle {
+        //     let cpu_elapsed_us = cpu_elapsed.as_micros() as u64;
+        //     handle.record_actual_usage(cpu_elapsed_us);
+        //
+        //     // Check if we need to allocate more tokens
+        //     if cpu_elapsed_us > handle.allocated() {
+        //         let additional_us = cpu_elapsed_us - handle.allocated();
+        //         if !handle.allocate_more(additional_us) {
+        //             tikv_util::warn!(
+        //                 "Failed to allocate additional CPU tokens during execution";
+        //                 "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+        //                 "allocated_us" => handle.allocated(),
+        //                 "actual_us" => cpu_elapsed_us,
+        //                 "additional_needed_us" => additional_us,
+        //             );
+        //         }
+        //     }
+        // }
+
+        // Keep the handle alive so it gets dropped and tokens are returned
+        drop(cpu_token_handle);
+
         let result = deadline_res.map_err(Error::from).and_then(|res| res);
 
         // There might be errors when handling requests. In this case, we still need its
@@ -781,6 +895,7 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx,
                     tracker_token,
                     resource_publisher,
+                    self.read_limiter.clone(),
                     keyspace_read_limiter,
                 )
                 .in_resource_metering_tag(resource_tag),
@@ -1487,6 +1602,10 @@ macro_rules! make_error_response_common {
                 $tag = "remote_service_unavailable";
                 $resp.set_other_error($e.to_string());
             }
+            Error::CpuThrottled(_) => {
+                $tag = "cpu_throttled";
+                $resp.set_other_error($e.to_string());
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -1558,6 +1677,10 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::RemoteServiceUnavailable(_) => {
             tag = "remote_service_unavailable";
+            resp.set_other_error(e.to_string());
+        }
+        Error::CpuThrottled(_) => {
+            tag = "cpu_throttled";
             resp.set_other_error(e.to_string());
         }
         Error::Other(_) => {
