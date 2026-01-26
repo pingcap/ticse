@@ -19,7 +19,6 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
-    prepare,
     table::{
         columnar::{
             ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache, filter::TableScanCtx,
