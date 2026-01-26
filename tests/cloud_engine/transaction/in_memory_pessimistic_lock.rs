@@ -570,6 +570,173 @@ fn test_leader_drop_with_pessimistic_lock() {
     cluster.stop();
 }
 
+/// Prewrite should return a stale command error (instead of
+/// PessimisticLockNotFound) if the leader becomes follower while the request is
+/// blocked.
+///
+/// This ports `test_read_lock_after_become_follower` from
+/// `tests/failpoints/cases/test_transfer_leader.rs` into the cloud-engine
+/// transaction integration tests.
+#[test]
+fn test_read_lock_after_become_follower() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    // Split keyspace to ensure we have a valid region.
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    cluster.wait_region_replicated(&key, 3);
+    let region_id = client.get_region_id(&key);
+
+    // Pin the request to the current leader.
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let transfer_to = cluster
+        .get_other_peer(region_id)
+        .expect("no other peer found");
+    assert_ne!(leader.get_id(), transfer_to.get_id());
+
+    let start_ts = client.get_ts();
+
+    // Write a committed record after `start_ts` so that if the pessimistic lock is
+    // missing during prewrite, `amend_pessimistic_lock` will return
+    // PessimisticLockNotFound.
+    client
+        .kv_mutate(vec![new_put_mutation(key.clone(), i_to_val(1))])
+        .expect("kv_mutate should succeed");
+
+    // Ensure `for_update_ts` is newer than the committed record above so the
+    // pessimistic prewrite does not treat it as a conflict when the in-memory lock
+    // exists.
+    let for_update_ts = client.get_ts();
+
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            Key::from_raw(&key),
+            PessimisticLock {
+                primary: key.clone().into_boxed_slice(),
+                start_ts,
+                ttl: 1000,
+                for_update_ts,
+                min_commit_ts: for_update_ts,
+                last_change_ts: start_ts.prev(),
+                versions_to_last_change: 1,
+            },
+        )])
+        .unwrap();
+
+    let ctx = client
+        .new_rpc_ctx(region_id, &key)
+        .expect("failed to create context");
+    assert_eq!(
+        ctx.get_peer().get_id(),
+        leader.get_id(),
+        "rpc context should target the current leader"
+    );
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::Put);
+    mutation.set_key(key.clone());
+    mutation.set_value(i_to_val(2));
+
+    let mut req = kvrpcpb::PrewriteRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_primary_lock(key.clone());
+    req.set_start_version(start_ts.into_inner());
+    req.set_for_update_ts(for_update_ts.into_inner());
+    req.set_lock_ttl(20000);
+    req.set_pessimistic_actions(
+        vec![kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck].into(),
+    );
+
+    // Block the prewrite right before it reads the in-memory pessimistic lock, so
+    // we can transfer leader and turn the leader into a follower.
+    let (fp_tx, fp_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = std::sync::Arc::new(std::sync::Mutex::new(resume_rx));
+    let resume_tx_guard = resume_tx.clone();
+    defer!({
+        // Avoid hanging the storage thread if the test aborts before resuming.
+        let _ = resume_tx_guard.send(());
+    });
+    let fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fp_hit_cb = fp_hit.clone();
+    let resume_rx_cb = resume_rx.clone();
+    fail::cfg_callback("pessimistic_prewrite", move || {
+        if fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = fp_tx.send(());
+            let _ = resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+    })
+    .unwrap();
+    defer!(fail::remove("pessimistic_prewrite"));
+
+    let (resp_tx, resp_rx) = sync_channel(1);
+    thread::spawn(move || {
+        let resp = kv_client
+            .kv_prewrite_opt(
+                &req,
+                grpcio::CallOption::default().timeout(Duration::from_secs(20)),
+            )
+            .unwrap();
+        resp_tx.send(resp).unwrap();
+    });
+
+    fp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("failpoint should be hit");
+
+    // Transfer leader while the prewrite is blocked.
+    cluster.transfer_leader(region_id, transfer_to.clone());
+    assert!(
+        cluster.wait_leader(region_id, transfer_to, Duration::from_secs(10)),
+        "leader transfer should complete"
+    );
+
+    // Resume and verify we get stale command instead of PessimisticLockNotFound.
+    resume_tx.send(()).unwrap();
+    let resp = resp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("prewrite response should arrive");
+    assert!(
+        resp.get_region_error().has_stale_command(),
+        "unexpected prewrite resp: {:?}",
+        resp
+    );
+    assert!(
+        resp.get_errors().is_empty(),
+        "unexpected key errors: {:?}",
+        resp.get_errors()
+    );
+
+    cluster.stop();
+}
+
 /// Test that in-memory pessimistic locks are correctly distributed during
 /// region split.
 ///
