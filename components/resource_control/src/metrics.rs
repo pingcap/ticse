@@ -13,7 +13,8 @@ lazy_static! {
     pub static ref REQUEST_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_request_wait_duration_seconds",
         "Bucketed histogram of request wait duration",
-        &["type"]
+        &["type"],
+        exponential_buckets(0.0001, 2.0, 15).unwrap()  // 100us ~ 3s
     )
     .unwrap();
 }
