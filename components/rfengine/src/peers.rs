@@ -23,7 +23,6 @@ use crate::{
     region_state_key,
 };
 
-#[derive(Default)]
 pub struct RaftPeers {
     /// The primary directory holding engine data (e.g. WAL, rlog files).
     pub(crate) dir: PathBuf,
@@ -473,7 +472,10 @@ impl RaftPeers {
     }
 
     pub fn clone_keyspace(&self, keyspace_id: u32) -> RaftPeers {
-        let new_peers = RaftPeers::default();
+        // This clone_keyspace is invoked by the native br rfengine cache. Since
+        // rfengine compaction is disabled and rlog files do not change, multiple cloned
+        // keyspace rfengines can safely share the same rlog file files.
+        let new_peers = RaftPeers::new(self.dir.clone(), self.peer_rlog_files.clone());
         let new_peers_guard = new_peers.peers.pin();
         let peers = self.peers.pin();
         for (&peer_id, peer_data) in peers.iter() {
