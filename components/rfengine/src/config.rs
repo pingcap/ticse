@@ -201,6 +201,10 @@ impl Config {
         }
         Ok(())
     }
+
+    pub fn disable_rlog_offloading(&mut self) {
+        self.rlog_soft_memory_limit = ReadableSize::mb(0);
+    }
 }
 
 pub(crate) fn wal_file_count(dir: &Path) -> usize {
