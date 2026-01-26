@@ -39,6 +39,8 @@ FROM amazonlinux:2023.5.20241001.1 as builder
 
 ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+ARG ROCKSDB_SYS_PORTABLE=1
+ARG ROCKSDB_SYS_SSE=1
 
 RUN yum clean all && yum makecache
 
@@ -103,7 +105,7 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 RUN --mount=type=cache,target=/root/.cargo/registry \
   --mount=type=cache,target=/root/.cargo/git \
   --mount=type=cache,target=/tikv/target,sharing=locked \
-  make release \
+  make ROCKSDB_SYS_PORTABLE=${ROCKSDB_SYS_PORTABLE} ROCKSDB_SYS_SSE=${ROCKSDB_SYS_SSE} release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
   && cp /tikv/target/release/tikv-worker /tikv-worker
