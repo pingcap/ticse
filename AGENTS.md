@@ -65,6 +65,16 @@ For non-refactor tasks:
 - Choosing the name that needs the least explanation, consider: verb clarity, noun specificity, context
 - Name tests by behavior and expectation (e.g. `test_restore_keyspace_with_failed_store`).
 
+### Performance Requirements
+
+- This project (TiKV) is a high performance KV system. Typical workload expectations (1 node):
+  - OLTP point get (Kv Get) QPS: > 10K QPS, < 30ms P99 latency
+  - Vector search QPS: > 1K QPS, < 100ms P99 latency
+  - FTS QPS: > 5K QPS, < 100ms P99 latency
+  - Write: > 30MB/s throughput
+  - Typical data size: 1TB+
+- Reduce unnecessary allocations, copies, and data structure conversions.
+
 ## Tips
 
 - Many integration tests spin up in-process clusters and an object-store mock; keep files/ports under temp dirs.

@@ -2848,8 +2848,12 @@ impl StatusServer {
                             }
                         };
                         let dur = start.saturating_elapsed();
-                        // Using "unknown" for unknown paths to void creating high cardinality.
-                        let path_label = if is_unknown_path { "unknown" } else { path.as_str() };
+                        // Using a first-segment path label (or "unknown") to avoid high cardinality.
+                        let path_label = if is_unknown_path {
+                            "unknown"
+                        } else {
+                            get_first_path_segment(path.as_str())
+                        };
                         STATUS_REQUEST_DURATION
                             .with_label_values(&[method.as_str(), path_label])
                             .observe(dur.as_secs_f64());
@@ -3359,4 +3363,29 @@ fn make_errpb_disk_full(stores_id: Vec<u64>, reason: String) -> errorpb::Error {
     let mut errpb = errorpb::Error::default();
     errpb.set_disk_full(disk_full);
     errpb
+}
+
+fn get_first_path_segment(path: &str) -> &str {
+    path.trim_start_matches('/').split('/').next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_first_path_segment;
+
+    #[test]
+    fn test_get_first_path_segment() {
+        let cases = [
+            ("/", ""),
+            ("/kvengine/snapshot/123", "kvengine"),
+            ("/dfs/path/to/file", "dfs"),
+            ("/region", "region"),
+            ("/region/", "region"),
+            ("kvengine/snapshot", "kvengine"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(get_first_path_segment(input), expected);
+        }
+    }
 }
