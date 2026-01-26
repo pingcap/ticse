@@ -175,15 +175,16 @@ pub(crate) fn spawn_wal_fetcher(
         worker_dir.clone(),
     ));
 
+    let wal_config = &config.wal;
     let fetcher = WalFetcher::new(
         io,
         pd,
         worker_dir,
         target_rx,
-        config.tolerate_store_err as usize,
-        config.update_stores_wal_size_limit.as_memory_size(),
-        config.tikv_rfengine_wal_size.0,
-        config.max_fetch_concurrency,
+        wal_config.tolerate_store_err as usize,
+        wal_config.update_stores_wal_size_limit.as_memory_size(),
+        wal_config.tikv_rfengine_wal_size.0,
+        wal_config.max_fetch_concurrency,
         wals_batch_tx,
         request_rx,
     );

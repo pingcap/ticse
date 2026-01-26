@@ -19,7 +19,14 @@ use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use protobuf::Message;
 use rfengine::service_worker::WalProgress;
 use security::HttpClient;
-use tikv_util::{box_err, box_try, box_try_join, debug, error, info, time::Instant, trace, warn};
+use serde_derive::{Deserialize, Serialize};
+use tikv_util::{
+    box_err, box_try, box_try_join,
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    debug, error, info,
+    time::Instant,
+    trace, warn,
+};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -34,6 +41,47 @@ use crate::{
 const MAX_PENDING_TARGETS: usize = 64;
 
 const SEARCH_BACKUPS_LIMIT: usize = 50;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WalConfig {
+    /// Whether to tolerate store errors (no more than 1 store) during update
+    /// WAL.
+    pub tolerate_store_err: bool,
+    pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
+    /// The conservative upper bound for a single WAL fetch response size.
+    ///
+    /// This should match the cluster's rfengine WAL file target size
+    /// (`rfengine.target-file-size`).
+    pub tikv_rfengine_wal_size: ReadableSize,
+    /// The hard cap for concurrent remote WAL fetches.
+    pub max_fetch_concurrency: usize,
+
+    /// The min/max time span of a WAL target since the last one. Ref:
+    /// WalTargetFetcher.
+    pub min_wal_target_time_span: ReadableDuration,
+    pub max_wal_target_time_span: ReadableDuration,
+    /// Whether to fetch WAL target from backup. Used to work around broken
+    /// backups or bugs.
+    pub fetch_wal_target_from_backup: bool,
+    pub track_wal_progress_timeout: ReadableDuration,
+}
+
+impl Default for WalConfig {
+    fn default() -> Self {
+        Self {
+            tolerate_store_err: false,
+            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
+            tikv_rfengine_wal_size: ReadableSize::mb(512),
+            max_fetch_concurrency: 9,
+            min_wal_target_time_span: ReadableDuration::minutes(5),
+            max_wal_target_time_span: ReadableDuration::minutes(20),
+            fetch_wal_target_from_backup: true,
+            track_wal_progress_timeout: ReadableDuration::secs(30),
+        }
+    }
+}
 
 // None: When the store is not ready.
 pub(crate) type StoreWalProgresses = HashMap<u64 /* store_id */, Option<StoreProgress>>;
@@ -167,22 +215,23 @@ impl WalTargetFetcher {
         mut stop_rx: watch::Receiver<bool>,
     ) -> WalTargetFetcherHandle {
         let interval = config.sync_interval.0;
+        let wal_config = &config.wal;
         let fetcher = Arc::new(Self::new(
             pd.clone(),
-            config.track_wal_progress_timeout.0,
-            config.tolerate_store_err,
+            wal_config.track_wal_progress_timeout.0,
+            wal_config.tolerate_store_err,
             thread_pool.clone(),
             fs.clone(),
             config.skip_store_addr_keywords.clone(),
-            config.min_wal_target_time_span.0,
-            config.max_wal_target_time_span.0,
-            config.fetch_wal_target_from_backup,
+            wal_config.min_wal_target_time_span.0,
+            wal_config.max_wal_target_time_span.0,
+            wal_config.fetch_wal_target_from_backup,
         ));
         let mut last_target_ts = synced_target_ts;
         let mut skipped_stores = SkippedStores::new(
             pd,
             config.skip_store_addr_keywords.clone(),
-            config.min_wal_target_time_span.0,
+            wal_config.min_wal_target_time_span.0,
         );
         let join_handle = thread_pool.spawn(async move {
             loop {
