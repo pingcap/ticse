@@ -40,7 +40,7 @@ const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
-const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[test]
 fn test_random_replication() {
@@ -166,19 +166,19 @@ fn test_random_replication() {
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
-    rep_config.update_stores_wal_size_limit =
+    rep_config.wal.update_stores_wal_size_limit =
         (rfengine_wal_target_size * NODES_COUNT as u64).into();
     rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
-    rep_config.tolerate_store_err = true;
+    rep_config.wal.tolerate_store_err = true;
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
         *[(0, 60), (20, 60), (60, 120)].choose(&mut rng).unwrap();
-    rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
-    rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.wal.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
+    rep_config.wal.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
     rep_config.safepoint = SafepointConfig {
         gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),

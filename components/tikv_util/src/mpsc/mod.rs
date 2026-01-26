@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 
-pub use crossbeam::channel::SendError;
-use crossbeam::channel::{self, RecvError, RecvTimeoutError, TryRecvError, TrySendError};
+use crossbeam::channel::{self, RecvError, RecvTimeoutError, TrySendError};
+pub use crossbeam::channel::{SendError, TryRecvError};
 use fail::fail_point;
 
 struct State {

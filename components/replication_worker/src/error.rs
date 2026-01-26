@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use cdc::ConnId;
+pub(crate) use native_br::error::Error as BrError;
 
 use crate::{delegate::RequestId, ticdc_util::TiCdcError};
 
@@ -11,7 +12,7 @@ pub enum Error {
     #[error("nix error {0}")]
     NixError(#[from] nix::Error),
     #[error("native_br error {0}")]
-    BrError(#[from] native_br::error::Error),
+    BrError(#[from] BrError),
     #[error("merged engine error {0}")]
     MergedEngineError(#[from] merged_engine::Error),
     #[error("kube error {0}")]
@@ -43,6 +44,8 @@ pub enum Error {
     StoreUnhealthy { store_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
+    #[error("stopped: {0}")]
+    Stopped(String),
     #[error("other error {0}")]
     OtherError(#[from] Box<dyn std::error::Error + Sync + Send>),
 
@@ -52,3 +55,11 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn error_label(err: &Error) -> &'static str {
+    match err {
+        Error::StoreUnhealthy { .. } => "store_unhealthy",
+        Error::BrError(BrError::WalChunkIntegrityError(_)) => "wal_integrity_error",
+        _ => "error",
+    }
+}

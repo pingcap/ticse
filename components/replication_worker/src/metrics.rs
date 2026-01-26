@@ -50,6 +50,36 @@ lazy_static! {
         &["store"],
     ).unwrap();
 
+    pub static ref REP_UPDATE_STORE_FETCH_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_cdc_rep_update_store_fetch_duration_seconds",
+        "Bucketed histogram of fetching a store WAL chunk",
+        &["source"],
+        exponential_buckets(0.05, 2.0, 18).unwrap() // 0.05s ~ 3.6h
+    )
+    .unwrap();
+    pub static ref REP_UPDATE_STORE_FETCH_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_update_store_fetch_bytes_total",
+        "Total fetched bytes for update store",
+        &["source"]
+    )
+    .unwrap();
+    pub static ref REP_UPDATE_STORE_FETCH_INFLIGHT: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_update_store_fetch_inflight",
+        "In-flight WAL fetch tasks"
+    )
+    .unwrap();
+    pub static ref REP_UPDATE_STORE_APPLY_DURATION: Histogram = register_histogram!(
+        "tikv_cdc_rep_update_store_apply_duration_seconds",
+        "Bucketed histogram of applying a fetched WAL batch",
+        exponential_buckets(0.01, 2.0, 20).unwrap() // 0.01s ~ 2.9h
+    )
+    .unwrap();
+    pub static ref REP_UPDATE_STORE_APPLY_BYTES: IntCounter = register_int_counter!(
+        "tikv_cdc_rep_update_store_apply_bytes_total",
+        "Total applied WAL bytes"
+    )
+    .unwrap();
+
     pub static ref REP_SCAN_LOCKS_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "tikv_cdc_rep_scan_locks_duration_seconds",
         "Bucketed histogram of replication worker scan locks duration",

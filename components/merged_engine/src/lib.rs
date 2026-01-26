@@ -237,6 +237,7 @@ impl RegionProgress {
         }
     }
 
+    // NOTE: this method is NOT reentrant.
     pub fn upsert_entry<F>(&mut self, tag: ShardTag, log_index: u64, term: u32, or_insert: F)
     where
         F: FnOnce() -> RaftLogOpWithCounter,
@@ -1192,6 +1193,16 @@ impl MergedEngine {
         self.manifest.store_progresses.get(&store_id).cloned()
     }
 
+    /// Collects all known store progresses into `out`.
+    ///
+    /// This is used by the replication worker to report apply feedback to the
+    /// background WAL fetcher, and is implemented in a buffer-reusing style to
+    /// avoid per-iteration allocations.
+    pub fn collect_store_progresses(&self, out: &mut Vec<StoreProgress>) {
+        out.clear();
+        out.extend(self.manifest.store_progresses.values().cloned());
+    }
+
     pub fn get_or_insert_store_progress(&mut self, store_id: u64) -> StoreProgress {
         *self
             .manifest
@@ -1250,6 +1261,8 @@ impl MergedEngine {
             return Err(Error::StoreProgressNotFound(store_id));
         };
         let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        // Collect all write batches first, to avoid partial update if any error occurs.
+        // RegionProgress::upsert_entry is NOT reentrant.
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
