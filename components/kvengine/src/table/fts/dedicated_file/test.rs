@@ -3,7 +3,6 @@
 use std::{
     convert::TryFrom,
     io::Cursor,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -37,21 +36,8 @@ impl DedicatedFile<()> {
 }
 
 pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
-    let dir = clara_fts::TrackedDirectory::wrap(tantivy::directory::RamDirectory::default());
-    let files = [
-        ("meta.json", b"{}" as &[u8]),
-        (".managed.json", b"{}"),
-        ("seg_1.term", b"term"),
-        ("seg_1.idx", b"idx"),
-        ("seg_1.pos", b"pos"),
-        ("seg_1.store", b"store"),
-        ("seg_1.fast", b"fast"),
-        ("seg_1.fieldnorm", b"fieldnorm"),
-    ];
-    for (name, data) in files {
-        dir.atomic_write(Path::new(name), data).unwrap();
-    }
-    dir
+    let writer = clara_fts::TantivyIndexWriter::new_in_memory("STANDARD_V1").unwrap();
+    writer.finalize_as_dir().unwrap()
 }
 
 #[tokio::test]
@@ -733,5 +719,275 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
         err.to_string()
             .contains("DedicatedFile footer offsets not monotonic")
     );
+    Ok(())
+}
+
+#[test]
+fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<()> {
+    use std::{io, ops::Range, path::Path, sync::Arc};
+
+    use tantivy::directory::{
+        DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
+        error::{DeleteError, LockError, OpenReadError, OpenWriteError},
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FileKind {
+        Idx,
+        Pos,
+        Other,
+    }
+
+    #[derive(Debug)]
+    struct VerifyingFileHandle {
+        kind: FileKind,
+        inner: Arc<dyn FileHandle>,
+        sub_offsets: Arc<Vec<u64>>,
+    }
+
+    impl tantivy::HasLen for VerifyingFileHandle {
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    impl FileHandle for VerifyingFileHandle {
+        fn read_bytes(&self, range: Range<usize>) -> Result<OwnedBytes, io::Error> {
+            if self.kind == FileKind::Idx || self.kind == FileKind::Pos {
+                assert_range_within_one_sub(&self.sub_offsets, &range);
+            }
+            self.inner.read_bytes(range)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct VerifyingDir {
+        inner: BytesDirRO,
+        idx_sub_offsets: Arc<Vec<u64>>,
+        pos_sub_offsets: Arc<Vec<u64>>,
+    }
+
+    impl VerifyingDir {
+        fn kind_for_path(path: &Path) -> FileKind {
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                return FileKind::Other;
+            };
+            if file_name.ends_with(".idx") {
+                FileKind::Idx
+            } else if file_name.ends_with(".pos") {
+                FileKind::Pos
+            } else {
+                FileKind::Other
+            }
+        }
+    }
+
+    impl Directory for VerifyingDir {
+        fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+            let inner = self.inner.get_file_handle(path)?;
+            let kind = Self::kind_for_path(path);
+            let sub_offsets = match kind {
+                FileKind::Idx => self.idx_sub_offsets.clone(),
+                FileKind::Pos => self.pos_sub_offsets.clone(),
+                FileKind::Other => return Ok(inner),
+            };
+            Ok(Arc::new(VerifyingFileHandle {
+                kind,
+                inner,
+                sub_offsets,
+            }))
+        }
+
+        fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+            self.inner.delete(path)
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+            self.inner.exists(path)
+        }
+
+        fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+            self.inner.open_write(path)
+        }
+
+        fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+            self.inner.atomic_read(path)
+        }
+
+        fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+            self.inner.atomic_write(path, data)
+        }
+
+        fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+            self.inner.watch(watch_callback)
+        }
+
+        fn sync_directory(&self) -> io::Result<()> {
+            self.inner.sync_directory()
+        }
+
+        fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+            self.inner.acquire_lock(lock)
+        }
+    }
+
+    fn assert_range_within_one_sub(sub_offsets: &[u64], range: &Range<usize>) {
+        if range.start == range.end {
+            return;
+        }
+        let start = range.start as u64;
+        let end = range.end as u64;
+        assert!(
+            sub_offsets.len() >= 2,
+            "sub_offsets too short: {:?}",
+            sub_offsets
+        );
+        assert_eq!(
+            sub_offsets[0], 0,
+            "sub_offsets must start with 0: {:?}",
+            sub_offsets
+        );
+        assert!(
+            sub_offsets.windows(2).all(|w| w[0] < w[1]),
+            "sub_offsets must be strictly increasing: {:?}",
+            sub_offsets
+        );
+
+        let i = sub_offsets
+            .partition_point(|&o| o <= start)
+            .saturating_sub(1);
+        let sub_start = sub_offsets[i];
+        let sub_end = sub_offsets[i + 1];
+        assert!(
+            end <= sub_end,
+            "read range [{}, {}) crosses sub boundary [{}, {}), sub_offsets={:?}",
+            start,
+            end,
+            sub_start,
+            sub_end,
+            sub_offsets
+        );
+    }
+
+    fn slice_from_layout(buf: &Bytes, data_off: usize, range: &ftspb::OffsetSize) -> Bytes {
+        let len = range.size as usize;
+        if len == 0 {
+            return Bytes::new();
+        }
+        let start = data_off + range.offset as usize;
+        let end = start + len;
+        buf.slice(start..end)
+    }
+
+    let num_docs = 10_00usize;
+    let vocab_size = 256usize;
+    let repeats_per_term = 5usize;
+
+    let doc_body = {
+        let mut s = String::new();
+        for t in 0..vocab_size {
+            for _ in 0..repeats_per_term {
+                if !s.is_empty() {
+                    s.push(' ');
+                }
+                s.push('t');
+                s.push_str(&t.to_string());
+            }
+        }
+        s
+    };
+
+    let mut index_writer = clara_fts::TantivyIndexWriter::new_in_memory("STANDARD_V1")?;
+    for _ in 0..num_docs {
+        index_writer.add_document(&doc_body)?;
+    }
+    let tantivy_dir = index_writer.finalize_as_dir()?;
+
+    let mut buffer = Vec::new();
+    let mut options = builder::DedicatedFileBuilderOptions::default();
+    // Use a very small sub size to force checking all possible sub offsets during
+    // reads
+    options.tantivy_idx_pos_sub_size = 1;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"lp_sub_offsets",
+    )?;
+    for pk in 0..num_docs {
+        builder.add_pk(pk as i64, 100, false)?;
+    }
+    let _summary = builder.finish(&tantivy_dir)?;
+
+    let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
+    let dedicated_file = dedicated_file.as_int().unwrap();
+
+    let props = dedicated_file.props();
+    let footer = dedicated_file.footer();
+    let layout = props.get_tantivy_layout();
+
+    let idx_sub_offsets = props.get_idx_sub_offsets().to_vec();
+    let pos_sub_offsets = props.get_pos_sub_offsets().to_vec();
+    assert!(
+        idx_sub_offsets.len() > 2,
+        "idx_sub_offsets too small; expected multiple subs (offsets={:?})",
+        idx_sub_offsets
+    );
+    assert!(
+        pos_sub_offsets.len() > 2,
+        "pos_sub_offsets too small; expected multiple subs (offsets={:?})",
+        pos_sub_offsets
+    );
+
+    let buf = Bytes::from(buffer);
+    let data_off = footer.data_block_offset as usize;
+    let bytes_dir = BytesDirRO {
+        meta_json: slice_from_layout(&buf, data_off, layout.get_meta()),
+        managed_json: slice_from_layout(&buf, data_off, layout.get_managed()),
+        term: slice_from_layout(&buf, data_off, layout.get_term()),
+        idx: slice_from_layout(&buf, data_off, layout.get_idx()),
+        pos: slice_from_layout(&buf, data_off, layout.get_pos()),
+        store: slice_from_layout(&buf, data_off, layout.get_store()),
+        fast: slice_from_layout(&buf, data_off, layout.get_fast()),
+        fieldnorm: slice_from_layout(&buf, data_off, layout.get_fieldnorm()),
+    };
+
+    assert_eq!(
+        idx_sub_offsets.last().copied().unwrap_or_default() as usize,
+        bytes_dir.idx.len()
+    );
+    assert_eq!(
+        pos_sub_offsets.last().copied().unwrap_or_default() as usize,
+        bytes_dir.pos.len()
+    );
+
+    let verifying_dir = VerifyingDir {
+        inner: bytes_dir,
+        idx_sub_offsets: Arc::new(idx_sub_offsets),
+        pos_sub_offsets: Arc::new(pos_sub_offsets),
+    };
+
+    let index = tantivy::Index::open(verifying_dir)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let field_body = index.schema().get_field("body")?;
+    let inv = searcher.segment_readers()[0].inverted_index(field_body)?;
+
+    let mut terms = Vec::new();
+    let mut stream = inv.terms().stream()?;
+    while stream.advance() {
+        terms.push(stream.key().to_vec());
+    }
+
+    for term_bytes in terms {
+        let term = tantivy::Term::from_field_bytes(field_body, &term_bytes);
+        let query = tantivy::query::TermQuery::new(
+            term,
+            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+        );
+        searcher.search(&query, &tantivy::collector::TopDocs::with_limit(1))?;
+    }
+
     Ok(())
 }
