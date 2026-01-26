@@ -421,6 +421,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
             set_tls_engine(engine);
             set_reporter_ticker(ticker.clone());
             tikv_util::thread_group::set_properties(props.clone());
+            tikv_util::sys::thread::add_thread_name_to_map();
         })
         .before_stop_wrapper(|| unsafe {
             destroy_tls_engine::<E>();
