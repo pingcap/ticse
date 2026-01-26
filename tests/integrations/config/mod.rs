@@ -261,6 +261,7 @@ fn test_serde_custom_tikv_config() {
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
         skip_store_size_metrics_threshold: ReadableSize::mb(50),
+        aux_worker_count: None,
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {

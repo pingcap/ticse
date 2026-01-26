@@ -270,7 +270,7 @@ impl Config {
         cfg.region_bucket_size = old_cop.region_bucket_size;
 
         let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
-        cfg.aux_worker_count = num_cpus / 8;
+        cfg.aux_worker_count = old.aux_worker_count.unwrap_or(num_cpus / 8);
         cfg.apply_pool_size = (num_cpus / 4).max(1);
         cfg.apply_follower_pool_size = cfg.apply_pool_size;
 
@@ -314,5 +314,20 @@ impl Config {
 
         cfg.capacity = old.capacity;
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_old_respects_rfstore_aux_worker_count() {
+        let mut old = raftstore::store::Config::default();
+        old.aux_worker_count = Some(3);
+
+        let old_cop = coprocessor::Config::default();
+        let cfg = Config::from_old(&old, &old_cop);
+        assert_eq!(cfg.aux_worker_count, 3);
     }
 }

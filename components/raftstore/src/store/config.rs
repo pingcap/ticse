@@ -293,6 +293,13 @@ pub struct Config {
     pub local_file_gc_tick_interval: ReadableDuration,
     pub local_file_gc_timeout: ReadableDuration,
 
+    /// Override rfstore aux worker count. If not set, rfstore will compute it
+    /// based on CPU quota automatically.
+    ///
+    /// Note: this is only used by rfstore, not raftstore.
+    #[online_config(skip)]
+    pub aux_worker_count: Option<usize>,
+
     /// Interval to check long uncommitted proposals.
     #[doc(hidden)]
     pub check_long_uncommitted_interval: ReadableDuration,
@@ -396,6 +403,7 @@ impl Default for Config {
             },
             lock_cf_compact_interval: ReadableDuration::minutes(10),
             lock_cf_compact_bytes_threshold: ReadableSize::mb(256),
+            aux_worker_count: None,
             // Disable consistency check by default as it will hurt performance.
             // We should turn on this only in our tests.
             consistency_check_interval: ReadableDuration::secs(0),
