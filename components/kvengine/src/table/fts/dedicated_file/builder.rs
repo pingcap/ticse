@@ -40,6 +40,16 @@ pub struct DedicatedFileBuilderOptions {
     /// Number of handles grouped into a single rank entry for fast doc-id
     /// lookup. Must be greater than 0.
     pub handle_rank_stride: u32,
+
+    /// Target sub-file size for term-aligned segmentation of Tantivy `.idx` /
+    /// `.pos`.
+    ///
+    /// This is used to generate `idx_sub_offsets` and `pos_sub_offsets` in the
+    /// property block, so that on-demand reads can be aligned to term
+    /// boundaries.
+    ///
+    /// Must be greater than 0. Default is 1 MiB.
+    pub tantivy_idx_pos_sub_size: usize,
 }
 
 impl Default for DedicatedFileBuilderOptions {
@@ -48,6 +58,7 @@ impl Default for DedicatedFileBuilderOptions {
             handle_block_size: 8 * 1024 * 1024, // 8 MiB
             checksum_type: ChecksumType::Crc32c,
             handle_rank_stride: 10_000,
+            tantivy_idx_pos_sub_size: 1024 * 1024, // 1 MiB
         }
     }
 }
@@ -167,6 +178,9 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         }
         if options.handle_rank_stride == 0 {
             bail!("handle_rank_stride must be greater than 0");
+        }
+        if options.tantivy_idx_pos_sub_size == 0 {
+            bail!("tantivy_idx_pos_sub_size must be greater than 0");
         }
 
         let mut footer = DedicatedFileFooter::new();
@@ -490,6 +504,12 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         // Set data block offset in footer
         self.footer.data_block_offset = data_block_start_offset;
 
+        let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
+        let (idx_sub_offsets, pos_sub_offsets) =
+            compute_term_aligned_sub_offsets(&dir, self.options.tantivy_idx_pos_sub_size)?;
+        self.props.idx_sub_offsets = idx_sub_offsets;
+        self.props.pos_sub_offsets = pos_sub_offsets;
+
         let mut write_sub_file = |b: Bytes| -> Result<ftspb::OffsetSize> {
             if b.is_empty() {
                 return Ok(ftspb::OffsetSize::new());
@@ -510,7 +530,6 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             Ok(range)
         };
 
-        let dir = super::BytesDirRO::from_directory(tantivy_dir)?;
         let mut layout = ftspb::TantivyIndexLayout::new();
         layout.set_meta(write_sub_file(dir.meta_json)?);
         layout.set_managed(write_sub_file(dir.managed_json)?);
@@ -588,6 +607,150 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             buf.put_bytes(0, next_offset - written);
         }
     }
+}
+
+/// Compute sub-divide offsets (by `sub_size`) aligned with term boundaries in
+/// the Tantivy index. This ensures that each sub-file can be read independently
+/// via IA without breaking term postings.
+fn compute_term_aligned_sub_offsets(
+    dir: &super::BytesDirRO,
+    sub_size: usize,
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    // NOTE: Tantivy `.idx` (postings) starts with an 8-byte u64 header
+    // `total_num_tokens`. `term_info.postings_range` is relative to the
+    // postings body (see tantivy `InvertedIndexReader::new`), so we need to add
+    // the header length back to get offsets in the raw `.idx` file.
+    // The file format has been covered in e2e test, in case of future changes:
+    // test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub
+    const TANTIVY_IDX_HEADER_LEN: usize = 8;
+
+    let idx_len = dir.idx.len();
+    let pos_len = dir.pos.len();
+
+    let index = tantivy::Index::open(dir.clone())?;
+    let reader = index.reader()?;
+    let schema = index.schema();
+    if schema.num_fields() != 1 {
+        bail!(
+            "unexpected number of fields in tantivy index, expected 1, got {}",
+            schema.num_fields()
+        );
+    }
+    if schema.fields().next().unwrap().0.field_id() != clara_fts::FIELD_BODY.field_id() {
+        bail!("unexpected field in tantivy index schema, expected only 'body' field");
+    }
+
+    let searcher = reader.searcher();
+    let segment_readers = searcher.segment_readers();
+    if segment_readers.len() != 1 {
+        bail!(
+            "unexpected number of segments in tantivy index, expected 1, got {}",
+            segment_readers.len()
+        );
+    }
+    let inv = segment_readers[0].inverted_index(clara_fts::FIELD_BODY)?;
+
+    let mut idx_offsets = vec![0u64];
+    let mut pos_offsets = if pos_len > 0 { vec![0u64] } else { Vec::new() };
+    let mut idx_sub_start = 0usize;
+    let mut pos_sub_start = 0usize;
+    let mut last_idx_term_end = TANTIVY_IDX_HEADER_LEN;
+    let mut last_pos_term_end = 0usize;
+
+    let mut stream = inv.terms().stream()?;
+    while stream.advance() {
+        let term_info = stream.value();
+
+        let idx_term_start = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start;
+        let idx_term_end = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end;
+        if idx_term_start < last_idx_term_end
+            || idx_term_end < idx_term_start
+            || idx_term_start > idx_len
+            || idx_term_end > idx_len
+        {
+            bail!(
+                "invalid term postings ranges in tantivy index: current term: start {}, end {}, last end {}, idx len {}",
+                idx_term_start,
+                idx_term_end,
+                last_idx_term_end,
+                idx_len
+            );
+        }
+        if idx_term_start.saturating_sub(idx_sub_start) >= sub_size {
+            if idx_offsets.last().copied() != Some(idx_term_start as u64) {
+                idx_offsets.push(idx_term_start as u64);
+            }
+            idx_sub_start = idx_term_start;
+        }
+        last_idx_term_end = idx_term_end;
+
+        if pos_len > 0 {
+            let pos_term_start = term_info.positions_range.start;
+            let pos_term_end = term_info.positions_range.end;
+            if pos_term_start < last_pos_term_end
+                || pos_term_end < pos_term_start
+                || pos_term_start > pos_len
+                || pos_term_end > pos_len
+            {
+                bail!(
+                    "invalid term positions ranges in tantivy index: current term: start {}, end {}, last end {}, pos len {}",
+                    pos_term_start,
+                    pos_term_end,
+                    last_pos_term_end,
+                    pos_len
+                );
+            }
+            if pos_term_start.saturating_sub(pos_sub_start) >= sub_size {
+                if pos_offsets.last().copied() != Some(pos_term_start as u64) {
+                    pos_offsets.push(pos_term_start as u64);
+                }
+                pos_sub_start = pos_term_start;
+            }
+            last_pos_term_end = pos_term_end;
+        }
+    }
+
+    if idx_offsets.last().copied() != Some(idx_len as u64) {
+        idx_offsets.push(idx_len as u64);
+    }
+    validate_sub_offsets(&idx_offsets, idx_len as u64)?;
+
+    if pos_len > 0 {
+        if pos_offsets.last().copied() != Some(pos_len as u64) {
+            pos_offsets.push(pos_len as u64);
+        }
+        validate_sub_offsets(&pos_offsets, pos_len as u64)?;
+    }
+
+    Ok((idx_offsets, pos_offsets))
+}
+
+fn validate_sub_offsets(offsets: &[u64], file_len: u64) -> Result<()> {
+    if offsets.len() < 2 {
+        bail!(
+            "invalid sub offsets len {}, expect at least [0, file_len]",
+            offsets.len()
+        );
+    }
+    if offsets.first().copied() != Some(0) {
+        bail!(
+            "invalid sub offsets: must start with 0, got {:?}",
+            offsets.first()
+        );
+    }
+    if offsets.last().copied() != Some(file_len) {
+        bail!(
+            "invalid sub offsets: must end with file_len {}, got {:?}",
+            file_len,
+            offsets.last()
+        );
+    }
+    for w in offsets.windows(2) {
+        if w[0] >= w[1] {
+            bail!("invalid sub offsets: offsets must be strictly increasing");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

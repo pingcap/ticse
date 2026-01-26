@@ -366,7 +366,7 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let mut builder = PackedFileBuilder::new(
         Cursor::new(&mut buffer),
         PackedFileBuilderOptions {
-            block_size: 1024,
+            block_size: 10240,
             checksum_type: ChecksumType::Crc32c,
         },
     );
