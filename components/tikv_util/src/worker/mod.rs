@@ -139,4 +139,46 @@ mod tests {
         worker.stop();
         drop(rx);
     }
+
+    struct CollectRunner {
+        ch: mpsc::Sender<u64>,
+    }
+
+    impl Runnable for CollectRunner {
+        type Task = u64;
+
+        fn run(&mut self, task: u64) {
+            let _ = self.ch.send(task);
+        }
+
+        fn shutdown(&mut self) {
+            let _ = self.ch.send(0);
+        }
+    }
+
+    #[test]
+    fn test_lazy_worker_new_with_pending_capacity() {
+        let mut worker =
+            LazyWorker::<u64>::new_with_pending_capacity("test-lazy-worker-capacity", 3);
+        let scheduler = worker.scheduler();
+
+        for i in 1..=3 {
+            scheduler.schedule(i).unwrap();
+        }
+        assert_eq!(scheduler.schedule(4).unwrap_err(), ScheduleError::Full(4));
+
+        let (tx, rx) = mpsc::channel();
+        assert!(worker.start(CollectRunner { ch: tx }));
+
+        assert_eq!(1, rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(2, rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(3, rx.recv_timeout(Duration::from_secs(3)).unwrap());
+
+        thread::sleep(Duration::from_millis(50));
+        scheduler.schedule(5).unwrap();
+        assert_eq!(5, rx.recv_timeout(Duration::from_secs(3)).unwrap());
+
+        worker.stop_worker();
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
 }
