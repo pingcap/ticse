@@ -5,30 +5,36 @@ description: High-risk, production-critical code review focused on deep understa
 
 # Deep Review
 
-## Overview
+## Goal
 
-Provide a thorough, production-critical review that explains the problem, the exact solution mechanics, and the full cost/risk profile. Always write the review to a markdown file under the target folder.
+Write a production-critical review that explains the problem, the solution mechanics, and the full cost/risk profile. Always write the review to a markdown file under the target folder.
+
+## Inputs and Defaults
+
+- Determine the repository root and the target output folder.
+- If the target folder is not provided, use `./target`.
+- If the filename is not provided, use `review-report.md`; do not overwrite an existing file.
 
 ## Workflow
 
 1. Confirm inputs
-   - Identify the repository root and the target folder where the review file must be written.
-   - If the target folder is not provided, default to `./target` (literal folder name).
-   - If the filename is not provided, use `review-report.md`, avoid overwriting existing one.
+   - Identify the repository root and target folder.
+   - Confirm the output filename or choose a safe default.
 
 2. Collect the change set
-   - If diff is provided use it, otherwise default to run `git diff origin/HEAD...HEAD` from the repository root.
-   - If the command fails or `origin/HEAD` is missing, ask for guidance before proceeding.
+   - Use the provided diff; otherwise run `git diff origin/HEAD...HEAD` from the repository root.
+   - If the command fails or `origin/HEAD` is missing, stop and ask for guidance.
 
 3. Understand the problem and intent
    - Read available PR description, commit messages, or surrounding context.
    - If intent is unclear, infer from code and state any assumptions explicitly.
    - State the user-visible or system-level problem the change is trying to solve.
+   - Read unfamiliar code in detail. Do not guess based on names; resolve all uncertainties.
 
 4. Comprehensively explain how the change solves the problem
    - Walk through each non-obvious logic change in the diff.
    - Explain control flow, data flow, and state changes in plain language.
-   - Do not skip any change with non-trivial behavior; reference file paths and relevant symbols.
+   - Do not skip any non-trivial behavior; reference file paths and relevant symbols.
 
 5. Identify costs and negative impacts
    - Evaluate and document impacts for:
@@ -41,9 +47,14 @@ Provide a thorough, production-critical review that explains the problem, the ex
      - cognitive load or maintainability burdens
    - Call out regressions, risks, and edge cases explicitly.
 
-6. Write the review output
+6. Check engineering rules
+   - Verify alignment with the `Engineering Rules` in `AGENTS.md`.
+
+7. Write the review output
    - Write a markdown file under the target folder.
    - Use the template below to ensure completeness.
+   - Include file/line references for findings.
+   - If no findings exist, state that explicitly and note residual risks or testing gaps.
 
 ## Review Output Template
 
@@ -67,6 +78,9 @@ Provide a thorough, production-critical review that explains the problem, the ex
 - CPU:
 - Memory:
 - Log Volume:
+
+## Engineering Rules Check
+- [List code that breaks the engineering rules, or "None"]
 
 ## Questions and Assumptions
 - [List unknowns or assumptions made]
