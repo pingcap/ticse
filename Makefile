@@ -35,9 +35,15 @@ SHELL := bash
 ENABLE_FEATURES ?=
 
 # For CSE, disable unused features
-ROCKSDB_SYS_PORTABLE=0
 NO_DEFAULT_TEST_ENGINES=1
 NO_CLOUD=1
+
+# RocksDB build options (can be overridden by the caller).
+#
+# `ROCKSDB_SYS_PORTABLE=1` avoids `-march=native` and produces binaries that
+# can run across different CPU models of the same architecture (e.g. x86_64
+# machines without AVX2).
+ROCKSDB_SYS_PORTABLE ?= 1
 
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
