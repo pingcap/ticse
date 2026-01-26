@@ -49,37 +49,58 @@ pub struct WalConfig {
     /// Whether to tolerate store errors (no more than 1 store) during update
     /// WAL.
     pub tolerate_store_err: bool,
-    pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
+
     /// The conservative upper bound for a single WAL fetch response size.
     ///
     /// This should match the cluster's rfengine WAL file target size
     /// (`rfengine.target-file-size`).
     pub tikv_rfengine_wal_size: ReadableSize,
+    /// The size limit of a WAL batch used to update stores.
+    ///
+    /// The concurrency of fetching WAL is `update_stores_wal_size_limit /
+    /// tikv_rfengine_wal_size`.
+    pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
     /// The hard cap for concurrent remote WAL fetches.
     pub max_fetch_concurrency: usize,
 
-    /// The min/max time span of a WAL target since the last one. Ref:
-    /// WalTargetFetcher.
+    /// Timeout for request `track_wal_progress` interface.
+    pub track_wal_progress_timeout: ReadableDuration,
+
+    /// The min/max time span of a target since the last one.
+    ///
+    /// Time span exceed the max limit will not be safe. We would miss the
+    /// stores scale up then down during this period.
+    ///
+    /// As the targets fetched from rfengine are always of the current time, if
+    /// the last target is too old, target will be fetched from backup.
     pub min_wal_target_time_span: ReadableDuration,
     pub max_wal_target_time_span: ReadableDuration,
     /// Whether to fetch WAL target from backup. Used to work around broken
     /// backups or bugs.
     pub fetch_wal_target_from_backup: bool,
-    pub track_wal_progress_timeout: ReadableDuration,
 }
 
 impl Default for WalConfig {
     fn default() -> Self {
         Self {
             tolerate_store_err: false,
-            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             tikv_rfengine_wal_size: ReadableSize::mb(512),
+            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(10.0),
             max_fetch_concurrency: 9,
+            track_wal_progress_timeout: ReadableDuration::secs(30),
             min_wal_target_time_span: ReadableDuration::minutes(5),
             max_wal_target_time_span: ReadableDuration::minutes(20),
             fetch_wal_target_from_backup: true,
-            track_wal_progress_timeout: ReadableDuration::secs(30),
         }
+    }
+}
+
+impl WalConfig {
+    pub(crate) fn calc_fetch_wal_concurrency(&self) -> usize {
+        ((self.update_stores_wal_size_limit.as_memory_size() / self.tikv_rfengine_wal_size.0)
+            as usize)
+            .min(self.max_fetch_concurrency)
+            .max(1)
     }
 }
 
@@ -183,31 +204,18 @@ impl WalTargetFetcherHandle {
 
 pub(crate) struct WalTargetFetcher {
     pd: Arc<dyn PdClient>,
-    track_wal_progress_timeout: Duration,
-    tolerate_store_err: bool,
+    config: WalConfig,
     thread_pool: tokio::runtime::Handle,
     fs: Arc<dyn Dfs>,
     http_client: HttpClient,
 
     skip_store_addr_keywords: Vec<String>,
-
-    /// The min/max time span of a target since the last one.
-    ///
-    /// Time span exceed the max limit will not be safe. We would miss the
-    /// stores scale up then down during this period.
-    ///
-    /// As the targets fetched from rfengine are always of the current time, if
-    /// the last target is too old, target will be fetched from backup.
-    min_target_time_span: Duration,
-    max_target_time_span: Duration,
-
-    fetch_wal_target_from_backup: bool,
 }
 
 impl WalTargetFetcher {
     pub(crate) fn spawn(
         pd: Arc<dyn PdClient>,
-        synced_target_ts: TimeStamp,
+        init_target_ts: TimeStamp,
         config: &ReplicationWorkerConfig,
         thread_pool: tokio::runtime::Handle,
         fs: Arc<dyn Dfs>,
@@ -218,16 +226,12 @@ impl WalTargetFetcher {
         let wal_config = &config.wal;
         let fetcher = Arc::new(Self::new(
             pd.clone(),
-            wal_config.track_wal_progress_timeout.0,
-            wal_config.tolerate_store_err,
+            wal_config.clone(),
             thread_pool.clone(),
             fs.clone(),
             config.skip_store_addr_keywords.clone(),
-            wal_config.min_wal_target_time_span.0,
-            wal_config.max_wal_target_time_span.0,
-            wal_config.fetch_wal_target_from_backup,
         ));
-        let mut last_target_ts = synced_target_ts;
+        let mut last_target_ts = init_target_ts;
         let mut skipped_stores = SkippedStores::new(
             pd,
             config.skip_store_addr_keywords.clone(),
@@ -289,14 +293,10 @@ impl WalTargetFetcher {
 
     fn new(
         pd: Arc<dyn PdClient>,
-        track_wal_progress_timeout: Duration,
-        tolerate_store_err: bool,
+        config: WalConfig,
         thread_pool: tokio::runtime::Handle,
         fs: Arc<dyn Dfs>,
         skip_store_addr_keywords: Vec<String>,
-        min_target_time_span: Duration,
-        max_target_time_span: Duration,
-        fetch_wal_target_from_backup: bool,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -304,20 +304,16 @@ impl WalTargetFetcher {
             .unwrap();
         Self {
             pd,
-            track_wal_progress_timeout,
-            tolerate_store_err,
+            config,
             http_client,
             thread_pool,
             fs,
             skip_store_addr_keywords,
-            min_target_time_span,
-            max_target_time_span,
-            fetch_wal_target_from_backup,
         }
     }
 
     fn tolerate_store_err(&self) -> usize {
-        self.tolerate_store_err as usize
+        self.config.tolerate_store_err as usize
     }
 
     async fn fetch_target_ts_and_progress(
@@ -348,22 +344,22 @@ impl WalTargetFetcher {
         }
     }
 
-    // Always fetch from backup when `min_target_time_span` is zero for test
+    // Always fetch from backup when `min_wal_target_time_span` is zero for test
     // purpose.
     fn should_fetch_from_backup(&self, last_target_ts: TimeStamp) -> bool {
-        if !self.fetch_wal_target_from_backup {
+        if !self.config.fetch_wal_target_from_backup {
             return false;
         }
 
         #[cfg(feature = "testexport")]
-        if self.min_target_time_span.is_zero() {
+        if self.config.min_wal_target_time_span.is_zero() {
             return true;
         }
 
         TimeStamp::now()
             .physical()
             .saturating_sub(last_target_ts.physical())
-            >= self.max_target_time_span.as_millis() as u64
+            >= self.config.max_wal_target_time_span.as_millis()
     }
 
     async fn fetch_from_rfengine(
@@ -442,8 +438,12 @@ impl WalTargetFetcher {
         let req = http::Request::post(&uri)
             .body(serde_json::to_vec(&track_req).unwrap().into())
             .unwrap();
-        let (status, data) =
-            send_request_to_store(req, &self.http_client, self.track_wal_progress_timeout).await?;
+        let (status, data) = send_request_to_store(
+            req,
+            &self.http_client,
+            self.config.track_wal_progress_timeout.0,
+        )
+        .await?;
         if !status.is_success() {
             let err_str = String::from_utf8_lossy(&data);
             return Err(box_err!(
@@ -530,12 +530,12 @@ impl WalTargetFetcher {
         &self,
         last_target_ts: TimeStamp,
     ) -> Result<(IncrementalBackupFile, rfenginepb::ClusterBackupMeta)> {
-        let timestamp_ms =
-            last_target_ts.physical() as i64 + self.min_target_time_span.as_millis() as i64;
+        let timestamp_ms = last_target_ts.physical() as i64
+            + self.config.min_wal_target_time_span.as_millis() as i64;
         let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
 
         let max_backup_ts = TimeStamp::compose(
-            last_target_ts.physical() + self.max_target_time_span.as_millis() as u64,
+            last_target_ts.physical() + self.config.max_wal_target_time_span.as_millis() as u64,
             0,
         );
         let max_backup = IncrementalBackupFile::from_backup_ts(max_backup_ts.into_inner());

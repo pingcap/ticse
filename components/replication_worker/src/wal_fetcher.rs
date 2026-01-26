@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp, io,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -31,7 +31,7 @@ use tokio::sync::{
 use txn_types::TimeStamp;
 
 use crate::{
-    Error, ReplicationWorkerConfig, Result,
+    Error, ReplicationWorkerConfig, Result, WalConfig,
     error::error_label,
     metrics::*,
     util::send_request_to_store_with_writer,
@@ -149,7 +149,7 @@ pub(crate) fn spawn_wal_fetcher(
     fs: Arc<dyn Dfs>,
     http_client: Arc<security::HttpClient>,
     worker_dir: PathBuf,
-    synced_target_ts: TimeStamp,
+    init_target_ts: TimeStamp,
     config: &ReplicationWorkerConfig,
     handle: tokio::runtime::Handle,
 ) -> WalFetcherHandle {
@@ -160,7 +160,7 @@ pub(crate) fn spawn_wal_fetcher(
     let (target_stop_tx, target_stop_rx) = watch::channel(false);
     let target_fetcher = WalTargetFetcher::spawn(
         pd.clone(),
-        synced_target_ts,
+        init_target_ts,
         config,
         handle.clone(),
         fs.clone(),
@@ -175,16 +175,12 @@ pub(crate) fn spawn_wal_fetcher(
         worker_dir.clone(),
     ));
 
-    let wal_config = &config.wal;
     let fetcher = WalFetcher::new(
         io,
         pd,
         worker_dir,
         target_rx,
-        wal_config.tolerate_store_err as usize,
-        wal_config.update_stores_wal_size_limit.as_memory_size(),
-        wal_config.tikv_rfengine_wal_size.0,
-        wal_config.max_fetch_concurrency,
+        config.wal.clone(),
         wals_batch_tx,
         request_rx,
     );
@@ -418,10 +414,8 @@ struct WalFetcher {
     worker_dir: PathBuf,
     target_rx: WalTargetReceiver,
 
-    tolerate_store_err: usize,
-    max_bytes_per_batch: u64,
-    max_single_fetch_bytes: u64,
-    max_fetch_concurrency: usize,
+    config: WalConfig,
+    fetch_concurrency: usize,
 
     wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
     request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
@@ -446,28 +440,28 @@ impl WalFetcher {
         pd: Arc<dyn PdClient>,
         worker_dir: PathBuf,
         target_rx: WalTargetReceiver,
-        tolerate_store_err: usize,
-        max_bytes_per_batch: u64,
-        max_single_fetch_bytes: u64,
-        max_fetch_concurrency: usize,
+        config: WalConfig,
         wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
         request_rx: mpsc::UnboundedReceiver<WalFetcherRequest>,
     ) -> Self {
+        let fetch_concurrency = config.calc_fetch_wal_concurrency();
         Self {
             io,
             pd,
             worker_dir,
             target_rx,
-            tolerate_store_err,
-            max_bytes_per_batch,
-            max_single_fetch_bytes,
-            max_fetch_concurrency: max_fetch_concurrency.max(1),
+            config,
+            fetch_concurrency,
             wals_batch_tx,
             request_rx,
             active: None,
             batch_inflight: false,
             store_progresses: HashMap::default(),
         }
+    }
+
+    fn tolerate_store_err(&self) -> usize {
+        self.config.tolerate_store_err as usize
     }
 
     async fn run(mut self) {
@@ -587,12 +581,7 @@ impl WalFetcher {
     }
 
     fn effective_concurrency(&self, store_count: usize) -> usize {
-        effective_concurrency(
-            self.max_bytes_per_batch,
-            self.max_single_fetch_bytes,
-            self.max_fetch_concurrency,
-            store_count,
-        )
+        self.fetch_concurrency.min(store_count).max(1)
     }
 
     async fn emit_next_batch(&mut self) -> Result<()> {
@@ -689,7 +678,7 @@ impl WalFetcher {
             .values()
             .filter(|t| t.is_none())
             .count();
-        if unhealthy_cnt > self.tolerate_store_err {
+        if unhealthy_cnt > self.tolerate_store_err() {
             // WAL target fetcher should not return such target.
             debug_assert!(false);
             return Ok((Vec::new(), TargetDecision::Drop));
@@ -776,28 +765,10 @@ impl WalFetcher {
             &active.store_targets,
             &predicted,
             &mut active.errors,
-            self.tolerate_store_err,
+            self.tolerate_store_err(),
         );
         Ok((items, decision))
     }
-}
-
-fn effective_concurrency(
-    max_bytes_per_batch: u64,
-    max_single_fetch_bytes: u64,
-    max_fetch_concurrency: usize,
-    store_count: usize,
-) -> usize {
-    let by_budget = if max_single_fetch_bytes == 0 {
-        1
-    } else {
-        cmp::max(1, (max_bytes_per_batch / max_single_fetch_bytes) as usize)
-    };
-    cmp::min(
-        cmp::min(by_budget, store_count.max(1)),
-        max_fetch_concurrency.max(1),
-    )
-    .max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,24 +1086,9 @@ mod tests {
     use std::io::Write;
 
     use test_pd_client::TestPdClient;
+    use tikv_util::config::ReadableSize;
 
     use super::*;
-
-    #[test]
-    fn test_effective_concurrency_by_budget() {
-        // Budget < single fetch bytes => concurrency 1.
-        assert_eq!(
-            effective_concurrency(64 * 1024 * 1024, 512 * 1024 * 1024, 8, 20),
-            1
-        );
-
-        // Budget >= 2 * single fetch bytes => concurrency 2 (bounded by store count and
-        // max cap).
-        assert_eq!(
-            effective_concurrency(2 * 512 * 1024 * 1024, 512 * 1024 * 1024, 8, 20),
-            2
-        );
-    }
 
     #[test]
     fn test_round_robin_selection_only_picks_behind_stores() {
@@ -1302,19 +1258,19 @@ mod tests {
         let (apply_batch_tx, mut apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
 
+        let wal_config = WalConfig {
+            tolerate_store_err: false,
+            tikv_rfengine_wal_size: ReadableSize(1024 * 1024),
+            update_stores_wal_size_limit: (1024 * 1024).into(),
+            max_fetch_concurrency: 8,
+            ..Default::default()
+        };
         let mut fetcher = WalFetcher::new(
             Arc::new(FakeIo),
             Arc::new(TestPdClient::new(1, false)),
             dir.path().to_path_buf(),
             wal_targets_rx,
-            // tolerate_store_err
-            0,
-            // max_bytes_per_batch
-            1024 * 1024,
-            // max_single_fetch_bytes
-            1024 * 1024,
-            // max_fetch_concurrency
-            8,
+            wal_config,
             apply_batch_tx,
             request_rx,
         );
@@ -1374,15 +1330,19 @@ mod tests {
         let (apply_batch_tx, _apply_batch_rx) = mpsc::unbounded_channel();
         let (_request_tx, request_rx) = mpsc::unbounded_channel();
 
+        let wal_config = WalConfig {
+            tolerate_store_err: false,
+            tikv_rfengine_wal_size: ReadableSize(1),
+            update_stores_wal_size_limit: 1.into(),
+            max_fetch_concurrency: 1,
+            ..Default::default()
+        };
         let mut fetcher = WalFetcher::new(
             Arc::new(FakeIo),
             Arc::new(TestPdClient::new(1, false)),
             dir.path().to_path_buf(),
             wal_targets_rx,
-            0,
-            1,
-            1,
-            1,
+            wal_config,
             apply_batch_tx,
             request_rx,
         );
