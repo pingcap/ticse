@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use tikv_util::{info, warn};
+use tikv_util::{debug, info, warn};
 
 use crate::{
     manifest::{Manifest, PeerFile},
@@ -31,7 +31,7 @@ impl RfEngineCore {
             &self.compacted_epoch,
         );
         for (&peer_id, peer_meta) in &manifest.peers {
-            info!("load peer {}: {:?}", peer_id, peer_meta.files);
+            debug!("load peer {}: {:?}", peer_id, peer_meta.files);
             let guard = self.peers.peers.guard();
             let peer_ref = self.get_or_init_peer_data(
                 peer_id,

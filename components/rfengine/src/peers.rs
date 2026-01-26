@@ -52,7 +52,11 @@ impl RaftPeers {
     pub fn apply(&self, wb: &WriteBatch, offload_epoch: u32) -> Vec<Vec<RaftLogBlock>> {
         let timer = Instant::now_coarse();
         let mut truncated_logs = vec![];
-        let peer_rlog_files = self.peer_rlog_files.load();
+        let peer_rlog_files = if offload_epoch > 0 {
+            Some(self.peer_rlog_files.load())
+        } else {
+            None
+        };
         for (&peer_id, batch_data) in &wb.peers {
             let region_id = batch_data.meta.region_id;
             let keyspace_id = batch_data.meta.keyspace_id;
@@ -61,11 +65,13 @@ impl RaftPeers {
             let peer_data = self.get_or_init_peer_data(peer_id, region_id, keyspace_id, &guard);
             let mut peer_data = peer_data.write().unwrap();
             let mut truncated = peer_data.apply(batch_data);
-            if let Some(offload_idx) = peer_rlog_files
-                .get(&peer_id)
-                .and_then(|r| find_offload_index(r, &peer_data.raft_logs, offload_epoch))
-            {
-                truncated.extend(peer_data.raft_logs.truncate(offload_idx));
+            if let Some(peer_rlog_files) = peer_rlog_files.as_ref() {
+                if let Some(offload_idx) = peer_rlog_files
+                    .get(&peer_id)
+                    .and_then(|r| find_offload_index(r, &peer_data.raft_logs, offload_epoch))
+                {
+                    truncated.extend(peer_data.raft_logs.truncate(offload_idx));
+                }
             }
             drop(peer_data);
             if !truncated.is_empty() {

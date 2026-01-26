@@ -113,7 +113,7 @@ pub(crate) struct CompactWorker {
     force_stop: Arc<AtomicBool>,
 
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
-    peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+    peer_rlog_files: Option<Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>>,
 }
 
 impl CompactWorker {
@@ -159,7 +159,7 @@ impl CompactWorker {
             rlog_file_size,
             #[cfg(any(test, feature = "testexport"))]
             force_stop,
-            peer_rlog_files,
+            peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
         }
     }
 
@@ -319,8 +319,9 @@ impl CompactWorker {
         self.manifest.handle_compaction(change_set)?;
 
         // Update the peer_rlog_files that is shared with rfengine core.
-        self.peer_rlog_files
-            .store(Arc::new(self.manifest.peer_rlog_files()));
+        if let Some(peer_rlog_files) = self.peer_rlog_files.as_ref() {
+            peer_rlog_files.store(Arc::new(self.manifest.peer_rlog_files()))
+        }
 
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
@@ -438,8 +439,10 @@ impl CompactWorker {
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
-        file.last_term = last_term;
-        file.epoch_id = epoch_id;
+        if self.peer_rlog_files.is_some() {
+            file.last_term = last_term;
+            file.epoch_id = epoch_id;
+        }
 
         let is_cached = self.rlog_cache.add_rlog(peer_id, &file, &self.buf);
         Ok((file, is_cached))
@@ -1212,8 +1215,10 @@ mod tests {
         let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
         assert_eq!(files.len(), 1);
         let (file, is_cached) = files.into_iter().next().unwrap();
-        assert_eq!(file.last_term, last_index as u32);
-        assert_eq!(file.epoch_id, rlog_epoch);
+        if worker.peer_rlog_files.is_some() {
+            assert_eq!(file.last_term, last_index as u32);
+            assert_eq!(file.epoch_id, rlog_epoch);
+        }
         (file, is_cached)
     }
 
@@ -1414,8 +1419,10 @@ mod tests {
         for (i, (file, _)) in files.iter().enumerate() {
             assert_eq!(file.first_index, (i as u64) * 10 + 1);
             assert_eq!(file.last_index, (i as u64 + 1) * 10);
-            assert_eq!(file.last_term, file.last_index as u32);
-            assert_eq!(file.epoch_id, rlog_epoch);
+            if worker.peer_rlog_files.is_some() {
+                assert_eq!(file.last_term, file.last_index as u32);
+                assert_eq!(file.epoch_id, rlog_epoch);
+            }
         }
 
         // Test that if a single raft entry exceeds the size limit, an
