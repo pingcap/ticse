@@ -3366,18 +3366,7 @@ fn make_errpb_disk_full(stores_id: Vec<u64>, reason: String) -> errorpb::Error {
 }
 
 fn get_first_path_segment(path: &str) -> &str {
-    if !path.starts_with('/') {
-        return path.split('/').next().unwrap_or(path);
-    }
-    if path.len() == 1 {
-        return "/";
-    }
-    for i in 1..path.len() {
-        if path.as_bytes()[i] == b'/' {
-            return &path[..i];
-        }
-    }
-    path
+    path.trim_start_matches('/').split('/').next().unwrap_or("")
 }
 
 #[cfg(test)]
@@ -3387,11 +3376,11 @@ mod tests {
     #[test]
     fn test_get_first_path_segment() {
         let cases = [
-            ("/", "/"),
-            ("/kvengine/snapshot/123", "/kvengine"),
-            ("/dfs/path/to/file", "/dfs"),
-            ("/region", "/region"),
-            ("/region/", "/region"),
+            ("/", ""),
+            ("/kvengine/snapshot/123", "kvengine"),
+            ("/dfs/path/to/file", "dfs"),
+            ("/region", "region"),
+            ("/region/", "region"),
             ("kvengine/snapshot", "kvengine"),
         ];
 
