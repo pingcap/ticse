@@ -20,31 +20,24 @@ use std::{
     error::Error,
     fmt,
     fmt::Display,
+    future::Future,
     mem::MaybeUninit,
     ops::DerefMut,
     sync::{
-<<<<<<< HEAD
-=======
-        atomic::{AtomicU64, AtomicUsize, Ordering},
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-<<<<<<< HEAD
-use parking_lot::{Mutex, RwLock};
-use tikv_util::{retry::sleep_async, time::Instant, warn};
-=======
 use crossbeam::atomic::AtomicCell;
 use lazy_static::lazy_static;
 use mockall::automock;
+use parking_lot::{Mutex, RwLock};
 use pd_client::{PdClient, PdFuture};
-use prometheus::{register_int_gauge, IntGauge};
+use prometheus::{IntGauge, register_int_gauge};
 use thiserror::Error;
-use tikv_util::{error, future::block_on_timeout, time::Instant, warn};
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
+use tikv_util::{error, retry::sleep_async, stream::block_on_external_io, time::Instant, warn};
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -73,6 +66,12 @@ pub const LIMIT_VALID_TIME_MULTIPLIER: u32 = 3;
 
 const TSO_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn block_on_timeout<F: Future>(fut: F, timeout: Duration) -> Result<F::Output, ()> {
+    // Rare/slow path: only used when we suspect an invalid max_ts update.
+    // Use a dedicated current-thread Tokio runtime to await with a timeout.
+    block_on_external_io(async move { tokio::time::timeout(timeout, fut).await }).map_err(|_| ())
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct MaxTsLimit {
     limit: TimeStamp,
@@ -97,15 +96,6 @@ pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
     lock_table: LockTable,
 
-<<<<<<< HEAD
-    need_check_backup_ts: bool,
-    latest_backup_ts: Arc<RwLock<TrackedBackupTs>>,
-    old_backup_ts_set: TrackedBackupTsSet,
-}
-
-impl ConcurrencyManager {
-    pub fn new_opt(latest_ts: TimeStamp, need_check_backup_ts: bool) -> Self {
-=======
     // max_ts_limit and its update time.
     //
     // max_ts_limit is an assertion: max_ts should not be updated to a value greater than this
@@ -122,12 +112,29 @@ impl ConcurrencyManager {
     tso: Option<Arc<dyn TsoProvider>>,
 
     time_provider: Arc<dyn TimeProvider>,
+
+    // CSE-only: backup_ts tracking.
+    need_check_backup_ts: bool,
+    latest_backup_ts: Arc<RwLock<TrackedBackupTs>>,
+    old_backup_ts_set: TrackedBackupTsSet,
 }
 
 impl ConcurrencyManager {
-    pub fn new(latest_ts: TimeStamp) -> Self {
-        Self::new_with_config(
+    pub fn new_opt(latest_ts: TimeStamp, need_check_backup_ts: bool) -> Self {
+        Self::new_with_config_and_backup(
             latest_ts,
+            need_check_backup_ts,
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn new(latest_ts: TimeStamp) -> Self {
+        Self::new_with_config_and_backup(
+            latest_ts,
+            false,
             DEFAULT_LIMIT_VALID_DURATION,
             ActionOnInvalidMaxTs::Panic,
             None,
@@ -137,6 +144,24 @@ impl ConcurrencyManager {
 
     pub fn new_with_config(
         latest_ts: TimeStamp,
+        limit_valid_duration: Duration,
+        action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
+        tso: Option<Arc<dyn TsoProvider>>,
+        max_ts_drift_allowance: Duration,
+    ) -> Self {
+        Self::new_with_config_and_backup(
+            latest_ts,
+            false,
+            limit_valid_duration,
+            action_on_invalid_max_ts_update,
+            tso,
+            max_ts_drift_allowance,
+        )
+    }
+
+    pub fn new_with_config_and_backup(
+        latest_ts: TimeStamp,
+        need_check_backup_ts: bool,
         limit_valid_duration: Duration,
         action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
         tso: Option<Arc<dyn TsoProvider>>,
@@ -155,16 +180,10 @@ impl ConcurrencyManager {
             );
         }
 
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
-            max_ts_limit: Arc::new(AtomicCell::new(initial_limit)),
             lock_table: LockTable::default(),
-<<<<<<< HEAD
-            need_check_backup_ts,
-            latest_backup_ts: Arc::new(RwLock::new(TrackedBackupTs::new(latest_ts))),
-            old_backup_ts_set: TrackedBackupTsSet::default(),
-=======
+            max_ts_limit: Arc::new(AtomicCell::new(initial_limit)),
             action_on_invalid_max_ts_update: Arc::new(AtomicActionOnInvalidMaxTs::new(
                 action_on_invalid_max_ts_update,
             )),
@@ -174,6 +193,9 @@ impl ConcurrencyManager {
             max_ts_drift_allowance_ms: Arc::new(AtomicU64::new(
                 max_ts_drift_allowance.as_millis() as u64
             )),
+            need_check_backup_ts,
+            latest_backup_ts: Arc::new(RwLock::new(TrackedBackupTs::new(latest_ts))),
+            old_backup_ts_set: TrackedBackupTsSet::default(),
         }
     }
 
@@ -192,8 +214,8 @@ impl ConcurrencyManager {
         };
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
-            max_ts_limit: Arc::new(AtomicCell::new(initial_limit)),
             lock_table: LockTable::default(),
+            max_ts_limit: Arc::new(AtomicCell::new(initial_limit)),
             action_on_invalid_max_ts_update: Arc::new(AtomicActionOnInvalidMaxTs::new(
                 action_on_invalid_max_ts_update,
             )),
@@ -203,12 +225,10 @@ impl ConcurrencyManager {
             max_ts_drift_allowance_ms: Arc::new(AtomicU64::new(
                 max_ts_drift_allowance.as_millis() as u64
             )),
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
+            need_check_backup_ts: false,
+            latest_backup_ts: Arc::new(RwLock::new(TrackedBackupTs::new(latest_ts))),
+            old_backup_ts_set: TrackedBackupTsSet::default(),
         }
-    }
-
-    pub fn new(latest_ts: TimeStamp) -> Self {
-        Self::new_opt(latest_ts, false)
     }
 
     pub fn max_ts(&self) -> TimeStamp {
@@ -217,13 +237,6 @@ impl ConcurrencyManager {
 
     /// Updates max_ts with the given new_ts. It has no effect if
     /// max_ts >= new_ts or new_ts is TimeStamp::max().
-<<<<<<< HEAD
-    pub fn update_max_ts(&self, new_ts: TimeStamp) {
-        fail_point!("cm_before_update_max_ts", |_| {});
-
-        if new_ts != TimeStamp::max() {
-            self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst);
-=======
     ///
     /// To avoid invalid ts breaking the invariants, the new_ts should be
     /// less than or equal to the max_ts_limit.
@@ -232,12 +245,12 @@ impl ConcurrencyManager {
     /// - Ok(()): If the update is successful or has no effect
     /// - Err(limit): If new_ts is greater than the max_ts_limit, returns the
     ///   current limit value
-
     pub fn update_max_ts(
         &self,
         new_ts: TimeStamp,
         source: impl IntoErrorSource,
     ) -> Result<(), InvalidMaxTsUpdate> {
+        fail_point!("cm_before_update_max_ts", |_| Ok(()));
         if new_ts.is_max() {
             return Ok(());
         }
@@ -405,7 +418,6 @@ impl ConcurrencyManager {
                     continue;
                 }
             }
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
         }
     }
 
@@ -476,7 +488,6 @@ impl ConcurrencyManager {
         min_lock_ts
     }
 
-<<<<<<< HEAD
     pub fn get_latest_backup_ts(&self) -> Option<TrackedBackupTs> {
         if self.need_check_backup_ts {
             Some(self.latest_backup_ts.read().clone())
@@ -488,7 +499,7 @@ impl ConcurrencyManager {
     pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
         // Hold the write lock when insert into `backup_ts_set`.
         // Otherwise, a concurrent request will miss to wait for the old backup_ts.
-        // Be caution for deadlock. There is another lock in
+        // Be cautious for deadlock. There is another lock in
         // `TrackedBackupTsSet::insert()`.
         let mut curr = self.latest_backup_ts.write();
         if curr.get() < backup_ts {
@@ -510,6 +521,15 @@ impl ConcurrencyManager {
         self.old_backup_ts_set
             .wait_released(current_backup_ts, wait_timeout, ttl, retry_interval)
             .await
+    }
+
+    pub fn set_action_on_invalid_max_ts_update(&self, action: ActionOnInvalidMaxTs) {
+        self.action_on_invalid_max_ts_update.store(action);
+    }
+
+    pub fn set_max_ts_drift_allowance(&self, allowance: Duration) {
+        self.max_ts_drift_allowance_ms
+            .store(allowance.as_millis() as u64, Ordering::SeqCst);
     }
 }
 
@@ -595,15 +615,6 @@ impl TrackedBackupTsSet {
 
             sleep_async(retry_interval).await;
         }
-    }
-=======
-    pub fn set_action_on_invalid_max_ts_update(&self, action: ActionOnInvalidMaxTs) {
-        self.action_on_invalid_max_ts_update.store(action);
-    }
-
-    pub fn set_max_ts_drift_allowance(&self, allowance: Duration) {
-        self.max_ts_drift_allowance_ms
-            .store(allowance.as_millis() as u64, Ordering::SeqCst);
     }
 }
 
@@ -703,7 +714,7 @@ pub trait IntoErrorSource: sealed::Sealed {
 }
 
 // &str impl
-impl<'a> sealed::Sealed for &'a str {}
+impl sealed::Sealed for &str {}
 impl<'a> IntoErrorSource for &'a str {
     type Output = &'a str;
     fn into_error_source(self) -> Self::Output {
@@ -750,7 +761,6 @@ impl TimeProvider for CoarseInstantTimeProvider {
     fn now(&self) -> Instant {
         Instant::now_coarse()
     }
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
 }
 
 #[cfg(test)]
@@ -858,7 +868,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn test_tracked_backup_ts() {
         let cm = ConcurrencyManager::new_opt(10.into(), true);
         assert!(!cm.replace_backup_ts(1.into()));
@@ -942,7 +951,9 @@ mod tests {
 
     fn make_ts(secs: u64) -> TimeStamp {
         TimeStamp::compose(secs * 1000, 0)
-=======
+    }
+
+    #[test]
     fn test_max_ts_limit() {
         let mut stub_pd = MockTsoProvider::new();
         stub_pd
@@ -1155,6 +1166,5 @@ mod tests {
         // PD TSO jumps from 100 to 300
         cm.update_max_ts(TimeStamp::new(300), "test_source".to_string())
             .unwrap();
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
     }
 }
