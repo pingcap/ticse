@@ -30,6 +30,13 @@ impl<C: ExecSummaryCollector, T> WithSummaryCollector<C, T> {
     }
 }
 
+/// Applies rate limiting for scan executors on a per-batch basis.
+#[async_trait]
+pub trait ScanLimiter: Send + Sync {
+    /// Called after a batch is produced with the batch's raw KV byte size.
+    async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
+}
+
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.
 #[async_trait]
