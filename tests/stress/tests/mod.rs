@@ -1,0 +1,7 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Integration tests for stress test framework.
+
+mod blackbox_test;
+mod unit_tests;
+mod whitebox_test;

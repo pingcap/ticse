@@ -10,7 +10,7 @@
 //! - Log validation results
 //! - Performance report
 
-use std::{ffi::OsStr, fs, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, fs, path::Path};
 
 use anyhow::{Context, Result};
 
@@ -18,6 +18,172 @@ use crate::{
     config::StressConfig,
     log_validator::{self, LogValidationResult},
 };
+
+/// Failpoint hit statistics parsed from logs and reports.
+#[derive(Debug, Default)]
+pub struct FailpointHitStats {
+    /// Total hits from worker.log "failpoint triggered" lines.
+    pub log_total: u64,
+    /// Per-failpoint hits from worker.log.
+    pub log_by_name: BTreeMap<String, u64>,
+    /// Total hits from worker_report.txt failpoint_hits section.
+    pub report_total: u64,
+    /// Per-failpoint hits from worker_report.txt.
+    pub report_by_name: BTreeMap<String, u64>,
+}
+
+impl FailpointHitStats {
+    /// Check if log and report hit counts are consistent.
+    pub fn is_consistent(&self) -> bool {
+        self.log_total == self.report_total && self.log_by_name == self.report_by_name
+    }
+}
+
+/// Parse failpoint hit records from worker.log content.
+///
+/// Looks for log lines matching:
+/// `... [INFO] failpoint triggered; name => <name>, fp_count => <n>,
+/// total_count => <m>`
+pub fn parse_failpoint_hits_from_log(log_content: &str) -> (u64, BTreeMap<String, u64>) {
+    let mut by_name: BTreeMap<String, u64> = BTreeMap::new();
+    let mut max_total = 0u64;
+
+    for line in log_content.lines() {
+        if !line.contains("failpoint triggered") {
+            continue;
+        }
+        // Parse: name => <name>, fp_count => <n>, total_count => <m>
+        // Note: Some log lines (e.g., from writer.rs) only have "name" without counts.
+        // We only update by_name when fp_count is present to avoid overwriting valid
+        // counts.
+        let name = extract_log_field(line, "name");
+        let fp_count = extract_log_field(line, "fp_count").and_then(|s| s.parse::<u64>().ok());
+        let total_count = extract_log_field(line, "total_count")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        if let (Some(name), Some(count)) = (name, fp_count) {
+            // Use max to handle out-of-order log lines
+            let entry = by_name.entry(name).or_insert(0);
+            *entry = (*entry).max(count);
+        }
+        max_total = max_total.max(total_count);
+    }
+
+    (max_total, by_name)
+}
+
+fn extract_log_field(line: &str, field: &str) -> Option<String> {
+    // Try slog format first: "field => value"
+    let slog_pattern = format!("{} => ", field);
+    if let Some(start) = line.find(&slog_pattern) {
+        let value_start = start + slog_pattern.len();
+        let rest = &line[value_start..];
+        let end = rest.find(|c| c == ',' || c == ';').unwrap_or(rest.len());
+        return Some(rest[..end].trim().to_string());
+    }
+
+    // Try colon format: "field: value"
+    let colon_pattern = format!("{}: ", field);
+    if let Some(start) = line.find(&colon_pattern) {
+        let value_start = start + colon_pattern.len();
+        let rest = &line[value_start..];
+        let end = rest.find(|c| c == ',' || c == ';').unwrap_or(rest.len());
+        return Some(rest[..end].trim().to_string());
+    }
+
+    None
+}
+
+/// Parse failpoint hit records from worker_report.txt content.
+///
+/// Looks for section:
+/// ```text
+/// failpoint_hits: (total=N)
+///   - name1: count1
+///   - name2: count2
+/// ```
+pub fn parse_failpoint_hits_from_report(report_content: &str) -> (u64, BTreeMap<String, u64>) {
+    let mut total = 0u64;
+    let mut by_name: BTreeMap<String, u64> = BTreeMap::new();
+    let mut in_section = false;
+    let mut section_indent = 0usize;
+
+    for line in report_content.lines() {
+        let trimmed = line.trim_start();
+        let current_indent = line.len() - trimmed.len();
+
+        // Match "failpoint_hits:" at any indentation level
+        if trimmed.starts_with("failpoint_hits:") {
+            in_section = true;
+            section_indent = current_indent;
+            // Extract total from "failpoint_hits: (total=N)"
+            if let Some(start) = trimmed.find("(total=") {
+                let rest = &trimmed[start + 7..];
+                if let Some(end) = rest.find(')') {
+                    if let Ok(t) = rest[..end].parse::<u64>() {
+                        total = t;
+                    }
+                }
+            }
+            continue;
+        }
+        if in_section {
+            // Items are indented relative to section header
+            if trimmed.starts_with("- ") && current_indent > section_indent {
+                // Parse "- name: count"
+                let content = &trimmed[2..];
+                if let Some((name, count_str)) = content.split_once(':') {
+                    if let Ok(count) = count_str.trim().parse::<u64>() {
+                        by_name.insert(name.to_string(), count);
+                    }
+                }
+            } else if !trimmed.is_empty() && current_indent <= section_indent {
+                // End of section (new key at same or lower indentation)
+                in_section = false;
+            }
+        }
+    }
+
+    (total, by_name)
+}
+
+/// Collect failpoint hit statistics from worker.log and worker_report.txt.
+///
+/// Tries multiple report sources:
+/// 1. worker_report.txt (written by worker, may be deleted after control reads
+///    it)
+/// 2. test_report.txt (written by control, embeds worker_report section)
+pub fn collect_failpoint_hit_stats(data_dir: &Path) -> FailpointHitStats {
+    let mut stats = FailpointHitStats::default();
+
+    // Parse worker.log
+    let worker_log_path = data_dir.join("worker.log");
+    if let Ok(content) = fs::read_to_string(&worker_log_path) {
+        let (total, by_name) = parse_failpoint_hits_from_log(&content);
+        stats.log_total = total;
+        stats.log_by_name = by_name;
+    }
+
+    // Try worker_report.txt first (written by worker before control reads it)
+    let report_path = data_dir.join("worker_report.txt");
+    if let Ok(content) = fs::read_to_string(&report_path) {
+        let (total, by_name) = parse_failpoint_hits_from_report(&content);
+        stats.report_total = total;
+        stats.report_by_name = by_name;
+        return stats;
+    }
+
+    // Fallback: try test_report.txt (control embeds worker_report section)
+    let test_report_path = data_dir.join("test_report.txt");
+    if let Ok(content) = fs::read_to_string(&test_report_path) {
+        let (total, by_name) = parse_failpoint_hits_from_report(&content);
+        stats.report_total = total;
+        stats.report_by_name = by_name;
+    }
+
+    stats
+}
 
 const TEST_REPORT_NAME: &str = "test_report.txt";
 
@@ -257,11 +423,12 @@ fn fault_mode_name(config: &StressConfig) -> &'static str {
     }
 }
 
-fn append_summary(lines: &mut Vec<String>, config: &StressConfig) {
+fn append_summary(lines: &mut Vec<String>, config: &StressConfig, crash_count: u32) {
     lines.push("summary:".to_string());
     lines.push(format!("  - duration_s: {}", config.duration.as_secs()));
     lines.push(format!("  - threads: {}", config.threads));
     lines.push(format!("  - fault_mode: {}", fault_mode_name(config)));
+    lines.push(format!("  - crash_count: {}", crash_count));
 }
 
 fn append_region_stats(
@@ -361,6 +528,7 @@ fn append_worker_report(lines: &mut Vec<String>, worker_report: Option<String>) 
 
 fn format_test_report(
     config: &StressConfig,
+    crash_count: u32,
     max_region_count: Option<u64>,
     final_region_count: Option<u64>,
     disk_usage: Option<DiskUsageStats>,
@@ -371,7 +539,7 @@ fn format_test_report(
 ) -> String {
     let mut lines = Vec::new();
     lines.push("stress_test_report".to_string());
-    append_summary(&mut lines, config);
+    append_summary(&mut lines, config, crash_count);
     append_region_stats(&mut lines, final_region_count, max_region_count);
     append_disk_usage(&mut lines, disk_usage);
     append_gc_metrics(&mut lines, dfs_sst_files, gc_stats);
@@ -383,6 +551,7 @@ fn format_test_report(
 /// Write the test report to the data directory.
 pub fn write_test_report(
     config: &StressConfig,
+    crash_count: u32,
     final_region_count: Option<u64>,
     max_region_count: Option<u64>,
     disk_usage: Option<DiskUsageStats>,
@@ -394,6 +563,7 @@ pub fn write_test_report(
     let dfs_sst_files = count_dfs_sst_files(&config.data_dir);
     let report = format_test_report(
         config,
+        crash_count,
         max_region_count,
         final_region_count,
         disk_usage,

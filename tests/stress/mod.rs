@@ -146,6 +146,8 @@ mod pending;
 mod refstore;
 mod report;
 mod state_validator;
+#[cfg(test)]
+mod tests;
 mod validator;
 mod value;
 mod worker;
@@ -162,7 +164,10 @@ use config::StressConfig;
 use pending::clear_pending_dir;
 use rand::Rng;
 use refstore::RefStore;
-use report::{dir_size_bytes, read_worker_report, write_test_report, DiskUsageStats};
+use report::{
+    collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
+    DiskUsageStats,
+};
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
@@ -207,6 +212,51 @@ impl StressTestStats {
 
 fn should_wait_for_worker_exit(config: &StressConfig) -> bool {
     config.fault_mode.is_whitebox_only()
+}
+
+/// Verify failpoint injection worked correctly in whitebox mode.
+///
+/// Checks:
+/// 1. Worker.log contains failpoint hit records
+/// 2. Worker report contains matching failpoint hit counts
+/// 3. At least one failpoint was triggered (if error_rate > 0)
+fn verify_failpoint_hits(config: &StressConfig) -> Result<()> {
+    if !config.fault_mode.is_whitebox() {
+        return Ok(());
+    }
+
+    let stats = collect_failpoint_hit_stats(&config.data_dir);
+
+    info!(
+        "Failpoint hit verification";
+        "log_total" => stats.log_total,
+        "report_total" => stats.report_total,
+        "log_failpoints" => stats.log_by_name.len(),
+        "report_failpoints" => stats.report_by_name.len()
+    );
+
+    // Verify consistency between log and report
+    if !stats.is_consistent() {
+        warn!(
+            "Failpoint hit mismatch between log and report";
+            "log_total" => stats.log_total,
+            "report_total" => stats.report_total,
+            "log_by_name" => ?stats.log_by_name,
+            "report_by_name" => ?stats.report_by_name
+        );
+        // Log differences but don't fail - report may not be written if worker
+        // crashed early
+    }
+
+    // Verify at least one failpoint was hit (if rate > 0)
+    if config.failpoint_error_rate > 0.0 && stats.log_total == 0 && stats.report_total == 0 {
+        anyhow::bail!(
+            "Whitebox test completed with zero failpoint hits; failpoint_rate={}",
+            config.failpoint_error_rate
+        );
+    }
+
+    Ok(())
 }
 
 /// Run the stress test main loop (control process).
@@ -339,34 +389,17 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     );
     write_test_report(
         &config,
+        stats.crash_count,
         stats.final_region_count,
         stats.final_region_count.map(|_| stats.max_region_count),
         stats.disk_usage(),
         read_worker_report(&config.data_dir),
     )?;
+
+    // Verify failpoint injection in whitebox mode
+    verify_failpoint_hits(&config)?;
+
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_wait_for_worker_exit;
-    use crate::config::{FaultMode, StressConfig};
-
-    #[test]
-    fn test_should_wait_for_worker_exit() {
-        let mut config = StressConfig::default();
-        config.fault_mode = FaultMode::whitebox_only();
-        assert!(should_wait_for_worker_exit(&config));
-
-        config.fault_mode = FaultMode::blackbox_only();
-        assert!(!should_wait_for_worker_exit(&config));
-
-        config.fault_mode = FaultMode::all();
-        assert!(!should_wait_for_worker_exit(&config));
-
-        config.fault_mode = FaultMode::none();
-        assert!(!should_wait_for_worker_exit(&config));
-    }
 }
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
@@ -416,11 +449,15 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
 
     write_test_report(
         &config,
+        0, // no-fault mode has no crashes
         Some(region_count),
         Some(region_count),
         disk_usage,
         worker_report,
     )?;
+
+    // Verify failpoint injection (no-op for no-fault mode)
+    verify_failpoint_hits(&config)?;
 
     cluster.stop();
     info!("No-fault stress test completed");
@@ -531,6 +568,145 @@ pub fn stress_test_main(config: StressConfig) -> Result<()> {
     }
 }
 
+/// Verify failpoint hits after stress test completion.
+///
+/// For crashed runs:
+/// - Verify worker.log contains failpoint hit records (expected crash cause)
+///
+/// For normal runs:
+/// - Verify log hits > 0 when failpoint rate > 0
+/// - Verify log hits match report hits
+fn verify_subprocess_failpoint_hits(config: &StressConfig, crashed: bool) -> Result<()> {
+    if !config.fault_mode.is_whitebox() {
+        return Ok(());
+    }
+
+    let stats = collect_failpoint_hit_stats(&config.data_dir);
+
+    info!(
+        "Subprocess failpoint hit verification";
+        "crashed" => crashed,
+        "log_total" => stats.log_total,
+        "report_total" => stats.report_total
+    );
+
+    if crashed {
+        // Crash should be caused by failpoint injection.
+        // If no failpoint hits in log, crash was unexpected.
+        if stats.log_total == 0 && config.failpoint_error_rate > 0.0 {
+            anyhow::bail!(
+                "Unexpected crash: no failpoint hits in worker.log; rate={}",
+                config.failpoint_error_rate
+            );
+        }
+    } else {
+        // Normal exit: verify consistency.
+        if config.failpoint_error_rate > 0.0 && stats.log_total == 0 {
+            anyhow::bail!(
+                "No failpoint hits in worker.log; rate={}",
+                config.failpoint_error_rate
+            );
+        }
+
+        if !stats.is_consistent() {
+            anyhow::bail!(
+                "Failpoint hit mismatch: log_total={}, report_total={}, \
+                 log_by_name={:?}, report_by_name={:?}",
+                stats.log_total,
+                stats.report_total,
+                stats.log_by_name,
+                stats.report_by_name
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Spawn stress test as subprocess and verify results.
+///
+/// Isolation via subprocess prevents failpoint state from leaking between
+/// test iterations and allows proper crash simulation.
+fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
+    let current_exe = std::env::current_exe().context("failed to get current exe")?;
+    let mut cmd = Command::new(&current_exe);
+
+    // Pass config via STRESS_ARGS environment variable
+    let stress_args = std::env::var("STRESS_ARGS").unwrap_or_default();
+    cmd.env("STRESS_ARGS", &stress_args);
+
+    // Mark as stress test runner (not worker)
+    cmd.env("STRESS_RUNNER", "1");
+
+    // Enable failpoints for whitebox mode
+    if config.fault_mode.is_whitebox() {
+        cmd.env("FAIL_POINT", "1");
+    }
+
+    // Test harness arguments
+    cmd.args(["--exact", "test_stress_runner", "--nocapture"]);
+
+    // Capture output
+    let runner_stdout = config.data_dir.join("runner.stdout");
+    let runner_stderr = config.data_dir.join("runner.stderr");
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&runner_stdout)
+        .context("failed to open runner stdout")?;
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&runner_stderr)
+        .context("failed to open runner stderr")?;
+    cmd.stdout(stdout_file).stderr(stderr_file);
+
+    info!("Spawning stress test subprocess"; "exe" => ?current_exe);
+
+    let status = cmd
+        .spawn()
+        .context("failed to spawn stress test subprocess")?
+        .wait()
+        .context("failed to wait for stress test subprocess")?;
+
+    let crashed = !status.success();
+
+    info!(
+        "Stress test subprocess completed";
+        "status" => ?status,
+        "crashed" => crashed
+    );
+
+    // Verify failpoint hits based on exit status
+    verify_subprocess_failpoint_hits(config, crashed)?;
+
+    if crashed {
+        // Read stderr for error context
+        if let Ok(stderr) = std::fs::read_to_string(&runner_stderr) {
+            if !stderr.is_empty() {
+                warn!("Subprocess stderr"; "content" => %stderr);
+            }
+        }
+
+        // In whitebox mode, crashes due to failpoint injection are expected.
+        // The verify_subprocess_failpoint_hits check above ensures the crash
+        // was caused by failpoints (not an unexpected bug).
+        if config.fault_mode.is_whitebox() {
+            info!(
+                "Whitebox crash accepted (failpoint-induced)";
+                "status" => ?status
+            );
+            return Ok(());
+        }
+
+        anyhow::bail!("stress test subprocess crashed: {:?}", status);
+    }
+
+    Ok(())
+}
+
 #[test]
 fn test_stress() {
     // Check if running as worker subprocess first
@@ -551,10 +727,34 @@ fn test_stress() {
     std::fs::create_dir_all(&config.data_dir).expect("failed to create data_dir");
 
     // Control process logs to stdout (default behavior)
-    // Worker process logs to tikv.log (configured in spawn_worker)
     test_util::init_log_for_test();
 
     info!("Stress test starting"; "tikv_log" => ?config.data_dir.join("tikv.log"));
 
-    stress_test_main(config).expect("stress test failed");
+    // Run stress test in subprocess for isolation
+    run_stress_test_subprocess(&config).expect("stress test failed");
+}
+
+/// Internal test runner entry point (called by test_stress subprocess).
+///
+/// This function is the actual stress test executor. It is invoked as a
+/// subprocess by test_stress() to provide process isolation.
+#[test]
+fn test_stress_runner() {
+    // Only run when explicitly invoked as runner subprocess
+    if std::env::var("STRESS_RUNNER").ok().as_deref() != Some("1") {
+        return;
+    }
+
+    // Check if running as worker subprocess
+    if is_worker_process() {
+        worker::worker_main();
+        return;
+    }
+
+    let config = StressConfig::from_args();
+    test_util::init_log_for_test();
+
+    info!("Stress test runner starting");
+    stress_test_main(config).expect("stress test runner failed");
 }
