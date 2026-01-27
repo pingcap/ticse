@@ -1353,12 +1353,10 @@ impl ReplicationWorker {
                 }
                 Err(err) => {
                     error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
-                    // Append failures can leave a partially-appended in-memory state. Persist it by
-                    // retrying `sync_merged(advance_to=None)` in the next loop, and do not allow
-                    // `WalFetcher` to emit the next batch until `sync_merged` succeeds.
-                    pending.appended = true;
-                    pending.batch.advance_to = None;
-                    self.pending_wals_batch = Some(pending);
+                    // Append failures can leave a partially-appended in-memory state. Send a fetch
+                    // request with `appended_target_ts: None` to let WalTargetFetcher re-build
+                    // the WALs batch since latest progress on current target.
+                    self.send_fetch_request(None)?;
                     return Err(err);
                 }
             }
