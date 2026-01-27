@@ -106,7 +106,7 @@
 //! write operation that the request needs to perform.
 
 use std::{
-    sync::{atomic::AtomicU64, Arc},
+    sync::{Arc, atomic::AtomicU64},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -394,13 +394,14 @@ impl TxnStatusCache {
 mod tests {
     use std::{
         sync::{
-            atomic::{AtomicU64, Ordering},
             Arc,
+            atomic::{AtomicU64, Ordering},
         },
         time::{Duration, Instant, SystemTime},
     };
 
-    use rand::{prelude::SliceRandom, Rng};
+    use more_asserts::{assert_le, assert_lt};
+    use rand::{Rng, prelude::SliceRandom};
 
     use super::*;
 

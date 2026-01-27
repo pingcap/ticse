@@ -25,14 +25,8 @@ use crate::storage::{
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{
-<<<<<<< HEAD
         Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult,
-        SnapshotReader, TxnCommitRecord, has_data_in_range, has_data_in_range_async,
-=======
-        has_data_in_range, has_data_in_range_async, metrics::*, Error as MvccError,
-        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
-        TxnCommitRecord,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
+        SnapshotReader, TxnCommitRecord, has_data_in_range, has_data_in_range_async, metrics::*,
     },
     txn::{
         Error, ErrorInner, Result,
@@ -985,11 +979,7 @@ mod tests {
                 must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_err, must_commit,
                 must_prewrite_put_err_impl, must_prewrite_put_impl, must_rollback,
             },
-<<<<<<< HEAD
-=======
             txn_status_cache::TxnStatusCache,
-            Error, ErrorInner,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         },
         types::TxnStatus,
     };
@@ -1582,11 +1572,7 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-                    raw_ext: None,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                 }
             };
         }
@@ -1757,11 +1743,7 @@ mod tests {
                 extra_op: ExtraOp::Noop,
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
-<<<<<<< HEAD
-=======
-                raw_ext: None,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
             };
             let mut engine = TestEngineBuilder::new().build().unwrap();
             let snap = engine.snapshot(Default::default()).unwrap();
@@ -1872,11 +1854,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1904,11 +1882,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1990,11 +1964,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -2026,11 +1996,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -2300,11 +2266,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2328,11 +2290,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2539,11 +2497,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-            raw_ext: None,
             txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let res = prewrite_cmd.cmd.process_write(snap, context).unwrap();
