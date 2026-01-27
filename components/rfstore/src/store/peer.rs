@@ -20,6 +20,7 @@ use kvengine::{
     ShardMeta, get_shard_property,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
+    table::InnerKey,
     util::{PropertiesHelper, estimated_entries_by_table_count},
 };
 use kvproto::{
@@ -757,6 +758,17 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
+        PdRunner::set_storage_size_metric(
+            self.region().get_id(),
+            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+            None,
+            None,
+            self.get_store()
+                .engines
+                .kv
+                .get_shard(self.region().get_id()),
+        );
+
         info!(
             "peer destroy itself";
             "tag" => self.tag(),
@@ -1437,6 +1449,16 @@ impl Peer {
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
+                    PdRunner::set_storage_size_metric(
+                        self.region().get_id(),
+                        ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+                        None,
+                        None,
+                        self.get_store()
+                            .engines
+                            .kv
+                            .get_shard(self.region().get_id()),
+                    );
                 }
                 _ => {}
             }
@@ -2080,6 +2102,23 @@ impl PreprocessRef<'_> {
                     existed_file_id,
                     ingest_file_id,
                 });
+            }
+
+            let encode_key = |key: &[u8]| {
+                let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
+                Key::from_raw(&outer_key).into_encoded()
+            };
+            for file in cs.get_ingest_files().get_table_creates() {
+                debug!(
+                    "check ingest file";
+                    "keyspace_id" => ?shard_meta.range,
+                    "region_start_key" => ?self.region.get_start_key(),
+                    "region_end_key" => ?self.region.get_end_key(),
+                    "smallest" => ?encode_key(file.get_smallest()),
+                    "biggest" => ?encode_key(file.get_biggest()),
+                );
+                check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
+                check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
         }
         if let Some(kv) = ctx.kv.as_ref() {

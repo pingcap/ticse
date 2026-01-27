@@ -648,6 +648,12 @@ impl ObjectStorage for AzureFs {
 
 #[async_trait]
 impl Dfs for AzureFs {
+    async fn exists(&self, file_id: u64, opts: Options) -> crate::dfs::Result<bool> {
+        let file_key = self.file_key(file_id, opts.file_type);
+        self.exist(file_key, format!("{}.{}", file_id, opts.file_type.suffix()))
+            .await
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> crate::dfs::Result<Bytes> {
         let filename = if let Some(end_off) = opts.end_off {
             format!("{}-{}-{}.seg", file_id, opts.start_off, end_off)

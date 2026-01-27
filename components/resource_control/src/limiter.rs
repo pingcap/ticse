@@ -10,7 +10,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use tikv_util::{error, info};
+use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, TimeUnit};
 
@@ -181,7 +181,8 @@ pub struct KeyspaceReadLimiterCore {
     req_limiter: tikv_util::time::Limiter,
     bytes_limiter: tikv_util::time::Limiter,
     waiting_cnt: AtomicI64,
-    allowed_time: AtomicTime, // Requests after the allowed time do not need to wait.
+    req_allowed_time: AtomicTime, // Requests after this time do not need to wait.
+    bytes_allowed_time: AtomicTime, // Bytes after this time do not need to wait.
     last_time: AtomicTime,
     stats_interval: AtomicDuration,
     max_wait_time: AtomicDuration,
@@ -205,7 +206,8 @@ impl KeyspaceReadLimiterCore {
             req_limiter,
             bytes_limiter,
             waiting_cnt: AtomicI64::default(),
-            allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
+            req_allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
+            bytes_allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
             last_time: AtomicTime::new(start, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(max_wait_time, TimeUnit::Millisecond),
@@ -230,22 +232,19 @@ impl KeyspaceReadLimiter {
         }
     }
 
-    pub(crate) fn update_allowed_time<F>(&self, update: F) -> Duration
+    fn update_allowed_time<F>(&self, allowed_time: &AtomicTime, update: F) -> Duration
     where
         F: Fn(Instant) -> (Option<Instant>, Duration),
     {
-        let mut allowed_time = self.allowed_time.load();
+        let mut current_time = allowed_time.load();
         loop {
-            let (new_allowed_time, dur) = update(allowed_time);
+            let (new_allowed_time, dur) = update(current_time);
             let Some(new_allowed_time) = new_allowed_time else {
                 return dur;
             };
-            match self
-                .allowed_time
-                .compare_exchange(allowed_time, new_allowed_time)
-            {
+            match allowed_time.compare_exchange(current_time, new_allowed_time) {
                 Some(current) => {
-                    allowed_time = current;
+                    current_time = current;
                 }
                 None => {
                     return dur;
@@ -254,9 +253,58 @@ impl KeyspaceReadLimiter {
         }
     }
 
+    fn max_allowed_time(&self) -> Instant {
+        let req_allowed = self.req_allowed_time.load();
+        let bytes_allowed = self.bytes_allowed_time.load();
+        if req_allowed > bytes_allowed {
+            req_allowed
+        } else {
+            bytes_allowed
+        }
+    }
+
+    fn update_max_allowed_time<F>(&self, update: F) -> Duration
+    where
+        F: Fn(Instant) -> (Option<Instant>, Duration),
+    {
+        loop {
+            let req_allowed = self.req_allowed_time.load();
+            let bytes_allowed = self.bytes_allowed_time.load();
+            let (max_allowed, update_req, update_bytes) = match req_allowed.cmp(&bytes_allowed) {
+                std::cmp::Ordering::Greater => (req_allowed, true, false),
+                std::cmp::Ordering::Less => (bytes_allowed, false, true),
+                std::cmp::Ordering::Equal => (req_allowed, true, true),
+            };
+            let (new_allowed_time, dur) = update(max_allowed);
+            let Some(new_allowed_time) = new_allowed_time else {
+                return dur;
+            };
+            let mut updated = true;
+            if update_req
+                && self
+                    .req_allowed_time
+                    .compare_exchange(req_allowed, new_allowed_time)
+                    .is_some()
+            {
+                updated = false;
+            }
+            if update_bytes
+                && self
+                    .bytes_allowed_time
+                    .compare_exchange(bytes_allowed, new_allowed_time)
+                    .is_some()
+            {
+                updated = false;
+            }
+            if updated {
+                return dur;
+            }
+        }
+    }
+
     pub fn take_wait_time(&self) -> Duration {
+        let now = Instant::now();
         let update = |allowed_time: Instant| {
-            let now = Instant::now();
             let dur = allowed_time.duration_since(now);
             if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
@@ -264,7 +312,9 @@ impl KeyspaceReadLimiter {
             let new_allowed_time = now;
             (Some(new_allowed_time), dur)
         };
-        self.update_allowed_time(update)
+        let req_dur = self.update_allowed_time(&self.req_allowed_time, update);
+        let bytes_dur = self.update_allowed_time(&self.bytes_allowed_time, update);
+        req_dur.max(bytes_dur)
     }
 
     pub fn wait_time(&self) -> Duration {
@@ -277,7 +327,7 @@ impl KeyspaceReadLimiter {
             let new_allowed_time = allowed_time.sub(MIN_WAIT_TIME_INTERVAL);
             (Some(new_allowed_time), MIN_WAIT_TIME_INTERVAL)
         };
-        self.update_allowed_time(update)
+        self.update_max_allowed_time(update)
     }
 
     pub async fn wait(&self) -> Duration {
@@ -291,8 +341,7 @@ impl KeyspaceReadLimiter {
             tokio::time::sleep(dur).await;
             wait_time = wait_time.add(dur);
             let avg_wait_time = Duration::from_secs_f64(
-                self.allowed_time
-                    .load()
+                self.max_allowed_time()
                     .duration_since(Instant::now())
                     .as_secs_f64()
                     / self.waiting_cnt.load(Relaxed) as f64,
@@ -305,12 +354,54 @@ impl KeyspaceReadLimiter {
         wait_time
     }
 
-    pub fn consume(&self, bytes: usize) {
-        let dur = self
-            .req_limiter
-            .consume_duration(1)
-            .max(self.bytes_limiter.consume_duration(bytes));
+    /// Waits until allowed time or returns an error if the deadline is
+    /// exceeded.
+    pub async fn wait_with_deadline(&self, deadline: Instant) -> Result<Duration, DeadlineError> {
+        self.waiting_cnt.fetch_add(1, Relaxed);
+        let mut wait_time = Duration::default();
+        loop {
+            let dur = self
+                .max_allowed_time()
+                .saturating_duration_since(Instant::now());
+            if dur.is_zero() {
+                break;
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(DeadlineError)?;
+            if remaining < dur {
+                self.waiting_cnt.fetch_add(-1, Relaxed);
+                return Err(DeadlineError);
+            }
+            if dur >= MIN_WAIT_TIME_INTERVAL {
+                let update = |allowed_time: Instant| {
+                    let new_allowed_time = allowed_time.sub(MIN_WAIT_TIME_INTERVAL);
+                    (Some(new_allowed_time), MIN_WAIT_TIME_INTERVAL)
+                };
+                self.update_max_allowed_time(update);
+                tokio::time::sleep(MIN_WAIT_TIME_INTERVAL).await;
+                wait_time = wait_time.add(MIN_WAIT_TIME_INTERVAL);
+            } else {
+                tokio::time::sleep(dur).await;
+                wait_time = wait_time.add(dur);
+            }
+            let avg_wait_time = Duration::from_secs_f64(
+                self.max_allowed_time()
+                    .duration_since(Instant::now())
+                    .as_secs_f64()
+                    / self.waiting_cnt.load(Relaxed) as f64,
+            );
+            if wait_time >= avg_wait_time.min(self.max_wait_time.load()) {
+                break;
+            }
+        }
+        self.waiting_cnt.fetch_add(-1, Relaxed);
+        Ok(wait_time)
+    }
 
+    /// Consumes one request unit for QPS limiting.
+    pub fn consume_request(&self) {
+        let dur = self.req_limiter.consume_duration(1);
         let update = |allowed_time: Instant| {
             let now = Instant::now();
             let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
@@ -320,11 +411,31 @@ impl KeyspaceReadLimiter {
             };
             (Some(new_allowed_time), dur)
         };
-        self.update_allowed_time(update);
+        self.update_allowed_time(&self.req_allowed_time, update);
     }
 
-    pub fn unconsume(&self, bytes: usize) {
+    /// Consumes bytes for throughput limiting.
+    pub fn consume_bytes(&self, bytes: usize) {
+        let dur = self.bytes_limiter.consume_duration(bytes);
+        let update = |allowed_time: Instant| {
+            let now = Instant::now();
+            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
+                now.add(dur)
+            } else {
+                allowed_time.add(dur)
+            };
+            (Some(new_allowed_time), dur)
+        };
+        self.update_allowed_time(&self.bytes_allowed_time, update);
+    }
+
+    /// Returns one request unit to the QPS limiter.
+    pub fn unconsume_request(&self) {
         self.req_limiter.unconsume(1);
+    }
+
+    /// Returns bytes to the throughput limiter.
+    pub fn unconsume_bytes(&self, bytes: usize) {
         self.bytes_limiter.unconsume(bytes);
     }
 
@@ -575,7 +686,7 @@ impl UniformLimiter {
 
 #[cfg(test)]
 mod tests {
-    use std::thread::sleep;
+    use std::{thread::sleep, time::Instant};
 
     use super::*;
 
@@ -611,5 +722,45 @@ mod tests {
             assert!(limiter.allow(i));
             sleep(Duration::from_millis(i));
         }
+    }
+
+    #[test]
+    fn test_keyspace_read_limiter_consume_separate() {
+        let limiter = KeyspaceReadLimiter::new(42, Duration::from_secs(1), MAX_WAIT_TIME);
+        limiter.set_speed_limit(Some(1.0), Some(10.0));
+        limiter.consume_request();
+        limiter.consume_bytes(100);
+        assert_eq!(limiter.total_consumed(), (1, 100));
+    }
+
+    #[test]
+    fn test_keyspace_read_limiter_wait_time_max() {
+        let req_limiter = KeyspaceReadLimiter::new(1, Duration::from_secs(1), MAX_WAIT_TIME);
+        req_limiter.set_speed_limit(Some(1.0), Some(10.0));
+        req_limiter.consume_request();
+        let req_wait = req_limiter.take_wait_time();
+
+        let bytes_limiter = KeyspaceReadLimiter::new(2, Duration::from_secs(1), MAX_WAIT_TIME);
+        bytes_limiter.set_speed_limit(Some(1.0), Some(10.0));
+        bytes_limiter.consume_bytes(100);
+        let bytes_wait = bytes_limiter.take_wait_time();
+
+        let both_limiter = KeyspaceReadLimiter::new(3, Duration::from_secs(1), MAX_WAIT_TIME);
+        both_limiter.set_speed_limit(Some(1.0), Some(10.0));
+        both_limiter.consume_request();
+        both_limiter.consume_bytes(100);
+        let both_wait = both_limiter.take_wait_time();
+
+        assert!(both_wait >= req_wait);
+        assert!(both_wait >= bytes_wait);
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_read_limiter_wait_with_deadline() {
+        let limiter = KeyspaceReadLimiter::new(1, Duration::from_secs(1), MAX_WAIT_TIME);
+        limiter.set_speed_limit(Some(1.0), Some(10.0));
+        limiter.consume_request();
+        let deadline = Instant::now();
+        limiter.wait_with_deadline(deadline).await.unwrap_err();
     }
 }

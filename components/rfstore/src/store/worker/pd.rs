@@ -19,7 +19,7 @@ use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use kvengine::{
-    CF_NAMES,
+    CF_NAMES, Shard,
     context::IaCtx,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
@@ -40,6 +40,7 @@ use prometheus::local::LocalHistogram;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
+use schema::schema::StorageClass;
 use tikv_util::{
     codec::bytes::decode_bytes,
     debug, error, info,
@@ -655,15 +656,17 @@ impl PdRunner {
             None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
+        let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
             PdRunner::set_storage_size_metric(
                 region.id,
                 keyspace_id,
                 Some(region_stat.approximate_kv_size),
                 columnar_kv_size,
+                shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None);
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, shard);
         }
 
         let changed = self
@@ -716,61 +719,91 @@ impl PdRunner {
         keyspace_id: Option<u32>,
         kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
+        shard: Option<Arc<Shard>>,
     ) {
+        let Some(keyspace_id) = keyspace_id else {
+            return;
+        };
+
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
-        match keyspace_id {
-            None => {}
-            Some(keyspace_id) => {
-                let keyspace_id_string = keyspace_id.to_string();
-                let keyspace_id_str = keyspace_id_string.as_str();
-                match kv_size {
-                    None => {
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "used",
-                            region_id_str,
-                            keyspace_id_str,
-                        ]);
-                    }
-                    Some(size) => {
-                        debug!(
-                            "update STORE_SIZE_GAUGE_VEC";
-                            "region_id_str" => region_id_str,
-                            "keyspace_id_str" => keyspace_id_str,
-                            "kv_size"=>size,
-                        );
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_id_str])
-                            .set(size as i64);
-                    }
+        let keyspace_id_string = keyspace_id.to_string();
+        let keyspace_id_str = keyspace_id_string.as_str();
+
+        match kv_size {
+            None => {
+                for storage_class in ["standard", "ia"] {
+                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        "used",
+                        region_id_str,
+                        keyspace_id_str,
+                        storage_class,
+                    ]);
+                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        "tiflash_used",
+                        region_id_str,
+                        keyspace_id_str,
+                        storage_class,
+                    ]);
                 }
+            }
+            Some(size) => {
+                debug!(
+                    "update STORE_SIZE_GAUGE_VEC";
+                    "region_id_str" => region_id_str,
+                    "keyspace_id_str" => keyspace_id_str,
+                    "kv_size"=> size,
+                    "columnar_kv_size" => columnar_kv_size,
+                );
+                let storage_class = shard
+                    .as_ref()
+                    .map(|shard| match shard.get_storage_class_spec().default_tier {
+                        StorageClass::Ia => "ia",
+                        _ => "standard",
+                    })
+                    .unwrap_or("standard");
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["used", region_id_str, keyspace_id_str, storage_class])
+                    .set(size as i64);
+
+                let other_storage_class = if storage_class == "ia" {
+                    "standard"
+                } else {
+                    "ia"
+                };
+                let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                    "used",
+                    region_id_str,
+                    keyspace_id_str,
+                    other_storage_class,
+                ]);
+
                 match columnar_kv_size {
-                    None => {
-                        if STORE_SIZE_GAUGE_VEC
-                            .get_metric_with_label_values(&[
+                    Some(size) => {
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
                                 keyspace_id_str,
+                                storage_class,
                             ])
-                            .is_ok()
-                        {
+                            .set(size as i64);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "tiflash_used",
+                            region_id_str,
+                            keyspace_id_str,
+                            other_storage_class,
+                        ]);
+                    }
+                    None => {
+                        for storage_class in ["standard", "ia"] {
                             let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
                                 keyspace_id_str,
+                                storage_class,
                             ]);
                         }
-                    }
-                    Some(size) => {
-                        debug!(
-                            "update STORE_SIZE_GAUGE_VEC";
-                            "region_id_str" => region_id_str,
-                            "keyspace_id_str" => keyspace_id_str,
-                            "columnar_kv_size"=> size,
-                        );
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
-                            .set(size as i64);
                     }
                 }
             }
@@ -879,13 +912,13 @@ impl PdRunner {
         self.store_stat.region_keys_read.flush();
 
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["capacity", "", ""])
+            .with_label_values(&["capacity", "", "", ""])
             .set(capacity as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["available", "", ""])
+            .with_label_values(&["available", "", "", ""])
             .set(available as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["all_used", "", ""])
+            .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
 
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
@@ -1214,7 +1247,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None);
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None);
     }
 
     #[allow(unused)]
@@ -1379,7 +1412,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None)
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
     }
 }
