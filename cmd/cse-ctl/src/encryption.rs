@@ -66,6 +66,10 @@ fn execute_show_encryption(args: ShowEncryptionArgs) {
             show_region_encryption(&ctx, region_id, None);
         }
         (None, Some(keyspace_id)) => {
+            if keyspace_id == 0 {
+                print_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
+                std::process::exit(1);
+            }
             if args.all {
                 show_keyspace_all_regions_encryption(&ctx, keyspace_id);
             } else {
@@ -100,13 +104,22 @@ fn show_region_encryption(ctx: &CtlContext, region_id: u64, expected_keyspace_id
         }
     };
 
-    let encryption_meta = fetch_encryption_meta(ctx, &store, region_id);
+    let encryption_meta = match fetch_encryption_meta(ctx, &store, region_id) {
+        Ok(meta) => meta,
+        Err(e) => {
+            print_error(&e);
+            return;
+        }
+    };
     let keyspace_id = extract_keyspace_id(&region);
 
     // Validate keyspace_id if expected
     if let Some(expected_ks) = expected_keyspace_id {
         if keyspace_id != Some(expected_ks) {
-            print_error(&format!("Keyspace {} not found.", expected_ks));
+            print_error(&format!(
+                "Keyspace {} expected, got {:?}.",
+                expected_ks, keyspace_id
+            ));
             return;
         }
     }
@@ -130,7 +143,10 @@ fn show_keyspace_first_region_encryption(ctx: &CtlContext, keyspace_id: u32) {
     // Validate that the region belongs to the requested keyspace
     let actual_keyspace_id = extract_keyspace_id(&region);
     if actual_keyspace_id != Some(keyspace_id) {
-        print_error(&format!("Keyspace {} not found.", keyspace_id));
+        print_error(&format!(
+            "Keyspace {} expected, got {:?}.",
+            keyspace_id, actual_keyspace_id
+        ));
         return;
     }
 
@@ -196,12 +212,22 @@ fn get_region_encryption_json(
 
     let store = ctx.pd_client.get_store(leader.get_store_id()).ok()?;
 
-    let encryption_meta = fetch_encryption_meta(ctx, &store, region_id);
+    let encryption_meta = match fetch_encryption_meta(ctx, &store, region_id) {
+        Ok(meta) => meta,
+        Err(e) => {
+            eprintln!("Warning: {}", e);
+            return None;
+        }
+    };
     let keyspace_id = extract_keyspace_id(&region);
 
     // Validate keyspace_id if expected
     if let Some(expected_ks) = expected_keyspace_id {
         if keyspace_id != Some(expected_ks) {
+            eprintln!(
+                "Warning: region {} keyspace {} expected, got {:?}.",
+                region_id, expected_ks, keyspace_id
+            );
             return None;
         }
     }
@@ -232,25 +258,37 @@ fn fetch_encryption_meta(
     ctx: &CtlContext,
     store: &Store,
     region_id: u64,
-) -> Option<EncryptionMeta> {
+) -> Result<Option<EncryptionMeta>, String> {
     let uri = build_uri(ctx, store, &format!("kvengine/meta/{}", region_id));
     let (status, body) = send_request(ctx, false, uri, "");
 
-    if !status.is_success() || body.is_empty() {
-        return None;
+    if !status.is_success() {
+        return Err(format!(
+            "Failed to fetch encryption meta for region {}: HTTP {}",
+            region_id, status
+        ));
+    }
+
+    if body.is_empty() {
+        return Ok(None);
     }
 
     let mut changeset = kvenginepb::ChangeSet::default();
     if changeset.merge_from_bytes(&body).is_err() {
-        return None;
+        return Err(format!(
+            "Failed to parse ChangeSet for region {}",
+            region_id
+        ));
     }
 
     let snapshot = changeset.get_snapshot();
-    get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties()).and_then(|bytes| {
-        let mut meta = EncryptionMeta::default();
-        meta.merge_from_bytes(&bytes).ok()?;
-        Some(meta)
-    })
+    let meta =
+        get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties()).and_then(|bytes| {
+            let mut meta = EncryptionMeta::default();
+            meta.merge_from_bytes(&bytes).ok()?;
+            Some(meta)
+        });
+    Ok(meta)
 }
 
 fn extract_keyspace_id(region: &Region) -> Option<u32> {

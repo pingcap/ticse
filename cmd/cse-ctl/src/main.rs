@@ -56,8 +56,8 @@ use crate::{
 };
 
 fn main() {
-    // Suppress logs for encryption command
-    if std::env::args().any(|arg| arg == "encryption") {
+    // Suppress logs for encryption command if LOG_LEVEL is not explicitly set
+    if std::env::args().any(|arg| arg == "encryption") && std::env::var("LOG_LEVEL").is_err() {
         std::env::set_var("LOG_LEVEL", "error");
     }
     init_logger();
