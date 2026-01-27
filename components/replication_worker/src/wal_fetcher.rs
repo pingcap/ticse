@@ -1105,81 +1105,237 @@ mod tests {
 
     #[test]
     fn test_round_robin_selection() {
-        let mut targets = StoreWalProgresses::default();
-        targets.insert(
-            1,
-            Some(StoreProgress {
-                store_id: 1,
-                epoch: 1,
-                offset: 10,
-            }),
-        );
-        targets.insert(
-            2,
-            Some(StoreProgress {
-                store_id: 2,
-                epoch: 1,
-                offset: 10,
-            }),
-        );
-        let mut progresses = HashMap::default();
-        progresses.insert(
-            1,
-            StoreProgress {
-                store_id: 1,
-                epoch: 1,
-                offset: 10,
-            },
-        );
-        progresses.insert(
-            2,
-            StoreProgress {
-                store_id: 2,
-                epoch: 1,
-                offset: 0,
-            },
-        );
-        let lags = get_decreasing_stores_lag(&targets, &progresses);
-        let mut rr = 0;
-        let picked = select_round_robin_stores(&lags, 2, &progresses, &targets, &mut rr);
-        assert_eq!(picked, vec![2]);
+        let progress = |store_id: u64, epoch: u32, offset: u64| StoreProgress {
+            store_id,
+            epoch,
+            offset,
+        };
+
+        // Empty input / zero count: should not change the cursor.
+        {
+            let targets = StoreWalProgresses::default();
+            let progresses = HashMap::default();
+
+            let mut rr = 123;
+            let picked = select_round_robin_stores(&[], 1, &progresses, &targets, &mut rr);
+            assert!(picked.is_empty());
+            assert_eq!(rr, 123);
+
+            let targets_and_lags = [(
+                1,
+                StoreTargetAndLag {
+                    epoch_lag: 0,
+                    offset_lag: 0,
+                },
+            )];
+            let picked =
+                select_round_robin_stores(&targets_and_lags, 0, &progresses, &targets, &mut rr);
+            assert!(picked.is_empty());
+            assert_eq!(rr, 123);
+        }
+
+        // Skip stores that are:
+        // - Unhealthy (`target=None`)
+        // - Already caught up (`current >= target`)
+        // - Missing progress (defaults to epoch=1, offset=0)
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, Some(progress(1, 1, 10))); // behind (default progress)
+            targets.insert(2, Some(progress(2, 1, 10))); // caught up
+            targets.insert(3, None); // unhealthy
+
+            let mut progresses = HashMap::default();
+            progresses.insert(2, progress(2, 1, 10));
+
+            let targets_and_lags = vec![
+                (
+                    1,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+                (
+                    2,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+                (
+                    3,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+            ];
+            let mut rr = 5; // Starts from store 3 after modulo.
+            let picked =
+                select_round_robin_stores(&targets_and_lags, 2, &progresses, &targets, &mut rr);
+            assert_eq!(picked, vec![1]);
+            assert_eq!(rr, 2);
+        }
+
+        // Cursor advances with early exit (selected reaches max_count).
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(10, Some(progress(10, 1, 10)));
+            targets.insert(11, Some(progress(11, 1, 10)));
+            targets.insert(12, Some(progress(12, 1, 10)));
+            let progresses = HashMap::default(); // all stores behind by default
+
+            let targets_and_lags = vec![
+                (
+                    10,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+                (
+                    11,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+                (
+                    12,
+                    StoreTargetAndLag {
+                        epoch_lag: 0,
+                        offset_lag: 0,
+                    },
+                ),
+            ];
+
+            let mut rr = 0;
+            let picked =
+                select_round_robin_stores(&targets_and_lags, 2, &progresses, &targets, &mut rr);
+            assert_eq!(picked, vec![10, 11]);
+            assert_eq!(rr, 2);
+
+            let picked =
+                select_round_robin_stores(&targets_and_lags, 2, &progresses, &targets, &mut rr);
+            assert_eq!(picked, vec![12, 10]);
+            assert_eq!(rr, 1);
+
+            let picked =
+                select_round_robin_stores(&targets_and_lags, 2, &progresses, &targets, &mut rr);
+            assert_eq!(picked, vec![11, 12]);
+            assert_eq!(rr, 0);
+        }
     }
 
     #[test]
     fn test_decide_advance_to() {
         let target_ts = TimeStamp::new(42);
-        let mut targets = StoreWalProgresses::default();
-        targets.insert(1, None);
-        targets.insert(
-            2,
-            Some(StoreProgress {
-                store_id: 2,
-                epoch: 2,
-                offset: 10,
-            }),
-        );
+        let progress = |store_id: u64, epoch: u32, offset: u64| StoreProgress {
+            store_id,
+            epoch,
+            offset,
+        };
 
-        let mut predicted = HashMap::default();
-        predicted.insert(
-            2,
-            StoreProgress {
-                store_id: 2,
-                epoch: 2,
-                offset: 10,
-            },
-        );
+        // A store behind without error should keep the target.
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, Some(progress(1, 1, 10)));
 
-        let mut errors = HashMap::default();
-        errors.insert(
-            1,
-            FetchWalError {
-                err: Error::StoreUnhealthy { store_id: 1 },
-                target: None,
-            },
-        );
+            let mut predicted = HashMap::default();
+            predicted.insert(1, progress(1, 1, 0));
 
-        let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
-        assert_eq!(decision, TargetDecision::Drop);
+            let mut errors = HashMap::default();
+            let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
+            assert_eq!(decision, TargetDecision::Keep);
+            assert!(errors.is_empty());
+        }
+
+        // All stores caught up should advance the target, and clear stale errors.
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, Some(progress(1, 1, 10)));
+
+            let mut predicted = HashMap::default();
+            predicted.insert(1, progress(1, 1, 10));
+
+            let mut errors = HashMap::default();
+            errors.insert(
+                1,
+                FetchWalError {
+                    err: Error::StoreTimeout("timeout".to_string()),
+                    target: Some(progress(1, 1, 10)),
+                },
+            );
+            let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
+            assert_eq!(decision, TargetDecision::Advance(target_ts));
+            assert!(errors.is_empty());
+        }
+
+        // Stores behind with errors can still be advanced when within tolerance.
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, Some(progress(1, 2, 10)));
+            targets.insert(2, Some(progress(2, 2, 10)));
+
+            let mut predicted = HashMap::default();
+            predicted.insert(1, progress(1, 2, 10));
+            predicted.insert(2, progress(2, 2, 0));
+
+            let mut errors = HashMap::default();
+            errors.insert(
+                2,
+                FetchWalError {
+                    err: Error::StoreTimeout("timeout".to_string()),
+                    target: Some(progress(2, 2, 10)),
+                },
+            );
+            let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 1);
+            assert_eq!(decision, TargetDecision::Advance(target_ts));
+            assert!(errors.contains_key(&2));
+        }
+
+        // Unhealthy stores beyond tolerance drop the target.
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, None);
+            targets.insert(2, Some(progress(2, 2, 10)));
+
+            let mut predicted = HashMap::default();
+            predicted.insert(2, progress(2, 2, 10));
+
+            let mut errors = HashMap::default();
+            errors.insert(
+                1,
+                FetchWalError {
+                    err: Error::StoreUnhealthy { store_id: 1 },
+                    target: None,
+                },
+            );
+
+            let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
+            assert_eq!(decision, TargetDecision::Drop);
+        }
+
+        // Retryable errors beyond tolerance keep the target (no unhealthy store).
+        {
+            let mut targets = StoreWalProgresses::default();
+            targets.insert(1, Some(progress(1, 2, 10)));
+
+            let mut predicted = HashMap::default();
+            predicted.insert(1, progress(1, 2, 0));
+
+            let mut errors = HashMap::default();
+            errors.insert(
+                1,
+                FetchWalError {
+                    err: Error::StoreTimeout("timeout".to_string()),
+                    target: Some(progress(1, 2, 10)),
+                },
+            );
+
+            let decision = decide_advance_to(target_ts, &targets, &predicted, &mut errors, 0);
+            assert_eq!(decision, TargetDecision::Keep);
+        }
     }
 
     #[test]
