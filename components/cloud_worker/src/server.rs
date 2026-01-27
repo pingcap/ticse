@@ -50,7 +50,7 @@ use tikv::{
 };
 use tikv_util::{
     deadline::Deadline,
-    error,
+    defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     info,
     memory::MemoryLimiter,
@@ -69,10 +69,14 @@ use crate::{
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
+    write_sst,
+    write_sst::WriteSstManager,
 };
 
 pub(crate) struct Context {
     pub config: Config,
+    pub cluster_id: u64,
+    pub block_size: usize,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
@@ -87,7 +91,8 @@ pub(crate) struct Context {
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-    pub worker_limiter: WorkerLimiter,
+    pub coprocessor_limiter: WorkerLimiter,
+    pub compaction_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
@@ -95,6 +100,7 @@ pub(crate) struct Context {
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
+    pub write_sst_manager: WriteSstManager,
 }
 
 impl Context {
@@ -172,18 +178,7 @@ where
                             .status(200)
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
-                        "/compact" => {
-                            let ob_start = Instant::now_coarse();
-
-                            let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
-                            let resp = handle_remote_compaction(ctx, req, allocator).await;
-
-                            if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
-                                REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM
-                                    .observe(ob_start.saturating_elapsed().as_secs_f64());
-                            }
-                            resp
-                        }
+                        "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
                                 .await
@@ -217,6 +212,7 @@ where
                             handle_restore_keyspace(ctx, req).await
                         }
                         "/txn_chunk" => handle_txn_chunk(ctx, req).await,
+                        "/write_sst" => handle_write_sst(ctx, req).await,
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -240,6 +236,187 @@ where
         Ok(res) => res,
         Err(err) => {
             panic!("spawn and await failed: {:?}", err);
+        }
+    }
+}
+
+async fn handle_compaction(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    // Parse the request body to get the compaction request.
+    let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+    let result: Result<CompactionRequest, _> = serde_json::from_slice(&body_bytes);
+    if let Err(err) = &result {
+        let err_str = err.to_string();
+        return Ok(hyper::Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .body(err_str.into())
+            .unwrap());
+    }
+    let comp_req = result.unwrap();
+
+    let keyspace_id = 0; // Keyspace is not supported yet.
+    // Try to acquire a permit with timeout
+    let timeout = ctx.compaction_limiter.wait_timeout();
+    let res =
+        tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
+
+    match res {
+        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(None) => {
+            // Queue is full
+            REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            Ok(hyper::Response::builder()
+                .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("compaction request wait queue is full"))
+                .unwrap())
+        }
+        Err(_) => {
+            // Timeout
+            REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC
+                .wait_timeout
+                .inc();
+            Ok(hyper::Response::builder()
+                .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("wait permit timeout"))
+                .unwrap())
+        }
+    }
+}
+
+// Extract common compaction processing logic into a separate function
+async fn handle_compaction_internal(
+    ctx: Arc<Context>,
+    comp_req: CompactionRequest,
+) -> hyper::Result<hyper::Response<Body>> {
+    REMOTE_COMPACT_PROCESSING_REQUESTS_COUNTER.inc();
+    defer! {
+        REMOTE_COMPACT_PROCESSING_REQUESTS_COUNTER.dec()
+    }
+
+    let handle_start = Instant::now_coarse();
+    let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
+    let resp = execute_remote_compaction(ctx, comp_req, allocator).await;
+
+    if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
+        // Record processing time histogram
+        REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM
+            .observe(handle_start.saturating_elapsed().as_secs_f64());
+    }
+
+    resp
+}
+
+async fn execute_remote_compaction(
+    ctx: Arc<Context>,
+    comp_req: CompactionRequest,
+    id_allocator: Arc<dyn IdAllocator>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let thread_pool = ctx.thread_pool.clone();
+    let dfs = ctx.dfs.clone();
+    let compression_lvl = ctx.compression_lvl;
+    let checksum_type = ctx.checksum_type;
+    let master_key = ctx.master_key.clone();
+
+    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
+        warn!(
+            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
+            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
+        );
+        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
+        return Ok(hyper::Response::builder()
+            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
+            .body(err_str.into())
+            .unwrap());
+    }
+
+    if comp_req.input_size == 0 {
+        warn!("input_size not set: {:?}", comp_req);
+        // TODO: `debug_assert!(false)`.
+    }
+
+    let _vector_index_permit =
+        if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
+            // Try acquire permit without waiting. If failed, return ASAP to make the client
+            // retry request to another worker instance.
+            match ctx.compaction_limiter.try_acquire_vector_index_permit() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let err_str = "vector index compaction requests throttled";
+                    warn!("{}: {:?}", err_str, vec_idx_update);
+                    let body = hyper::Body::from(err_str);
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(body)
+                        .unwrap());
+                }
+            }
+        } else {
+            None
+        };
+
+    let memory_limiter = ctx.memory_limiter.clone();
+    // The memory usage is 2x input size for both reading and writing.
+    let request_size = comp_req.input_size * 2;
+    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
+        Ok(guard) => guard,
+        Err(exceeded_size) => {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
+            warn!("{} memory limit exceeded", comp_req.get_tag();
+                "request_size" => request_size, "exceeded" => exceeded_size,
+                "limiter" => ?memory_limiter);
+            let body = hyper::Body::from("memory limit exceeded");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
+
+    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
+        None
+    } else {
+        Some(
+            master_key
+                .decrypt_encryption_key(&comp_req.exported_encryption_key)
+                .unwrap(),
+        )
+    };
+    let comp_ctx = CompactionCtx {
+        req: Arc::new(comp_req),
+        dfs,
+        compression_lvl,
+        id_allocator,
+        encryption_key,
+        local_dirs: vec![],
+        for_restore: false,
+        checksum_type,
+        columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+    };
+
+    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
+        tikv_util::set_current_region(comp_ctx.req.shard_id);
+        let _guard = mem_limiter_guard;
+        local_compact(&comp_ctx).await
+    }));
+
+    match task.await {
+        Ok(Ok(cs)) => {
+            let data = cs.write_to_bytes().unwrap();
+            Ok(hyper::Response::builder()
+                .status(StatusCode::OK)
+                .body(data.into())
+                .unwrap())
+        }
+        err @ Err(_) | err @ Ok(Err(_)) => {
+            let err_str = format!("{:?}", err);
+            error!("compaction failed {}", err_str);
+            let body = hyper::Body::from(err_str);
+            Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap())
         }
     }
 }
@@ -297,6 +474,17 @@ async fn handle_txn_chunk(
     .await
 }
 
+async fn handle_write_sst(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        write_sst::handle_write_sst(ctx, req),
+    )
+    .await
+}
+
 // Debug API to sleep for 5 seconds
 #[cfg(debug_assertions)]
 async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
@@ -346,7 +534,8 @@ async fn handle_remote_coprocessor(
     }
     let deadline = Deadline::from_now(timeout);
 
-    let res = tokio::time::timeout(timeout, ctx.worker_limiter.acquire_permit(keyspace_id)).await;
+    let res =
+        tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     if res.is_err() {
         info!(
             "wait permit timeout";
@@ -358,7 +547,20 @@ async fn handle_remote_coprocessor(
             .body(body)
             .unwrap());
     }
-    let _permit = res.unwrap();
+    let _permit = match res.unwrap() {
+        Some(permit) => permit,
+        None => {
+            info!(
+                "wait permit queue full";
+                "tag" => tag,
+            );
+            let body = hyper::Body::from("wait permit queue full");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
 
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now_coarse();
@@ -558,126 +760,6 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
             .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     Ok(resp)
-}
-
-async fn handle_remote_compaction(
-    ctx: Arc<Context>,
-    req: hyper::Request<hyper::Body>,
-    id_allocator: Arc<dyn IdAllocator>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let thread_pool = ctx.thread_pool.clone();
-    let dfs = ctx.dfs.clone();
-    let compression_lvl = ctx.compression_lvl;
-    let checksum_type = ctx.checksum_type;
-    let master_key = ctx.master_key.clone();
-
-    let req_body = hyper::body::to_bytes(req.into_body()).await?;
-    let result = serde_json::from_slice(req_body.chunk());
-    if result.is_err() {
-        let err_str = result.unwrap_err().to_string();
-        return Ok(hyper::Response::builder()
-            .status(400)
-            .body(err_str.into())
-            .unwrap());
-    }
-    let comp_req: CompactionRequest = result.unwrap();
-
-    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
-        warn!(
-            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
-            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
-        );
-        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
-        return Ok(hyper::Response::builder()
-            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
-            .body(err_str.into())
-            .unwrap());
-    }
-
-    if comp_req.input_size == 0 {
-        warn!("input_size not set: {:?}", comp_req);
-        // TODO: `debug_assert!(false)`.
-    }
-
-    let _permit = if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
-        // Try acquire permit without waiting. If failed, return ASAP to make the client
-        // retry request to another worker instance.
-        match ctx.worker_limiter.try_acquire_vector_index_permit() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                let err_str = "vector index compaction requests throttled";
-                warn!("{}: {:?}", err_str, vec_idx_update);
-                let body = hyper::Body::from(err_str);
-                return Ok(hyper::Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(body)
-                    .unwrap());
-            }
-        }
-    } else {
-        None
-    };
-
-    let memory_limiter = ctx.memory_limiter.clone();
-    let request_size = comp_req.input_size * 2; // The memory usage is 2x input size for both reading and writing.
-    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
-        Ok(guard) => guard,
-        Err(exceeded_size) => {
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
-            warn!("{} memory limit exceeded", comp_req.get_tag();
-                "request_size" => request_size, "exceeded" => exceeded_size,
-                "limiter" => ?memory_limiter);
-            let body = hyper::Body::from("memory limit exceeded");
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
-                .unwrap());
-        }
-    };
-
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
-        Some(
-            master_key
-                .decrypt_encryption_key(&comp_req.exported_encryption_key)
-                .unwrap(),
-        )
-    };
-    let comp_ctx = CompactionCtx {
-        req: Arc::new(comp_req),
-        dfs,
-        compression_lvl,
-        id_allocator,
-        encryption_key,
-        local_dirs: vec![],
-        for_restore: false,
-        checksum_type,
-        columnar_meta_cache: ctx.columnar_meta_cache.clone(),
-    };
-    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
-        tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guard = mem_limiter_guard;
-        local_compact(&comp_ctx).await
-    }));
-    match task.await {
-        Ok(Ok(cs)) => {
-            let data = cs.write_to_bytes().unwrap();
-            Ok(hyper::Response::builder()
-                .status(200)
-                .body(data.into())
-                .unwrap())
-        }
-        err @ Err(_) | err @ Ok(Err(_)) => {
-            let err_str = format!("{:?}", err);
-            error!("compaction failed {}", err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(body)
-                .unwrap())
-        }
-    }
 }
 
 // check if the client allow return response with gzip compression
