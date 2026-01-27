@@ -38372,7 +38372,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "",
+          "description": "Counter when throttle happens per limiter",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -38442,15 +38442,15 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_throttle_action_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",level=\"region\"}\n    [$__rate_interval]\n)) by (level, type, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_limiter_throttle_counter\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (limiter, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{level}}-{{type}} {{$additional_groupby}}",
+              "legendFormat": "{{limiter}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_throttle_action_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",level=\"region\"}\n    [$__rate_interval]\n)) by (level, type, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_limiter_throttle_counter\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (limiter, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -38459,7 +38459,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Flow controller actions (Region)",
+          "title": "Throttling counter",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -38505,7 +38505,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "",
+          "description": "Counter when different throttling actions happen per limiter",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -38575,15 +38575,15 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_throttle_action_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",level=\"store\"}\n    [$__rate_interval]\n)) by (level, type, $additional_groupby) ",
+              "expr": "sum(rate(\n    kv_engine_limiter_throttle_action_counter\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (limiter, type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{level}}-{{type}} {{$additional_groupby}}",
+              "legendFormat": "{{limiter}}-{{type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    kv_engine_throttle_action_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",level=\"store\"}\n    [$__rate_interval]\n)) by (level, type, $additional_groupby) ",
+              "query": "sum(rate(\n    kv_engine_limiter_throttle_action_counter\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (limiter, type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -38592,7 +38592,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Flow controller actions (Store)",
+          "title": "Throttling algorithm actions",
           "tooltip": {
             "msResolution": true,
             "shared": true,

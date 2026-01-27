@@ -10,7 +10,10 @@ use prometheus::{IntCounter, IntGauge};
 use tikv_util::time::{Instant, Limiter};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{KvEngineConfig, ShardTag, metrics::ENGINE_LIMITER_THROTTLE_COUNTER};
+use crate::{
+    KvEngineConfig, ShardTag,
+    metrics::{ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER},
+};
 
 /// Default ratio applied to `hard_limit` to define the bursting threshold
 /// (i.e. `hard_limit * (1.0 + DEFAULT_BURST_RATIO)`).
@@ -263,8 +266,8 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             f64::INFINITY
         } else if usage < hard_limit {
             // Zone 2: Exponential throttling curve between soft_limit and hard_limit
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "smoothing"])
+            ENGINE_LIMITER_THROTTLE_ACTION_COUNTER
+                .with_label_values(&[Ty::TAG, "smoothing"])
                 .inc();
 
             let range = (hard_limit - soft_limit) as f64;
@@ -283,8 +286,8 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             // Zone 3: Bursting mechanism between hard_limit and hard_limit * 1.1
             // This provides a smoother transition from the exponential curve result
             // at hard_limit down to min_speed_limit at bursting_threshold
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "bursting"])
+            ENGINE_LIMITER_THROTTLE_ACTION_COUNTER
+                .with_label_values(&[Ty::TAG, "bursting"])
                 .inc();
 
             // Calculate the throttle value at hard_limit (from the exponential curve)
@@ -309,8 +312,8 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             throttle.max(min_speed_limit as f64)
         } else {
             // Zone 4: Hard cutoff at bursting_threshold, use minimum speed limit
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "hard_cutoff"])
+            ENGINE_LIMITER_THROTTLE_ACTION_COUNTER
+                .with_label_values(&[Ty::TAG, "hard_cutoff"])
                 .inc();
 
             min_speed_limit as f64
@@ -417,7 +420,7 @@ mod tests {
         let forcibly_throttling = || false;
 
         // Test 1: Below soft_limit - should be INFINITY
-        let result_below = RegionLimiter::calculate_throttle(
+        let result_below = StoreLimiter::calculate_throttle(
             0,
             soft_limit,
             hard_limit,
@@ -431,7 +434,7 @@ mod tests {
             "Below soft_limit should be INFINITY"
         );
 
-        let result_just_below_soft = RegionLimiter::calculate_throttle(
+        let result_just_below_soft = StoreLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
@@ -446,7 +449,7 @@ mod tests {
         );
 
         // Test 2: At soft_limit - should start throttling (not INFINITY)
-        let result_at_soft = RegionLimiter::calculate_throttle(
+        let result_at_soft = StoreLimiter::calculate_throttle(
             soft_limit,
             soft_limit,
             hard_limit,
@@ -463,7 +466,7 @@ mod tests {
         );
 
         // Test 3: Between soft_limit and hard_limit - should use exponential curve
-        let result_mid = RegionLimiter::calculate_throttle(
+        let result_mid = StoreLimiter::calculate_throttle(
             (soft_limit + hard_limit) / 2,
             soft_limit,
             hard_limit,
@@ -480,7 +483,7 @@ mod tests {
         );
 
         // Test 4: At hard_limit - should be in bursting zone
-        let result_at_hard = RegionLimiter::calculate_throttle(
+        let result_at_hard = StoreLimiter::calculate_throttle(
             hard_limit,
             soft_limit,
             hard_limit,
@@ -495,7 +498,7 @@ mod tests {
         );
 
         // Test 5: In bursting zone (between hard_limit and hard_limit * 1.1)
-        let result_in_bursting = RegionLimiter::calculate_throttle(
+        let result_in_bursting = StoreLimiter::calculate_throttle(
             hard_limit + (bursting_threshold - hard_limit) / 2,
             soft_limit,
             hard_limit,
@@ -510,7 +513,7 @@ mod tests {
         );
 
         // Test 6: At bursting threshold (hard_limit * 1.1) - should be min_speed_limit
-        let result_at_bursting_threshold = RegionLimiter::calculate_throttle(
+        let result_at_bursting_threshold = StoreLimiter::calculate_throttle(
             bursting_threshold,
             soft_limit,
             hard_limit,
@@ -525,7 +528,7 @@ mod tests {
         );
 
         // Test 7: Above bursting threshold - should be min_speed_limit (hard cutoff)
-        let result_above_bursting = RegionLimiter::calculate_throttle(
+        let result_above_bursting = StoreLimiter::calculate_throttle(
             bursting_threshold + (100 << 20), // 100 MB above bursting threshold
             soft_limit,
             hard_limit,
@@ -551,7 +554,7 @@ mod tests {
         ];
         let mut prev_throttle = f64::INFINITY;
         for usage in usages {
-            let throttle = RegionLimiter::calculate_throttle(
+            let throttle = StoreLimiter::calculate_throttle(
                 usage,
                 soft_limit,
                 hard_limit,
@@ -570,7 +573,7 @@ mod tests {
         }
 
         // Test 9: Corner case - soft_limit == hard_limit
-        let result_equal = RegionLimiter::calculate_throttle(
+        let result_equal = StoreLimiter::calculate_throttle(
             512 << 20,
             512 << 20,
             512 << 20,
@@ -585,7 +588,7 @@ mod tests {
         );
 
         // Test 10: Corner case - soft_limit == 0 (should return INFINITY)
-        let result_zero_soft = RegionLimiter::calculate_throttle(
+        let result_zero_soft = StoreLimiter::calculate_throttle(
             100 << 20,
             0,
             hard_limit,

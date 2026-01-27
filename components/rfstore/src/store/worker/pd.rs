@@ -982,7 +982,7 @@ impl PdRunner {
                 .with_label_values(&["kv", CF_NAMES[cf]])
                 .set(kv_engine_stats.cf_total_sizes[cf] as i64);
         }
-        STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(store_info.kv_engine.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
             .set(kv_engine_stats.mem_tables_size as i64);

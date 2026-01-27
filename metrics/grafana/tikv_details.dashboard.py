@@ -3186,30 +3186,28 @@ def FlowControl() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Flow controller actions (Region)",
-                description="",
+                title="Throttling counter",
+                description="Counter when throttle happens per limiter",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_throttle_action_total",
-                            label_selectors=['level="region"'],
-                            by_labels=["level", "type"],
+                            "kv_engine_limiter_throttle_counter",
+                            by_labels=["limiter"],
                         ),
                         additional_groupby=True,
                     ),
                 ],
             ),
             graph_panel(
-                title="Flow controller actions (Store)",
-                description="",
+                title="Throttling algorithm actions",
+                description="Counter when different throttling actions happen per limiter",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_throttle_action_total",
-                            label_selectors=['level="store"'],
-                            by_labels=["level", "type"],
+                            "kv_engine_limiter_throttle_action_counter",
+                            by_labels=["limiter", "type"],
                         ),
                         additional_groupby=True,
                     ),
