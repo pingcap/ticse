@@ -49,7 +49,6 @@ use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
-use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_client::{
@@ -294,6 +293,10 @@ pub enum CdcMsg {
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
         snap_version: SnapVersion,
     },
+    ResolveLocksResult {
+        region_id: u64,
+        res: Result<()>,
+    },
     Applied {
         region_id: u64,
         region_events: RegionEvents,
@@ -347,37 +350,14 @@ impl ReplicationService {
         kv: kvengine::Engine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
-        pd_endpoints: Vec<String>,
-        security_config: SecurityConfig,
+        txn_client: Arc<TxnClient>,
     ) -> Result<Self> {
-        const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-
-        let mut client_config = tikv_client::Config::default()
-            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
-        if !security_config.ca_path.is_empty()
-            || !security_config.cert_path.is_empty()
-            || !security_config.key_path.is_empty()
-        {
-            let SecurityConfig {
-                ca_path,
-                cert_path,
-                key_path,
-                ..
-            } = security_config;
-            client_config = client_config.with_security(ca_path, cert_path, key_path);
-        }
-        let txn_client = box_try!(
-            runtime.block_on(TxnClient::new_with_config_api_v2_no_prefix(
-                pd_endpoints.clone(),
-                client_config.clone(),
-            ))
-        );
         Ok(Self {
             kv,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
-            txn_client: Arc::new(txn_client),
+            txn_client,
         })
     }
 

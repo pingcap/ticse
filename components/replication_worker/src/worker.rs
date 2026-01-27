@@ -31,6 +31,7 @@ use kvproto::{
         ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType, ResolvedTs,
         create_change_data,
     },
+    kvrpcpb::{Context, ScanLockRequest},
     metapb, pdpb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
@@ -53,6 +54,7 @@ use rfengine::{MIN_EPOCH_ROTATE_LEN, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
+use tikv_client::{Config as TiKvClientConfig, TransactionClient as TxnClient};
 use tikv_util::{
     box_err, box_try, codec, debug, error,
     future::paired_future_callback,
@@ -93,6 +95,54 @@ const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACK_WAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
+const RESOLVE_LOCKS_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
+const RESOLVE_LOCKS_COOLDOWN: Duration = Duration::from_secs(30);
+const RESOLVE_LOCKS_SCAN_LIMIT: u32 = 1024;
+
+#[derive(Debug)]
+struct ResolveLocksState {
+    last_resolved_ts: TimeStamp,
+    last_advance_time: Instant,
+    last_attempt_time: Option<Instant>,
+    in_flight: bool,
+}
+
+fn should_spawn_resolve_locks(
+    state: &mut ResolveLocksState,
+    now: Instant,
+    resolved_ts: TimeStamp,
+    last_update_ts: TimeStamp,
+) -> bool {
+    if resolved_ts.is_zero() || resolved_ts >= last_update_ts {
+        return false;
+    }
+
+    if resolved_ts > state.last_resolved_ts {
+        state.last_resolved_ts = resolved_ts;
+        state.last_advance_time = now;
+        return false;
+    }
+
+    if state.in_flight {
+        return false;
+    }
+
+    if now.saturating_duration_since(state.last_advance_time) < RESOLVE_LOCKS_NO_PROGRESS_TIMEOUT {
+        return false;
+    }
+
+    if state
+        .last_attempt_time
+        .is_some_and(|t| now.saturating_duration_since(t) < RESOLVE_LOCKS_COOLDOWN)
+    {
+        return false;
+    }
+
+    state.in_flight = true;
+    state.last_attempt_time = Some(now);
+    true
+}
+
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
         #[cfg(feature = "testexport")]
@@ -114,10 +164,10 @@ macro_rules! try_force_stop_err {
 
 pub struct ReplicationWorker {
     ctx: MergedEngineContext,
-    pd_endpoints: Vec<String>,
     http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
+    txn_client: Arc<TxnClient>,
     grpc_server: Option<grpcio::Server>,
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
@@ -160,6 +210,8 @@ pub struct ReplicationWorker {
     force_stop: ForceStop,
 
     resolved_ts_stats: Option<ResolvedTsStats>,
+
+    resolve_locks_states: HashMap<u64 /* region_id */, ResolveLocksState>,
 }
 
 impl Drop for ReplicationWorker {
@@ -200,6 +252,23 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
+
+        const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
+        let mut client_config = TiKvClientConfig::default()
+            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
+        if !ctx.security_config.ca_path.is_empty()
+            || !ctx.security_config.cert_path.is_empty()
+            || !ctx.security_config.key_path.is_empty()
+        {
+            client_config = client_config.with_security(
+                ctx.security_config.ca_path.clone(),
+                ctx.security_config.cert_path.clone(),
+                ctx.security_config.key_path.clone(),
+            );
+        }
+        let txn_client = Arc::new(box_try!(runtime.block_on(
+            TxnClient::new_with_config_api_v2_no_prefix(pd_endpoints.clone(), client_config)
+        )));
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
         let synced_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
@@ -278,9 +347,9 @@ impl ReplicationWorker {
         let mut worker = Self {
             config,
             ctx,
-            pd_endpoints,
             http_client: Arc::new(http_client),
             merged_engine,
+            txn_client,
             runtime: runtime.clone(),
             grpc_server: None,
             health_service: None,
@@ -307,6 +376,7 @@ impl ReplicationWorker {
             stop: false,
             force_stop,
             resolved_ts_stats: Default::default(),
+            resolve_locks_states: Default::default(),
         };
         let env = Arc::new(
             EnvBuilder::new()
@@ -329,8 +399,7 @@ impl ReplicationWorker {
             worker.merged_engine.get_kv(),
             tx.clone(),
             runtime.handle().clone(),
-            worker.pd_endpoints.clone(),
-            worker.ctx.security_config.as_ref().clone(),
+            worker.txn_client.clone(),
         )?;
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
@@ -564,6 +633,10 @@ impl ReplicationWorker {
                 tikv_util::set_current_region(region_id);
                 let res = self.handle_scan_locks_result(region_id, locks, snap_version);
                 self.handle_result(res, "scan_locks_result");
+            }
+            CdcMsg::ResolveLocksResult { region_id, res } => {
+                tikv_util::set_current_region(region_id);
+                self.handle_resolve_locks_result(region_id, res);
             }
             CdcMsg::Deregister(deregister) => {
                 self.handle_deregister(deregister);
@@ -1220,6 +1293,7 @@ impl ReplicationWorker {
         }
 
         self.resolved_regions.clear();
+        let mut resolved_ts_for_regions = Vec::with_capacity(self.region_delegates.len());
         let mut stats = ResolvedTsStats::default();
         for (&region_id, delegate) in &mut self.region_delegates {
             try_force_stop_err!(self);
@@ -1256,6 +1330,7 @@ impl ReplicationWorker {
                 continue;
             };
             stats.record_resolved_region(region_id, ts);
+            resolved_ts_for_regions.push((region_id, delegate.region_ver, ts));
 
             debug!("{} send_resolved_ts: {}", tag, ts);
             let mut resume_reqs = vec![];
@@ -1308,6 +1383,10 @@ impl ReplicationWorker {
             }
         }
 
+        for (region_id, region_ver, resolved_ts) in resolved_ts_for_regions {
+            self.maybe_spawn_resolve_locks(region_id, region_ver, resolved_ts);
+        }
+
         // TODO: Send small ts with small batch first.
         // Ref: https://github.com/tikv/tikv/blob/release-7.5/components/cdc/src/endpoint.rs, on_min_ts.
         for ((ts, req_key), regions) in self.resolved_regions.drain() {
@@ -1334,6 +1413,79 @@ impl ReplicationWorker {
 
         self.resolved_ts_stats = Some(stats);
         Ok(())
+    }
+
+    fn maybe_spawn_resolve_locks(
+        &mut self,
+        region_id: u64,
+        region_ver: u64,
+        resolved_ts: TimeStamp,
+    ) {
+        let now = Instant::now_coarse();
+        let state = self
+            .resolve_locks_states
+            .entry(region_id)
+            .or_insert_with(|| ResolveLocksState {
+                last_resolved_ts: resolved_ts,
+                last_advance_time: now,
+                last_attempt_time: None,
+                in_flight: false,
+            });
+        if should_spawn_resolve_locks(state, now, resolved_ts, self.last_update_ts) {
+            self.spawn_resolve_locks_task(region_id, region_ver, resolved_ts, self.last_update_ts);
+        }
+    }
+
+    fn spawn_resolve_locks_task(
+        &self,
+        region_id: u64,
+        region_ver: u64,
+        resolved_ts: TimeStamp,
+        max_version: TimeStamp,
+    ) {
+        let tag = self.get_region_tag(region_id, region_ver);
+        info!("{} resolve locks for stalled region", tag;
+            "resolved_ts" => resolved_ts,
+            "max_version" => max_version,
+            "limit" => RESOLVE_LOCKS_SCAN_LIMIT);
+
+        let mut req = ScanLockRequest::default();
+        req.set_max_version(max_version.into_inner());
+        req.set_limit(RESOLVE_LOCKS_SCAN_LIMIT);
+
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_conf_ver(1);
+        epoch.set_version(region_ver);
+
+        let mut ctx = Context::default();
+        ctx.set_region_id(region_id);
+        ctx.set_region_epoch(epoch);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(self.merged_store_id());
+        ctx.set_peer(peer);
+        req.set_context(ctx);
+
+        let runtime = self.runtime.handle().clone();
+        let kv = self.merged_engine.get_kv();
+        let txn_client = self.txn_client.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let res = ReplicationService::kv_scan_lock_impl(runtime, kv, txn_client, req)
+                .await
+                .map(|_| ());
+            let _ = tx.send(CdcMsg::ResolveLocksResult { region_id, res });
+        });
+    }
+
+    fn handle_resolve_locks_result(&mut self, region_id: u64, res: Result<()>) {
+        if let Some(state) = self.resolve_locks_states.get_mut(&region_id) {
+            state.in_flight = false;
+        }
+
+        if let Err(err) = res {
+            warn!("resolve locks failed"; "region_id" => region_id, "err" => ?err);
+        }
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
@@ -2353,6 +2505,7 @@ impl ReplicationWorker {
 
     fn remove_region(&mut self, region_id: u64) {
         self.region_to_keyspace.remove(&region_id);
+        self.resolve_locks_states.remove(&region_id);
         self.region_delegates.remove(&region_id);
         for conn_regions in self.conn_regions.values_mut() {
             conn_regions.remove(&region_id);
@@ -2830,5 +2983,71 @@ mod tests {
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#
             );
         }
+    }
+
+    #[test]
+    fn test_should_spawn_resolve_locks() {
+        let base = Instant::now_coarse();
+        let mut state = ResolveLocksState {
+            last_resolved_ts: TimeStamp::from(10),
+            last_advance_time: base,
+            last_attempt_time: None,
+            in_flight: false,
+        };
+
+        // No progress, but not enough time has passed.
+        assert!(!should_spawn_resolve_locks(
+            &mut state,
+            base + Duration::from_secs(29),
+            TimeStamp::from(10),
+            TimeStamp::from(100),
+        ));
+        assert!(!state.in_flight);
+
+        // No progress long enough: should spawn.
+        assert!(should_spawn_resolve_locks(
+            &mut state,
+            base + Duration::from_secs(30),
+            TimeStamp::from(10),
+            TimeStamp::from(100),
+        ));
+        assert!(state.in_flight);
+
+        // Still in flight: should not spawn.
+        assert!(!should_spawn_resolve_locks(
+            &mut state,
+            base + Duration::from_secs(60),
+            TimeStamp::from(10),
+            TimeStamp::from(100),
+        ));
+
+        // Mark finished and try again within cooldown.
+        state.in_flight = false;
+        assert!(!should_spawn_resolve_locks(
+            &mut state,
+            base + Duration::from_secs(50),
+            TimeStamp::from(10),
+            TimeStamp::from(100),
+        ));
+
+        // Cooldown passed: should spawn again.
+        assert!(should_spawn_resolve_locks(
+            &mut state,
+            base + Duration::from_secs(61),
+            TimeStamp::from(10),
+            TimeStamp::from(100),
+        ));
+
+        // Progress: should reset timers and not spawn.
+        state.in_flight = false;
+        let now = base + Duration::from_secs(90);
+        assert!(!should_spawn_resolve_locks(
+            &mut state,
+            now,
+            TimeStamp::from(11),
+            TimeStamp::from(100),
+        ));
+        assert_eq!(state.last_resolved_ts, TimeStamp::from(11));
+        assert_eq!(state.last_advance_time, now);
     }
 }

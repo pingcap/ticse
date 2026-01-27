@@ -189,6 +189,16 @@
 - It ignores index keys and non-Put/Delete locks to reduce noise.
 - It reports results back to the worker with the snapshot version used.
 
+### Stalled lock resolution
+- A region’s resolved-ts can stall if a stale Put/Delete lock is present but no
+  external component triggers lock cleanup (e.g. the key is never read).
+- To prevent long stalls, replication_worker detects regions whose resolved-ts
+  stops advancing while `last_update_ts` continues to move forward, and
+  proactively triggers a `ScanLock`-based lock resolution for that region.
+- This reuses the same resolve-locks path as the `kv_scan_lock` gRPC handler:
+  scan local lock CF, then use the upstream `TransactionClient` to
+  `CheckTxnStatus` / `ResolveLock` so the cleanup is replicated back via WAL.
+
 ### Pending resolver state
 - Before the scan completes, the resolver is in `Pending` mode.
 - Lock track/untrack events from the apply observer are queued in memory.
