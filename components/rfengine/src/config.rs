@@ -111,6 +111,25 @@ pub struct Config {
     /// modified by test only, skip serde to avoid misconfiguration.
     #[serde(skip)]
     pub(crate) max_batch_size: ReadableSize,
+
+    /// Soft memory limit for raft log entries.
+    ///
+    /// Controls the rlog offloading mechanism, which tries to keep in-memory
+    /// raft entries under this limit by offloading entries associated with
+    /// older WAL files to disk. Due to factors such as WAL compression, this
+    /// mechanism is best-effort and the limit should be considered soft.
+    ///
+    /// This value is converted into the maximum number of WAL epochs that can
+    /// be kept in memory by dividing it by the WAL file size (target_file_size)
+    /// and rounding up. In other words, the effective in-memory rlog limit
+    /// is always an integer multiple of the WAL file size.
+    ///
+    /// It is recommended to set this value to at least 4× the WAL file size.
+    /// Smaller values are allowed, but rlog offloading may be delayed until the
+    /// corresponding rlog files are generated (i.e., after WAL compaction).
+    ///
+    /// Default: "0MB" (disabled)
+    pub rlog_soft_memory_limit: ReadableSize,
 }
 
 impl Default for Config {
@@ -137,6 +156,7 @@ impl Default for Config {
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
             max_batch_size: ReadableSize::mb(256),
+            rlog_soft_memory_limit: ReadableSize::mb(0),
         }
     }
 }
@@ -180,6 +200,14 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    pub fn disable_rlog_offloading(&mut self) {
+        self.rlog_soft_memory_limit = ReadableSize::mb(0);
+    }
+
+    pub fn rlog_offloading_enabled(&self) -> bool {
+        self.rlog_soft_memory_limit > ReadableSize::mb(0)
     }
 }
 

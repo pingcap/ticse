@@ -3,6 +3,7 @@
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
 use std::{
+    collections::{HashMap, VecDeque},
     fmt, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -13,6 +14,7 @@ use std::{
     thread::JoinHandle,
 };
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use file_system::IoRateLimiter;
 use kvengine::dfs::Dfs;
@@ -31,7 +33,7 @@ use crate::{
     compact_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
-    manifest::Manifest,
+    manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
     writer::WalWriter,
 };
@@ -122,6 +124,7 @@ impl ServiceWorker {
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
+        peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         let engine_id = manifest.engine_id.clone();
         let epoch_id = manifest.epoch_id + 1;
@@ -138,6 +141,7 @@ impl ServiceWorker {
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,
+            peer_rlog_files,
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())

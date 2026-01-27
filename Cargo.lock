@@ -4435,15 +4435,6 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1c173a5686ce8bfa551b3563d0c2170bf24ca44da99c7ca4bfdab5418c3fe57"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
@@ -6868,7 +6859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "265baba7fabd416cf5078179f7d2cbeca4ce7a9041111900675ea7c4cb8a4c32"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -7459,6 +7450,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv",
+ "tikv-client",
  "tikv_kv",
  "tikv_util",
  "tokio",
@@ -7598,6 +7590,7 @@ name = "rfengine"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "arc-swap 1.7.1",
  "byteorder",
  "bytes",
  "chrono",
@@ -9431,6 +9424,7 @@ dependencies = [
  "anyhow",
  "api_version",
  "async-stream 0.2.0",
+ "async-trait",
  "bstr",
  "builtin_dfs",
  "bytes",
@@ -9465,6 +9459,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "regex",
+ "replication_worker",
  "reqwest",
  "rfengine",
  "rfstore",
@@ -10128,7 +10123,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=c2e2216fc929268691ba6383746a98f8fd5de798#c2e2216fc929268691ba6383746a98f8fd5de798"
+source = "git+https://github.com/tikv/client-rust.git?rev=9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf#9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",

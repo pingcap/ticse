@@ -425,7 +425,8 @@ pub struct MergedEngine {
 impl MergedEngine {
     pub fn new(ctx: MergedEngineContext, backup_meta: Option<ClusterBackupMeta>) -> Result<Self> {
         let merged_dir = ctx.local_dir.join("merged");
-        let merged_cfg = rfengine::RfEngineConfig::default();
+        let mut merged_cfg = rfengine::RfEngineConfig::default();
+        merged_cfg.disable_rlog_offloading();
         let raft = box_try!(RfEngine::open(
             merged_dir.as_path(),
             &merged_cfg,
@@ -1099,7 +1100,9 @@ impl MergedEngine {
         )?;
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);
-        let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
+        let mut rfengine_cfg = store_config.rfengine.clone();
+        rfengine_cfg.disable_rlog_offloading();
+        let rf_engine = RfEngine::open(raft_db_path, &rfengine_cfg, Some(data_dir), None)?;
         let cache_dir = store_path.join("cache");
         box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
