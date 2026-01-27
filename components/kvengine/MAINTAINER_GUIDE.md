@@ -752,7 +752,10 @@ Why:
 
 - Shards track `unconverted_l0s` for row files not yet converted.
 - Conversion is triggered as a compaction priority when schema is ready.
-- Columnar conversion uses the schema version as a guard.
+- Columnar conversion validates row data against schema and will fail with
+  `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
+  to interpret the row correctly (for example, row contains `NULL` for a column
+  marked `NOT NULL` in the local schema).
 
 Why:
 

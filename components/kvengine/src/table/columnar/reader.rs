@@ -1547,6 +1547,13 @@ impl ColumnarRowTableReader {
             let col_buf = &mut block.columns[offset];
 
             if datums_map.contains_key(&col_id) {
+                if matches!(datums_map.get(&col_id).unwrap(), Datum::Null) && !col_buf.nullable {
+                    let err_info = format!(
+                        "tbl:{} col:{} null_in_not_null",
+                        self.schema.table_id, col_id
+                    );
+                    return Err(table::Error::SchemaOutOfDate(err_info));
+                }
                 Self::push_col_buf_with_row_v1_datum(
                     col_buf,
                     col_info,
@@ -1604,6 +1611,13 @@ impl ColumnarRowTableReader {
             let col_buf = &mut block.columns[offset];
             assert_eq!(col_buf.col_id as i64, col_id);
             if row_slice.search_in_null_ids(col_id) {
+                if !col_buf.nullable {
+                    let err_info = format!(
+                        "tbl:{} col:{} null_in_not_null",
+                        self.schema.table_id, col_id
+                    );
+                    return Err(table::Error::SchemaOutOfDate(err_info));
+                }
                 col_buf.push_null();
                 continue;
             }
@@ -2793,5 +2807,95 @@ pub mod tests {
         }
         let merged_refs = merge_refs(ref_rows.clone(), 2, None, Some(250), None);
         verify_with_ref_rows(&block, &merged_refs);
+    }
+
+    #[test]
+    fn test_decode_row_v2_null_in_not_null_column_returns_schema_out_of_date() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+
+        let iter = Box::new(crate::table::EmptyIterator);
+        let row_tbl_reader = ColumnarRowTableReader::new(schema.clone(), iter, None, true, None);
+        let mut block = Block::new(&schema);
+        block.handles.push_value(&1_i64.to_le_bytes());
+
+        let mut row_val = vec![];
+        row_val
+            .write_row(
+                &mut EvalContext::default(),
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Option::<Vec<u8>>::None),
+                ],
+            )
+            .unwrap();
+
+        let err = row_tbl_reader
+            .decode_row_columns_v2(&mut block, &row_val)
+            .unwrap_err();
+        match err {
+            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_decode_row_v1_null_in_not_null_column_returns_schema_out_of_date() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+
+        let iter = Box::new(crate::table::EmptyIterator);
+        let row_tbl_reader = ColumnarRowTableReader::new(schema.clone(), iter, None, true, None);
+        let mut block = Block::new(&schema);
+        block.handles.push_value(&1_i64.to_le_bytes());
+
+        let datums = vec![Datum::I64(1), Datum::I64(1), Datum::I64(2), Datum::Null];
+        let row_val = datum::encode_value(&mut EvalContext::default(), &datums).unwrap();
+
+        let err = row_tbl_reader
+            .decode_row_columns_v1(&mut block, &row_val)
+            .unwrap_err();
+        match err {
+            table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 }
