@@ -1371,7 +1371,7 @@ impl<'a> StoreMsgHandler<'a> {
             let task = PdTask::ReportBatchSplit {
                 regions: regions.to_vec(),
             };
-            if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
                 error!(
                     "failed to notify pd";
                     "tag" => tag,
@@ -1681,12 +1681,11 @@ impl<'a> StoreMsgHandler<'a> {
             region_id,
             keyspace_id,
         };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
             error!(
-                "failed to notify pd";
-                "tag" => peer_fsm.peer.tag(),
-                "peer_id" => peer_fsm.peer_id(),
-                "err" => %e,
+                "{}: failed to schedule destroy peer task {:?}",
+                peer_fsm.peer.tag(),
+                e
             );
         }
         if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
