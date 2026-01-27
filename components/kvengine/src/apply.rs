@@ -1106,6 +1106,7 @@ impl EngineCore {
             }
         }
         let old_data = shard.get_data();
+        let old_persisted_version = old_data.persisted_version;
         let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
         for blob_table_create in ingest_files.get_blob_creates() {
             let id = blob_table_create.get_id();
@@ -1141,7 +1142,15 @@ impl EngineCore {
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
         builder.set_columnar_table_ids(columnar_table_ids);
+        // Ingest changes persisted tables without touching memtables; advance the
+        // persisted version and write sequence to invalidate read caches.
+        let new_persisted_version = SnapVersion::new(shard.get_base_version(), cs.sequence);
+        builder.set_persisted_version(old_persisted_version.max(new_persisted_version));
         shard.set_data(builder.build());
+        let write_seq = shard.get_write_sequence();
+        if cs.sequence > write_seq {
+            store_u64(&shard.write_sequence, cs.sequence);
+        }
         Ok(())
     }
 
