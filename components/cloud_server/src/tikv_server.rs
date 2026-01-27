@@ -335,7 +335,7 @@ impl TikvServer {
             })
             .unwrap();
 
-        init_keyspace_manager(pd_client.clone());
+        init_keyspace_manager(pd_client.clone(), &config.pd);
 
         info!("created tikv server");
         TikvServer {

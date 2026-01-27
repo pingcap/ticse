@@ -16,7 +16,7 @@ use std::{
 };
 
 use lazy_static::lazy_static;
-use tikv_util::warn;
+use tikv_util::{info, warn};
 
 use crate::PdClient;
 
@@ -125,12 +125,15 @@ impl KeyspaceManager {
 
 /// Initialize the global keyspace manager.
 /// This should be called once at startup.
-pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) {
+pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>, config: &crate::Config) {
     // Load all keyspaces from PD in one RPC call to amortize the RPC overhead.
     let mut map = HashMap::new();
-    let all_keyspaces = pd_client.get_all_keyspaces(None, None).unwrap_or_default();
-    for keyspace in all_keyspaces {
-        map.insert(keyspace.get_id(), Arc::new(keyspace.get_name().to_string()));
+    if config.load_all_keyspaces_on_start {
+        info!("loading all keyspaces on start");
+        let all_keyspaces = pd_client.get_all_keyspaces(None, None).unwrap_or_default();
+        for keyspace in all_keyspaces {
+            map.insert(keyspace.get_id(), Arc::new(keyspace.get_name().to_string()));
+        }
     }
 
     let keyspace_manager = Arc::new(KeyspaceManager::new(pd_client.clone()));
@@ -270,7 +273,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone());
+        let config = crate::Config {
+            load_all_keyspaces_on_start: true,
+            ..Default::default()
+        };
+        init_keyspace_manager(mock_client.clone(), &config);
 
         // Test to_keyspace_name
         assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
@@ -278,6 +285,29 @@ mod tests {
 
         // Verify only one call to get_all_keyspaces was made
         assert_eq!(mock_client.get_call_count(), 1);
+    }
+
+    #[test]
+    fn test_keyspace_manager_initialization_disable_load_all_keyspaces_on_start() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+
+        let keyspaces = vec![
+            create_test_keyspace(1, "test1"),
+            create_test_keyspace(2, "test2"),
+        ];
+        let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
+
+        // Default config disables load_all_keyspaces_on_start
+        let config = crate::Config::default();
+        init_keyspace_manager(mock_client.clone(), &config);
+
+        // Test to_keyspace_name
+        assert_eq!(to_keyspace_name(1), None);
+        assert_eq!(to_keyspace_name(2), None);
+
+        // Verify only one call to get_all_keyspaces was made
+        assert_eq!(mock_client.get_call_count(), 0);
     }
 
     #[test]
@@ -291,7 +321,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone());
+        let config = crate::Config {
+            load_all_keyspaces_on_start: true,
+            ..Default::default()
+        };
+        init_keyspace_manager(mock_client.clone(), &config);
 
         // First call should hit cache
         assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
@@ -309,7 +343,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone());
+        let config = crate::Config {
+            load_all_keyspaces_on_start: true,
+            ..Default::default()
+        };
+        init_keyspace_manager(mock_client.clone(), &config);
 
         // Test unknown keyspace
         assert_eq!(to_keyspace_name(2), None);
@@ -333,7 +371,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, true, false));
 
-        init_keyspace_manager(mock_client.clone());
+        let config = crate::Config {
+            load_all_keyspaces_on_start: true,
+            ..Default::default()
+        };
+        init_keyspace_manager(mock_client.clone(), &config);
 
         // First lookup should return None
         assert_eq!(to_keyspace_name(1), None);
@@ -360,7 +402,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, true));
 
-        init_keyspace_manager(mock_client.clone());
+        let config = crate::Config {
+            load_all_keyspaces_on_start: true,
+            ..Default::default()
+        };
+        init_keyspace_manager(mock_client.clone(), &config);
 
         // Spawn multiple threads to request the same unknown keyspace
         let handles: Vec<_> = (0..10)

@@ -203,7 +203,7 @@ fn start_server_impl(
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
-    init_keyspace_manager(pd.clone());
+    init_keyspace_manager(pd.clone(), &config.pd);
 
     let block_cache = BlockCache::new(
         BlockCacheType::Quick,
