@@ -828,13 +828,12 @@ async fn fetch_one_store(
     {
         return match io.fetch_from_dfs(store_id, epoch_id, target).await {
             Ok((wal_data, effective_end_off, rotate)) => {
+                record_store_metrics("ok");
                 let size = effective_end_off.saturating_sub(start_off);
-                REP_FETCH_STORE_WAL_DURATION
-                    .with_label_values(&[WalFetchSource::Dfs.as_str()])
-                    .observe(start_time.saturating_elapsed().as_secs_f64());
                 REP_FETCH_STORE_WAL_BYTES
-                    .with_label_values(&[WalFetchSource::Dfs.as_str()])
+                    .with_label_values(&[&store_id_str, WalFetchSource::Dfs.as_str()])
                     .inc_by(size);
+
                 Ok(FetchedWalItem::Wal {
                     store_id,
                     epoch: epoch_id,
@@ -882,12 +881,10 @@ async fn fetch_one_store(
                     return Err((store_id, target, err));
                 }
             };
+        record_store_metrics("ok");
         let size = effective_end_off.saturating_sub(start_off);
-        REP_FETCH_STORE_WAL_DURATION
-            .with_label_values(&[WalFetchSource::Dfs.as_str()])
-            .observe(start_time.saturating_elapsed().as_secs_f64());
         REP_FETCH_STORE_WAL_BYTES
-            .with_label_values(&[WalFetchSource::Dfs.as_str()])
+            .with_label_values(&[&store_id_str, WalFetchSource::Dfs.as_str()])
             .inc_by(size);
         return Ok(FetchedWalItem::Wal {
             store_id,
@@ -921,11 +918,9 @@ async fn fetch_one_store(
     } else {
         status == StatusCode::OK
     };
-    REP_FETCH_STORE_WAL_DURATION
-        .with_label_values(&[WalFetchSource::Store.as_str()])
-        .observe(start_time.saturating_elapsed().as_secs_f64());
+    record_store_metrics("ok");
     REP_FETCH_STORE_WAL_BYTES
-        .with_label_values(&[WalFetchSource::Store.as_str()])
+        .with_label_values(&[&store_id_str, WalFetchSource::Store.as_str()])
         .inc_by(read_len);
     Ok(FetchedWalItem::Wal {
         store_id,

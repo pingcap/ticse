@@ -1349,7 +1349,7 @@ impl ReplicationWorker {
             match self.append_fetched_wals_batch(&mut pending.batch) {
                 Ok(()) => {
                     pending.appended = true;
-                    self.send_fetch_request(None)?;
+                    self.send_fetch_request(pending.batch.advance_to)?;
                 }
                 Err(err) => {
                     error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
@@ -1386,7 +1386,7 @@ impl ReplicationWorker {
     }
 
     // Return error only on stopped.
-    fn send_fetch_request(&mut self, advanced_target_ts: Option<TimeStamp>) -> Result<()> {
+    fn send_fetch_request(&mut self, appended_target_ts: Option<TimeStamp>) -> Result<()> {
         let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
             return Ok(());
         };
@@ -1396,7 +1396,7 @@ impl ReplicationWorker {
             .collect_store_progresses(&mut store_progresses);
         if let Err(err) = wal_fetcher.request_tx().send(WalFetcherRequest::Fetch {
             store_progresses,
-            appended_target_ts: advanced_target_ts,
+            appended_target_ts,
         }) {
             info!("send_fetch_request: WalFetcher stopped"; "err" => ?err);
             return Err(Error::Stopped("WalFetcher stopped".into()));

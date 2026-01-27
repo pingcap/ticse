@@ -457,7 +457,7 @@ impl MergedEngine {
             manifest.store_progresses = store_progresses;
             // Note: If we persist the manifest and restart before sync to the `backup_ts`,
             // the time span of next target will exceed the
-            // `max_wal_target_time_span`. The exceeded duration should be no more
+            // `wal.max_target_time_span`. The exceeded duration should be no more
             // that an interval of backup, i.e. 1 min in prod env, and should not
             // be a problem. So we do not handle this condition for easier.
             manifest.synced_target_ts = TimeStamp::new(backup_meta.backup_ts);
