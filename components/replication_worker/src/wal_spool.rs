@@ -8,11 +8,11 @@ use std::{
 
 use kvengine::dfs::ReservableWriter;
 use native_br::common::TempLocalObject;
-use tikv_util::{box_err, box_try, warn};
+use tikv_util::{box_err, warn};
 
 use crate::Result;
 
-const WAL_SPOOL_SUBDIR: &str = "wal_spool";
+const WAL_CACHE_SUBDIR: &str = "cache";
 
 static WAL_SPOOL_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -20,12 +20,13 @@ static WAL_SPOOL_TMP_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn spool_dir_for_store(working_dir: &Path, store_id: u64) -> PathBuf {
     working_dir
         .join(store_id.to_string())
-        .join(WAL_SPOOL_SUBDIR)
+        .join(WAL_CACHE_SUBDIR)
 }
 
-/// Best-effort cleanup for stale `wal_spool/` directories on startup.
+/// Best-effort cleanup for stale WAL fetch cache directories on startup.
 ///
-/// The spool files are temporary and should not persist across restarts.
+/// Both cached WAL chunks and spool files are temporary and should not persist
+/// across restarts.
 pub(crate) fn cleanup_stale_wal_spool_dirs(worker_dir: &Path) {
     let entries = match std::fs::read_dir(worker_dir) {
         Ok(entries) => entries,
@@ -41,7 +42,7 @@ pub(crate) fn cleanup_stale_wal_spool_dirs(worker_dir: &Path) {
         if !file_type.is_dir() {
             continue;
         }
-        let spool_dir = entry.path().join(WAL_SPOOL_SUBDIR);
+        let spool_dir = entry.path().join(WAL_CACHE_SUBDIR);
         if let Err(err) = std::fs::remove_dir_all(&spool_dir) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 warn!("cleanup wal_spool: remove_dir_all failed"; "dir" => ?spool_dir, "err" => ?err);
@@ -56,7 +57,6 @@ pub(crate) fn create_temp_wal_spool_object(
     epoch_id: u32,
     start_off: u64,
 ) -> Result<TempLocalObject> {
-    box_try!(std::fs::create_dir_all(spool_dir));
     let tmp_id = WAL_SPOOL_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let path = spool_dir.join(format!(
         "store_{store_id}_epoch_{epoch_id}_start_{start_off}_tmp_{tmp_id}.wal.tmp"

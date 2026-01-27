@@ -531,7 +531,7 @@ impl WalTargetFetcher {
         let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
 
         let max_backup_ts = TimeStamp::compose(
-            last_target_ts.physical() + self.config.max_target_time_span.as_millis() as u64,
+            last_target_ts.physical() + self.config.max_target_time_span.as_millis(),
             0,
         );
         let max_backup = IncrementalBackupFile::from_backup_ts(max_backup_ts.into_inner());
