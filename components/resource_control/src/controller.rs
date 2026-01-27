@@ -217,7 +217,8 @@ mod tests {
         info!("usage {:?} {}", usage.resource_type, usage.usages.total());
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(41) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume(speed_limit.1 as usize);
+            keyspace_read_limiter.consume_request();
+            keyspace_read_limiter.consume_bytes(speed_limit.1 as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
                 "keyspace_read_limiter 41 speed_limit req {} bytes {} wait time {:?}",
@@ -226,7 +227,8 @@ mod tests {
         }
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(42) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume((speed_limit.1 / 2.0) as usize);
+            keyspace_read_limiter.consume_request();
+            keyspace_read_limiter.consume_bytes((speed_limit.1 / 2.0) as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
                 "keyspace_read_limiter 42 speed_limit req {} bytes {} wait time {:?}",
@@ -244,7 +246,8 @@ mod tests {
         tokio::time::sleep(config.stats_interval.0 * 2).await;
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(43) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume((speed_limit.1 / 3.0) as usize);
+            keyspace_read_limiter.consume_request();
+            keyspace_read_limiter.consume_bytes((speed_limit.1 / 3.0) as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
                 "keyspace_read_limiter 43 speed_limit cpu {} bytes {} wait time {:?}",

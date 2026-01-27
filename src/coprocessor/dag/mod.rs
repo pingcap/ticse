@@ -21,7 +21,7 @@ use tipb::{DagRequest, SelectResponse, StreamResponse};
 
 pub use self::storage_impl::TikvStorage;
 use crate::{
-    coprocessor::{metrics::*, Deadline, RequestHandler, Result},
+    coprocessor::{metrics::*, scan_limiter::ScanLimiterRef, Deadline, RequestHandler, Result},
     storage::{Statistics, Store},
     tikv_util::quota_limiter::QuotaLimiter,
 };
@@ -44,6 +44,7 @@ where
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
+    scan_limiter: Option<ScanLimiterRef>,
 }
 
 impl<R, S, F> DagHandlerBuilder<R, S, F>
@@ -77,6 +78,7 @@ where
             max_resp_size,
             quota_limiter,
             _phantom: PhantomData,
+            scan_limiter: None,
         }
     }
 
@@ -86,11 +88,19 @@ where
         self
     }
 
+    /// Sets the optional scan limiter for DAG scan batches.
+    #[must_use]
+    pub fn scan_limiter(mut self, scan_limiter: Option<ScanLimiterRef>) -> Self {
+        self.scan_limiter = scan_limiter;
+        self
+    }
+
     pub fn build(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
         Ok(BatchDagHandler::new::<_, F>(
             self.req,
             self.ranges,
+            self.scan_limiter,
             self.store,
             self.extra_storage_accessor,
             self.data_version,
@@ -158,6 +168,7 @@ impl BatchDagHandler {
     pub fn new<S: Store + 'static, F: KvFormat>(
         req: DagRequest,
         ranges: Vec<KeyRange>,
+        scan_limiter: Option<ScanLimiterRef>,
         store: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         data_version: Option<u64>,
@@ -175,6 +186,7 @@ impl BatchDagHandler {
             runner: tidb_query_executors::runner::BatchExecutorsRunner::from_request::<_, F>(
                 req,
                 ranges,
+                scan_limiter,
                 TikvStorage::new(store, is_cache_enabled),
                 extra_storage_accessor,
                 deadline,

@@ -29,7 +29,7 @@ use tipb::{
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, ExecuteStats},
+    interface::{BatchExecIsDrain, BatchExecutor, ExecuteStats, ScanLimiter},
     *,
 };
 
@@ -260,6 +260,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
     ranges: Vec<KeyRange>,
+    scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
@@ -288,6 +289,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     table_scan,
                     ranges,
                     snap,
+                    scan_limiter.clone(),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -319,6 +321,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
+                    scan_limiter.clone(),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -551,6 +554,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
+                    scan_limiter: scan_limiter.clone(),
                 };
 
                 if is_common_handle {
@@ -604,6 +608,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
@@ -625,6 +630,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             extra_storage_accessor,
             ranges,
+            scan_limiter,
             config.clone(),
             snap,
         )?;
@@ -1288,6 +1294,7 @@ mod tests {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
+            None,
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
@@ -1395,6 +1402,7 @@ mod tests {
                 MockStorage(Region::default(), vec![]),
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
+                None,
                 Arc::new(cfg.clone()),
                 None,
             )

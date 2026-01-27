@@ -47,6 +47,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Result<Self> {
         let columnar_scanner = match build_columnar_scanner(
             snap.as_ref(),
@@ -121,6 +122,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_point_range: no_common_handle,
+                scan_limiter,
             },
             columnar_scanner,
         )?;
@@ -748,6 +750,7 @@ mod tests {
             table_scan,
             ranges,
             None,
+            None,
         )
         .unwrap();
 
@@ -828,6 +831,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![helper.whole_table_range()],
+            None,
             None,
         )
         .unwrap()
@@ -970,6 +974,7 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
+                None,
             )
             .unwrap();
 
@@ -1075,6 +1080,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
             )
             .unwrap();
 
@@ -1121,6 +1127,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
             )
             .unwrap();
 
@@ -1161,6 +1168,7 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
+                None,
             )
             .unwrap();
 
@@ -1198,6 +1206,7 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
+                None,
             )
             .unwrap();
 
@@ -1216,6 +1225,7 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
+                None,
                 None,
             )
             .unwrap();
@@ -1248,6 +1258,7 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone()],
+                None,
                 None,
             )
             .unwrap();
@@ -1296,6 +1307,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
         )
         .unwrap();
@@ -1403,6 +1415,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
         )
         .unwrap();
@@ -1582,6 +1595,7 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
+            None,
             None,
         )
         .unwrap();
