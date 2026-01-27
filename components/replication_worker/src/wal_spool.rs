@@ -1,12 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use kvengine::dfs::ReservableWriter;
 use native_br::common::TempLocalObject;
 use tikv_util::{box_err, box_try, warn};
 
@@ -63,32 +61,4 @@ pub(crate) fn create_temp_wal_spool_object(
     ));
     TempLocalObject::create(path)
         .map_err(|e| box_err!("create temp wal spool file failed: {:?}", e))
-}
-
-pub(crate) struct TempLocalObjectWriter {
-    inner: TempLocalObject,
-}
-
-impl TempLocalObjectWriter {
-    pub(crate) fn new(inner: TempLocalObject) -> Self {
-        Self { inner }
-    }
-
-    pub(crate) fn into_inner(self) -> TempLocalObject {
-        self.inner
-    }
-}
-
-impl io::Write for TempLocalObjectWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl ReservableWriter for TempLocalObjectWriter {
-    fn reserve_capacity(&mut self, _additional: u64) {}
 }

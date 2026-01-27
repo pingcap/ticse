@@ -14,7 +14,7 @@ use kvengine::dfs::Dfs;
 use merged_engine::StoreProgress;
 use native_br::{
     common::{
-        CollectWalChunksContext, TempLocalObject, assemble_wal_chunks,
+        CollectWalChunksContext, TempLocalObject, TempLocalObjectWriter, assemble_wal_chunks,
         collect_wal_chunks_with_retry,
     },
     error::Error as BrError,
@@ -39,7 +39,7 @@ use crate::{
         FetchWalError, StoreTargetAndLag, StoreWalProgresses, WalTarget, WalTargetFetcher,
         WalTargetFetcherHandle, WalTargetReceiver, wal_target_channel,
     },
-    wal_spool::{TempLocalObjectWriter, create_temp_wal_spool_object, spool_dir_for_store},
+    wal_spool::{create_temp_wal_spool_object, spool_dir_for_store},
 };
 
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -370,7 +370,9 @@ impl WalFetcherIo for RealWalFetcherIo {
         )
         .await?;
 
-        let mut obj = writer.into_inner();
+        let mut obj = writer.into_inner().map_err(|e| -> Error {
+            box_err!("extract temp wal spool object failed: {:?}", e.into_error())
+        })?;
         obj.close();
         Ok((status, obj, read_len))
     }

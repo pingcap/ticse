@@ -309,9 +309,10 @@ mod tests {
     use bytes::{BufMut, Bytes, BytesMut};
     use futures::stream;
     use hyper::Body;
+    use native_br::common::TempLocalObjectWriter;
 
     use super::read_hyper_body_to_writer;
-    use crate::{Error, wal_spool::TempLocalObjectWriter};
+    use crate::Error;
 
     #[tokio::test]
     async fn test_read_hyper_body_to_writer() {
