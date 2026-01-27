@@ -251,10 +251,23 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         let group_by_len_u64 = group_by_len as u64;
         let aggr_fn_len_u64 = aggr_fn_len as u64;
         let aggr_expr_len_u64 = entities.each_aggr_exprs.len() as u64;
+
+        if input_rows_u64 > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_stream_aggr,
+                input_rows_u64,
+            );
+        }
+
         tidb_query_common::metrics::COPR_STREAM_AGGR_INPUT_ROWS.inc_by(input_rows_u64);
-        tidb_query_common::metrics::COPR_STREAM_AGGR_EXPR_EVAL_ROWS.inc_by(
-            input_rows_u64.saturating_mul(group_by_len_u64.saturating_add(aggr_expr_len_u64)),
-        );
+        let expr_eval_work =
+            input_rows_u64.saturating_mul(group_by_len_u64.saturating_add(aggr_expr_len_u64));
+        if expr_eval_work > 0 {
+            tidb_query_common::metrics::record_executor_work(
+                tidb_query_common::metrics::ExecutorName::batch_stream_aggr,
+                expr_eval_work,
+            );
+        }
         let mut aggr_fn_ops_u64 = input_rows_u64.saturating_mul(aggr_fn_len_u64);
 
         // Decode columns with mutable input first, so subsequent access to input can be

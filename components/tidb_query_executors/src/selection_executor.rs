@@ -109,8 +109,10 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
             let col_refs_u64 = self.condition_column_ref_counts[condition_index] as u64;
             let weighted_nodes_u64 = rpn_nodes_u64.saturating_add(col_refs_u64);
             if rows_u64 > 0 && weighted_nodes_u64 > 0 {
-                tidb_query_common::metrics::COPR_SELECTION_ROW_EXPR_WORK
-                    .inc_by(rows_u64.saturating_mul(weighted_nodes_u64));
+                tidb_query_common::metrics::record_executor_work(
+                    tidb_query_common::metrics::ExecutorName::batch_selection,
+                    rows_u64.saturating_mul(weighted_nodes_u64),
+                );
             }
 
             match self.conditions[condition_index].eval(
@@ -225,6 +227,14 @@ impl<Src: BatchExecutor> BatchExecutor for BatchSelectionExecutor<Src> {
     #[inline]
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         let mut src_result = self.src.next_batch(scan_rows).await;
+
+        let input_rows = src_result.logical_rows.len() as u64;
+        if input_rows > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_selection,
+                input_rows,
+            );
+        }
 
         if let Err(e) = self.handle_src_result(&mut src_result) {
             // TODO: Rows before we meeting an evaluation error are innocent.

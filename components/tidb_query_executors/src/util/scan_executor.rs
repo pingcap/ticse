@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
     Result,
-    metrics::{ExecutorName, record_executor_input_rows, record_executor_scan_kv_bytes},
+    metrics::{
+        ExecutorName, record_executor_input_rows, record_executor_scan_kv_bytes,
+        record_executor_work,
+    },
     storage::{
         IntervalRange, Range, Storage,
         scanner::{RangesScanner, RangesScannerOptions},
@@ -136,6 +139,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
 
                     if scanned_kv_bytes > 0 {
                         record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
+                        record_executor_work(self.executor_name, scanned_kv_bytes);
                     }
                     return Err(e);
                 }
@@ -143,6 +147,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 // Drained
                 if scanned_kv_bytes > 0 {
                     record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
+                    record_executor_work(self.executor_name, scanned_kv_bytes);
                 }
                 return Ok(true);
             }
@@ -150,6 +155,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
 
         if scanned_kv_bytes > 0 {
             record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
+            record_executor_work(self.executor_name, scanned_kv_bytes);
         }
 
         // Not drained
@@ -217,6 +223,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
 
+        let is_columnar = self.columnar_scanner.is_some();
+
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
                 columnar_scanner.scan(scan_rows).await
@@ -227,11 +235,17 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
             };
 
         logical_columns.assert_columns_equal_length();
-            let logical_rows_len = logical_columns.rows_len();
-            if logical_rows_len > 0 {
-                record_executor_input_rows(self.executor_name, logical_rows_len as u64);
+
+        let logical_rows_len = logical_columns.rows_len();
+        if logical_rows_len > 0 {
+            record_executor_input_rows(self.executor_name, logical_rows_len as u64);
+            if is_columnar {
+                // Columnar scan does not currently expose scanned bytes; use produced rows as a
+                // best-effort proxy for scan work.
+                record_executor_work(self.executor_name, logical_rows_len as u64);
             }
-            let logical_rows = (0..logical_rows_len).collect();
+        }
+        let logical_rows = (0..logical_rows_len).collect();
 
         // TODO
         // If `is_drained.is_err()`, it means that there is an error after

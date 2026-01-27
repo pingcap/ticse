@@ -359,9 +359,16 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
         // 2. Update states according to the group.
         let input_rows_u64 = input_logical_rows.len() as u64;
         let aggr_fn_len_u64 = entities.each_aggr_fn.len() as u64;
-        tidb_query_common::metrics::COPR_HASH_AGGR_INPUT_ROWS
-            .with_label_values(&["fast"])
-            .inc_by(input_rows_u64);
+        if input_rows_u64 > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_fast_hash_aggr,
+                input_rows_u64,
+            );
+            tidb_query_common::metrics::record_executor_work(
+                tidb_query_common::metrics::ExecutorName::batch_fast_hash_aggr,
+                input_rows_u64,
+            );
+        }
         tidb_query_common::metrics::COPR_HASH_AGGR_AGGR_FN_OPS
             .with_label_values(&["fast"])
             .inc_by(input_rows_u64.saturating_mul(aggr_fn_len_u64));

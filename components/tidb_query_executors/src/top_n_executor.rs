@@ -190,6 +190,14 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
 
         let src_is_drained = src_result.is_drained?;
 
+        let input_rows = src_result.logical_rows.len() as u64;
+        if input_rows > 0 {
+            tidb_query_common::metrics::record_executor_input_rows(
+                tidb_query_common::metrics::ExecutorName::batch_top_n,
+                input_rows,
+            );
+        }
+
         if !src_result.logical_rows.is_empty() {
             self.process_batch_input(src_result.physical_columns, src_result.logical_rows)?;
         }
@@ -214,9 +222,17 @@ impl<Src: BatchExecutor> BatchTopNExecutor<Src> {
             // Approx compare volume: O(rows * log2(n) * order_by_len).
             let log2n = 64 - (n.max(2).leading_zeros() as u64) - 1;
 
+            let compare_ops = rows
+                .saturating_mul(order_by_len)
+                .saturating_mul(log2n.max(1));
+
             tidb_query_common::metrics::COPR_TOPN_INPUT_ROWS.inc_by(rows);
-            tidb_query_common::metrics::COPR_TOPN_SORT_KEY_COMPARE_OPS
-                .inc_by(rows.saturating_mul(order_by_len).saturating_mul(log2n.max(1)));
+            if compare_ops > 0 {
+                tidb_query_common::metrics::record_executor_work(
+                    tidb_query_common::metrics::ExecutorName::batch_top_n,
+                    compare_ops,
+                );
+            }
         }
 
         ensure_columns_decoded(

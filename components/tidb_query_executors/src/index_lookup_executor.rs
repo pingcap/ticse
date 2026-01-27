@@ -14,7 +14,7 @@ use tidb_query_common::{
     Error,
     error::Result,
     execute_stats::{ExecSummary, ExecSummaryCollector, ExecSummaryCollectorEnabled, ExecuteStats},
-    metrics::EXECUTOR_COUNT_METRICS,
+    metrics::{EXECUTOR_COUNT_METRICS, ExecutorName, record_executor_input_rows, record_executor_work},
     storage::{FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage},
 };
 use tidb_query_datatype::{
@@ -392,6 +392,15 @@ where
         }
 
         if !result.logical_rows.is_empty() {
+            record_executor_input_rows(
+                ExecutorName::batch_index_lookup,
+                result.logical_rows.len() as u64,
+            );
+            // IndexLookup orchestration work: buffering and later building table tasks.
+            record_executor_work(
+                ExecutorName::batch_index_lookup,
+                result.logical_rows.len() as u64,
+            );
             state.row_count += result.logical_rows.len();
             state.results.push(result);
         }
@@ -454,6 +463,21 @@ where
         };
 
         let mut result = executor.next_batch(scan_rows).await;
+        if !result.logical_rows.is_empty() {
+            let rows = result.logical_rows.len() as u64;
+            record_executor_input_rows(ExecutorName::batch_index_lookup_table_scan, rows);
+            record_executor_input_rows(ExecutorName::batch_index_lookup, rows);
+            // Attribute table-scan phase work to IndexLookup's table-scan executor type.
+            record_executor_work(
+                ExecutorName::batch_index_lookup_table_scan,
+                rows,
+            );
+            // Also count the orchestration work on the IndexLookup executor itself.
+            record_executor_work(
+                ExecutorName::batch_index_lookup,
+                rows,
+            );
+        }
         if let Ok(is_drained) = result.is_drained {
             if is_drained.stop() {
                 state
@@ -730,11 +754,13 @@ where
     ) -> Result<Self> {
         let mut handles = Vec::with_capacity(results.len());
         let mut orders = vec![];
+        let mut total_logical_rows = 0usize;
         for (result_index, result) in results.iter_mut().enumerate() {
             // reserve space for the orders
             let logical_rows_len = result.logical_rows.len();
             if logical_rows_len > 0 {
                 orders.reserve(logical_rows_len);
+                total_logical_rows += logical_rows_len;
             }
 
             for (i, &handle_offset) in index_layout.handle_offsets.iter().enumerate() {
@@ -764,6 +790,16 @@ where
                 orders.push((result_index, logical_row_index));
             }
             handles.push(result_handles);
+        }
+
+        if total_logical_rows > 0 {
+            // Handle decoding dominates CPU here; approximate by rows * handle columns.
+            record_executor_work(
+                ExecutorName::batch_index_lookup,
+                (total_logical_rows * index_layout.handle_offsets.len()) as u64,
+            );
+            // Sorting and order building work.
+            record_executor_work(ExecutorName::batch_index_lookup, orders.len() as u64);
         }
 
         orders.sort_by(|&a, &b| -> Ordering {
@@ -967,6 +1003,9 @@ where
         if count == 0 || results_len == 0 {
             return;
         }
+
+        // Building table tasks and grouping key ranges per handle is CPU-heavy.
+        record_executor_work(ExecutorName::batch_index_lookup, count as u64);
 
         if !table_task_ok {
             if self.left_rows.is_empty() {

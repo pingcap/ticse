@@ -45,6 +45,10 @@ make_auto_flush_static_metric! {
     pub struct LocalCoprExecutorScanKvBytes: LocalIntCounter {
         "type" => ExecutorName,
     }
+
+    pub struct LocalCoprExecutorWork: LocalIntCounter {
+        "type" => ExecutorName,
+    }
 }
 
 lazy_static::lazy_static! {
@@ -82,6 +86,13 @@ lazy_static::lazy_static! {
         &["type"]
     )
     .unwrap();
+
+    static ref COPR_EXECUTOR_WORK: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_executor_work_total",
+        "Approx compute work units by executor type (unit depends on executor; used for CPU regression/billing)",
+        &["type"]
+    )
+    .unwrap();
 }
 
 lazy_static::lazy_static! {
@@ -99,24 +110,15 @@ lazy_static::lazy_static! {
 
     pub static ref EXECUTOR_SCAN_KV_BYTES_METRICS: LocalCoprExecutorScanKvBytes =
         auto_flush_from!(COPR_EXECUTOR_SCAN_KV_BYTES, LocalCoprExecutorScanKvBytes);
+
+    pub static ref EXECUTOR_WORK_METRICS: LocalCoprExecutorWork =
+        auto_flush_from!(COPR_EXECUTOR_WORK, LocalCoprExecutorWork);
 }
 
 lazy_static::lazy_static! {
-    pub static ref COPR_SELECTION_ROW_EXPR_WORK: IntCounter = register_int_counter!(
-        "tikv_coprocessor_selection_row_expr_total",
-        "Total selection work (approx, rows * (rpn_nodes_len + column_ref_count) summed over evaluated conditions)"
-    )
-    .unwrap();
-
     pub static ref COPR_STREAM_AGGR_INPUT_ROWS: IntCounter = register_int_counter!(
         "tikv_coprocessor_stream_aggr_input_rows_total",
         "Total input rows processed by batch stream aggregation"
-    )
-    .unwrap();
-
-    pub static ref COPR_STREAM_AGGR_EXPR_EVAL_ROWS: IntCounter = register_int_counter!(
-        "tikv_coprocessor_stream_aggr_expr_eval_rows_total",
-        "Total rows evaluated for expressions in stream aggregation (approx, rows * (group_by_len + aggr_expr_len))"
     )
     .unwrap();
 
@@ -129,13 +131,6 @@ lazy_static::lazy_static! {
     pub static ref COPR_RPN_ROW_EXPR_WORK: IntCounter = register_int_counter!(
         "tikv_coprocessor_rpn_row_expr_total",
         "Total row*expr work in RPN (approx, decode + eval, counted as rows * exprs_len)"
-    )
-    .unwrap();
-
-    pub static ref COPR_HASH_AGGR_INPUT_ROWS: IntCounterVec = register_int_counter_vec!(
-        "tikv_coprocessor_hash_aggr_input_rows_total",
-        "Total input rows processed by hash aggregation executors",
-        &["type"]
     )
     .unwrap();
 
@@ -163,12 +158,6 @@ lazy_static::lazy_static! {
     pub static ref COPR_TOPN_INPUT_ROWS: IntCounter = register_int_counter!(
         "tikv_coprocessor_topn_input_rows_total",
         "Total input rows processed by top-n executors"
-    )
-    .unwrap();
-
-    pub static ref COPR_TOPN_SORT_KEY_COMPARE_OPS: IntCounter = register_int_counter!(
-        "tikv_coprocessor_topn_sort_key_compare_total",
-        "Total sort key compare operations (approx) in TopN (rows * log2(n) * order_by_len)"
     )
     .unwrap();
 }
@@ -301,6 +290,35 @@ pub fn record_executor_scan_kv_bytes(tp: ExecutorName, bytes: u64) {
             EXECUTOR_SCAN_KV_BYTES_METRICS
                 .batch_index_lookup_table_scan
                 .inc_by(bytes)
+        }
+    }
+}
+
+#[inline]
+pub fn record_executor_work(tp: ExecutorName, work: u64) {
+    match tp {
+        ExecutorName::batch_table_scan => EXECUTOR_WORK_METRICS.batch_table_scan.inc_by(work),
+        ExecutorName::batch_index_scan => EXECUTOR_WORK_METRICS.batch_index_scan.inc_by(work),
+        ExecutorName::batch_selection => EXECUTOR_WORK_METRICS.batch_selection.inc_by(work),
+        ExecutorName::batch_simple_aggr => EXECUTOR_WORK_METRICS.batch_simple_aggr.inc_by(work),
+        ExecutorName::batch_fast_hash_aggr => EXECUTOR_WORK_METRICS.batch_fast_hash_aggr.inc_by(work),
+        ExecutorName::batch_slow_hash_aggr => EXECUTOR_WORK_METRICS.batch_slow_hash_aggr.inc_by(work),
+        ExecutorName::batch_stream_aggr => EXECUTOR_WORK_METRICS.batch_stream_aggr.inc_by(work),
+        ExecutorName::batch_limit => EXECUTOR_WORK_METRICS.batch_limit.inc_by(work),
+        ExecutorName::batch_top_n => EXECUTOR_WORK_METRICS.batch_top_n.inc_by(work),
+        ExecutorName::batch_projection => EXECUTOR_WORK_METRICS.batch_projection.inc_by(work),
+        ExecutorName::table_scan => EXECUTOR_WORK_METRICS.table_scan.inc_by(work),
+        ExecutorName::index_scan => EXECUTOR_WORK_METRICS.index_scan.inc_by(work),
+        ExecutorName::selection => EXECUTOR_WORK_METRICS.selection.inc_by(work),
+        ExecutorName::hash_aggr => EXECUTOR_WORK_METRICS.hash_aggr.inc_by(work),
+        ExecutorName::stream_aggr => EXECUTOR_WORK_METRICS.stream_aggr.inc_by(work),
+        ExecutorName::top_n => EXECUTOR_WORK_METRICS.top_n.inc_by(work),
+        ExecutorName::limit => EXECUTOR_WORK_METRICS.limit.inc_by(work),
+        ExecutorName::batch_index_lookup => EXECUTOR_WORK_METRICS.batch_index_lookup.inc_by(work),
+        ExecutorName::batch_index_lookup_table_scan => {
+            EXECUTOR_WORK_METRICS
+                .batch_index_lookup_table_scan
+                .inc_by(work)
         }
     }
 }
