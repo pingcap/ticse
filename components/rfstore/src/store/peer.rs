@@ -4155,7 +4155,7 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         size_limit: usize,
     ) -> Result<()> {
-        fail_point!("propose_locks_before_prepare_merge", |_| Ok(()));
+        fail_point!("before_propose_locks_before_prepare_merge", |_| Ok(()));
         let pessimistic_locks = self.txn_ext.pessimistic_locks.upgradable_read();
         if pessimistic_locks.is_empty() {
             let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
