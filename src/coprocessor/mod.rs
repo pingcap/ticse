@@ -32,6 +32,7 @@ mod interceptors;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
+mod scan_limiter;
 mod statistics;
 mod tracker;
 

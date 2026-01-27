@@ -35,7 +35,9 @@ use txn_types::Key;
 
 use crate::{
     BatchTableScanExecutor,
-    interface::{BatchExecIsDrain, BatchExecuteResult, BatchExecutor, WithSummaryCollector},
+    interface::{
+        BatchExecIsDrain, BatchExecuteResult, BatchExecutor, ScanLimiter, WithSummaryCollector,
+    },
     util::scan_executor::field_type_from_column_info,
 };
 
@@ -109,6 +111,7 @@ where
     table_lookup_max_batch_size: usize,
     table_task_iter_builder: Option<Builder>,
     table_scan_params: TableScanParams,
+    scan_limiter: Option<Arc<dyn ScanLimiter>>,
 
     phase: IndexLookUpPhase<Builder::Iterator, S, F>,
     intermediate_results: Vec<BatchExecuteResult>,
@@ -125,6 +128,8 @@ pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
     pub accessor: Option<Accessor>,
     pub intermediate_channel_index: usize,
     pub table_scan_child_index: usize,
+    /// Optional limiter applied to table scan batches.
+    pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
 }
 
 #[inline]
@@ -143,6 +148,7 @@ pub fn build_index_lookup_executor<
         accessor,
         intermediate_channel_index,
         table_scan_child_index,
+        scan_limiter,
     }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
@@ -183,6 +189,7 @@ pub fn build_index_lookup_executor<
         }),
         intermediate_channel_index,
         table_scan_child_index,
+        scan_limiter,
     ))
 }
 
@@ -218,6 +225,7 @@ where
         table_task_iter_builder: Option<Builder>,
         intermediate_channel_index: usize,
         table_scan_child_index: usize,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Self {
         let force_no_index_lookup =
             if config.paging_size.is_some() || table_task_iter_builder.is_none() {
@@ -249,6 +257,7 @@ where
             table_task_iter_builder,
             phase: IndexLookUpPhase::default(),
             table_scan_params,
+            scan_limiter,
             intermediate_channel_index,
             table_scan_child_index,
             table_scan_exec_summary: [ExecSummary::default()],
@@ -436,6 +445,7 @@ where
                             task.build_table_scan_executor::<F>(
                                 self.config.clone(),
                                 self.table_scan_params.clone(),
+                                self.scan_limiter.clone(),
                             )?
                             .collect_summary(0),
                         );
@@ -672,6 +682,7 @@ impl<S: Storage> TableTask<S> {
             primary_column_ids,
             primary_prefix_column_ids,
         }: TableScanParams,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Result<BatchTableScanExecutor<S, F>>
     where
         F: KvFormat,
@@ -680,7 +691,14 @@ impl<S: Storage> TableTask<S> {
         table_scan.set_columns(columns_info.into());
         table_scan.set_primary_column_ids(primary_column_ids);
         table_scan.set_primary_prefix_column_ids(primary_prefix_column_ids);
-        BatchTableScanExecutor::new(self.storage, cfg, table_scan, self.key_ranges, None)
+        BatchTableScanExecutor::new(
+            self.storage,
+            cfg,
+            table_scan,
+            self.key_ranges,
+            None,
+            scan_limiter,
+        )
     }
 }
 
@@ -1633,6 +1651,7 @@ pub mod tests {
                     primary_column_ids: vec![],
                     primary_prefix_column_ids: vec![],
                 },
+                None,
             )
             .unwrap();
 
@@ -1782,6 +1801,7 @@ pub mod tests {
             builder,
             2,
             3,
+            None,
         )
     }
 
