@@ -39,7 +39,7 @@ impl Etcd {
         let (start_key, end_key) = keys.into_bound();
         let mut kvs = Vec::new();
         let mut last_key: Option<Vec<u8>> = None;
-        
+
         let mut items = self
             .items
             .range((
@@ -48,7 +48,7 @@ impl Etcd {
             ))
             .collect::<Vec<_>>();
         items.sort_by_key(|(k, _)| k.0.as_slice());
-        
+
         for (k, v) in items {
             if last_key.as_ref() != Some(&k.0) {
                 last_key = Some(k.0.clone());

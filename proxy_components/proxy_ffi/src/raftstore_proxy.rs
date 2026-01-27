@@ -3,8 +3,8 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU8, Ordering},
     },
 };
 
@@ -12,16 +12,21 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::DataKeyManager;
 use kvengine::{
     ia::util::IaConfig,
-    table::{columnar::ColumnarFileCacheConfig, vector_index::VectorIndexConfig},
+    table::{
+        columnar::ColumnarFileCacheConfig,
+        fts::{FtsCacheConfig, FtsDeltaCacheConfig},
+        vector_index::VectorIndexConfig,
+    },
     txn_chunk_manager::TxnChunkManager,
 };
 use pd_client::{PdClient, RpcClient};
-use tikv_util::lru::LruCache;
+use tikv_util::{config::AbsoluteOrPercentSize, lru::LruCache};
 
 use super::{
+    CloudHelper,
     interfaces_ffi::{ConstRawVoidPtr, RaftProxyStatus, RaftStoreProxyPtr},
     raftstore_proxy_helper_impls::*,
-    read_index_helper, CloudHelper,
+    read_index_helper,
 };
 
 pub type Eng = Box<dyn RaftStoreProxyEngineTrait + Sync + Send>;
@@ -53,6 +58,9 @@ impl RaftStoreProxy {
         ia: &IaConfig,
         vector_index: VectorIndexConfig,
         columnar_file_cache: ColumnarFileCacheConfig,
+        fts_cache: FtsCacheConfig,
+        fts_delta_cache: FtsDeltaCacheConfig,
+        block_cache_size: AbsoluteOrPercentSize,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -67,6 +75,9 @@ impl RaftStoreProxy {
                 ia,
                 vector_index,
                 columnar_file_cache,
+                fts_cache,
+                fts_delta_cache,
+                block_cache_size,
             ),
             master_key,
             proxy_config_str,

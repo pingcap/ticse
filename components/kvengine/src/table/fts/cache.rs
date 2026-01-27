@@ -7,13 +7,16 @@ use std::{
     hash::{Hash, Hasher},
     mem::size_of,
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::Result;
 use clara_fts::IndexReader as ClaraIndexReader;
 use quick_cache::{Equivalent, Weighter, sync::Cache};
-use tikv_util::sys::SysQuota;
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    sys::SysQuota,
+};
 
 use crate::table::{
     file::FileMmapGuard,
@@ -122,22 +125,24 @@ impl CacheKey {
 pub struct FtsCache(Option<Arc<FtsCacheCore>>);
 
 /// Configuration for [`FtsCache`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FtsCacheConfig {
     /// How often the cache scans and removes invalid entries.
     ///
-    /// Setting this to `Duration::ZERO` disables the background cleanup task.
-    pub cleanup_interval: Duration,
+    /// Setting this to `ReadableDuration::ZERO` disables the background cleanup task.
+    pub cleanup_interval: ReadableDuration,
 
-    /// Maximum capacity of the cache in bytes.
-    pub max_capacity_bytes: u64,
+    /// Maximum capacity of the cache.
+    pub cache_cap: AbsoluteOrPercentSize,
 }
 
 impl Default for FtsCacheConfig {
     fn default() -> Self {
         Self {
-            cleanup_interval: Duration::from_secs(10),
-            max_capacity_bytes: 256 * 1024 * 1024,
+            cleanup_interval: ReadableDuration::secs(10),
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(256)),
         }
     }
 }
@@ -215,18 +220,19 @@ impl Default for FtsCache {
 
 impl FtsCache {
     pub fn new(config: FtsCacheConfig, handle: tokio::runtime::Handle) -> Self {
-        if config.max_capacity_bytes == 0 {
+        let max_capacity_bytes = config.cache_cap.as_memory_size();
+        if max_capacity_bytes == 0 {
             return Self::disabled();
         }
 
         let cache_shards = (SysQuota::cpu_cores_quota() as usize).max(1) * 8;
-        let estimated_items_capacity = (config.max_capacity_bytes as usize
+        let estimated_items_capacity = (max_capacity_bytes as usize
             / (size_of::<TypedKey>() + size_of::<CacheEntry>()).max(1))
         .max(1);
 
         let opts = quick_cache::OptionsBuilder::new()
             .shards(cache_shards)
-            .weight_capacity(config.max_capacity_bytes)
+            .weight_capacity(max_capacity_bytes)
             .estimated_items_capacity(estimated_items_capacity)
             .build()
             .unwrap();
@@ -392,12 +398,12 @@ impl FtsCache {
         let Some(core) = self.0.as_ref() else {
             return;
         };
-        if core.config.cleanup_interval == Duration::ZERO {
+        if core.config.cleanup_interval.is_zero() {
             return;
         }
 
         let cache = core.cache.clone();
-        let interval = core.config.cleanup_interval;
+        let interval = core.config.cleanup_interval.0;
         let handle = core.handle.spawn(async move {
             let mut interval = tokio::time::interval(interval);
             loop {
@@ -525,7 +531,10 @@ impl Equivalent<TypedKey> for dyn LendTypedKey + '_ {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use anyhow::Result;
 
@@ -708,8 +717,8 @@ mod tests {
         let guard_valid = Arc::new(AtomicBool::new(true));
         let cache = FtsCache::new(
             FtsCacheConfig {
-                cleanup_interval: Duration::ZERO,
-                max_capacity_bytes: 1024 * 1024,
+                cleanup_interval: ReadableDuration::ZERO,
+                cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(1)),
             },
             tokio::runtime::Handle::current(),
         );
@@ -739,8 +748,8 @@ mod tests {
         let guard_valid = Arc::new(AtomicBool::new(true));
         let cache = FtsCache::new(
             FtsCacheConfig {
-                cleanup_interval: Duration::from_millis(10),
-                max_capacity_bytes: 1024 * 1024,
+                cleanup_interval: ReadableDuration::millis(10),
+                cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(1)),
             },
             tokio::runtime::Handle::current(),
         );

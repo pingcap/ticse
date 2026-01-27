@@ -24,10 +24,10 @@ use kvengine::{
             ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache, filter::TableScanCtx,
         },
         file::{FdCache, File},
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
         is_deleted,
         schema_file::SchemaFile,
-        sstable::BlockCache,
+        sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     table_id::encode_table_prefix_key,
@@ -51,6 +51,7 @@ use tikv_util::{
         bytes::{BytesEncoder, encode_bytes},
         number::NumberEncoder,
     },
+    config::AbsoluteOrPercentSize,
     error, info,
     memory::MemoryLimiter,
     sys::SysQuota,
@@ -185,6 +186,9 @@ pub struct CloudHelper {
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
     columnar_file_cache: ColumnarFileCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
+    block_cache: BlockCache,
     snapshot_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
@@ -203,6 +207,9 @@ impl CloudHelper {
         ia: &IaConfig,
         vector_index_config: VectorIndexConfig,
         columnar_file_cache_config: ColumnarFileCacheConfig,
+        fts_cache_config: FtsCacheConfig,
+        fts_delta_cache_config: FtsDeltaCacheConfig,
+        block_cache_size: AbsoluteOrPercentSize,
     ) -> Self {
         let thread_count = std::cmp::max(4, (SysQuota::cpu_cores_quota() * 7.0 / 8.0) as usize);
         let runtime = Arc::new(
@@ -223,6 +230,13 @@ impl CloudHelper {
             ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
         // Use the same cache capacity for meta file cache.
         let meta_file_cache = new_meta_file_cache(cache_cap);
+        let fts_cache = FtsCache::new(fts_cache_config, runtime.handle().clone());
+        let fts_delta_cache = FtsDeltaCache::new(fts_delta_cache_config.cache_cap.as_memory_size());
+        let block_cache = BlockCache::new(
+            BlockCacheType::Quick,
+            block_cache_size.as_memory_size(),
+            64 * 1024,
+        );
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
 
         // Create a long-lived HTTP client for connection reuse
@@ -238,6 +252,9 @@ impl CloudHelper {
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
             columnar_file_cache,
+            fts_cache,
+            fts_delta_cache,
+            block_cache,
             snapshot_cache,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
@@ -426,6 +443,9 @@ impl CloudHelper {
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
+        let fts_cache = self.fts_cache.clone();
+        let fts_delta_cache = self.fts_delta_cache.clone();
+        let block_cache = self.block_cache.clone();
         let tables_clone = tables.clone();
         let fts_query_info_clone = fts_query_info.clone();
         self.runtime.spawn(async move {
@@ -440,6 +460,9 @@ impl CloudHelper {
                 meta_file_cache,
                 schema_files,
                 txn_mgr,
+                block_cache,
+                fts_cache,
+                fts_delta_cache,
                 shard_id,
                 shard_ver,
                 &tables_clone,
@@ -514,6 +537,9 @@ async fn request_snapshot_from_leader(
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
+    block_cache: BlockCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
     shard_id: u64,
     shard_ver: u64,
     tables: &[TableCtx],
@@ -649,11 +675,11 @@ async fn request_snapshot_from_leader(
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
-                    block_cache: BlockCache::None,
+                    block_cache,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
-                    fts_cache: FtsCache::disabled(),
-                    fts_delta_cache: FtsDeltaCache::disabled(),
+                    fts_cache,
+                    fts_delta_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
