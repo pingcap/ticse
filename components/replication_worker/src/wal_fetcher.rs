@@ -169,13 +169,12 @@ pub(crate) fn spawn_wal_fetcher(
         pd.clone(),
         fs,
         http_client,
-        worker_dir.clone(),
+        worker_dir,
     ));
 
     let fetcher = WalFetcher::new(
         io,
         pd,
-        worker_dir,
         target_rx,
         config.wal.clone(),
         wals_batch_tx,
@@ -216,7 +215,6 @@ trait WalFetcherIo: Send + Sync {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        spool_dir: &Path,
     ) -> Result<(StatusCode, TempLocalObject, u64 /* read_len */)>;
 
     async fn fetch_from_dfs(
@@ -287,10 +285,17 @@ impl RealWalFetcherIo {
     }
 
     fn store_cache_dir(&self, store_id: u64) -> PathBuf {
-        self.inner
-            .worker_dir
-            .join(store_id.to_string())
-            .join("cache")
+        spool_dir_for_store(&self.inner.worker_dir, store_id)
+    }
+
+    fn ensure_store_cache_dir(&self, store_id: u64) -> Result<PathBuf> {
+        let cache_dir = self.store_cache_dir(store_id);
+        if self.inner.wal_cache.lock().contains_store(store_id) {
+            return Ok(cache_dir);
+        }
+        box_try!(std::fs::create_dir_all(&cache_dir));
+        self.inner.wal_cache.lock().ensure_store(store_id);
+        Ok(cache_dir)
     }
 
     fn take_or_fetch_epoch_wal_from_dfs(&self, store_id: u64, epoch_id: u32) -> Result<SharedWal> {
@@ -298,11 +303,7 @@ impl RealWalFetcherIo {
             return Ok(wal);
         }
 
-        let cache_dir = self.store_cache_dir(store_id);
-        if !self.inner.wal_cache.lock().contains_store(store_id) {
-            box_try!(std::fs::create_dir_all(&cache_dir));
-            self.inner.wal_cache.lock().ensure_store(store_id);
-        }
+        let cache_dir = self.ensure_store_cache_dir(store_id)?;
 
         let collect_ctx = CollectWalChunksContext {
             pd_client: self.inner.pd.clone(),
@@ -348,8 +349,9 @@ impl WalFetcherIo for RealWalFetcherIo {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        spool_dir: &Path,
     ) -> Result<(StatusCode, TempLocalObject, u64)> {
+        let cache_dir = self.ensure_store_cache_dir(store_id)?;
+
         let security_mgr = self.inner.pd.get_security_mgr();
         let uri = security_mgr
             .build_uri(format!(
@@ -364,7 +366,7 @@ impl WalFetcherIo for RealWalFetcherIo {
             self.inner.http_client.as_ref(),
             FETCH_WAL_TIMEOUT,
             || {
-                let obj = create_temp_wal_spool_object(spool_dir, store_id, epoch_id, start_off)?;
+                let obj = create_temp_wal_spool_object(&cache_dir, store_id, epoch_id, start_off)?;
                 Ok(TempLocalObjectWriter::new(obj))
             },
         )
@@ -409,7 +411,6 @@ impl WalFetcherIo for RealWalFetcherIo {
 struct WalFetcher {
     io: Arc<dyn WalFetcherIo>,
     pd: Arc<dyn PdClient>,
-    worker_dir: PathBuf,
     target_rx: WalTargetReceiver,
 
     config: WalConfig,
@@ -427,7 +428,6 @@ impl WalFetcher {
     fn new(
         io: Arc<dyn WalFetcherIo>,
         pd: Arc<dyn PdClient>,
-        worker_dir: PathBuf,
         target_rx: WalTargetReceiver,
         config: WalConfig,
         wals_batch_tx: mpsc::UnboundedSender<FetchedWalsBatch>,
@@ -438,7 +438,6 @@ impl WalFetcher {
         Self {
             io,
             pd,
-            worker_dir,
             target_rx,
             config,
             fetch_concurrency,
@@ -697,7 +696,6 @@ impl WalFetcher {
             return Ok((Vec::new(), TargetDecision::Drop));
         }
 
-        let spool_dir_base = &self.worker_dir;
         let mut join_set = tokio::task::JoinSet::new();
         for store_id in selected {
             let Some(target) = active.store_targets.get(&store_id).copied().flatten() else {
@@ -716,9 +714,8 @@ impl WalFetcher {
 
             let store_status_addr = active.store_status_addr.get(&store_id).cloned();
             let io = self.io.clone();
-            let spool_dir = spool_dir_for_store(spool_dir_base, store_id);
             join_set.spawn(async move {
-                fetch_one_store(io, store_id, store_status_addr, current, target, spool_dir).await
+                fetch_one_store(io, store_id, store_status_addr, current, target).await
             });
         }
 
@@ -797,7 +794,6 @@ async fn fetch_one_store(
     store_status_addr: Option<String>,
     current: StoreProgress,
     target: StoreProgress,
-    spool_dir: PathBuf,
 ) -> std::result::Result<FetchedWalItem, (u64, StoreProgress, Error)> {
     REP_FETCH_WAL_INFLIGHT.inc();
     tikv_util::defer!({
@@ -854,14 +850,7 @@ async fn fetch_one_store(
 
     let status_addr = store_status_addr.unwrap();
     let (status, spool, read_len) = match io
-        .fetch_from_store(
-            store_id,
-            &status_addr,
-            epoch_id,
-            start_off,
-            end_off,
-            &spool_dir,
-        )
+        .fetch_from_store(store_id, &status_addr, epoch_id, start_off, end_off)
         .await
     {
         Ok(res) => res,
@@ -1200,7 +1189,9 @@ mod tests {
         assert!(!err.err_is_force_advance_eligible());
     }
 
-    struct FakeIo;
+    struct FakeIo {
+        worker_dir: PathBuf,
+    }
 
     #[async_trait]
     impl WalFetcherIo for FakeIo {
@@ -1211,10 +1202,11 @@ mod tests {
             epoch_id: u32,
             start_off: u64,
             end_off: u64,
-            spool_dir: &Path,
         ) -> Result<(StatusCode, TempLocalObject, u64)> {
             let read_len = end_off.saturating_sub(start_off);
-            let mut obj = create_temp_wal_spool_object(spool_dir, store_id, epoch_id, start_off)?;
+            let spool_dir = spool_dir_for_store(&self.worker_dir, store_id);
+            box_try!(std::fs::create_dir_all(&spool_dir));
+            let mut obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
             let mut remaining = read_len;
             let buf = [0u8; 4096];
             while remaining > 0 {
@@ -1255,9 +1247,10 @@ mod tests {
             ..Default::default()
         };
         let mut fetcher = WalFetcher::new(
-            Arc::new(FakeIo),
+            Arc::new(FakeIo {
+                worker_dir: dir.path().to_path_buf(),
+            }),
             Arc::new(TestPdClient::new(1, false)),
-            dir.path().to_path_buf(),
             wal_targets_rx,
             wal_config,
             apply_batch_tx,
