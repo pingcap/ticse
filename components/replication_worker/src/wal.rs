@@ -73,11 +73,11 @@ pub struct WalConfig {
     ///
     /// As the targets fetched from rfengine are always of the current time, if
     /// the last target is too old, target will be fetched from backup.
-    pub min_wal_target_time_span: ReadableDuration,
-    pub max_wal_target_time_span: ReadableDuration,
+    pub min_target_time_span: ReadableDuration,
+    pub max_target_time_span: ReadableDuration,
     /// Whether to fetch WAL target from backup. Used to work around broken
     /// backups or bugs.
-    pub fetch_wal_target_from_backup: bool,
+    pub fetch_target_from_backup: bool,
 }
 
 impl Default for WalConfig {
@@ -85,12 +85,12 @@ impl Default for WalConfig {
         Self {
             tolerate_store_err: false,
             tikv_rfengine_wal_size: ReadableSize::mb(512),
-            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(10.0),
+            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             max_fetch_concurrency: 9,
             track_wal_progress_timeout: ReadableDuration::secs(30),
-            min_wal_target_time_span: ReadableDuration::minutes(5),
-            max_wal_target_time_span: ReadableDuration::minutes(20),
-            fetch_wal_target_from_backup: true,
+            min_target_time_span: ReadableDuration::minutes(5),
+            max_target_time_span: ReadableDuration::minutes(20),
+            fetch_target_from_backup: true,
         }
     }
 }
@@ -165,14 +165,6 @@ impl WalTargetSender {
         }
     }
 
-    pub(crate) fn send_target(
-        &self,
-        ts: TimeStamp,
-        store_targets: StoreWalProgresses,
-    ) -> std::result::Result<(), mpsc::error::SendError<WalTarget>> {
-        self.send(WalTarget { ts, store_targets })
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.pending_count.load(Ordering::Relaxed)
     }
@@ -235,7 +227,7 @@ impl WalTargetFetcher {
         let mut skipped_stores = SkippedStores::new(
             pd,
             config.skip_store_addr_keywords.clone(),
-            wal_config.min_wal_target_time_span.0,
+            wal_config.min_target_time_span.0,
         );
         let join_handle = thread_pool.spawn(async move {
             loop {
@@ -258,9 +250,10 @@ impl WalTargetFetcher {
                 };
 
                 match fetch_res {
-                    Ok(Some((ts, targets))) => {
+                    Ok(Some(wal_target)) => {
+                        let ts = wal_target.ts;
                         if let Err(mpsc::error::SendError(_item)) =
-                            target_tx.send_target(ts, targets)
+                            target_tx.send(wal_target)
                         {
                             info!("WalTargetFetcher: targets channel closed, exit");
                             return;
@@ -321,7 +314,7 @@ impl WalTargetFetcher {
         target_tx: &WalTargetSender,
         last_target_ts: TimeStamp,
         skipped_stores: &mut SkippedStores,
-    ) -> Result<Option<(TimeStamp, StoreWalProgresses)>> {
+    ) -> Result<Option<WalTarget>> {
         if target_tx.len() >= MAX_PENDING_TARGETS {
             debug!(
                 "WalTargetFetcher: skip fetch, too many pending targets: {}",
@@ -344,28 +337,25 @@ impl WalTargetFetcher {
         }
     }
 
-    // Always fetch from backup when `min_wal_target_time_span` is zero for test
+    // Always fetch from backup when `min_target_time_span` is zero for test
     // purpose.
     fn should_fetch_from_backup(&self, last_target_ts: TimeStamp) -> bool {
-        if !self.config.fetch_wal_target_from_backup {
+        if !self.config.fetch_target_from_backup {
             return false;
         }
 
         #[cfg(feature = "testexport")]
-        if self.config.min_wal_target_time_span.is_zero() {
+        if self.config.min_target_time_span.is_zero() {
             return true;
         }
 
         TimeStamp::now()
             .physical()
             .saturating_sub(last_target_ts.physical())
-            >= self.config.max_wal_target_time_span.as_millis()
+            >= self.config.max_target_time_span.as_millis()
     }
 
-    async fn fetch_from_rfengine(
-        self: &Arc<Self>,
-        last_target_ts: TimeStamp,
-    ) -> Result<(TimeStamp, StoreWalProgresses)> {
+    async fn fetch_from_rfengine(self: &Arc<Self>, last_target_ts: TimeStamp) -> Result<WalTarget> {
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
         let stores = filter_stores(&self.skip_store_addr_keywords, ori_stores);
         let target_ts = self.pd.get_min_tso().await?;
@@ -417,7 +407,10 @@ impl WalTargetFetcher {
         REP_FEATCH_WAL_TARGET_COUNTER
             .with_label_values(&["ok", "from_rfengine"])
             .inc();
-        Ok((target_ts, progresses))
+        Ok(WalTarget {
+            ts: target_ts,
+            store_targets: progresses,
+        })
     }
 
     async fn track_store_wal_progress(
@@ -471,7 +464,7 @@ impl WalTargetFetcher {
         &self,
         last_target_ts: TimeStamp,
         skipped_stores: &mut SkippedStores,
-    ) -> Result<Option<(TimeStamp, StoreWalProgresses)>> {
+    ) -> Result<Option<WalTarget>> {
         let (backup_file, backup_meta) = self.search_for_valid_backup(last_target_ts).await?;
 
         let target_ts = TimeStamp::new(backup_meta.backup_ts);
@@ -523,19 +516,22 @@ impl WalTargetFetcher {
         REP_FEATCH_WAL_TARGET_COUNTER
             .with_label_values(&["ok", "from_backup"])
             .inc();
-        Ok(Some((target_ts, progresses)))
+        Ok(Some(WalTarget {
+            ts: target_ts,
+            store_targets: progresses,
+        }))
     }
 
     async fn search_for_valid_backup(
         &self,
         last_target_ts: TimeStamp,
     ) -> Result<(IncrementalBackupFile, rfenginepb::ClusterBackupMeta)> {
-        let timestamp_ms = last_target_ts.physical() as i64
-            + self.config.min_wal_target_time_span.as_millis() as i64;
+        let timestamp_ms =
+            last_target_ts.physical() as i64 + self.config.min_target_time_span.as_millis() as i64;
         let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
 
         let max_backup_ts = TimeStamp::compose(
-            last_target_ts.physical() + self.config.max_wal_target_time_span.as_millis() as u64,
+            last_target_ts.physical() + self.config.max_target_time_span.as_millis() as u64,
             0,
         );
         let max_backup = IncrementalBackupFile::from_backup_ts(max_backup_ts.into_inner());
@@ -606,7 +602,7 @@ impl WalTargetFetcher {
 }
 
 #[derive(Debug)]
-pub(crate) struct UpdateWalError {
+pub(crate) struct FetchWalError {
     pub(crate) err: Error,
     pub(crate) target: Option<StoreProgress>,
 }

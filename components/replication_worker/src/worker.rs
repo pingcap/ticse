@@ -72,8 +72,8 @@ use crate::{
         keyspace_prefix_len, post_to_ticdc,
     },
     wal_fetcher::{
-        FetchedWalData, FetchedWalItem, FetchedWalsBatch, RequestFetchPhase, WalFetcherHandle,
-        WalFetcherRequest, spawn_wal_fetcher,
+        FetchedWalData, FetchedWalItem, FetchedWalsBatch, WalFetcherHandle, WalFetcherRequest,
+        spawn_wal_fetcher,
     },
     wal_spool::cleanup_stale_wal_spool_dirs,
 };
@@ -135,6 +135,7 @@ pub struct ReplicationWorker {
     init_target_ts: TimeStamp,
     wal_fetcher: Option<WalFetcherHandle>,
     pending_wals_batch: Option<PendingWalsBatch>,
+
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
     working_dir: PathBuf,
@@ -335,10 +336,6 @@ impl ReplicationWorker {
 
     // Note: `shutdown` will be called more than once.
     fn shutdown(&mut self) {
-        if let Some(wal_fetcher) = self.wal_fetcher.take() {
-            self.runtime.block_on(wal_fetcher.shutdown());
-        }
-
         // grpc_server should be dropped before merged_engine.
         let _ = self.grpc_server.take();
         if let Some(health_service) = self.health_service.take() {
@@ -351,6 +348,9 @@ impl ReplicationWorker {
             sp_mgr.shutdown();
         }
         self.shutdown_report_region_loops();
+        if let Some(wal_fetcher) = self.wal_fetcher.take() {
+            self.runtime.block_on(wal_fetcher.shutdown());
+        }
         self.merged_engine.close();
     }
 
@@ -417,7 +417,7 @@ impl ReplicationWorker {
                 self.runtime.handle().clone(),
             ));
         }
-        self.send_fetch_request(RequestFetchPhase::Init, None);
+        self.send_fetch_request(None).expect("send fetch request");
 
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
@@ -1349,7 +1349,7 @@ impl ReplicationWorker {
             match self.append_fetched_wals_batch(&mut pending.batch) {
                 Ok(()) => {
                     pending.appended = true;
-                    self.send_fetch_request(RequestFetchPhase::Appended, None);
+                    self.send_fetch_request(None)?;
                 }
                 Err(err) => {
                     error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
@@ -1371,14 +1371,13 @@ impl ReplicationWorker {
         match sync_res {
             Ok(()) => {
                 self.apply_ctx.flush_observer();
-                self.send_fetch_request(RequestFetchPhase::Synced, advance_to);
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
                 Ok(())
             }
             Err(err) => {
-                // Keep the pending batch for retry. WALs have already been applied, and must
+                // Keep the pending batch for retry. WALs have already been appended, and must
                 // not be re-append on retry.
                 self.pending_wals_batch = Some(pending);
                 Err(err.into())
@@ -1386,31 +1385,27 @@ impl ReplicationWorker {
         }
     }
 
-    fn send_fetch_request(
-        &mut self,
-        phase: RequestFetchPhase,
-        advanced_target_ts: Option<TimeStamp>,
-    ) {
+    // Return error only on stopped.
+    fn send_fetch_request(&mut self, advanced_target_ts: Option<TimeStamp>) -> Result<()> {
         let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
-            return;
+            return Ok(());
         };
 
         let mut store_progresses = Vec::new();
         self.merged_engine
             .collect_store_progresses(&mut store_progresses);
         if let Err(err) = wal_fetcher.request_tx().send(WalFetcherRequest::Fetch {
-            phase,
             store_progresses,
-            advanced_target_ts,
+            appended_target_ts: advanced_target_ts,
         }) {
-            info!("send_fetch_request: WAL fetcher stopped"; "err" => ?err);
-            debug_assert!(false);
+            info!("send_fetch_request: WalFetcher stopped"; "err" => ?err);
+            return Err(Error::Stopped("WalFetcher stopped".into()));
         }
+        Ok(())
     }
 
     fn append_fetched_wals_batch(&mut self, batch: &mut FetchedWalsBatch) -> Result<()> {
         let start_time = Instant::now_coarse();
-        let mut apply_bytes: u64 = 0;
 
         // Append step 1: update_wal + optional rotate_wal (single-threaded), then
         // delete spools.
@@ -1434,10 +1429,10 @@ impl ReplicationWorker {
                     data,
                     ..
                 } => {
-                    apply_bytes = apply_bytes.saturating_add(size);
+                    let store_start_time = Instant::now_coarse();
                     // New stores may appear in WAL targets before merged_engine has a persisted
-                    // progress entry. Keep the old `update_stores` behavior by inserting a
-                    // default progress (epoch=1, offset=0) on first encounter.
+                    // progress entry. Inserting a default progress (epoch=1, offset=0) on first
+                    // encounter.
                     self.merged_engine.get_or_insert_store_progress(store_id);
                     let apply_res = (|| -> Result<()> {
                         match data {
@@ -1461,6 +1456,28 @@ impl ReplicationWorker {
                         }
                         Ok(())
                     })();
+
+                    let store_id_str = store_id.to_string();
+                    match &apply_res {
+                        Ok(_) => {
+                            REP_APPEND_STORE_WAL_BYTES
+                                .with_label_values(&[&store_id_str])
+                                .inc_by(size);
+                            REP_APPEND_STORE_WAL_DURATION
+                                .with_label_values(&[&store_id_str])
+                                .observe(store_start_time.saturating_elapsed().as_secs_f64());
+                        }
+                        Err(err) => {
+                            error!("maybe_update_merged_engine: update_wal failed";
+                                "origin_store" => store_id, "epoch" => epoch,
+                                "start_off" => start_off, "end_off" => end_off,
+                                "err" => ?err);
+                            REP_APPEND_STORE_WAL_COUNTER
+                                .with_label_values(&[&store_id_str, "error"])
+                                .inc();
+                        }
+                    }
+
                     apply_res?;
                 }
                 FetchedWalItem::ForceAdvance {
@@ -1479,13 +1496,14 @@ impl ReplicationWorker {
                 .update_store_progress(store_id, epoch, offset);
 
             let store_id_str = store_id.to_string();
-            REP_UPDATE_STORE_COUNTER
+            REP_APPEND_STORE_WAL_COUNTER
                 .with_label_values(&[&store_id_str, "force_advance"])
                 .inc();
         }
 
-        REP_UPDATE_STORE_APPLY_BYTES.inc_by(apply_bytes);
-        REP_UPDATE_STORE_APPLY_DURATION.observe(start_time.saturating_elapsed().as_secs_f64());
+        REP_APPEND_STORE_WAL_DURATION
+            .with_label_values(&["all"])
+            .observe(start_time.saturating_elapsed().as_secs_f64());
         Ok(())
     }
 

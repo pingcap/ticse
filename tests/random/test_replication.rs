@@ -177,8 +177,8 @@ fn test_random_replication() {
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
         *[(0, 60), (20, 60), (60, 120)].choose(&mut rng).unwrap();
-    rep_config.wal.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
-    rep_config.wal.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.wal.min_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
+    rep_config.wal.max_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
     rep_config.safepoint = SafepointConfig {
         gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),

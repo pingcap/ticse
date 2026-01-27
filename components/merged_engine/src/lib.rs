@@ -1194,10 +1194,6 @@ impl MergedEngine {
     }
 
     /// Collects all known store progresses into `out`.
-    ///
-    /// This is used by the replication worker to report apply feedback to the
-    /// background WAL fetcher, and is implemented in a buffer-reusing style to
-    /// avoid per-iteration allocations.
     pub fn collect_store_progresses(&self, out: &mut Vec<StoreProgress>) {
         out.clear();
         out.extend(self.manifest.store_progresses.values().cloned());
