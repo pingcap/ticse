@@ -21,7 +21,7 @@ use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 fn scan_locks_from_storage(
-    cluster: &mut ServerCluster,
+    cluster: &ServerCluster,
     region: &RawRegion,
     start_key: Option<&[u8]>,
     end_key: Option<&[u8]>,
@@ -107,8 +107,7 @@ fn test_basic_in_memory_pessimistic_lock() {
         assert_eq!(lock.primary, i_to_key(1));
     }
 
-    let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(storage_locks.is_empty());
 
@@ -281,8 +280,7 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
         )])
         .unwrap();
 
-    let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(
         storage_locks.is_empty(),
@@ -363,8 +361,7 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
     );
 
     let region = client.get_region_by_key(&key);
-    let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(
         storage_locks.is_empty(),
@@ -420,8 +417,7 @@ fn test_delete_lock_proposed_before_proposing_locks() {
         )])
         .unwrap();
 
-    let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(
         storage_locks.is_empty(),
@@ -482,8 +478,7 @@ fn test_delete_lock_proposed_before_proposing_locks() {
     );
 
     let region = client.get_region_by_key(&key);
-    let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(
         storage_locks.is_empty(),
@@ -659,9 +654,9 @@ fn test_read_lock_after_become_follower() {
     req.set_start_version(start_ts.into_inner());
     req.set_for_update_ts(for_update_ts.into_inner());
     req.set_lock_ttl(20000);
-    req.set_pessimistic_actions(
-        vec![kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck].into(),
-    );
+    req.set_pessimistic_actions(vec![
+        kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
+    ]);
 
     // Block the prewrite right before it reads the in-memory pessimistic lock, so
     // we can transfer leader and turn the leader into a follower.
@@ -1456,7 +1451,7 @@ fn test_merge_status_with_in_memory_pessimistic_locks() {
 fn test_propose_in_memory_pessimistic_locks_when_merging() {
     test_util::init_log_for_test();
 
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
     });
@@ -1569,7 +1564,7 @@ fn test_propose_in_memory_pessimistic_locks_when_merging() {
     let new_region = client.get_region_by_id(right.id);
     assert!(new_region.epoch.version > right.epoch.version);
     let (storage_locks, has_remain) =
-        scan_locks_from_storage(&mut cluster, &new_region, None, None, 10);
+        scan_locks_from_storage(&cluster, &new_region, None, None, 10);
     assert!(!has_remain);
     assert_eq!(
         storage_locks.len(),
@@ -2387,7 +2382,7 @@ fn test_propose_in_memory_pessimistic_locks() {
     }
 
     // Verify lock is in memory but not in storage
-    let (storage_locks, _) = scan_locks_from_storage(&mut cluster, &region, None, None, 10);
+    let (storage_locks, _) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(
         storage_locks.is_empty(),
         "lock should not be in storage before transfer"
@@ -2417,7 +2412,7 @@ fn test_propose_in_memory_pessimistic_locks() {
     let expected_lock = lock.into_lock();
     loop {
         let (storage_locks, has_remain) =
-            scan_locks_from_storage(&mut cluster, &new_region, None, None, 10);
+            scan_locks_from_storage(&cluster, &new_region, None, None, 10);
         if !has_remain && storage_locks.len() == 1 {
             assert_eq!(storage_locks[0].0, Key::from_raw(&key));
             assert_eq!(storage_locks[0].1, expected_lock);
