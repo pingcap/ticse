@@ -12,6 +12,7 @@ mod server;
 mod txn_chunk;
 mod worker_limiter;
 mod worker_scaler;
+mod write_sst;
 
 use std::{
     fs,
@@ -77,10 +78,14 @@ use crate::{
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
+    worker_limiter::{
+        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
+        WriteSstLimiterConfig,
+    },
     worker_scaler::{
         LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV, WorkerScaler, WorkerScalerConfig,
     },
+    write_sst::WriteSstManager,
 };
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
@@ -213,6 +218,7 @@ fn start_server_impl(
         .parse()
         .expect("Unable to parse zstd compression level");
     let checksum_type = config.checksum_type;
+    let block_size = config.cop_block_size.0 as usize;
 
     let mut incoming = {
         let _enter = hyper_runtime.enter();
@@ -227,9 +233,9 @@ fn start_server_impl(
     let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
+    let cluster_id = pd.get_cluster_id().unwrap();
     if !is_load_data_worker && config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
-        let cluster_id = pd.get_cluster_id().unwrap();
         let worker_scaler = thread_pool
             .block_on(WorkerScaler::new(
                 &scaler_cfg,
@@ -285,7 +291,40 @@ fn start_server_impl(
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
 
-    let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
+    // Create task limiters for remote coprocessor and remote compaction
+    let coprocessor_limiter = WorkerLimiter::new(
+        config.coprocessor_limiter.global_concurrency_factor,
+        config.coprocessor_limiter.keyspace_concurrency_factor,
+        config.coprocessor_limiter.vector_index_concurrency_factor,
+        // wait_timeout is not supported for coprocessor limiter.
+        Duration::from_secs(u64::MAX),
+        // max_queue_size is not supported for coprocessor limiter.
+        i64::MAX as u64, // Use i64::MAX to avoid overflow.
+        WorkerType::Coprocessor,
+    );
+    let compaction_limiter = WorkerLimiter::new(
+        config.compaction_limiter.global_concurrency_factor,
+        // keyspace_concurrency_factor is not supported for compaction limiter.
+        // Use a safe value that won't cause overflow when calculating the permit by multiplying
+        // number of cpu cores.
+        1_000_000.0,
+        config.coprocessor_limiter.vector_index_concurrency_factor,
+        config.compaction_limiter.wait_timeout.0,
+        config.compaction_limiter.max_queue_size as u64,
+        WorkerType::Compaction,
+    );
+    let write_sst_limiter = WorkerLimiter::new(
+        config.write_sst_limiter.global_concurrency_factor,
+        // keyspace_concurrency_factor is not supported for write sst limiter.
+        // Use a safe value that won't cause overflow when calculating the permit by multiplying
+        // number of cpu cores.
+        1_000_000.0,
+        // vector index semaphore is not used for write sst.
+        1.0,
+        config.write_sst_limiter.wait_timeout.0,
+        config.write_sst_limiter.max_queue_size as u64,
+        WorkerType::WriteSst,
+    );
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let memory_limiter = MemoryLimiter::new(
@@ -344,6 +383,8 @@ fn start_server_impl(
     );
     let ctx = Arc::new(server::Context {
         config: config.clone(),
+        cluster_id,
+        block_size,
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
@@ -359,13 +400,15 @@ fn start_server_impl(
         block_cache,
         columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
-        worker_limiter,
+        coprocessor_limiter,
+        compaction_limiter,
         txn_chunk_manager,
         ia_ctx,
         read_columnar: config.read_columnar,
         meta_file_cache,
         http_client,
         remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
+        write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -797,7 +840,7 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
@@ -838,7 +881,9 @@ pub struct Config {
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
     pub worker_scaler: WorkerScalerConfig,
-    pub worker_limiter: WorkerLimiterConfig,
+    pub coprocessor_limiter: CoprocessorLimiterConfig,
+    pub compaction_limiter: CompactionLimiterConfig,
+    pub write_sst_limiter: WriteSstLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
@@ -880,7 +925,9 @@ impl Default for Config {
             report_wru: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
-            worker_limiter: WorkerLimiterConfig::default(),
+            coprocessor_limiter: CoprocessorLimiterConfig::default(),
+            compaction_limiter: CompactionLimiterConfig::default(),
+            write_sst_limiter: WriteSstLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
@@ -936,7 +983,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.worker_limiter.validate()?;
+        self.coprocessor_limiter.validate()?;
+        self.compaction_limiter.validate()?;
+        self.write_sst_limiter.validate()?;
         Ok(())
     }
 
