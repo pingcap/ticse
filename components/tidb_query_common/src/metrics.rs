@@ -34,7 +34,15 @@ make_auto_flush_static_metric! {
         "type" => ExecutorName,
     }
 
+    pub struct LocalCoprExecutorInputRows: LocalIntCounter {
+        "type" => ExecutorName,
+    }
+
     pub struct LocalCoprExecutorIterations: LocalIntCounter {
+        "type" => ExecutorName,
+    }
+
+    pub struct LocalCoprExecutorScanKvBytes: LocalIntCounter {
         "type" => ExecutorName,
     }
 }
@@ -54,9 +62,23 @@ lazy_static::lazy_static! {
     )
     .unwrap();
 
+    static ref COPR_EXECUTOR_INPUT_ROWS: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_executor_input_rows_total",
+        "Total input rows consumed by each executor type",
+        &["type"]
+    )
+    .unwrap();
+
     static ref COPR_EXECUTOR_ITERATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_executor_iterations_total",
         "Total number of next_batch() iterations by each executor type",
+        &["type"]
+    )
+    .unwrap();
+
+    static ref COPR_EXECUTOR_SCAN_KV_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_executor_scan_kv_bytes_total",
+        "Total input bytes scanned from KV storage by each executor type (key_len + value_len)",
         &["type"]
     )
     .unwrap();
@@ -69,8 +91,14 @@ lazy_static::lazy_static! {
     pub static ref EXECUTOR_OUTPUT_ROWS_METRICS: LocalCoprExecutorOutputRows =
         auto_flush_from!(COPR_EXECUTOR_OUTPUT_ROWS, LocalCoprExecutorOutputRows);
 
+    pub static ref EXECUTOR_INPUT_ROWS_METRICS: LocalCoprExecutorInputRows =
+        auto_flush_from!(COPR_EXECUTOR_INPUT_ROWS, LocalCoprExecutorInputRows);
+
     pub static ref EXECUTOR_ITERATIONS_METRICS: LocalCoprExecutorIterations =
         auto_flush_from!(COPR_EXECUTOR_ITERATIONS, LocalCoprExecutorIterations);
+
+    pub static ref EXECUTOR_SCAN_KV_BYTES_METRICS: LocalCoprExecutorScanKvBytes =
+        auto_flush_from!(COPR_EXECUTOR_SCAN_KV_BYTES, LocalCoprExecutorScanKvBytes);
 }
 
 lazy_static::lazy_static! {
@@ -181,6 +209,35 @@ pub fn record_executor_output_rows(tp: ExecutorName, rows: u64) {
 }
 
 #[inline]
+pub fn record_executor_input_rows(tp: ExecutorName, rows: u64) {
+    match tp {
+        ExecutorName::batch_table_scan => EXECUTOR_INPUT_ROWS_METRICS.batch_table_scan.inc_by(rows),
+        ExecutorName::batch_index_scan => EXECUTOR_INPUT_ROWS_METRICS.batch_index_scan.inc_by(rows),
+        ExecutorName::batch_selection => EXECUTOR_INPUT_ROWS_METRICS.batch_selection.inc_by(rows),
+        ExecutorName::batch_simple_aggr => EXECUTOR_INPUT_ROWS_METRICS.batch_simple_aggr.inc_by(rows),
+        ExecutorName::batch_fast_hash_aggr => EXECUTOR_INPUT_ROWS_METRICS.batch_fast_hash_aggr.inc_by(rows),
+        ExecutorName::batch_slow_hash_aggr => EXECUTOR_INPUT_ROWS_METRICS.batch_slow_hash_aggr.inc_by(rows),
+        ExecutorName::batch_stream_aggr => EXECUTOR_INPUT_ROWS_METRICS.batch_stream_aggr.inc_by(rows),
+        ExecutorName::batch_limit => EXECUTOR_INPUT_ROWS_METRICS.batch_limit.inc_by(rows),
+        ExecutorName::batch_top_n => EXECUTOR_INPUT_ROWS_METRICS.batch_top_n.inc_by(rows),
+        ExecutorName::batch_projection => EXECUTOR_INPUT_ROWS_METRICS.batch_projection.inc_by(rows),
+        ExecutorName::table_scan => EXECUTOR_INPUT_ROWS_METRICS.table_scan.inc_by(rows),
+        ExecutorName::index_scan => EXECUTOR_INPUT_ROWS_METRICS.index_scan.inc_by(rows),
+        ExecutorName::selection => EXECUTOR_INPUT_ROWS_METRICS.selection.inc_by(rows),
+        ExecutorName::hash_aggr => EXECUTOR_INPUT_ROWS_METRICS.hash_aggr.inc_by(rows),
+        ExecutorName::stream_aggr => EXECUTOR_INPUT_ROWS_METRICS.stream_aggr.inc_by(rows),
+        ExecutorName::top_n => EXECUTOR_INPUT_ROWS_METRICS.top_n.inc_by(rows),
+        ExecutorName::limit => EXECUTOR_INPUT_ROWS_METRICS.limit.inc_by(rows),
+        ExecutorName::batch_index_lookup => EXECUTOR_INPUT_ROWS_METRICS.batch_index_lookup.inc_by(rows),
+        ExecutorName::batch_index_lookup_table_scan => {
+            EXECUTOR_INPUT_ROWS_METRICS
+                .batch_index_lookup_table_scan
+                .inc_by(rows)
+        }
+    }
+}
+
+#[inline]
 pub fn record_executor_iterations(tp: ExecutorName, iters: u64) {
     match tp {
         ExecutorName::batch_table_scan => EXECUTOR_ITERATIONS_METRICS.batch_table_scan.inc_by(iters),
@@ -211,6 +268,39 @@ pub fn record_executor_iterations(tp: ExecutorName, iters: u64) {
             EXECUTOR_ITERATIONS_METRICS
                 .batch_index_lookup_table_scan
                 .inc_by(iters)
+        }
+    }
+}
+
+#[inline]
+pub fn record_executor_scan_kv_bytes(tp: ExecutorName, bytes: u64) {
+    match tp {
+        ExecutorName::batch_table_scan => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_table_scan.inc_by(bytes),
+        ExecutorName::batch_index_scan => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_index_scan.inc_by(bytes),
+        ExecutorName::batch_selection => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_selection.inc_by(bytes),
+        ExecutorName::batch_simple_aggr => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_simple_aggr.inc_by(bytes),
+        ExecutorName::batch_fast_hash_aggr => {
+            EXECUTOR_SCAN_KV_BYTES_METRICS.batch_fast_hash_aggr.inc_by(bytes)
+        }
+        ExecutorName::batch_slow_hash_aggr => {
+            EXECUTOR_SCAN_KV_BYTES_METRICS.batch_slow_hash_aggr.inc_by(bytes)
+        }
+        ExecutorName::batch_stream_aggr => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_stream_aggr.inc_by(bytes),
+        ExecutorName::batch_limit => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_limit.inc_by(bytes),
+        ExecutorName::batch_top_n => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_top_n.inc_by(bytes),
+        ExecutorName::batch_projection => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_projection.inc_by(bytes),
+        ExecutorName::table_scan => EXECUTOR_SCAN_KV_BYTES_METRICS.table_scan.inc_by(bytes),
+        ExecutorName::index_scan => EXECUTOR_SCAN_KV_BYTES_METRICS.index_scan.inc_by(bytes),
+        ExecutorName::selection => EXECUTOR_SCAN_KV_BYTES_METRICS.selection.inc_by(bytes),
+        ExecutorName::hash_aggr => EXECUTOR_SCAN_KV_BYTES_METRICS.hash_aggr.inc_by(bytes),
+        ExecutorName::stream_aggr => EXECUTOR_SCAN_KV_BYTES_METRICS.stream_aggr.inc_by(bytes),
+        ExecutorName::top_n => EXECUTOR_SCAN_KV_BYTES_METRICS.top_n.inc_by(bytes),
+        ExecutorName::limit => EXECUTOR_SCAN_KV_BYTES_METRICS.limit.inc_by(bytes),
+        ExecutorName::batch_index_lookup => EXECUTOR_SCAN_KV_BYTES_METRICS.batch_index_lookup.inc_by(bytes),
+        ExecutorName::batch_index_lookup_table_scan => {
+            EXECUTOR_SCAN_KV_BYTES_METRICS
+                .batch_index_lookup_table_scan
+                .inc_by(bytes)
         }
     }
 }

@@ -108,6 +108,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         };
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
+                executor_name: tidb_query_common::metrics::ExecutorName::batch_table_scan,
                 imp,
                 storage,
                 key_ranges,

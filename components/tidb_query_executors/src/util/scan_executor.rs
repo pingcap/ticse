@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
     Result,
+    metrics::{ExecutorName, record_executor_input_rows, record_executor_scan_kv_bytes},
     storage::{
         IntervalRange, Range, Storage,
         scanner::{RangesScanner, RangesScannerOptions},
@@ -42,6 +43,8 @@ pub trait ScanExecutorImpl: Send {
 /// Implementation differences between table scan and index scan are further
 /// given via `ScanExecutorImpl`.
 pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
+    executor_name: ExecutorName,
+
     /// The internal scanning implementation.
     imp: I,
 
@@ -58,6 +61,7 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
 }
 
 pub struct ScanExecutorOptions<S, I> {
+    pub executor_name: ExecutorName,
     pub imp: I,
     pub storage: S,
     pub key_ranges: Vec<KeyRange>,
@@ -69,6 +73,7 @@ pub struct ScanExecutorOptions<S, I> {
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     pub fn new(
         ScanExecutorOptions {
+            executor_name,
             imp,
             storage,
             mut key_ranges,
@@ -83,6 +88,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             key_ranges.reverse();
         }
         Ok(Self {
+            executor_name,
             imp,
             scanner: RangesScanner::new(RangesScannerOptions {
                 storage,
@@ -109,10 +115,15 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     ) -> Result<bool> {
         assert!(scan_rows > 0);
 
+        let mut scanned_kv_bytes: u64 = 0;
+
         for i in 0..scan_rows {
             let some_row = self.scanner.next_opt(i == scan_rows - 1).await?;
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
+
+                scanned_kv_bytes = scanned_kv_bytes
+                    .saturating_add((row.key().len() + row.value().len()) as u64);
 
                 if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
                     // When there are errors in `process_kv_pair`, columns' length may not be
@@ -122,12 +133,23 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                     // further cause future executors to panic. So let's truncate these columns to
                     // make they all have N-1 rows in that case.
                     columns.truncate_into_equal_length();
+
+                    if scanned_kv_bytes > 0 {
+                        record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
+                    }
                     return Err(e);
                 }
             } else {
                 // Drained
+                if scanned_kv_bytes > 0 {
+                    record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
+                }
                 return Ok(true);
             }
+        }
+
+        if scanned_kv_bytes > 0 {
+            record_executor_scan_kv_bytes(self.executor_name, scanned_kv_bytes);
         }
 
         // Not drained
@@ -205,7 +227,11 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
             };
 
         logical_columns.assert_columns_equal_length();
-        let logical_rows = (0..logical_columns.rows_len()).collect();
+            let logical_rows_len = logical_columns.rows_len();
+            if logical_rows_len > 0 {
+                record_executor_input_rows(self.executor_name, logical_rows_len as u64);
+            }
+            let logical_rows = (0..logical_rows_len).collect();
 
         // TODO
         // If `is_drained.is_err()`, it means that there is an error after
