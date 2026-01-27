@@ -163,7 +163,7 @@ impl ReadSubscriberData {
                     if idx > active_pos {
                         break;
                     }
-                    let (qps, target_bytes) = if *bytes > keyspace_read_bytes_quota {
+                    let (qps, target_bytes) = if *bytes >= keyspace_read_bytes_quota {
                         let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
                             + keyspace_read_bytes_quota as f64
                                 * (1.0 - self.config.smoothing_factor))
