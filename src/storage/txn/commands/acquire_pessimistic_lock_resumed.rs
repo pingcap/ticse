@@ -275,11 +275,7 @@ mod tests {
                     extra_op: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-                    raw_ext: None,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                 },
             )
             .unwrap();

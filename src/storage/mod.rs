@@ -2273,11 +2273,7 @@ mod tests {
                 Error as TxnError, ErrorInner as TxnErrorInner, commands,
                 commands::{AcquirePessimisticLock, Prewrite},
                 tests::must_rollback,
-<<<<<<< HEAD
-=======
                 txn_status_cache::TxnStatusCache,
-                Error as TxnError, ErrorInner as TxnErrorInner,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
             },
             types::{PessimisticLockKeyResult, PessimisticLockResults},
         },
@@ -2307,11 +2303,7 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
-<<<<<<< HEAD
-=======
-                    raw_ext: None,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                 },
             )
             .unwrap();
@@ -7417,6 +7409,7 @@ mod tests {
                     10.into(),
                     21.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -7526,6 +7519,7 @@ mod tests {
                     10.into(),
                     20.into(),
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7548,6 +7542,7 @@ mod tests {
                     vec![Key::from_raw(b"k2")],
                     30.into(),
                     40.into(),
+                    false,
                     false,
                     Context::default(),
                 ),
@@ -7841,6 +7836,7 @@ mod tests {
                     vec![Key::from_raw(b"k9")],
                     130.into(),
                     140.into(),
+                    false,
                     false,
                     Context::default(),
                 ),

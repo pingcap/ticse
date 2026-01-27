@@ -61,6 +61,7 @@ use tikv_util::{
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tracker::{TrackerToken, get_tls_tracker_token, set_tls_tracker_token};
+use txn_types::TimeStamp;
 
 use crate::{
     command_process_read, command_process_write,
@@ -93,11 +94,7 @@ use crate::{
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
             sched_pool::{tls_collect_query, tls_collect_scan_details},
-<<<<<<< HEAD
-=======
             txn_status_cache::TxnStatusCache,
-            Error, ErrorInner, ProcessResult,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         },
         types::StorageCallback,
     },
@@ -298,11 +295,9 @@ struct SchedulerInner<L: LockManager> {
     quota_limiter: Arc<QuotaLimiter>,
     feature_gate: FeatureGate,
 
-<<<<<<< HEAD
     region_info_accessor: Option<RegionInfoAccessor>,
-=======
+
     txn_status_cache: TxnStatusCache,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
 }
 
 #[inline]
@@ -513,11 +508,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_wait_queues,
             quota_limiter,
             feature_gate,
-<<<<<<< HEAD
             region_info_accessor,
-=======
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         });
 
         slow_log!(
@@ -1336,11 +1328,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 extra_op: task.extra_op,
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
-<<<<<<< HEAD
-=======
-                raw_ext,
                 txn_status_cache: &self.inner.txn_status_cache,
->>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
             };
             let begin_instant = Instant::now();
             let res = command_process_write!(task.cmd, snapshot, context, sample)
