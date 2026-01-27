@@ -1282,6 +1282,7 @@ mod tests {
                     );
                 }
             }
+            engine.stop_worker(true);
         }
     }
 
