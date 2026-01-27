@@ -143,6 +143,47 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaGenRequest {
+    pub keyspace_id: u32,
+    pub region_id: u64,
+    #[serde(flatten)]
+    pub mode: EncryptionMetaGenMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum EncryptionMetaGenMode {
+    RotateDataKey {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_data_key_age: Option<u64>,
+    },
+    EnableCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+    },
+}
+
+impl Default for EncryptionMetaGenMode {
+    fn default() -> Self {
+        EncryptionMetaGenMode::RotateDataKey {
+            max_data_key_age: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaGenResponse {
+    pub file_id: u64,
+    pub data_key_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
+}
+
 pub struct StatusServer {
     thread_pool: Runtime,
     hyper_pool: Arc<Runtime>,
@@ -1664,44 +1705,78 @@ impl StatusServer {
         engine: kvengine::Engine,
         pd_client: Arc<dyn PdClient>,
     ) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
-            .into_owned()
-            .collect();
-        let keyspace_id = params
-            .get("keyspace_id")
-            .and_then(|v| v.parse::<u32>().ok());
+        let body = hyper::body::to_bytes(req.into_body()).await?;
 
-        if keyspace_id.is_none() {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "missing keyspace_id",
-            ));
-        }
-        let keyspace_id = keyspace_id.unwrap();
-
-        let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
-        let region = match pd_client.get_region(&encoded_key) {
+        let request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to get region: {}", e),
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {}", e),
                 ));
             }
         };
 
-        let shard = match engine.get_shard(region.get_id()) {
+        let shard = match engine.get_shard(request.region_id) {
             Some(s) => s,
             None => {
                 return Ok(make_response(
                     StatusCode::NOT_FOUND,
-                    format!("shard {} not found", region.get_id()),
+                    format!("shard {} not found", request.region_id),
                 ));
             }
         };
 
+        // Validate that region_id belongs to the specified keyspace_id
+        if shard.range.keyspace_id != request.keyspace_id {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "region {} belongs to keyspace {}, not keyspace {}",
+                    request.region_id, shard.range.keyspace_id, request.keyspace_id
+                ),
+            ));
+        }
+
+        match request.mode {
+            EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
+                Self::handle_rotate_data_key(
+                    shard,
+                    engine,
+                    pd_client,
+                    request.keyspace_id,
+                    max_data_key_age,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            } => {
+                Self::handle_enable_cmek(
+                    shard,
+                    engine,
+                    pd_client,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_rotate_data_key(
+        shard: Arc<Shard>,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+        keyspace_id: u32,
+        max_data_key_age: Option<u64>,
+    ) -> hyper::Result<Response<Body>> {
         let encryption_meta_bytes = match shard.get_property(ENCRYPTION_META_KEY) {
             Some(bytes) => bytes,
             None => {
@@ -1718,6 +1793,36 @@ impl StatusServer {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to parse encryption meta: {}", e),
             ));
+        }
+
+        // Validate keyspace_id consistency between request and existing meta
+        if meta.keyspace_id != keyspace_id {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "keyspace_id mismatch: request={}, meta={}",
+                    keyspace_id, meta.keyspace_id
+                ),
+            ));
+        }
+
+        // Check max_data_key_age: skip rotation if current key is not old enough
+        if let Some(max_age) = max_data_key_age {
+            let current_created_at = meta.get_current().get_created_at();
+            let now = tikv_util::time::UnixSecs::now().into_inner();
+            let age = now.saturating_sub(current_created_at);
+            if age < max_age {
+                let response = EncryptionMetaGenResponse {
+                    file_id: meta.get_current().get_file_id(),
+                    data_key_id: meta.get_current().get_data_key_id(),
+                    rotated: Some(false),
+                };
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&response).unwrap()))
+                    .unwrap());
+            }
         }
 
         let encryption_key_manager = engine.get_encryption_key_manager();
@@ -1768,15 +1873,100 @@ impl StatusServer {
             ));
         }
 
-        let response = serde_json::json!({
-            "file_id": tso,
-            "data_key_id": new_data_key.get_key_id(),
-        });
+        let response = EncryptionMetaGenResponse {
+            file_id: tso,
+            data_key_id: new_data_key.get_key_id(),
+            rotated: Some(true),
+        };
 
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(response.to_string()))
+            .body(Body::from(serde_json::to_string(&response).unwrap()))
+            .unwrap())
+    }
+
+    async fn handle_enable_cmek(
+        shard: Arc<Shard>,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+        keyspace_id: u32,
+        cmek_id: String,
+        vendor: String,
+        region: Option<String>,
+        endpoint: Option<String>,
+    ) -> hyper::Result<Response<Body>> {
+        // Check if shard already has encryption meta
+        if shard.get_property(ENCRYPTION_META_KEY).is_some() {
+            return Ok(make_response(
+                StatusCode::CONFLICT,
+                "encryption meta already exists for this shard",
+            ));
+        }
+
+        // Get TSO for file_id
+        let tso = match pd_client.batch_get_tso(1).await {
+            Ok(t) => t.into_inner(),
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to get tso: {}", e),
+                ));
+            }
+        };
+
+        // Build encryption config
+        let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some(cmek_id),
+            vendor: Some(vendor),
+            region,
+            endpoint,
+        };
+
+        // Build encryption meta using the rfstore helper
+        let rt = engine.get_encryption_key_manager().get_runtime().clone();
+        let meta = match rfstore::store::worker::build_encryption_meta(
+            keyspace_id,
+            tso,
+            &encryption_cfg,
+            &rt,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to build encryption meta: {}", e),
+                ));
+            }
+        };
+
+        let data_key_id = meta.get_current().get_data_key_id();
+
+        // Persist to S3
+        let mut opts = kvengine::dfs::Options::default();
+        opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+        let content = meta.write_to_bytes().unwrap();
+
+        if let Err(e) = engine.core.fs.create(tso, content.into(), opts).await {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to upload to S3: {}", e),
+            ));
+        }
+
+        let response = EncryptionMetaGenResponse {
+            file_id: tso,
+            data_key_id,
+            rotated: None,
+        };
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&response).unwrap()))
             .unwrap())
     }
 

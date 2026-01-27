@@ -739,6 +739,11 @@ impl EncryptionKeyManager {
         entry.decrypt_master_key(m)
     }
 
+    /// Returns a reference to the internal runtime used for KMS operations.
+    pub fn get_runtime(&self) -> &Arc<tokio::runtime::Runtime> {
+        &self.runtime
+    }
+
     /// Retrieves the data key for a given keyspace and encryption header.
     fn get_data_key_by_header(
         &self,
