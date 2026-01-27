@@ -20,7 +20,6 @@ use fail::fail_point;
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
-    pdpb::SyncRegionResponse,
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
@@ -844,21 +843,6 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_get_region_by_id(region_id, callback);
-            }
-            StoreMsg::SyncRegion {
-                start,
-                end,
-                limit,
-                reverse,
-                callback,
-            } => {
-                self.on_sync_region(start, end, limit, reverse, callback);
-            }
-            StoreMsg::SyncRegionById {
-                region_id,
-                callback,
-            } => {
-                self.on_sync_region_by_id(region_id, callback);
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -1755,67 +1739,6 @@ impl<'a> StoreMsgHandler<'a> {
     ) {
         let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
         callback(region_opt);
-    }
-
-    fn on_sync_region(
-        &mut self,
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        let task = PdTask::SyncRegion {
-            start,
-            end,
-            limit,
-            reverse,
-            callback,
-        };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
-            error!(
-                "failed to schedule sync region";
-                "store_id" => self.store.id,
-                "err" => ?e,
-            );
-            let err = e.to_string();
-            if let PdTask::SyncRegion { callback, .. } = e.into_inner() {
-                let mut resp = SyncRegionResponse::new();
-                let mut resp_err = pdpb::Error::new();
-                resp_err.set_type(pdpb::ErrorType::Unknown);
-                resp_err.set_message(format!("failed to schedule sync region: {}", err));
-                resp.mut_header().set_error(resp_err);
-                callback(resp);
-            }
-        }
-    }
-
-    fn on_sync_region_by_id(
-        &mut self,
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        let task = PdTask::SyncRegionById {
-            region_id,
-            callback,
-        };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
-            error!(
-                "failed to schedule sync region by id";
-                "store_id" => self.store.id,
-                "region_id" => region_id,
-                "err" => ?e,
-            );
-            let err = e.to_string();
-            if let PdTask::SyncRegionById { callback, .. } = e.into_inner() {
-                let mut resp = SyncRegionResponse::new();
-                let mut resp_err = pdpb::Error::new();
-                resp_err.set_type(pdpb::ErrorType::Unknown);
-                resp_err.set_message(format!("failed to schedule sync region by id: {}", err));
-                resp.mut_header().set_error(resp_err);
-                callback(resp);
-            }
-        }
     }
 
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {
