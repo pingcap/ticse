@@ -451,10 +451,16 @@ impl ReplicationWorker {
             }
             try_force_stop!(self);
             if should_sync {
-                if let Err(err) = self.maybe_update_merged_engine() {
-                    error!("update merged engine error"; "err" => ?err);
+                match self.maybe_update_merged_engine() {
+                    Ok(()) => {}
+                    Err(Error::Stopped(cause)) => {
+                        info!("replication_worker stopped"; "cause" => ?cause);
+                        return;
+                    }
+                    Err(err) => {
+                        error!("update merged engine error"; "err" => ?err);
+                    }
                 }
-
                 self.report_metrics();
             }
         }
@@ -1338,8 +1344,8 @@ impl ReplicationWorker {
                     appended: false,
                 });
             } else {
-                // No batch is ready yet: request (or refresh) fetching and return so the main
-                // loop can keep handling CDC messages and emitting resolved-ts.
+                // No batch is ready yet: return so the main loop can keep handling CDC messages
+                // and emitting resolved-ts.
                 return Ok(());
             }
         }
@@ -1353,11 +1359,14 @@ impl ReplicationWorker {
                 }
                 Err(err) => {
                     error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
-                    // Append failures can leave a partially-appended in-memory state. Send a fetch
-                    // request with `appended_target_ts: None` to let WalTargetFetcher re-build
-                    // the WALs batch since latest progress on current target.
+                    // Append failures can leave a partially-appended in-memory state.
+                    // Send a fetch request with `appended_target_ts=None` to let WalTargetFetcher
+                    // re-build the WALs batch since latest progress on current
+                    // target.
+                    // And persist it by `sync_merged(advance_to=None)`.
+                    pending.appended = true;
+                    pending.batch.advance_to = None;
                     self.send_fetch_request(None)?;
-                    return Err(err);
                 }
             }
         }

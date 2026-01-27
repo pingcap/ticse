@@ -5416,6 +5416,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "crc32fast",
+ "fail 0.5.0",
  "file_system",
  "kvengine",
  "kvenginepb",

@@ -327,11 +327,20 @@ fn test_random_replication() {
     }
 
     let commit_lock_not_found_fp = "txn::commit_process_write_lock_not_found";
-    tikv_util::defer!(fail::remove(commit_lock_not_found_fp));
-    let fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
-    if fp_pct > 0 {
-        fail::cfg(commit_lock_not_found_fp, &format!("{fp_pct}%return")).unwrap();
+    let merged_engine_update_wal_err_fp = "merged_engine::update_wal_err";
+    tikv_util::defer!({
+        fail::remove(commit_lock_not_found_fp);
+        fail::remove(merged_engine_update_wal_err_fp);
+    });
+    let resolve_locks_fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
+    if resolve_locks_fp_pct > 0 {
+        fail::cfg(
+            commit_lock_not_found_fp,
+            &format!("{resolve_locks_fp_pct}%return"),
+        )
+        .unwrap();
     }
+    fail::cfg(merged_engine_update_wal_err_fp, "1%return").unwrap();
 
     if !async_handles.is_empty() {
         // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS

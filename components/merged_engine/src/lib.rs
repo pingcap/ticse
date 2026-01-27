@@ -1263,6 +1263,9 @@ impl MergedEngine {
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
+        fail::fail_point!("merged_engine::update_wal_err", |_| {
+            Err(box_err!("injected error at merged_engine::update_wal_err"))
+        });
         for origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
