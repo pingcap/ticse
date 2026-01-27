@@ -4,10 +4,14 @@ mod profile;
 mod vendored_utils;
 
 use std::{
+    convert::TryFrom,
     error::Error as StdError,
+    fs,
+    io::{Read, Seek, SeekFrom, Write},
     marker::PhantomData,
     net::SocketAddr,
-    path::PathBuf,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
     pin::Pin,
     str::{self, FromStr},
     sync::Arc,
@@ -15,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use std::env::args;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_stream::stream;
 use collections::HashMap;
@@ -50,6 +55,7 @@ use raftstore::store::{transport::CasualRouter, CasualMessage, SignificantRouter
 use regex::Regex;
 use security::{self, SecurityConfig};
 use serde_json::Value;
+use kvengine::dfs::FileType;
 use tikv::{
     config::{ConfigController, LogLevel},
     server::Result,
@@ -66,6 +72,8 @@ use tokio::{
 use tokio_openssl::SslStream;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
+const BUILTIN_DFS_DIR: &str = "builtin_dfs";
+static BUILTIN_DFS_TMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "failpoints")]
 static MISSING_NAME: &[u8] = b"Missing param name";
@@ -686,6 +694,258 @@ where
         return Ok(make_response(StatusCode::OK, ""));
     }
 
+    fn builtin_dfs_root(store_path: &Path) -> PathBuf {
+        store_path.join(BUILTIN_DFS_DIR)
+    }
+
+    fn builtin_dfs_file_path(store_path: &Path, file_id: u64, file_type: FileType) -> PathBuf {
+        let bucket = (file_id % 256) as u8;
+        let dir = Self::builtin_dfs_root(store_path)
+            .join(file_type.suffix())
+            .join(format!("{:02x}", bucket));
+        dir.join(format!("{:016x}.{}", file_id, file_type.suffix()))
+    }
+
+    fn get_last_path_segment(path: &str) -> &str {
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+    }
+
+    fn get_dfs_file_id(req: &Request<Body>) -> Option<u64> {
+        let path = req.uri().path();
+        let last = Self::get_last_path_segment(path);
+        u64::from_str(last).ok()
+    }
+
+    fn get_dfs_read_args(
+        req: &Request<Body>,
+    ) -> std::result::Result<(FileType, u64, Option<u64>, bool), String> {
+        let mut file_type: Option<FileType> = None;
+        let mut start_off: Option<u64> = None;
+        let mut end_off: Option<u64> = None;
+        let mut check_exists_only: Option<bool> = None;
+
+        if let Some(query) = req.uri().query() {
+            let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+            if let Some(ft) = query_pairs.get("file_type") {
+                file_type = Some(
+                    FileType::try_from(ft.as_ref())
+                        .map_err(|e| format!("invalid file_type {ft}: {e}"))?,
+                );
+            }
+            start_off = query_pairs
+                .get("start_off")
+                .and_then(|s| s.parse::<u64>().ok());
+            end_off = query_pairs.get("end_off").and_then(|s| s.parse::<u64>().ok());
+            check_exists_only = query_pairs
+                .get("check_exists_only")
+                .and_then(|s| s.parse::<bool>().ok());
+        }
+
+        Ok((
+            file_type.unwrap_or(FileType::Sst),
+            start_off.unwrap_or_default(),
+            end_off,
+            check_exists_only.unwrap_or_default(),
+        ))
+    }
+
+    fn read_builtin_dfs_file(
+        file_path: &Path,
+        start_off: u64,
+        end_off: Option<u64>,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(file_path)?;
+        let file_size = file.metadata()?.len();
+
+        if start_off > file_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "start_off {} is greater than file size {}",
+                    start_off, file_size
+                ),
+            ));
+        }
+
+        if let Some(end_off) = end_off {
+            if end_off < start_off {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("end_off {} is less than start_off {}", end_off, start_off),
+                ));
+            }
+            if end_off > file_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "end_off {} is greater than file size {}",
+                        end_off, file_size
+                    ),
+                ));
+            }
+            let len = (end_off - start_off) as usize;
+            let mut buf = vec![0; len];
+            if len > 0 {
+                file.read_exact_at(&mut buf, start_off)?;
+            }
+            return Ok(buf);
+        }
+
+        if start_off > 0 {
+            file.seek(SeekFrom::Start(start_off))?;
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn write_builtin_dfs_file_if_not_exists(file_path: &Path, data: &[u8]) -> std::io::Result<()> {
+        if file_path.exists() {
+            let meta = fs::metadata(file_path)?;
+            if meta.len() == data.len() as u64 {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "file already exists with different size: expected {}, actual {}",
+                    meta.len(),
+                    data.len()
+                ),
+            ));
+        }
+
+        let parent = file_path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file path")
+        })?;
+        fs::create_dir_all(parent)?;
+
+        let tmp_id = BUILTIN_DFS_TMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = file_path.with_extension(format!("{tmp_id}.tmp"));
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(data)?;
+            file.sync_data()?;
+        }
+
+        match fs::hard_link(&tmp_path, file_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                file_system::sync_dir(parent)?;
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                let meta = fs::metadata(file_path)?;
+                if meta.len() == data.len() as u64 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "file already exists with different size: expected {}, actual {}",
+                            meta.len(),
+                            data.len()
+                        ),
+                    ))
+                }
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    }
+
+    async fn handle_dfs_file_read(
+        req: Request<Body>,
+        store_path: PathBuf,
+    ) -> hyper::Result<Response<Body>> {
+        let Some(file_id) = Self::get_dfs_file_id(&req) else {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
+        };
+        let (file_type, start_off, end_off, check_exists_only) = match Self::get_dfs_read_args(&req)
+        {
+            Ok(args) => args,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+
+        let file_path = Self::builtin_dfs_file_path(&store_path, file_id, file_type);
+
+        if check_exists_only {
+            return Ok(if file_path.exists() {
+                make_response(StatusCode::OK, "")
+            } else {
+                make_response(StatusCode::NOT_FOUND, "not found")
+            });
+        }
+
+        let res = tokio::task::spawn_blocking(move || {
+            Self::read_builtin_dfs_file(&file_path, start_off, end_off)
+        })
+        .await;
+
+        let data = match res {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(make_response(StatusCode::NOT_FOUND, "not found"));
+            }
+            Ok(Err(err)) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("read file failed: {}", err),
+                ));
+            }
+            Err(err) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read file join error: {}", err),
+                ));
+            }
+        };
+
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(data))
+            .unwrap())
+    }
+
+    async fn handle_dfs_file_create(
+        req: Request<Body>,
+        store_path: PathBuf,
+    ) -> hyper::Result<Response<Body>> {
+        let Some(file_id) = Self::get_dfs_file_id(&req) else {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
+        };
+        let (file_type, ..) = match Self::get_dfs_read_args(&req) {
+            Ok(args) => args,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let data = hyper::body::to_bytes(req.into_body()).await?;
+        let file_path = Self::builtin_dfs_file_path(&store_path, file_id, file_type);
+        let data_len = data.len();
+
+        let res = tokio::task::spawn_blocking(move || {
+            Self::write_builtin_dfs_file_if_not_exists(&file_path, &data)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(())) => Ok(make_response(StatusCode::OK, "")),
+            Ok(Err(err)) => Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "create file failed: {} (file_id={}, file_type={}, size={})",
+                    err, file_id, file_type, data_len
+                ),
+            )),
+            Err(err) => Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("create file join error: {}", err),
+            )),
+        }
+    }
+
     pub async fn handle_http_request(
         req: Request<Body>,
         engine_store_server_helper: &'static EngineStoreServerHelper,
@@ -834,6 +1094,12 @@ where
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
+                            }
+                            (Method::GET, path) if path.starts_with("/dfs/") => {
+                                Self::handle_dfs_file_read(req, store_path).await
+                            }
+                            (Method::POST, path) if path.starts_with("/dfs/") => {
+                                Self::handle_dfs_file_create(req, store_path).await
                             }
 
                             (Method::GET, path)
