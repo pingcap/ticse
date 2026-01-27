@@ -374,7 +374,7 @@ impl RegionLimiter {
         self.l0table.update_usage(
             tag,
             l0table_usage,
-            || false, // No needs for l0 tables
+            || false, // No need for l0 tables
         );
     }
 }
@@ -600,6 +600,114 @@ mod tests {
             result_zero_soft,
             f64::INFINITY,
             "When soft_limit is 0, should return INFINITY"
+        );
+
+        // Test 11: Forcibly throttling in bursting zone - should bypass bursting and
+        // use min_speed_limit
+        let forcibly_throttling_true = || true;
+        let usage_in_bursting_zone = hard_limit + (bursting_threshold - hard_limit) / 2;
+
+        let result_bursting_forced = StoreLimiter::calculate_throttle(
+            usage_in_bursting_zone,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling_true,
+        );
+        assert_eq!(
+            result_bursting_forced, min_speed_limit as f64,
+            "When forcibly_throttling in bursting zone, should bypass bursting and use min_speed_limit: {}",
+            result_bursting_forced
+        );
+
+        // Test 12: Forcibly throttling above hard_limit - should bypass all zones and
+        // use min_speed_limit
+        let usage_above_hard = hard_limit + (50 << 20);
+
+        let result_above_hard_forced = StoreLimiter::calculate_throttle(
+            usage_above_hard,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling_true,
+        );
+        assert_eq!(
+            result_above_hard_forced, min_speed_limit as f64,
+            "When forcibly_throttling above hard_limit, should use min_speed_limit immediately: {}",
+            result_above_hard_forced
+        );
+
+        // Test 13: Forcibly throttling between soft and hard limits - should use
+        // expotential curve.
+        let usage_mid_zone = (soft_limit + hard_limit) / 2;
+
+        let result_mid_forced = StoreLimiter::calculate_throttle(
+            usage_mid_zone,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling_true,
+        );
+
+        assert!(
+            result_mid_forced.is_finite() && result_mid_forced >= min_speed_limit as f64,
+            "When forcibly_throttling between soft and hard limits, should use expotential curve {}",
+            result_mid_forced
+        );
+
+        // Test 14: Verify forcibly_throttling bypasses all calculations
+        // Even at extreme usage levels, forcibly_throttling should result in
+        // min_speed_limit
+        let extreme_usage = hard_limit * 2;
+
+        let result_extreme_forced = StoreLimiter::calculate_throttle(
+            extreme_usage,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling_true,
+        );
+        assert_eq!(
+            result_extreme_forced, min_speed_limit as f64,
+            "When forcibly_throttling at extreme usage, should use min_speed_limit: {}",
+            result_extreme_forced
+        );
+
+        // Test 15: Compare forcibly throttling vs normal throttling at same usage level
+        // This verifies the difference in behavior
+        let comparison_usage = hard_limit + (bursting_threshold - hard_limit) / 3;
+
+        let result_normal = StoreLimiter::calculate_throttle(
+            comparison_usage,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling, // false
+        );
+        let result_forced = StoreLimiter::calculate_throttle(
+            comparison_usage,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            forcibly_throttling_true,
+        );
+
+        assert!(
+            result_forced < result_normal,
+            "Forcibly throttling should result in stricter throttling than normal: forced={}, normal={}",
+            result_forced,
+            result_normal
+        );
+        assert_eq!(
+            result_forced, min_speed_limit as f64,
+            "Forcibly throttling should equal min_speed_limit: {}",
+            result_forced
         );
     }
 }
