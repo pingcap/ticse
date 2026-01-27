@@ -2110,7 +2110,12 @@ impl StatusServer {
 
         let (wait_backup_ts_ok, wait_backup_ts_dur) =
             if let Some(backup_ts) = backup_config.backup_ts {
-                ctx.concurrency_manager.update_max_ts(backup_ts.into());
+                if let Err(e) = ctx
+                    .concurrency_manager
+                    .update_max_ts(backup_ts.into(), "status_server_backup")
+                {
+                    warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
+                }
 
                 ctx.concurrency_manager.replace_backup_ts(backup_ts.into());
                 let start_time = Instant::now_coarse();

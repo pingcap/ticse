@@ -158,7 +158,6 @@ impl Config {
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
 
-<<<<<<< HEAD
         if self.scheduler_background_worker_pool_size == 0
             || self.scheduler_background_worker_pool_size > max_pool_size
         {
@@ -169,9 +168,7 @@ impl Config {
                 ).into()
             );
         }
-=======
         self.max_ts.validate()?;
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
 
         Ok(())
     }

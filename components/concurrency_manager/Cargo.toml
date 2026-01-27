@@ -13,17 +13,12 @@ lazy_static = "1.4.0"
 mockall = "0.13"
 online_config = { workspace = true }
 parking_lot = "0.12"
-<<<<<<< HEAD
-slog = { workspace = true }
-slog-global = { workspace = true }
-=======
 pd_client = { workspace = true }
 prometheus = "0.13"
 serde = { version = "1.0.194", features = ["derive"] }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+slog = { workspace = true }
+slog-global = { workspace = true }
 thiserror = "1.0"
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
 tikv_util = { workspace = true }
 tokio = { version = "1.5", features = ["macros", "sync", "time"] }
 txn_types = { workspace = true }

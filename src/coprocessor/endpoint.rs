@@ -251,41 +251,7 @@ impl<E: Engine> Endpoint<E> {
         concurrency_manager: &ConcurrencyManager,
         req_ctx: &ReqContext,
     ) -> Result<()> {
-<<<<<<< HEAD
         check_memory_locks_for_ranges(concurrency_manager, req_ctx, &req_ctx.ranges)
-=======
-        let start_ts = req_ctx.txn_start_ts;
-        if !req_ctx.context.get_stale_read() {
-            concurrency_manager.update_max_ts(start_ts, || format!("coprocessor-{}", start_ts))?;
-        }
-        if need_check_locks(req_ctx.context.get_isolation_level()) {
-            let begin_instant = Instant::now();
-            for range in &req_ctx.ranges {
-                let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
-                let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
-                concurrency_manager
-                    .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
-                        Lock::check_ts_conflict(
-                            Cow::Borrowed(lock),
-                            key,
-                            start_ts,
-                            &req_ctx.bypass_locks,
-                            req_ctx.context.get_isolation_level(),
-                        )
-                    })
-                    .map_err(|e| {
-                        MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
-                            .locked
-                            .observe(begin_instant.saturating_elapsed().as_secs_f64());
-                        MvccError::from(e)
-                    })?;
-            }
-            MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
-                .unlocked
-                .observe(begin_instant.saturating_elapsed().as_secs_f64());
-        }
-        Ok(())
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
     }
 
     fn parse_request_and_check_memory_locks(
@@ -1162,7 +1128,7 @@ fn check_memory_locks_for_ranges(
 ) -> Result<()> {
     let start_ts = req_ctx.txn_start_ts;
     if !req_ctx.context.get_stale_read() {
-        concurrency_manager.update_max_ts(start_ts);
+        concurrency_manager.update_max_ts(start_ts, || format!("coprocessor-{}", start_ts))?;
     }
     if need_check_locks(req_ctx.context.get_isolation_level()) {
         let begin_instant = Instant::now();
@@ -1500,17 +1466,15 @@ macro_rules! make_error_response_common {
                 $tag = "remote_network";
                 $resp.set_other_error($e.to_string());
             }
-<<<<<<< HEAD
             Error::RemoteServiceUnavailable(_) => {
                 $tag = "remote_service_unavailable";
                 $resp.set_other_error($e.to_string());
-=======
+            }
             Error::InvalidMaxTsUpdate(e) => {
                 $tag = "invalid_max_ts_update";
                 let mut err = errorpb::Error::default();
                 err.set_message(e.to_string());
                 $resp.set_region_error(err);
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
             }
             Error::Other(_) => {
                 $tag = "other";

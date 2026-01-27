@@ -4,18 +4,13 @@
 
 use std::{convert::TryInto, sync::Arc};
 
-<<<<<<< HEAD
+use concurrency_manager::ConcurrencyManager;
 use engine_traits::CF_DEFAULT;
 use file_system::{IoPriority, IoType, get_io_rate_limiter};
-=======
-use concurrency_manager::ConcurrencyManager;
-use engine_traits::{KvEngine, TabletFactory, CF_DEFAULT};
-use file_system::{get_io_rate_limiter, IoPriority, IoType};
->>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use strum::IntoEnumIterator;
 use tikv_kv::Engine;
-use tikv_util::config::ReadableSize;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::{
     server::CONFIG_ROCKSDB_GAUGE,
