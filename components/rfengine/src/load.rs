@@ -1,24 +1,37 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::VecDeque,
     fs,
     os::unix::fs::FileExt,
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
 
-use byteorder::{ByteOrder, LittleEndian};
-use bytes::Buf;
-use tikv_util::{errors::Context as _, info, warn};
+use tikv_util::{debug, info, warn};
 
-use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
+use crate::{
+    manifest::{Manifest, PeerFile},
+    service_worker::ServiceTask,
+    *,
+};
 
 impl RfEngineCore {
     pub(crate) fn load(
         &mut self,
         manifest: &Manifest,
     ) -> Result<Option<(u32, u64)> /* async_epoch_offset */> {
+        let first_wal_epoch = manifest.epoch_id + 1;
+        let sync_epoch =
+            Self::get_last_wal_epoch(self.wal_dir(), first_wal_epoch, self.epoch_rotate_len);
+        self.current_epoch_id.store(sync_epoch, Ordering::SeqCst);
+        let offload_epoch = calc_offload_epoch(
+            self.in_mem_rlog_epoch_count,
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+        );
         for (&peer_id, peer_meta) in &manifest.peers {
+            debug!("load peer {}: {:?}", peer_id, peer_meta.files);
             let guard = self.peers.peers.guard();
             let peer_ref = self.get_or_init_peer_data(
                 peer_id,
@@ -30,7 +43,7 @@ impl RfEngineCore {
             peer_data.meta.merge(peer_meta, false);
             drop(peer_data);
             drop(guard);
-            for file in &peer_meta.files {
+            for file in rlog_files_to_load(&peer_meta.files, offload_epoch) {
                 self.load_raft_log_file(
                     peer_id,
                     peer_meta.region_id,
@@ -40,7 +53,6 @@ impl RfEngineCore {
                 )?;
             }
         }
-        let first_wal_epoch = manifest.epoch_id + 1;
         let async_epoch = if self.is_async_wal_enabled() {
             Some(Self::get_last_wal_epoch(
                 &self.dir,
@@ -50,8 +62,6 @@ impl RfEngineCore {
         } else {
             None
         };
-        let sync_epoch =
-            Self::get_last_wal_epoch(self.wal_dir(), first_wal_epoch, self.epoch_rotate_len);
         let mut sync_wal_offset = 0;
         let mut async_wal_offset = None;
         for epoch in first_wal_epoch..=sync_epoch {
@@ -75,7 +85,6 @@ impl RfEngineCore {
         }
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(sync_epoch, sync_wal_offset)?;
-        self.current_epoch_id.store(sync_epoch, Ordering::SeqCst);
         Ok(async_epoch.zip(async_wal_offset))
     }
 
@@ -223,45 +232,19 @@ impl RfEngineCore {
         first: u64,
         last: u64,
     ) -> Result<()> {
-        let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
-        let bin = fs::read(&rlog_filename)
-            .with_ctx(|| format!("read rlog {}", rlog_filename.display()))?;
-        // See format in Worker::write_raft_log_file
-        let header = RlogHeader::decode(bin.as_slice())?;
-        let mut data = &bin[RlogHeader::len()..];
-        let mut end_offs = vec![];
-        for _ in 0..header.count {
-            end_offs.push(data.get_u32_le());
-        }
         let guard = self.peers.peers.guard();
         let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id, keyspace_id, &guard);
         let mut peer_data = peer_data_ref.write().unwrap();
-        for i in 0..header.count as usize {
-            if first + i as u64 <= peer_data.truncated_idx {
-                continue;
-            }
-            let start_off = if i == 0 {
-                0usize
-            } else {
-                end_offs[i - 1] as usize
-            };
-            let end_off = end_offs[i] as usize;
-            let log_data = &data[start_off..end_off - 4];
-            let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
-            let actual_checksum = crc32c::crc32c(log_data);
-            if checksum != actual_checksum {
-                return Err(Error::Corruption {
-                    msg: format!(
-                        "checksum mismatch: header.checksum {:x}, log_data.checksum {:x}",
-                        checksum, actual_checksum
-                    ),
-                    epoch_id: 0,
-                    offset: start_off as u64,
-                    data: log_data.to_vec(),
-                });
-            }
-            let raft_log = RaftLogOp::decode(log_data);
-            peer_data.raft_logs.append(peer_id, raft_log);
+        let logs = fetch_entries_from_rlog(
+            &self.dir,
+            peer_id,
+            first,
+            last,
+            first.max(peer_data.truncated_idx + 1),
+            last,
+        )?;
+        for log in logs {
+            peer_data.raft_logs.append(peer_id, log);
         }
         Ok(())
     }
@@ -275,10 +258,55 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) ->
     wal_exists(dir, epoch_id, epoch_rotate_len) && !wal_exists(dir, epoch_id + 1, epoch_rotate_len)
 }
 
+/// Given a list of rlog files and an offload epoch, return an iterator over
+/// rlog files that should be loaded into memory during startup.
+///
+/// The input rlog files are assumed to be sorted by epoch. Normally, only files
+/// with an epoch greater than `offload_epoch` should be loaded. For backward
+/// compatibility, files without an epoch should also be loaded, unless they
+/// appear before a file that is definitively offloadable (i.e., with `epoch_id
+/// > 0 && epoch_id <= offload_epoch`).
+pub(crate) fn rlog_files_to_load(
+    rlog_files: &VecDeque<PeerFile>,
+    offload_epoch: u32,
+) -> impl Iterator<Item = &'_ PeerFile> {
+    // The first file to load is the one right after the last offloadable file.
+    let first_load_idx = rlog_files
+        .iter()
+        .rposition(|f| f.epoch_id > 0 && f.epoch_id <= offload_epoch)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    rlog_files.iter().enumerate().filter_map(move |(idx, f)| {
+        if idx < first_load_idx {
+            assert!(
+                f.epoch_id <= offload_epoch,
+                "rlog file to offload has epoch {} > offload_epoch {}, idx: {}, rlog_files: {:?}",
+                f.epoch_id,
+                offload_epoch,
+                idx,
+                rlog_files,
+            );
+            None // skip, offloaded
+        } else {
+            assert!(
+                f.epoch_id == 0 || f.epoch_id > offload_epoch,
+                "rlog file to load has epoch {} <= offload_epoch {}, idx: {}, rlog_files: {:?}",
+                f.epoch_id,
+                offload_epoch,
+                idx,
+                rlog_files,
+            );
+            Some(f) // yield for loading
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
     use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
+
+    use bytes::Buf;
 
     use super::{config::Config, *};
     use crate::test_util::{init_logger, make_log_data, make_state_kv, prepare_rfengine, try_wait};
@@ -484,5 +512,36 @@ mod tests {
             timeout.as_secs() as usize,
         );
         assert!(ok, "check async WAL failed");
+    }
+
+    #[test]
+    fn test_rlog_files_to_load() {
+        let files = VecDeque::from(vec![
+            PeerFile::new(0, 1, 9, 0),
+            PeerFile::new(2, 10, 19, 0),
+            PeerFile::new(0, 20, 29, 0),
+            PeerFile::new(4, 30, 39, 0),
+            PeerFile::new(5, 40, 50, 0),
+        ]);
+
+        let test_cases: &[(u32, &[u64])] = &[
+            (0, &[1, 10, 20, 30, 40]),
+            (1, &[1, 10, 20, 30, 40]),
+            (2, &[20, 30, 40]),
+            (3, &[20, 30, 40]),
+            (4, &[40]),
+            (5, &[]),
+        ];
+
+        for &(offload_epoch, expected_first_indexes) in test_cases {
+            let actual_first_indexes: Vec<u64> = rlog_files_to_load(&files, offload_epoch)
+                .map(|f| f.first_index)
+                .collect();
+            assert_eq!(
+                actual_first_indexes, expected_first_indexes,
+                "offload_epoch {}: unexpected start indices",
+                offload_epoch
+            );
+        }
     }
 }
