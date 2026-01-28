@@ -903,6 +903,22 @@ async fn fetch_one_store(
     }
 
     let effective_end_off = start_off + read_len;
+    // `/rfengine/wal_chunk` status semantics (see
+    // `cloud_server::status_server::rfengine_wal_chunk`
+    // and `rfengine::service_worker::handle_dump`):
+    //
+    // - `StatusCode::PARTIAL_CONTENT` (206) means `partial_content=true`:
+    //   - when `end_off==0`, it means there are newer epochs after `epoch_id` (i.e.
+    //     this is NOT the latest epoch on the store);
+    //   - when `end_off>0`, it means this epoch has more bytes after the returned
+    //     `effective_end_off` (including the case where `epoch_id` is the current
+    //     epoch and can still grow).
+    // - `StatusCode::OK` (200) means `partial_content=false`, which only happens
+    //   when the returned range reaches the end of a *closed* epoch file.
+    //
+    // `rotate=true` indicates that the returned data completes the current epoch,
+    // so the apply side should call `MergedEngine::rotate_wal(store_id,
+    // epoch_id, effective_end_off)` after a successful `update_wal`.
     let rotate = if epoch_id < target.epoch {
         debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         true
@@ -990,6 +1006,17 @@ fn select_round_robin_stores(
     targets: &StoreWalProgresses,
     rr_cursor: &mut usize,
 ) -> Vec<u64> {
+    // Select up to `max_count` stores using a round-robin cursor over a list that
+    // is already sorted by decreasing lag (`targets_and_lags`).
+    //
+    // Summary:
+    // - Start from `rr_cursor` and walk the list once with wrap-around.
+    // - Skip unhealthy stores (`target=None`) and stores already caught up
+    //   (`current >= target`).
+    // - Stop early once we have enough stores.
+    // - Update `rr_cursor` so the next call continues from the next store, which
+    //   avoids repeatedly picking the same "most lagging" store and improves
+    //   fairness under a strict per-batch budget.
     if max_count == 0 || targets_and_lags.is_empty() {
         return Vec::new();
     }
@@ -1028,6 +1055,40 @@ fn decide_advance_to(
     errors: &mut HashMap<u64, FetchWalError>,
     tolerate_store_err: usize,
 ) -> TargetDecision {
+    // Decide what to do with the current target after emitting a fetch batch.
+    //
+    // Summary of the decision logic:
+    // - Iterate all stores in `targets` and classify each store as:
+    //   - `CaughtUp`: `predicted[store] >= target` (remove any stale error entry).
+    //   - `Behind`: `predicted[store] < target` and no recorded error for this
+    //     store.
+    //   - `Error`:  `predicted[store] < target` and there is a recorded error for
+    //     this store.
+    //   - `Unhealthy`: `target=None` (store progress unavailable for this target).
+    // - If any store is `Behind`, keep the target active (`Keep`) so we can fetch
+    //   more WAL.
+    // - Otherwise (all remaining stores are either `CaughtUp`, `Error`, or
+    //   `Unhealthy`):
+    //   - Advance the target (`Advance`) if the number of `Error` + `Unhealthy`
+    //     stores is within `tolerate_store_err`.
+    //   - If beyond tolerance, drop the target (`Drop`) only when there exists at
+    //     least one `Unhealthy` store (`target=None`), since that condition is
+    //     treated as non-retryable for the current target. Otherwise keep it
+    //     (`Keep`) and retry later.
+    //
+    // Assumptions / correctness boundary:
+    // - Advancing `target_ts` is allowed even when up to `tolerate_store_err`
+    //   stores have not reached their target progress for this target (either
+    //   because `target=None` or due to a recorded fetch error). This relies on
+    //   merged_engine's quorum-based commit inference (typically 3 replicas,
+    //   quorum=2) and on the operational expectation that ignoring one store does
+    //   not violate CDC ordering guarantees.
+    // - `predicted` must reflect the store progresses after applying the batch
+    //   being emitted (including `rotate` decisions). Incorrect `predicted` can
+    //   cause premature `Advance`.
+    // - `tolerate_store_err` is expected to be small (0/1). Increasing it changes
+    //   correctness and should be revisited alongside merged_engine quorum
+    //   assumptions.
     let mut error_count = 0usize;
     let mut behind_cont = 0usize;
     let mut has_store_unhealthy = false;
