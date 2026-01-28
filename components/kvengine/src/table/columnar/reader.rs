@@ -1547,7 +1547,10 @@ impl ColumnarRowTableReader {
             let col_buf = &mut block.columns[offset];
 
             if datums_map.contains_key(&col_id) {
-                if matches!(datums_map.get(&col_id).unwrap(), Datum::Null) && !col_buf.nullable {
+                if self.check_schema
+                    && matches!(datums_map.get(&col_id).unwrap(), Datum::Null)
+                    && !col_buf.nullable
+                {
                     let err_info = format!(
                         "tbl:{} col:{} null_in_not_null",
                         self.schema.table_id, col_id
@@ -1611,7 +1614,7 @@ impl ColumnarRowTableReader {
             let col_buf = &mut block.columns[offset];
             assert_eq!(col_buf.col_id as i64, col_id);
             if row_slice.search_in_null_ids(col_id) {
-                if !col_buf.nullable {
+                if self.check_schema && !col_buf.nullable {
                     let err_info = format!(
                         "tbl:{} col:{} null_in_not_null",
                         self.schema.table_id, col_id
@@ -2810,7 +2813,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_decode_row_v2_null_in_not_null_column_returns_schema_out_of_date() {
+    fn test_decode_row_v2_null_in_not_null_column() {
         init_log_for_test();
         let table_id = 1;
         let mut col_1 = new_column_info(1);
@@ -2859,7 +2862,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_decode_row_v1_null_in_not_null_column_returns_schema_out_of_date() {
+    fn test_decode_row_v1_null_in_not_null_column() {
         init_log_for_test();
         let table_id = 1;
         let mut col_1 = new_column_info(1);
