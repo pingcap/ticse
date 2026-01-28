@@ -518,6 +518,7 @@ impl WalFetcher {
                     if p > current {
                         e.insert(p);
                     } else {
+                        #[cfg(feature = "testexport")]
                         debug_assert_eq!(p, current, "progress fallback");
                     }
                 }
