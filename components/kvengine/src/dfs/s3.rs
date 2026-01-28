@@ -242,6 +242,11 @@ impl S3FsCore {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
         config.pool_idle_timeout(Some(options.pool_idle_timeout.0));
+        let endpoint = if endpoint.is_empty() {
+            format!("http://s3.{}.amazonaws.com", region.as_str())
+        } else {
+            endpoint
+        };
         let use_tls = endpoint.starts_with("https");
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
@@ -274,11 +279,6 @@ impl S3FsCore {
             } else {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
-        };
-        let endpoint = if endpoint.is_empty() {
-            format!("http://s3.{}.amazonaws.com", region.as_str())
-        } else {
-            endpoint
         };
         Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only)
     }

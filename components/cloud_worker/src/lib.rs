@@ -46,7 +46,7 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
-use pd_client::PdClient;
+use pd_client::{PdClient, keyspace::init_keyspace_manager};
 use prometheus::labels;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
@@ -202,6 +202,8 @@ fn start_server_impl(
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
+
+    init_keyspace_manager(pd.clone(), &config.pd);
 
     let block_cache = BlockCache::new(
         BlockCacheType::Quick,
