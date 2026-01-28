@@ -1381,7 +1381,7 @@ impl Peer {
             "tag" => self.tag(),
             "initial_status" => initial_status,
         );
-        if let Err(e) = pd_scheduler.schedule(PdTask::UpdateMaxTimestamp {
+        if let Err(e) = pd_scheduler.schedule_force(PdTask::UpdateMaxTimestamp {
             region_id: self.region_id,
             initial_status,
             txn_ext: self.txn_ext.clone(),
@@ -1396,7 +1396,7 @@ impl Peer {
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
         let keyspace_id =
             api_version::ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key());
-        if let Err(e) = pd_scheduler.schedule(PdTask::RoleChanged {
+        if let Err(e) = pd_scheduler.schedule_force(PdTask::RoleChanged {
             region_id: self.region_id,
             keyspace_id,
             role,

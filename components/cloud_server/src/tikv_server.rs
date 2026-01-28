@@ -44,10 +44,12 @@ use kvengine::{
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
+    resource_usage_agent::create_resource_metering_pub_sub,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
+    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
@@ -111,6 +113,8 @@ const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
+const PD_WORKER_PENDING_CAPACITY: usize = 40960;
+
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
@@ -150,6 +154,7 @@ struct Servers {
     server: Server<RaftRouter, resolve::PdStoreAddrResolver>,
     node: Node,
     importer: Arc<SstImporter>,
+    rsmeter_pubsub_service: resource_metering::PubSubService,
 }
 
 impl TikvServer {
@@ -331,6 +336,9 @@ impl TikvServer {
                 overload_protector_worker.run();
             })
             .unwrap();
+
+        init_keyspace_manager(pd_client.clone(), &config.pd);
+
         info!("created tikv server");
         TikvServer {
             config,
@@ -606,7 +614,15 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
-        let pd_worker = LazyWorker::new("pd-worker");
+        // Bound pending tasks to avoid unbounded memory growth when a large number of
+        // regions start (e.g. leader elections + PD heartbeats) or PD is
+        // slow/unavailable.
+        //
+        // This worker is used by raftstore to schedule `PdTask` (region heartbeat, role
+        // change, max-ts sync, etc). Without a limit, tasks are queued in an unbounded
+        // channel and can grow GBs in extreme cases.
+        let pd_worker =
+            LazyWorker::new_with_pending_capacity("pd-worker", PD_WORKER_PENDING_CAPACITY);
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 
@@ -653,9 +669,10 @@ impl TikvServer {
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
             self.config.resource_metering.receiver_address.clone(),
             self.env.clone(),
-            data_sink_reg_handle,
+            data_sink_reg_handle.clone(),
         );
         self.to_stop.push(single_target_worker);
+        let rsmeter_pubsub_service = resource_metering::PubSubService::new(data_sink_reg_handle);
 
         let cfg_manager = resource_metering::ConfigManager::new(
             self.config.resource_metering.clone(),
@@ -819,6 +836,7 @@ impl TikvServer {
             server,
             node,
             importer,
+            rsmeter_pubsub_service,
         });
 
         server_config
@@ -864,6 +882,16 @@ impl TikvServer {
                 &self.config.pessimistic_txn,
             )
             .unwrap_or_else(|e| fatal!("failed to start lock manager: {}", e));
+
+        if servers
+            .server
+            .register_service(create_resource_metering_pub_sub(
+                servers.rsmeter_pubsub_service.clone(),
+            ))
+            .is_some()
+        {
+            fatal!("failed to register resource metering pubsub service");
+        }
 
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));

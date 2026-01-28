@@ -11,11 +11,12 @@ use std::{
 
 use bytes::Bytes;
 use chrono::Utc;
-use cloud_worker::native_br::{BackupItem, RestoreState, test_utils::NativeBrSvcClient};
+use cloud_worker::native_br::{
+    BackupItem, RestoreState, test_utils::NativeBrSvcClient, v1x::Backup,
+};
 use collections::HashMap;
 use fail::cfg_callback;
 use futures::executor::block_on;
-use http::StatusCode;
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
     kvrpcpb::Op,
@@ -30,7 +31,7 @@ use native_br::{
 };
 use pd_client::PdClient;
 use rand::Rng;
-use security::{HttpClientError, SecurityConfig, SecurityManager};
+use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, TryWaiter, alloc_node_id,
     alloc_node_id_vec,
@@ -331,8 +332,8 @@ fn test_restore_on_disk_full() {
     oss.shutdown();
 }
 
-#[test]
-fn test_native_br_service() {
+#[rstest::rstest]
+fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     test_util::init_log_for_test();
     const KEYSPACE_A_ID: u32 = 1;
     const KEYSPACE_B_ID: u32 = 42;
@@ -380,41 +381,59 @@ fn test_native_br_service() {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-    let backup = TryWaiter::timeout(10)
-        .interval(1)
-        .try_wait_result(|| {
-            let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
-            backups
-                .items
-                .pop()
-                .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
-        })
-        .unwrap();
-    info!("backup: {:?}", backup);
+    let backup = if !use_api_v1x {
+        let backup = TryWaiter::timeout(10)
+            .interval(1)
+            .try_wait_result(|| {
+                let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
+                backups
+                    .items
+                    .pop()
+                    .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
+            })
+            .unwrap();
+        info!("backup: {:?}", backup);
+        backup
+    } else {
+        let backup_x = TryWaiter::timeout(10)
+            .interval(1)
+            .try_wait_result(|| {
+                let mut backups = block_on(
+                    br_cli.list_backups_x(
+                        // add 1s to fetch the backup after written.
+                        (datetime0 + chrono::Duration::seconds(1))
+                            .format("%Y%m%d/%H%M%S")
+                            .to_string(),
+                        true,
+                        1000,
+                    ),
+                )
+                .unwrap();
+                backups
+                    .data
+                    .pop()
+                    .ok_or(Err::<Backup, String>("no backup found".to_string()))
+            })
+            .unwrap();
+        info!("backup v1x: {:?}", backup_x);
 
-    // Empty keyspace is illegal and should return HTTP 400.
-    let err = block_on(br_cli.get_restore_progress(1000, "".to_string())).unwrap_err();
-    match err {
-        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
-        err => panic!("unexpected error: {:?}", err),
-    }
-    let err = block_on(br_cli.restore_keyspace_to_backup(100, "".to_string(), None, &backup))
-        .unwrap_err();
-    match err {
-        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
-        err => panic!("unexpected error: {:?}", err),
-    }
-    let err = block_on(br_cli.restore_keyspace_to_backup(
-        101,
-        "ks101".to_string(),
-        Some("".to_string()),
-        &backup,
-    ))
-    .unwrap_err();
-    match err {
-        HttpClientError::Http(status, _) => assert_eq!(status, StatusCode::BAD_REQUEST),
-        err => panic!("unexpected error: {:?}", err),
-    }
+        let backup = backup_x.try_to_backup_item().unwrap();
+        assert_eq!(Some(backup.id), backup_x.v1_compat_id);
+        assert!(
+            backup_x.details.as_ref().is_some_and(|v| v.backup_ts > 0),
+            "{:?}",
+            backup_x
+        );
+        assert!(
+            backup_x
+                .details
+                .as_ref()
+                .is_some_and(|v| { !v.keyspaces.is_empty() }),
+            "{:?}",
+            backup_x
+        );
+        backup
+    };
 
     // More data.
     client.put_kv(

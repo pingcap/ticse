@@ -53,6 +53,8 @@ struct ServiceContext {
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
+    // Throttle injection: returns HTTP 429 (Too Many Requests).
+    throttle_count: Arc<AtomicU32>,
 }
 
 impl ServiceContext {
@@ -105,6 +107,26 @@ impl ServiceContext {
     fn should_fail(&self) -> bool {
         self.fail_all.load(Ordering::Relaxed)
     }
+
+    /// Check if request should be throttled. Returns 429 (Too Many Requests) if
+    /// so.
+    fn maybe_throttle(&self) -> Option<Response<Body>> {
+        // Atomically decrement only if count > 0 to avoid race conditions.
+        let res = self
+            .throttle_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                if count > 0 { Some(count - 1) } else { None }
+            });
+        if res.is_err() {
+            return None;
+        }
+        Some(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(Body::from("QpsLimitExceeded"))
+                .unwrap(),
+        )
+    }
 }
 
 pub struct ObjectStorageService {
@@ -119,6 +141,8 @@ pub struct ObjectStorageService {
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
+    // Throttle injection: returns 429.
+    throttle_count: Arc<AtomicU32>,
 }
 
 impl ObjectStorageService {
@@ -141,6 +165,7 @@ impl ObjectStorageService {
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
+            throttle_count: Default::default(),
         }
     }
 
@@ -161,6 +186,11 @@ impl ObjectStorageService {
     /// Force all OSS operations to fail fast with 500. Useful for tests.
     pub fn set_fail_all(&self, fail: bool) {
         self.fail_all.store(fail, Ordering::Relaxed);
+    }
+
+    /// Configure mock S3 to return 429 for the next `count` requests.
+    pub fn set_throttle(&self, count: u32) {
+        self.throttle_count.store(count, Ordering::Relaxed);
     }
 
     // Set rate as `0` to disable rate limit.
@@ -643,6 +673,10 @@ impl ObjectStorageService {
     }
 
     async fn service(ctx: Arc<ServiceContext>, req: Request<Body>) -> HttpResult {
+        // Check for throttle injection first.
+        if let Some(throttle_resp) = ctx.maybe_throttle() {
+            return Ok(throttle_resp);
+        }
         if ctx.should_fail() {
             return Ok(Self::internal_error("fail_all enabled".to_string()));
         }
@@ -716,6 +750,7 @@ impl ObjectStorageService {
             read_limiter: self.read_limiter.clone(),
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
+            throttle_count: self.throttle_count.clone(),
         });
         let make_svc = make_service_fn(move |_conn| {
             let ctx = ctx.clone();
@@ -834,9 +869,10 @@ mod tests {
     use futures::future::join_all;
     use kvengine::{
         dfs,
-        dfs::{FileType, Options, new_dfs_from_config},
+        dfs::{DFSConnOptions, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     };
     use rand::prelude::*;
+    use tikv_util::time::Instant;
 
     use super::*;
 
@@ -1279,6 +1315,69 @@ mod tests {
                 .unwrap_err();
             assert_matches!(err, dfs::Error::ReadOnly);
         });
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    /// Test S3 client retries with exponential backoff on 429 (Too Many
+    /// Requests) errors.
+    ///
+    /// T1: Configure OSS to return 429 for next 2 requests
+    /// T2: Create file (should retry with exponential backoff, then succeed)
+    /// T3: Verify data integrity
+    #[test]
+    fn test_oss_retry_exponential_backoff() {
+        test_util::init_log_for_test();
+
+        let base_dir = tempfile::Builder::new()
+            .prefix("test_oss_exp_backoff_")
+            .tempdir()
+            .unwrap();
+
+        let mut oss = ObjectStorageService::new(base_dir.path());
+        oss.start_server();
+
+        let s3fs = S3Fs::new(
+            "oss_test".to_string(),
+            format!("http://127.0.0.1:{}", oss.port()),
+            "admin".to_string(),
+            "admin".to_string(),
+            "local".to_string(),
+            "cse_test".to_string(),
+            DFSConnOptions::default(),
+            false,
+        );
+
+        let runtime = s3fs.get_runtime();
+        let file_id = 54321u64;
+        let write_data = Bytes::from(b"test_exp_backoff_data".to_vec());
+
+        // T1: Configure OSS to return 429 for next 2 requests.
+        oss.set_throttle(2);
+
+        // T2: Create file with exponential backoff retry.
+        // retry_cnt=1: 2^1 * 500ms = 1000ms
+        // retry_cnt=2: 2^2 * 500ms = 2000ms
+        // Total: ~3000ms
+        let start = Instant::now_coarse();
+        runtime
+            .block_on(s3fs.create(file_id, write_data.clone(), Options::default()))
+            .unwrap();
+        let elapsed = start.saturating_elapsed();
+
+        // Verify exponential backoff timing (~3s with some variance).
+        assert!(
+            elapsed >= Duration::from_millis(2500),
+            "expected >= 2500ms exponential backoff, got {:?}",
+            elapsed
+        );
+
+        // T3: Verify data integrity.
+        let read_data = runtime
+            .block_on(s3fs.read_file(file_id, Options::default()))
+            .unwrap();
+        assert_eq!(write_data, read_data);
 
         drop(s3fs);
         oss.graceful_shutdown();
