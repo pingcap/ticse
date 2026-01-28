@@ -19,7 +19,7 @@ use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use kvengine::{
-    CF_NAMES, GLOBAL_SHARD_END_KEY, Shard,
+    CF_NAMES, Shard,
     context::IaCtx,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
@@ -28,7 +28,6 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::{Peers, SyncRegionResponse},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -45,7 +44,7 @@ use schema::schema::StorageClass;
 use tikv_util::{
     codec::bytes::decode_bytes,
     debug, error, info,
-    store::{QueryStats, find_peer},
+    store::QueryStats,
     sys::disk::get_disks_stats,
     time::UnixSecs,
     timer::GLOBAL_TIMER_HANDLE,
@@ -147,17 +146,6 @@ pub enum PdTask {
         txn_ext: Arc<TxnExt>,
     },
     UpdateSafeTs,
-    SyncRegion {
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
-    SyncRegionById {
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
     RoleChanged {
         region_id: u64,
         keyspace_id: Option<u32>,
@@ -362,17 +350,6 @@ impl Display for PdTask {
                 region_id
             ),
             PdTask::UpdateSafeTs => write!(f, "update safe ts"),
-            PdTask::SyncRegion { start, end, .. } => {
-                write!(
-                    f,
-                    "sync region, range: [{}, {})",
-                    log_wrappers::Value(start),
-                    log_wrappers::Value(end)
-                )
-            }
-            PdTask::SyncRegionById { region_id, .. } => {
-                write!(f, "sync region by id: {}", region_id)
-            }
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,
@@ -393,7 +370,6 @@ impl Display for PdTask {
 
 pub struct PdRunner {
     store_id: u64,
-    cluster_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
@@ -463,10 +439,8 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
-        let cluster_id = pd_client.get_cluster_id().unwrap();
         PdRunner {
             store_id,
-            cluster_id,
             pd_client,
             router,
             is_hb_receiver_scheduled: false,
@@ -1432,85 +1406,6 @@ impl PdRunner {
             .or_insert_with(|| ReportBucket::new(buckets));
     }
 
-    fn handle_sync_region(
-        &self,
-        start: Vec<u8>,
-        mut end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        if end.is_empty() {
-            end.extend_from_slice(GLOBAL_SHARD_END_KEY);
-        }
-        let regions = self.region_map.scan_regions(start, end, limit, reverse);
-        let resp = self.make_sync_region_resp(regions);
-        callback(resp);
-    }
-
-    fn handle_sync_region_by_id(
-        &self,
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        let region = self.region_map.regions.get(&region_id);
-        let resp = self.make_sync_region_resp(region.into_iter().collect());
-        callback(resp);
-    }
-
-    fn make_sync_region_resp(&self, regions: Vec<&Region>) -> SyncRegionResponse {
-        let mut resp_regions = Vec::with_capacity(regions.len());
-        let mut resp_stats = Vec::with_capacity(regions.len());
-        let mut resp_leaders = Vec::with_capacity(regions.len());
-        let mut resp_buckets = Vec::with_capacity(regions.len());
-        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
-        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
-        for region in regions {
-            resp_regions.push(region.clone());
-            // The stats is used along with region, we need to push a default one if not
-            // found.
-            let mut region_stat = pdpb::RegionStat::new();
-            let mut down_peers = pdpb::PeersStats::new();
-            let mut pending_peers = Peers::new();
-            if let Some(stats) = self.region_peers.get(&region.id) {
-                region_stat.set_bytes_read(stats.read_bytes);
-                region_stat.set_keys_read(stats.read_keys);
-                region_stat.set_bytes_written(stats.last_region_report_written_bytes);
-                region_stat.set_keys_written(stats.last_region_report_written_keys);
-                down_peers.peers = stats.down_peers.clone().into();
-                pending_peers.peers = stats.pending_peers.clone().into();
-            }
-            resp_stats.push(region_stat);
-            resp_down_peers.push(down_peers);
-            resp_pending_peers.push(pending_peers);
-            let leader_peer = find_peer(region, self.store_id)
-                .cloned()
-                .unwrap_or_default();
-            resp_leaders.push(leader_peer);
-            if !self.region_buckets.is_empty() {
-                // If there is any bucket, then all regions must push a bucket even if it's not
-                // reported yet.
-                let mut bucket = metapb::Buckets::new();
-                if let Some(report_bucket) = self.region_buckets.get(&region.id) {
-                    bucket.set_region_id(region.id);
-                    bucket.set_version(report_bucket.current_stat.meta.version);
-                    bucket.set_keys(report_bucket.current_stat.meta.keys.clone().into());
-                    bucket.set_stats(report_bucket.current_stat.stats.clone());
-                }
-                resp_buckets.push(bucket);
-            }
-        }
-        let mut resp = SyncRegionResponse::new();
-        resp.mut_header().set_cluster_id(self.cluster_id);
-        resp.set_regions(resp_regions.into());
-        resp.set_region_leaders(resp_leaders.into());
-        resp.set_region_stats(resp_stats.into());
-        resp.set_buckets(resp_buckets.into());
-        resp.set_down_peers(resp_down_peers.into());
-        resp.set_pending_peers(resp_pending_peers.into());
-        resp
-    }
-
     fn handle_role_changed(&mut self, region_id: u64, keyspace_id: Option<u32>, role: StateRole) {
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
@@ -1670,21 +1565,6 @@ impl Runnable for PdRunner {
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
             PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
-            PdTask::SyncRegion {
-                start,
-                end,
-                limit,
-                reverse,
-                callback,
-            } => {
-                self.handle_sync_region(start, end, limit, reverse, callback);
-            }
-            PdTask::SyncRegionById {
-                region_id,
-                callback,
-            } => {
-                self.handle_sync_region_by_id(region_id, callback);
-            }
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,

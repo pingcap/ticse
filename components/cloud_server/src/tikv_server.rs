@@ -113,6 +113,8 @@ const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
+const PD_WORKER_PENDING_CAPACITY: usize = 40960;
+
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
@@ -612,7 +614,15 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
-        let pd_worker = LazyWorker::new("pd-worker");
+        // Bound pending tasks to avoid unbounded memory growth when a large number of
+        // regions start (e.g. leader elections + PD heartbeats) or PD is
+        // slow/unavailable.
+        //
+        // This worker is used by raftstore to schedule `PdTask` (region heartbeat, role
+        // change, max-ts sync, etc). Without a limit, tasks are queued in an unbounded
+        // channel and can grow GBs in extreme cases.
+        let pd_worker =
+            LazyWorker::new_with_pending_capacity("pd-worker", PD_WORKER_PENDING_CAPACITY);
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 

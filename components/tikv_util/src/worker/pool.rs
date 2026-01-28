@@ -178,8 +178,17 @@ pub struct LazyWorker<T: Display + Send + 'static> {
 
 impl<T: Display + Send + 'static> LazyWorker<T> {
     pub fn new<S: Into<String>>(name: S) -> LazyWorker<T> {
+        Self::new_with_pending_capacity(name, usize::MAX)
+    }
+
+    pub fn new_with_pending_capacity<S: Into<String>>(
+        name: S,
+        pending_capacity: usize,
+    ) -> LazyWorker<T> {
         let name = name.into();
-        let worker = Worker::new(name.clone());
+        let worker = Builder::new(name.clone())
+            .pending_capacity(pending_capacity)
+            .create();
         worker.lazy_build(name)
     }
 

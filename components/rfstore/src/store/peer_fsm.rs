@@ -1416,7 +1416,13 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: Callback::None,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            error!(
+                "failed to schedule ask batch split";
+                "tag" => self.peer.tag(),
+                "err" => ?e,
+            );
+        }
     }
 
     // TODO: support async (or split by block keys ?)
@@ -1492,7 +1498,20 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: cb,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            error!(
+                "failed to schedule ask batch split";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "err" => ?e,
+            );
+            let err = e.to_string();
+            if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                let schedule_err: Box<dyn std::error::Error + Send + Sync> =
+                    box_err!("failed to schedule ask batch split: {}", err);
+                callback.invoke_with_response(message_error(schedule_err));
+            }
+        }
     }
 
     pub(crate) fn validate_split_region(
