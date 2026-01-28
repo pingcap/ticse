@@ -30,8 +30,11 @@
   tracking updates.
 - `delegate.rs` keeps per-region request state, buffered events, and the region
   resolver used for resolved-ts.
-- `wal.rs` fetches WAL progress targets (rfengine or backup) and queues them for
-  syncing.
+- `wal.rs` defines WAL target selection (`WalTargetFetcher`) and WAL config.
+- `wal_fetcher.rs` fetches WAL bytes for targets, spools results, and emits
+  `FetchedWalsBatch` to the worker.
+- `wal_spool.rs` manages per-store WAL spool/cache directories under the worker
+  dir (and best-effort cleanup on startup).
 - `safepoint.rs` synchronizes changefeed checkpoints with PD service safepoints.
 - `scheduler.rs` is the HTTP front door that forwards to TiCDC and schedules
   internal tasks.
@@ -46,6 +49,8 @@
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged
   engine.
+- It cleans up stale WAL spool/cache directories from previous runs (best
+  effort).
 - It creates a gRPC server exposing `ChangeData` and `Tikv` services.
 - It initializes `CdcApplyObserver` and wires it into the merged_engine apply
   pipeline.
@@ -60,8 +65,8 @@
 - When there are new events or a sync tick, it emits resolved-ts and attempts
   to advance merged_engine.
 - When a WAL target completes, it updates `last_update_ts` and notifies
-  `WalFetcher` (via a `Synced` fetch request) so it can advance to the next
-  target.
+  `WalFetcher` (via `appended_target_ts` in a fetch request) so it can advance
+  to the next target.
 
 ## Threading and runtime model
 - The main loop is synchronous, but it spawns async tasks for IO and scans.
@@ -282,26 +287,40 @@
 - The tolerance is configurable and must match backup metadata semantics.
 - If the number of missing stores exceeds tolerance, replication stops.
 
-## Store WAL update pipeline
+## WAL fetching and apply pipeline
+### Worker / WalFetcher handshake
+- The worker drives `WalFetcher` by sending `WalFetcherRequest::Fetch`.
+- The request includes the current merged store progresses and an optional
+  `appended_target_ts` to acknowledge that a target has been appended.
+- `WalFetcher` turns the active `WalTarget` into a `FetchedWalsBatch` and sends
+  it back to the worker (with an optional `advance_to` timestamp).
+- After appending a batch, the worker sends the next fetch request immediately
+  (before `sync_merged`) so fetching can overlap with apply.
+
 ### Ordering stores for update
 - `get_decreasing_stores_lag` sorts stores by lag (epoch, then offset).
-- The worker pulls the most lagging stores first to converge faster.
+- `WalFetcher` selects a subset of stores per batch in round-robin order so no
+  single store can starve others.
 - Lag is computed against merged_engine's stored progress, not PD.
 - If a store appears in a fetched target but does not yet exist in the merged_engine
   manifest (e.g. scale-out), the worker initializes its progress to `(epoch=1,
   offset=0)` on first apply so `MergedEngine::update_wal` has a baseline.
 
 ### Global WAL size limit
-- `update_stores_wal_size_limit` caps total WAL bytes applied per sync cycle.
-- If the limit is reached, the target is treated as partially synced and will
-  be retried in the next cycle.
-- This bounds memory and apply latency, and prevents long sync stalls.
+- `wal.update_stores_wal_size_limit` bounds the expected total WAL bytes fetched
+  in a batch.
+- `WalFetcher` derives fetch concurrency from
+  `wal.update_stores_wal_size_limit / wal.tikv_rfengine_wal_size` and clamps it
+  by `wal.max_fetch_concurrency`.
+- This bounds in-flight WAL and prevents long single-cycle stalls.
 
 ### Fetching WAL from a store
 - For each store and epoch, the WAL fetcher requests WAL chunks via the store HTTP
   endpoint `/rfengine/wal_chunk`.
 - The request includes `start_off` and `end_off`, where `end_off` may be zero
   (read to end) depending on epoch.
+- Store responses are streamed directly into temporary spool files under the
+  worker directory to avoid large in-memory buffers.
 - If the store responds `GONE`, the WAL fetcher falls back to DFS for that epoch.
 
 ### Fetching WAL from DFS
@@ -397,7 +416,9 @@
 ## Backpressure and resource control
 - CDC channels are memory-quotad to prevent unbounded buffering.
 - Incremental scans are capped by a global semaphore.
-- WAL updates are capped by a per-cycle byte limit.
+- WAL targets are capped by a bounded channel (`MAX_PENDING_TARGETS`).
+- WAL fetches are capped by `wal.max_fetch_concurrency` and the
+  `wal.update_stores_wal_size_limit`-derived batch sizing.
 - These limits prevent cascade failures when TiCDC or upstream stores are slow.
 
 ## Error handling patterns and invariants
