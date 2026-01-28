@@ -2,28 +2,40 @@
 
 //! Verification logic for stress test.
 //!
-//! After crash recovery, verifies that all keys in RefStore exist in TiKV
-//! with matching values. Keys found in pending files are skipped.
+//! This module provides all validation after crash recovery:
+//! - Test Oracle Verification: RefStore vs TiKV consistency
+//! - State Validation: LSM tree structure invariants
+//! - Log Validation: ERROR/WARN log scanning with allowlist
 
 use std::{
     collections::HashSet,
+    fs::{self, File},
+    io::{BufRead, BufReader},
     path::Path,
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
+use bytes::Bytes;
+use kvengine::dfs::{self, FileType};
 use kvproto::kvrpcpb;
+use serde::Deserialize;
 use test_cloud_server::{
     client::{ClusterClient, Error as ClientError},
     txn::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
 use crate::{
-    cluster::StressCluster, log_validator, pending::load_pending_keys, refstore::RefStore,
-    state_validator, workload::USER_KEY_PREFIX,
+    cluster::StressCluster,
+    oracle::{load_pending_keys, RefStore},
+    workload::USER_KEY_PREFIX,
 };
+
+// =============================================================================
+// Test Oracle Verification (RefStore vs TiKV)
+// =============================================================================
 
 /// Result of data verification.
 pub struct ValidationResult {
@@ -79,7 +91,6 @@ impl LockAwareReader {
 
     fn read(&mut self, key: &[u8]) -> Result<ReadOutcome> {
         if !self.allow_locked_skips {
-            // Keep strict modes fail-fast and avoid mutating cluster state.
             return self.read_strict(key);
         }
         self.read_with_lock_resolution(key)
@@ -216,10 +227,8 @@ pub fn verify_data(
     }
 
     // Direction 2: TiKV→RefStore (detect phantom writes).
-    // Scan all stress keys from TiKV and verify each exists in RefStore.
-    // Skip if direction 1 found no committed data (scan would also find nothing).
     let phantom_checked = if checked > 0 {
-        verify_no_phantom_writes(cluster, &refstore, &pending_keys, &mut mismatches)?
+        verify_no_phantom_writes(cluster, refstore, &pending_keys, &mut mismatches)?
     } else {
         0
     };
@@ -247,9 +256,6 @@ fn push_mismatch(
 }
 
 /// Verify TiKV has no phantom writes (keys that RefStore doesn't know about).
-///
-/// Scans all stress keys from TiKV and checks each exists in RefStore.
-/// Keys in pending are excluded (their state is uncertain after crash).
 fn verify_no_phantom_writes(
     cluster: &StressCluster,
     refstore: &RefStore,
@@ -261,9 +267,6 @@ fn verify_no_phantom_writes(
     let mut end_key = start_key.clone();
     end_key.push(0xFF);
 
-    // Use a small batch and short time budget. The scan may hit regions
-    // recovering after crash which could timeout at 30s each. Limit total
-    // time to avoid bloating test runtime.
     const SCAN_BATCH: usize = 500;
     const TIME_BUDGET: Duration = Duration::from_secs(10);
     let scan_start = Instant::now();
@@ -283,8 +286,6 @@ fn verify_no_phantom_writes(
         let batch = match cluster.scan(&cursor, &end_key, SCAN_BATCH, false) {
             Ok(b) => b,
             Err(e) => {
-                // Scan may timeout on regions still recovering after crash.
-                // This is non-fatal: direction 1 already validated data consistency.
                 warn!(
                     "Phantom write scan incomplete";
                     "checked_so_far" => checked,
@@ -314,7 +315,6 @@ fn verify_no_phantom_writes(
         if batch.len() < SCAN_BATCH {
             break;
         }
-        // Move cursor past the last key for next batch.
         cursor = batch.last().unwrap().0.clone();
         cursor.push(0x00);
     }
@@ -338,12 +338,437 @@ fn verify_no_phantom_writes(
     Ok(checked)
 }
 
+// =============================================================================
+// LSM Structure Validation
+// =============================================================================
+
+/// Column family indices matching kvengine::mvcc constants.
+const WRITE_CF: usize = 0;
+const LOCK_CF: usize = 1;
+const EXTRA_CF: usize = 2;
+
+/// Maximum levels per CF: [WRITE_CF=3, LOCK_CF=2, EXTRA_CF=1]
+const CF_LEVELS: [usize; 3] = [3, 2, 1];
+
+/// CF names for logging.
+const CF_NAMES: [&str; 3] = ["write", "lock", "extra"];
+
+/// Result of state validation.
+pub struct LsmValidationResult {
+    pub checks_passed: usize,
+    pub shards_checked: usize,
+    pub sst_files_checked: usize,
+    pub metadata_checks_passed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Validate state consistency after crash recovery.
+pub fn validate_lsm_structure(cluster: &StressCluster) -> Result<LsmValidationResult> {
+    let mut result = LsmValidationResult {
+        checks_passed: 0,
+        shards_checked: 0,
+        sst_files_checked: 0,
+        metadata_checks_passed: 0,
+        errors: Vec::new(),
+    };
+
+    let kvengine = cluster.get_kvengine()?;
+    let rfengine = cluster.get_rfengine()?;
+    let fs = kvengine.core.fs.clone();
+    let fs_runtime = fs.get_runtime();
+    let mut shard_ids = HashSet::new();
+
+    for shard in kvengine.shards() {
+        if !shard.is_active() {
+            continue;
+        }
+        result.shards_checked += 1;
+        let shard_id = shard.id;
+        shard_ids.insert(shard_id);
+
+        for cf in [WRITE_CF, LOCK_CF, EXTRA_CF] {
+            let levels_files = kvengine.get_cf_levels_files(shard_id, cf);
+
+            for (level_idx, files) in levels_files.iter().enumerate() {
+                if level_idx == 0 || files.is_empty() {
+                    continue;
+                }
+                if level_idx > CF_LEVELS[cf] {
+                    continue;
+                }
+
+                check_level_overlaps(files, shard_id, CF_NAMES[cf], level_idx, &mut result);
+                result.checks_passed += 1;
+            }
+        }
+
+        let sst_files: HashSet<u64> = shard.get_all_sst_files().into_iter().collect();
+        for file_id in sst_files {
+            let local_path = kvengine
+                .core
+                .opts
+                .local_dir
+                .join(format!("{:016x}.sst", file_id));
+            if local_path.exists() {
+                result.sst_files_checked += 1;
+                continue;
+            }
+            let opts = dfs::Options::default()
+                .with_shard(shard.id, shard.ver)
+                .with_type(FileType::Sst);
+            match fs_runtime.block_on(fs.exists(file_id, opts)) {
+                Ok(true) => {
+                    result.sst_files_checked += 1;
+                }
+                Ok(false) => {
+                    result.errors.push(format!(
+                        "SST file missing: shard={} file_id={}",
+                        shard_id, file_id
+                    ));
+                }
+                Err(err) => {
+                    result.errors.push(format!(
+                        "SST existence check failed: shard={} file_id={} err={:?}",
+                        shard_id, file_id, err
+                    ));
+                }
+            }
+        }
+    }
+
+    let rf_region_ids: HashSet<u64> = rfengine
+        .get_region_peer_map()
+        .into_keys()
+        .filter(|id| *id != 0)
+        .collect();
+    for shard_id in &shard_ids {
+        if rf_region_ids.contains(shard_id) {
+            result.metadata_checks_passed += 1;
+        } else {
+            result.errors.push(format!(
+                "rfengine missing region metadata for shard {}",
+                shard_id
+            ));
+        }
+    }
+    for region_id in &rf_region_ids {
+        if !shard_ids.contains(region_id) {
+            result.errors.push(format!(
+                "kvengine missing shard for rfengine region {}",
+                region_id
+            ));
+        }
+    }
+
+    info!(
+        "State validation complete";
+        "shards_checked" => result.shards_checked,
+        "lsm_checks_passed" => result.checks_passed,
+        "sst_files_checked" => result.sst_files_checked,
+        "metadata_checks_passed" => result.metadata_checks_passed,
+        "errors" => result.errors.len()
+    );
+
+    if !result.errors.is_empty() {
+        bail!(
+            "State validation failed with {} errors:\n{}",
+            result.errors.len(),
+            result.errors.join("\n")
+        );
+    }
+
+    Ok(result)
+}
+
+fn check_level_overlaps(
+    files: &[(u64, Bytes, Bytes)],
+    shard_id: u64,
+    cf_name: &str,
+    level_idx: usize,
+    result: &mut LsmValidationResult,
+) {
+    if files.len() < 2 {
+        return;
+    }
+
+    for i in 0..(files.len() - 1) {
+        let (file_id_i, _, biggest_i) = &files[i];
+        let (file_id_i1, smallest_i1, _) = &files[i + 1];
+
+        if biggest_i >= smallest_i1 {
+            let error = format!(
+                "LSM overlap detected: shard={} cf={} level={} \
+                 file[{}].biggest_key({:?}) >= file[{}].smallest_key({:?})",
+                shard_id,
+                cf_name,
+                level_idx,
+                file_id_i,
+                String::from_utf8_lossy(biggest_i.as_ref()),
+                file_id_i1,
+                String::from_utf8_lossy(smallest_i1.as_ref()),
+            );
+            error!("{}", error);
+            result.errors.push(error);
+        }
+    }
+}
+
+// =============================================================================
+// Log Validation
+// =============================================================================
+
+/// Log validation allowlist configuration.
+#[derive(Debug, Deserialize, Default)]
+pub struct LogAllowList {
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl LogAllowList {
+    fn default_with_stress_patterns() -> Self {
+        Self {
+            errors: vec![
+                "injected sst write error".to_string(),
+                "injected sst sync error".to_string(),
+                "injected sst read error".to_string(),
+                "injected file rename error".to_string(),
+                "injected file delete error".to_string(),
+                "kvengine_sync_dir_error".to_string(),
+                "injected states write error".to_string(),
+                "injected rlog write error".to_string(),
+                "injected manifest update error".to_string(),
+                "injected wal read error".to_string(),
+                "injected wal write error".to_string(),
+                "injected wal sync error".to_string(),
+                "rfengine persist failed, stopping store".to_string(),
+                "injected: local_file_gc_remove_error".to_string(),
+                "failpoint triggered".to_string(),
+                "region not found".to_string(),
+                "not leader".to_string(),
+                "epoch not match".to_string(),
+                "stale command".to_string(),
+                "connection refused".to_string(),
+                "broken pipe".to_string(),
+            ],
+            warnings: vec![
+                "retry send message".to_string(),
+                "raft message dropped".to_string(),
+                "snapshot is stale".to_string(),
+                "region is merging".to_string(),
+                "peer not found".to_string(),
+            ],
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.errors.extend(other.errors);
+        self.warnings.extend(other.warnings);
+    }
+}
+
+/// Result of log validation.
+#[derive(Debug)]
+pub struct LogValidationResult {
+    pub total_lines: usize,
+    pub errors_found: usize,
+    pub warnings_found: usize,
+    pub allowlisted: usize,
+    pub unexpected_errors: Vec<String>,
+}
+
+/// Validate TiKV logs against allowlist.
+pub fn validate_logs(
+    cluster: &StressCluster,
+    allowlist_path: Option<&Path>,
+) -> Result<LogValidationResult> {
+    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
+    let log_path = cluster.tikv_log_path();
+
+    if !log_path.exists() {
+        info!(
+            "Log file not found, skipping log validation";
+            "path" => ?log_path,
+            "note" => "logs may be going to stdout in test environment"
+        );
+        return Ok(LogValidationResult {
+            total_lines: 0,
+            errors_found: 0,
+            warnings_found: 0,
+            allowlisted: 0,
+            unexpected_errors: Vec::new(),
+        });
+    }
+
+    let file =
+        File::open(&log_path).with_context(|| format!("failed to open log file {:?}", log_path))?;
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    info!("Validating log file"; "path" => ?log_path, "size_bytes" => file_size);
+
+    let reader = BufReader::new(file);
+    parse_and_validate_reader(reader, &allowlist)
+}
+
+/// Validate log content directly (for testing).
+pub fn validate_log_content(
+    log_content: &str,
+    allowlist_path: Option<&Path>,
+) -> Result<LogValidationResult> {
+    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
+    parse_and_validate(log_content, &allowlist)
+}
+
+fn load_allowlist(path: &Path) -> Result<LogAllowList> {
+    if !path.exists() {
+        return Ok(LogAllowList::default());
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read allowlist from {:?}", path))?;
+    toml::from_str(&content).with_context(|| format!("failed to parse allowlist from {:?}", path))
+}
+
+fn load_allowlist_with_defaults(allowlist_path: Option<&Path>) -> Result<LogAllowList> {
+    let mut allowlist = if let Some(path) = allowlist_path {
+        load_allowlist(path).context("failed to load allowlist")?
+    } else {
+        LogAllowList::default()
+    };
+    allowlist.merge(LogAllowList::default_with_stress_patterns());
+    Ok(allowlist)
+}
+
+fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<LogValidationResult> {
+    let error_patterns = lowercased_patterns(&allowlist.errors);
+    let warning_patterns = lowercased_patterns(&allowlist.warnings);
+    let mut result = LogValidationResult {
+        total_lines: 0,
+        errors_found: 0,
+        warnings_found: 0,
+        allowlisted: 0,
+        unexpected_errors: Vec::new(),
+    };
+
+    for line in log_content.lines() {
+        check_log_line(line, &error_patterns, &warning_patterns, &mut result);
+    }
+
+    finalize_result(result)
+}
+
+fn parse_and_validate_reader<R: BufRead>(
+    reader: R,
+    allowlist: &LogAllowList,
+) -> Result<LogValidationResult> {
+    let error_patterns = lowercased_patterns(&allowlist.errors);
+    let warning_patterns = lowercased_patterns(&allowlist.warnings);
+    let mut result = LogValidationResult {
+        total_lines: 0,
+        errors_found: 0,
+        warnings_found: 0,
+        allowlisted: 0,
+        unexpected_errors: Vec::new(),
+    };
+
+    for line_result in reader.lines() {
+        let line = match line_result {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        check_log_line(&line, &error_patterns, &warning_patterns, &mut result);
+    }
+
+    finalize_result(result)
+}
+
+fn check_log_line(
+    line: &str,
+    error_patterns: &HashSet<String>,
+    warning_patterns: &HashSet<String>,
+    result: &mut LogValidationResult,
+) {
+    result.total_lines += 1;
+
+    if line.contains("[ERROR]") || line.contains("[CRIT]") {
+        result.errors_found += 1;
+        let lower_line = line.to_lowercase();
+        let is_allowed = error_patterns
+            .iter()
+            .any(|pattern| lower_line.contains(pattern.as_str()));
+        if is_allowed {
+            result.allowlisted += 1;
+        } else {
+            result.unexpected_errors.push(line.to_string());
+        }
+    }
+
+    if line.contains("[WARN]") {
+        result.warnings_found += 1;
+        let lower_line = line.to_lowercase();
+        let is_allowed = warning_patterns
+            .iter()
+            .any(|pattern| lower_line.contains(pattern.as_str()));
+        if is_allowed {
+            result.allowlisted += 1;
+        } else {
+            result.unexpected_errors.push(line.to_string());
+        }
+    }
+}
+
+fn finalize_result(result: LogValidationResult) -> Result<LogValidationResult> {
+    info!(
+        "Log validation complete";
+        "total_lines" => result.total_lines,
+        "errors_found" => result.errors_found,
+        "warnings_found" => result.warnings_found,
+        "allowlisted" => result.allowlisted,
+        "unexpected" => result.unexpected_errors.len()
+    );
+
+    if !result.unexpected_errors.is_empty() {
+        error!(
+            "Unexpected log errors/warnings found";
+            "count" => result.unexpected_errors.len()
+        );
+
+        for (i, err) in result.unexpected_errors.iter().take(10).enumerate() {
+            error!(
+                "Unexpected log entry";
+                "index" => i + 1,
+                "content" => err.as_str()
+            );
+        }
+
+        if result.unexpected_errors.len() > 10 {
+            error!(
+                "Additional unexpected entries omitted";
+                "remaining" => result.unexpected_errors.len() - 10
+            );
+        }
+
+        bail!(
+            "Log validation failed: {} unexpected errors/warnings",
+            result.unexpected_errors.len()
+        );
+    }
+
+    Ok(result)
+}
+
+fn lowercased_patterns(patterns: &[String]) -> HashSet<String> {
+    patterns
+        .iter()
+        .map(|pattern| pattern.to_lowercase())
+        .collect()
+}
+
+// =============================================================================
+// Combined Validation Entry Point
+// =============================================================================
+
 /// Run all 3 kinds of validation after crash recovery.
-///
-/// 1. Test Oracle Verification - verify RefStore vs TiKV consistency
-/// 2. State Validation - check internal state consistency (currently: LSM tree
-///    invariants)
-/// 3. Log Validation - scan ERROR/WARN logs with allowlist filtering
 pub fn validate_all(
     refstore: &RefStore,
     cluster: &StressCluster,
@@ -371,7 +796,7 @@ pub fn validate_all(
 
     // Kind 2: State Validation
     info!("Running State validation (LSM structure)...");
-    let lsm_result = state_validator::validate_lsm_structure(cluster)?;
+    let lsm_result = validate_lsm_structure(cluster)?;
     info!(
         "State validation passed";
         "shards_checked" => lsm_result.shards_checked,
@@ -382,7 +807,7 @@ pub fn validate_all(
 
     // Kind 3: Log Validation
     info!("Running Log validation...");
-    let log_result = log_validator::validate_logs(cluster, log_allowlist_path)?;
+    let log_result = validate_logs(cluster, log_allowlist_path)?;
     info!(
         "Log validation passed";
         "total_lines" => log_result.total_lines,
@@ -392,4 +817,50 @@ pub fn validate_all(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cf_constants() {
+        assert_eq!(WRITE_CF, 0);
+        assert_eq!(LOCK_CF, 1);
+        assert_eq!(EXTRA_CF, 2);
+        assert_eq!(CF_LEVELS[WRITE_CF], 3);
+        assert_eq!(CF_LEVELS[LOCK_CF], 2);
+        assert_eq!(CF_LEVELS[EXTRA_CF], 1);
+    }
+
+    #[test]
+    fn test_parse_error_log() {
+        let log = r#"
+2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
+2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
+2026/01/18 12:00:02.789 peer.rs:200: [ERROR] unexpected error; msg => something bad
+"#;
+        let allowlist = LogAllowList::default_with_stress_patterns();
+        let result = parse_and_validate(log, &allowlist).unwrap_err();
+        assert!(result.to_string().contains("unexpected errors"));
+    }
+
+    #[test]
+    fn test_all_allowlisted() {
+        let log = r#"
+2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
+2026/01/18 12:00:00.124 dfs.rs:496: [ERROR] IO error: injected: kvengine_sync_dir_error; file_id => 42
+2026/01/18 12:00:00.125 gc.rs:110: [ERROR] local file gc kv files failed Io { err: Custom { kind: Other, error: "injected: local_file_gc_remove_error" }, ctx: "gc.sst.remove_file" }
+2026/01/18 12:00:00.126 peer_worker.rs:860: [ERROR] rfengine persist failed, stopping store; store_id => 1
+2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
+2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
+"#;
+        let allowlist = LogAllowList::default_with_stress_patterns();
+        let result = parse_and_validate(log, &allowlist).unwrap();
+
+        assert_eq!(result.errors_found, 4);
+        assert_eq!(result.warnings_found, 1);
+        assert_eq!(result.allowlisted, 5);
+        assert!(result.unexpected_errors.is_empty());
+    }
 }

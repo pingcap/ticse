@@ -140,16 +140,11 @@ extern crate slog_global;
 mod cluster;
 mod config;
 mod error_injection;
-mod ingest_helper;
-mod log_validator;
-mod pending;
-mod refstore;
+mod oracle;
 mod report;
-mod state_validator;
 #[cfg(test)]
 mod tests;
 mod validator;
-mod value;
 mod worker;
 mod workload;
 
@@ -161,9 +156,9 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use pending::clear_pending_dir;
+use oracle::clear_pending_dir;
 use rand::Rng;
-use refstore::RefStore;
+use oracle::RefStore;
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,

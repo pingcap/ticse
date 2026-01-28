@@ -1,54 +1,22 @@
 # Stress Test Framework
 
-## 1. Module Overview
+## 1. Modules
+| Module | Lines | Responsibility |
+|--------|-------|----------------|
+| mod.rs | 755 | Dual-process architecture entry |
+| config.rs | 1263 | STRESS_ARGS parameter parsing |
+| cluster.rs | 588 | TiKV cluster lifecycle |
+| worker.rs | 1769 | Worker main loop, operation execution |
+| workload.rs | 835 | Operation generation, SST ingest, value encoding |
+| oracle.rs | 321 | Test Oracle + pending operation tracking |
+| validator.rs | 866 | Data/LSM/log validation |
+| error_injection.rs | 255 | Failpoint injection config |
+| report.rs | 579 | Test report + failpoint stats |
+| tests/ | 467 | Coverage tests |
 
-```
-tests/stress/
-├── mod.rs              (760L)  Entry + dual-process architecture
-├── config.rs          (1263L)  Configuration parsing
-├── cluster.rs          (588L)  TiKV cluster wrapper
-├── worker.rs          (1778L)  Worker main loop + operation execution
-├── workload.rs         (519L)  Random operation generator
-├── refstore.rs         (178L)  Test Oracle (RocksDB)
-├── pending.rs          (146L)  Pending operation tracker
-├── validator.rs        (395L)  Test Oracle verification
-├── state_validator.rs  (236L)  LSM structure validation
-├── log_validator.rs    (352L)  Log validation
-├── ingest_helper.rs    (206L)  SST Ingest helper
-├── error_injection.rs  (255L)  Failpoint configuration
-├── report.rs           (579L)  Test report + failpoint stats
-├── value.rs            (261L)  Value encoding
-└── tests/                      Coverage tests
-    ├── mod.rs            (7L)  Module declaration
-    ├── blackbox_test.rs (143L) Blackbox (SIGKILL) coverage test
-    ├── whitebox_test.rs (293L) Whitebox (failpoint) coverage test
-    └── unit_tests.rs    (24L)  Unit tests
-```
+## 2. Main Flows
 
----
-
-## 2. Module Responsibilities
-
-| Module | Responsibility | Core Structures |
-|--------|----------------|-----------------|
-| **mod.rs** | Dual-process architecture entry, Control/Worker dispatch | `run_stress_test()`, `spawn_worker()` |
-| **worker.rs** | Worker subprocess main loop, operation execution | `Checkpoint`, `OpExecutor`, `ThreadContext` |
-| **workload.rs** | Random operation generation (seed determinism) | `WorkloadGenerator`, `Operation` enum |
-| **refstore.rs** | Test Oracle persistent storage | `RefStore` (RocksDB wrapper) |
-| **pending.rs** | In-flight operation tracking | `PendingTracker` (file append) |
-| **cluster.rs** | TiKV cluster lifecycle | `StressCluster` |
-| **validator.rs** | Post-crash data verification | `verify_data()`, `LockAwareReader` |
-| **config.rs** | STRESS_ARGS parameter parsing | `StressConfig` |
-| **report.rs** | Test report + failpoint stats | `write_test_report()`, `FailpointHitStats` |
-| **error_injection.rs** | Failpoint injection config | `FailpointGroupRates`, `should_inject()` |
-| **tests/** | Coverage tests | `blackbox_test`, `whitebox_test` |
-
----
-
-## 3. Main Flows
-
-### Flow 1: Dual-Process Architecture
-
+### 2.1 Dual-Process Architecture
 ```
 ┌─────────────────────────────────────────────────────────┐
 │ Control Process (test_stress entry)                     │
@@ -87,8 +55,7 @@ tests/stress/
 └─────────────────────────────────────────────────────────┘
 ```
 
-### Flow 2: Single Write Operation (Pending Protocol)
-
+### 2.2 Single Write Operation (Pending Protocol)
 ```
 ┌─ Thread N ────────────────────────────────────────────┐
 │                                                        │
@@ -116,8 +83,7 @@ tests/stress/
 └────────────────────────────────────────────────────────┘
 ```
 
-### Flow 3: Crash Recovery Verification
-
+### 2.3 Crash Recovery Verification
 ```
 ┌─ validate_all() ──────────────────────────────────────┐
 │                                                        │
@@ -138,8 +104,7 @@ tests/stress/
 └────────────────────────────────────────────────────────┘
 ```
 
-### Flow 4: Multi-threaded Concurrency Model
-
+### 2.4 Multi-threaded Concurrency Model
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                    Shared Resources                     │
@@ -167,25 +132,19 @@ tests/stress/
 └─────────────────────────────────────────────────────────┘
 ```
 
----
-
-## 4. Key Design Decisions
-
+## 3. Key Design Decisions
 | Design Point | Decision | Rationale |
 |--------------|----------|-----------|
-| **Pending Protocol** | Mark → Flush → TiKV → RefStore → Checkpoint | Avoid false positives |
-| **Per-thread Pending** | Separate file per thread | Avoid false positives in Delete-tombstone scenarios |
-| **KeyLock Sharding** | 1024 RwLocks | Reduce lock contention + prevent deadlock (sorted acquisition) |
-| **Checkpoint Serialization** | Mutex gate | Avoid race conditions from concurrent sync |
-| **One-way Verification** | RefStore → TiKV | Avoid false positives from extra keys in TiKV |
-| **Grace Period** | Delayed failpoint activation | Ensure data exists before injecting faults |
+| Pending Protocol | Mark → Flush → TiKV → RefStore → Checkpoint | Avoid false positives |
+| Per-thread Pending | Separate file per thread | Avoid false positives in Delete-tombstone scenarios |
+| KeyLock Sharding | 1024 RwLocks | Reduce lock contention + prevent deadlock |
+| Checkpoint Serialization | Mutex gate | Avoid race conditions from concurrent sync |
+| One-way Verification | RefStore → TiKV | Avoid false positives from extra keys in TiKV |
+| Grace Period | Delayed failpoint activation | Ensure data exists before injecting faults |
 
----
+## 4. Seed Mechanism
 
-## 5. Seed Mechanism (Deterministic Fault Injection)
-
-### 5.1 Seed Allocation
-
+### 4.1 Seed Allocation
 ```
 config.seed = 12345
       │
@@ -198,16 +157,13 @@ config.seed = 12345
              compaction: hash(12345, "compaction")
              flush:      hash(12345, "flush")
              free-mem:   hash(12345, "free-mem")
-             ...
 ```
 
-### 5.2 Initialization Mechanism
-
+### 4.2 Initialization Mechanism
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                    Thread Initialization Flow                                │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
 │  Worker startup                                                             │
 │       │                                                                     │
 │       ▼                                                                     │
@@ -224,11 +180,8 @@ config.seed = 12345
 │       └──► Store Fallback config                                            │
 │             BACKGROUND_THREAD_FALLBACK_SEED = seed                          │
 │             BACKGROUND_THREAD_ERROR_RATE_BITS = rate                        │
-│                                                                             │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
 │  [Path A: Workload Thread]                                                  │
-│                                                                             │
 │  spawn_workload_threads()                                                   │
 │       │                                                                     │
 │       ▼                                                                     │
@@ -239,11 +192,8 @@ config.seed = 12345
 │          init_thread(seed + 1000 + 0, rate);  // explicit init              │
 │          run_workload_loop();                                               │
 │      })                                                                     │
-│                                                                             │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
 │  [Path B: Background Thread (kvengine)]                                     │
-│                                                                             │
 │  Engine::open()                                                             │
 │       │                                                                     │
 │       ▼                                                                     │
@@ -255,11 +205,8 @@ config.seed = 12345
 │          // calls init_thread(hash(seed, "compaction"), rate)               │
 │          run_compaction();                                                  │
 │      })                                                                     │
-│                                                                             │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
 │  [Path C: Fallback (third-party library threads)]                           │
-│                                                                             │
 │  Some threads not using spawn_wrapper()                                     │
 │       │                                                                     │
 │       ▼                                                                     │
@@ -270,36 +217,28 @@ config.seed = 12345
 │       │                                                                     │
 │       ▼                                                                     │
 │  Lazy init using BACKGROUND_THREAD_FALLBACK_SEED                            │
-│                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 5.3 Determinism Guarantees
-
+### 4.3 Determinism Guarantees
 | Thread Type | Seed Source | Determinism |
 |-------------|-------------|-------------|
-| Workload | `seed + 1000 + thread_id` | ✅ Per-thread independent |
-| Background (Hook) | `hash(seed, thread_name)` | ✅ Per-thread independent |
-| Fallback | `FALLBACK_SEED` directly | ⚠️ Shared (rare) |
+| Workload | `seed + 1000 + thread_id` | Per-thread independent |
+| Background (Hook) | `hash(seed, thread_name)` | Per-thread independent |
+| Fallback | `FALLBACK_SEED` directly | Shared (rare) |
 
-**Reproducing Bugs**: Provide the `seed` value to reproduce fault injection sequences across all threads (including background threads).
+Provide the `seed` value to reproduce fault injection sequences across all threads.
 
----
-
-## 6. Operation Types
-
+## 5. Operation Types
 | Type | Operations | Updates RefStore | Requires Pending |
 |------|------------|------------------|------------------|
-| **Write** | Put, Delete, Ingest | ✅ | ✅ |
-| **Read** | Get, BatchGet, Scan | ❌ (verify only) | ❌ |
-| **Admin** | Flush, Compaction, Split, Merge | ❌ | ❌ |
+| Write | Put, Delete, Ingest | Yes | Yes |
+| Read | Get, BatchGet, Scan | No (verify only) | No |
+| Admin | Flush, Compaction, Split, Merge | No | No |
 
----
+## 6. Running Tests
 
-## 7. Running Tests
-
-### 7.1 Stress Test Entry Point
-
+### 6.1 Stress Test Entry Point
 ```bash
 # Basic run
 STRESS_ARGS="duration=60 threads=4" \
@@ -314,17 +253,13 @@ STRESS_ARGS="duration=300 threads=8 fault_mode=blackbox min_blackbox_interval=50
   cargo nextest run -p tests test_stress
 ```
 
-### 7.2 Coverage Tests
-
+### 6.2 Coverage Tests
 Coverage tests verify that fault injection mechanisms trigger correctly:
-
 ```bash
 # Blackbox coverage test: verify SIGKILL triggers
-# Checks crash_count >= 1 in test_report.txt
 cargo nextest run -p tests test_blackbox_sigkill_triggers --run-ignored only
 
 # Whitebox coverage tests: verify specific failpoints trigger
-# Each test checks hit_count >= 1 for corresponding failpoint
 cargo nextest run -p tests 'whitebox_test::test_fp_' --run-ignored only --features failpoints
 
 # Single failpoint coverage test
@@ -332,10 +267,8 @@ FAIL_POINT=1 cargo nextest run -p tests test_fp_kvengine_sst_write_io_error \
   --run-ignored only --features failpoints
 ```
 
-### 7.3 Test Report
-
+### 6.3 Test Report
 After test completion, `test_report.txt` is generated:
-
 ```yaml
 stress_test_report
 summary:

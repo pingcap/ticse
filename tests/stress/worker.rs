@@ -28,10 +28,8 @@ use crate::{
     cluster::StressCluster,
     config::StressConfig,
     error_injection,
-    pending::PendingTracker,
-    refstore::RefStore,
-    value::{generate_value_with_size, get_value_base},
-    workload::{make_user_key, parse_user_key_num, Operation, WorkloadGenerator},
+    oracle::{PendingTracker, RefStore},
+    workload::{generate_value_with_size, get_value_base, make_user_key, parse_user_key_num, Operation, WorkloadGenerator},
 };
 
 // =============================================================================
@@ -55,55 +53,48 @@ impl ThreadContext {
     }
 }
 
-struct SyncCoordinator {
-    gate: Mutex<()>,
-}
+/// Gate to serialize RefStore syncs across threads.
+type SyncGate = Mutex<()>;
 
 struct SyncMetrics {
     refstore_sync: Duration,
     pending_clear: Duration,
 }
 
-impl SyncCoordinator {
-    fn new() -> Self {
-        Self {
-            gate: Mutex::new(()),
+/// Sync RefStore and clear pending tracker, holding the gate lock.
+///
+/// Only clear the calling thread's pending file.
+///
+/// Why not clear all threads' pending files?
+/// - Avoids false positives in Delete/tombstone scenarios: If Thread 1's pending
+///   is cleared by Thread 0's sync, and Thread 1's delete creates a tombstone in
+///   kvengine but hasn't deleted from RefStore yet, validation would see
+///   RefStore has key but kvengine returns None (tombstone) → false positive.
+/// - Preserves pending semantics: pending files indicate in-flight operations
+///   that may be in inconsistent state. Only the thread that completed its sync
+///   should clear its own pending.
+///
+/// Trade-off: Slightly larger blind spot for keys that were
+/// synced by this thread but belong to other threads.
+/// This is acceptable because we prioritize avoiding false
+/// positives over minimizing blind spot.
+fn sync_refstore(gate: &SyncGate, refstore: &RefStore, pending: &PendingTracker) -> Option<SyncMetrics> {
+    let _guard = gate.lock().unwrap();
+    let sync_start = Instant::now();
+    match refstore.sync() {
+        Ok(()) => {
+            let refstore_sync = sync_start.elapsed();
+            let clear_start = Instant::now();
+            pending.clear();
+            let pending_clear = clear_start.elapsed();
+            Some(SyncMetrics {
+                refstore_sync,
+                pending_clear,
+            })
         }
-    }
-
-    fn sync_refstore(&self, refstore: &RefStore, pending: &PendingTracker) -> Option<SyncMetrics> {
-        let _guard = self.gate.lock().unwrap();
-        let sync_start = Instant::now();
-        match refstore.sync() {
-            Ok(()) => {
-                let refstore_sync = sync_start.elapsed();
-                // Only clear the calling thread's pending file.
-                //
-                // Why not clear all threads' pending files?
-                // - Avoids false positives in Delete/tombstone scenarios: If Thread 1's pending
-                //   is cleared by Thread 0's sync, and Thread 1's delete creates a tombstone in
-                //   kvengine but hasn't deleted from RefStore yet, validation would see
-                //   RefStore has key but kvengine returns None (tombstone) → false positive.
-                // - Preserves pending semantics: pending files indicate in-flight operations
-                //   that may be in inconsistent state. Only the thread that completed its sync
-                //   should clear its own pending.
-                //
-                // Trade-off: Slightly larger blind spot for keys that were
-                // synced by this thread but belong to other threads.
-                // This is acceptable because we prioritize avoiding false
-                // positives over minimizing blind spot.
-                let clear_start = Instant::now();
-                pending.clear();
-                let pending_clear = clear_start.elapsed();
-                Some(SyncMetrics {
-                    refstore_sync,
-                    pending_clear,
-                })
-            }
-            Err(e) => {
-                warn!("RefStore sync failed"; "error" => ?e);
-                None
-            }
+        Err(e) => {
+            warn!("RefStore sync failed"; "error" => ?e);
+            None
         }
     }
 }
@@ -697,10 +688,10 @@ impl WorkloadStats {
         threshold: u64,
         refstore: &RefStore,
         pending: &PendingTracker,
-        sync_coordinator: &SyncCoordinator,
+        sync_gate: &SyncGate,
     ) {
         if self.should_sync(threshold) {
-            self.do_sync(refstore, pending, sync_coordinator);
+            self.do_sync(refstore, pending, sync_gate);
         }
     }
 
@@ -708,9 +699,9 @@ impl WorkloadStats {
         &mut self,
         refstore: &RefStore,
         pending: &PendingTracker,
-        sync_coordinator: &SyncCoordinator,
+        sync_gate: &SyncGate,
     ) {
-        if let Some(metrics) = sync_coordinator.sync_refstore(refstore, pending) {
+        if let Some(metrics) = sync_refstore(sync_gate, refstore, pending) {
             self.record_sync_time(metrics);
             self.reset_sync_counter();
         }
@@ -1129,7 +1120,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         return;
     }
 
-    let sync_coordinator = Arc::new(SyncCoordinator::new());
+    let sync_gate = Arc::new(Mutex::new(()));
     let key_lock = if config.shared_key_range {
         let lock = Arc::new(KeyLock::new(KEY_LOCK_SHARDS));
         info!(
@@ -1151,7 +1142,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         cluster,
         refstore,
         config,
-        sync_coordinator,
+        sync_gate,
         key_lock,
         stop_at,
         use_stats,
@@ -1235,7 +1226,7 @@ fn spawn_workload_threads(
     cluster: &StressCluster,
     refstore: &RefStore,
     config: &StressConfig,
-    sync_coordinator: Arc<SyncCoordinator>,
+    sync_gate: Arc<SyncGate>,
     key_lock: Option<Arc<KeyLock>>,
     stop_at: Option<Instant>,
     use_stats: bool,
@@ -1258,7 +1249,7 @@ fn spawn_workload_threads(
         let client = cluster.new_client().expect("failed to create client");
         let thread_refstore = refstore.clone();
         let thread_config = config.clone();
-        let thread_sync = sync_coordinator.clone();
+        let thread_sync = sync_gate.clone();
         let thread_key_lock = key_lock.clone();
         let panic_tx = panic_tx.clone();
         let thread_stop_at = stop_at;
@@ -1302,7 +1293,7 @@ fn run_workload_thread(
     client: ClusterClient,
     refstore: RefStore,
     config: StressConfig,
-    sync_coordinator: Arc<SyncCoordinator>,
+    sync_gate: Arc<SyncGate>,
     key_lock: Option<Arc<KeyLock>>,
     stop_at: Option<Instant>,
     stats_tx: Option<mpsc::Sender<ThreadReport>>,
@@ -1358,7 +1349,7 @@ fn run_workload_thread(
             &mut stats,
             &refstore,
             &context.pending,
-            &sync_coordinator,
+            &sync_gate,
             config.ops_per_refstore_sync,
         );
         stats.record_op_latency(category, success, op_start.elapsed());
@@ -1391,14 +1382,14 @@ fn handle_op_result(
     stats: &mut WorkloadStats,
     refstore: &RefStore,
     pending: &PendingTracker,
-    sync_coordinator: &SyncCoordinator,
+    sync_gate: &SyncGate,
     sync_threshold: u64,
 ) {
     match result {
         Ok(()) => {
             stats.record_success(is_write_op);
             if is_write_op {
-                stats.sync_refstore_if_needed(sync_threshold, refstore, pending, sync_coordinator);
+                stats.sync_refstore_if_needed(sync_threshold, refstore, pending, sync_gate);
             }
         }
         Err(e) => {
@@ -1409,13 +1400,13 @@ fn handle_op_result(
                     "op" => op_kind.as_str(), "error" => %err_msg
                 );
                 // Sync before exit to preserve refstore state for debugging.
-                stats.do_sync(refstore, pending, sync_coordinator);
+                stats.do_sync(refstore, pending, sync_gate);
                 std::process::exit(2);
             }
             stats.record_error(op_kind, &e);
             warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
-                stats.do_sync(refstore, pending, sync_coordinator);
+                stats.do_sync(refstore, pending, sync_gate);
             }
         }
     }

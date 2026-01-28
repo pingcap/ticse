@@ -31,7 +31,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
 };
 
-use crate::{config::StressConfig, ingest_helper};
+use crate::{config::StressConfig, workload};
 
 /// Default timeout for async operations.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -411,14 +411,14 @@ impl StressCluster {
     pub fn write_sst(&self, keys: &[Vec<u8>], values: &[Vec<u8>]) -> Result<SstMeta> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        ingest_helper::write_sst(cluster_ext, keys, values)
+        workload::write_sst(cluster_ext, keys, values)
     }
 
     /// Ingest SST into kvengine.
     pub fn ingest_sst(&self, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
-        ingest_helper::ingest_sst(cluster_ext, sst_meta, target_key)
+        workload::ingest_sst(cluster_ext, sst_meta, target_key)
     }
 
     /// Flush memtable for a specific region.

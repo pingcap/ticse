@@ -2,24 +2,32 @@
 
 //! Workload generator for stress testing.
 //!
-//! Generates random operations for crash consistency testing. Operations
-//! include:
-//! - Basic CRUD: Put, Get, Delete
-//! - Range operations: Scan, BatchGet
-//! - Storage operations: Ingest, Flush, Compaction
-//! - Region operations: Split, Merge, BatchSplit
-//!
-//! Threads can either own disjoint key ranges or share a keyspace,
-//! depending on the shared_key_range setting.
+//! This module provides:
+//! - Operation generation: Put, Get, Delete, Scan, Ingest, Flush, etc.
+//! - Value generation: Deterministic values with embedded checksums
+//! - SST ingest helpers: HTTP client for write_sst and ingest_sst
 
+use std::{thread, time::Duration};
+
+use anyhow::{Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
+use bytes::{BufMut, BytesMut};
+use cloud_server::status_server::SstMeta;
+use http::{Method, Request, StatusCode};
+use hyper::{Body, Client};
+use kvproto::errorpb;
+use pd_client::PdClient;
+use protobuf::Message;
 use rand::{distributions::Distribution, rngs::StdRng, Rng, SeedableRng};
+use serde_json::{json, Value as JsonValue};
+use test_cloud_server::ServerCluster;
 use zipf::ZipfDistribution;
 
-use crate::{
-    config::{KeyDistribution, StressConfig},
-    value::{generate_value_with_size, MIN_VALUE_SIZE},
-};
+use crate::config::{KeyDistribution, StressConfig};
+
+// =============================================================================
+// Operation Types
+// =============================================================================
 
 /// Types of operations supported by the stress test.
 #[derive(Debug, Clone)]
@@ -91,12 +99,11 @@ pub fn make_ingest_key(thread_id: u32, key_num: u64) -> Vec<u8> {
     key
 }
 
+// =============================================================================
+// Workload Generator
+// =============================================================================
+
 /// Generator for random workload operations.
-///
-/// Keys are randomly chosen from either a shared keyspace [0, key_range) or a
-/// per-thread shard [thread_id * key_range, (thread_id + 1) * key_range).
-/// This allows data to accumulate across crashes (new keys) while also testing
-/// overwrites (repeated keys).
 pub struct WorkloadGenerator {
     rng: StdRng,
     thread_id: u32,
@@ -128,13 +135,11 @@ pub struct WorkloadGenerator {
     write_batch_max: usize,
     write_only: bool,
     ingest_next_key: u64,
-    /// Next value_base for deterministic value generation (RocksDB pattern).
     next_value_base: u32,
 }
 
 impl WorkloadGenerator {
     pub fn new(thread_id: u32, config: &StressConfig, seed: u64) -> Self {
-        // Derive per-thread seed following RocksDB's formula
         let thread_seed = seed.wrapping_add(1000).wrapping_add(thread_id as u64);
         let key_base = if config.shared_key_range {
             0
@@ -182,7 +187,6 @@ impl WorkloadGenerator {
             write_batch_max: config.write_batch_max,
             write_only: config.write_only,
             ingest_next_key: 0,
-            // Initialize value_base from thread_seed for deterministic sequence.
             next_value_base: thread_seed as u32,
         }
     }
@@ -192,24 +196,6 @@ impl WorkloadGenerator {
     }
 
     /// Generate the next operation.
-    ///
-    /// ## Operation Distribution
-    ///
-    /// **Background operations** (checked first, probabilistic):
-    /// - `ingest_one_in`: Build SST file and ingest into kvengine
-    /// - `flush_one_in`: Flush memtable to L0
-    /// - `compaction_one_in`: Trigger manual compaction
-    /// - `split_one_in`: Split region at random key
-    /// - `merge_one_in`: Merge two adjacent regions
-    /// - `batch_split_one_in`: Split region at multiple keys
-    /// - `scan_one_in`: Scan range and verify against RefStore
-    /// - `batch_get_one_in`: Batch get and verify against RefStore
-    ///
-    /// **Normal operations** (when no background op triggered):
-    /// - Put/Get/Delete/Scan/BatchGet based on op mix config
-    ///
-    /// The heavy delete ratio helps stress compaction and tombstone handling.
-    /// If write_only is set, only Put/Delete are generated.
     pub fn next_op(&mut self) -> Operation {
         self.ops_count += 1;
 
@@ -217,7 +203,7 @@ impl WorkloadGenerator {
             return self.next_write_op();
         }
 
-        // Background operations (probabilistic triggers, checked in priority order)
+        // Background operations (probabilistic triggers)
         if self.one_in(self.ingest_one_in) {
             return self.generate_ingest_op();
         }
@@ -301,12 +287,9 @@ impl WorkloadGenerator {
         self.generate_batch_get_op()
     }
 
-    /// Generate a key within the configured keyspace and distribution.
     fn generate_key(&mut self) -> Vec<u8> {
         let offset = self.sample_key_offset(self.key_span);
         let key_num = self.key_base + offset;
-
-        // Include the API V2 keyspace prefix (x + 3 bytes) for transactional keys.
         self.make_key(key_num)
     }
 
@@ -345,18 +328,10 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a deterministic value using RocksDB's value_base pattern.
-    ///
-    /// The value embeds a `value_base` (u32) in its first 4 bytes, allowing:
-    /// - Reproducible value generation (same value_base → same value)
-    /// - Value integrity verification (detect corruption)
-    ///
-    /// Value size is determined by value_base within [min, max] range.
     fn generate_value(&mut self) -> Vec<u8> {
         let value_base = self.next_value_base;
         self.next_value_base = self.next_value_base.wrapping_add(1);
 
-        // Determine size deterministically from value_base.
         let size = if self.value_size_min == self.value_size_max {
             self.value_size_min
         } else {
@@ -364,15 +339,10 @@ impl WorkloadGenerator {
             self.value_size_min + (value_base as usize % range)
         };
 
-        // Ensure minimum size for value_base storage.
         let size = size.max(MIN_VALUE_SIZE);
         generate_value_with_size(value_base, size)
     }
 
-    /// Returns true with probability 1/n (RocksDB-style OneInOpt).
-    ///
-    /// If n <= 0, always returns false.
-    /// If n > 0, returns true with probability 1/n on average.
     fn one_in(&mut self, n: u64) -> bool {
         n > 0 && self.rng.gen_range(0..n) == 0
     }
@@ -385,10 +355,6 @@ impl WorkloadGenerator {
             .gen_range(self.write_batch_min..=self.write_batch_max)
     }
 
-    /// Generate an ingest operation with a batch of sorted keys.
-    ///
-    /// Generates a non-overlapping key range in a dedicated ingest prefix to
-    /// avoid overlap with existing files, then creates an Ingest operation.
     fn generate_ingest_op(&mut self) -> Operation {
         let batch_size = self.rng.gen_range(5..=10);
         let mut keys = Vec::with_capacity(batch_size);
@@ -401,9 +367,6 @@ impl WorkloadGenerator {
             values.push(self.generate_value());
         }
 
-        // Sort keys (SST requires sorted keys). Keys from make_ingest_key are
-        // already sorted (monotonic counter with zero-padded format), but sort
-        // defensively in case the format changes.
         let mut kvs: Vec<_> = keys.into_iter().zip(values).collect();
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -415,13 +378,11 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a split operation at a random key in this thread's range.
     fn generate_split_op(&mut self) -> Operation {
         let split_key = self.generate_key();
         Operation::Split { split_key }
     }
 
-    /// Generate a batch split operation with multiple split keys.
     fn generate_batch_split_op(&mut self) -> Operation {
         let target = self.batch_split_size.max(2);
         let mut split_keys = self.generate_key_list(target);
@@ -429,7 +390,6 @@ impl WorkloadGenerator {
         split_keys.sort();
         split_keys.dedup();
 
-        // Guarantee at least 2 distinct keys by generating an adjacent key.
         if split_keys.len() < 2 && self.key_span >= 2 {
             let existing_num = parse_user_key_num(&split_keys[0]).unwrap_or(self.key_base);
             let adjacent = if existing_num + 1 < self.key_base + self.key_span {
@@ -445,11 +405,6 @@ impl WorkloadGenerator {
         Operation::BatchSplit { split_keys }
     }
 
-    /// Generate a merge operation between two adjacent regions.
-    ///
-    /// Selects two random keys from this thread's range. These keys
-    /// may fall in different regions, and merge will attempt to merge
-    /// the regions containing them (if they are adjacent).
     fn generate_merge_op(&mut self) -> Operation {
         let source_key = self.generate_key();
         let target_key = self.generate_key();
@@ -459,22 +414,12 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a scan operation.
-    ///
-    /// Similar to RocksDB db_stress TestIterateAgainstExpected:
-    /// - Selects a random start_key from the configured key range
-    /// - Randomly determines scan limit (up to scan_max_limit)
-    /// - Randomly selects forward or reverse direction
-    /// - Ensures scan doesn't exceed key range boundary
     fn generate_scan_op(&mut self) -> Operation {
         let max_offset = self.key_span;
-
-        // Randomly determine scan limit (1 to scan_max_limit)
         let max_span = self.key_span.min(usize::MAX as u64) as usize;
         let max_limit = self.scan_max_limit.max(1).min(max_span);
         let limit = self.rng.gen_range(1..=max_limit);
 
-        // Ensure scan doesn't exceed key range boundary
         let range_limit = if max_offset <= limit as u64 {
             1
         } else {
@@ -493,11 +438,9 @@ impl WorkloadGenerator {
         }
     }
 
-    /// Generate a batch get operation with multiple keys.
     fn generate_batch_get_op(&mut self) -> Operation {
         let target = self.batch_get_size.max(2);
         let keys = self.generate_key_list(target);
-
         Operation::BatchGet { keys }
     }
 
@@ -514,6 +457,379 @@ impl WorkloadGenerator {
     }
 }
 
-// WorkloadRunner removed - operation execution is now in worker.rs
-// The dual-process architecture runs workload on the main thread to avoid
-// Send trait issues with ServerCluster.
+// =============================================================================
+// Deterministic Value Generation
+// =============================================================================
+
+/// Minimum value size (must hold at least value_base).
+pub const MIN_VALUE_SIZE: usize = 4;
+
+/// Maximum factor for value size calculation.
+const VALUE_SIZE_MAX_FACTOR: u32 = 3;
+
+/// Generate a deterministic value from value_base.
+pub fn generate_value(value_base: u32, value_size_mult: usize) -> Vec<u8> {
+    let size = calculate_value_size(value_base, value_size_mult);
+    generate_value_with_size(value_base, size)
+}
+
+/// Generate a deterministic value with explicit size.
+pub fn generate_value_with_size(value_base: u32, size: usize) -> Vec<u8> {
+    assert!(
+        size >= MIN_VALUE_SIZE,
+        "value size must be at least {} bytes",
+        MIN_VALUE_SIZE
+    );
+
+    let mut value = vec![0u8; size];
+    value[..4].copy_from_slice(&value_base.to_le_bytes());
+
+    for i in 4..size {
+        value[i] = (value_base ^ (i as u32)) as u8;
+    }
+
+    value
+}
+
+/// Calculate the value size for a given value_base.
+#[inline]
+pub fn calculate_value_size(value_base: u32, value_size_mult: usize) -> usize {
+    let factor = (value_base % VALUE_SIZE_MAX_FACTOR) + 1;
+    let size = (factor as usize) * value_size_mult;
+    size.max(MIN_VALUE_SIZE)
+}
+
+/// Extract value_base from a value.
+pub fn get_value_base(value: &[u8]) -> Option<u32> {
+    if value.len() < MIN_VALUE_SIZE {
+        return None;
+    }
+    Some(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+}
+
+/// Verify that a value matches its embedded value_base.
+pub fn verify_value(value: &[u8]) -> bool {
+    let value_base = match get_value_base(value) {
+        Some(vb) => vb,
+        None => return false,
+    };
+
+    for i in 4..value.len() {
+        let expected = (value_base ^ (i as u32)) as u8;
+        if value[i] != expected {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Verify value and return details on failure.
+pub fn verify_value_detailed(value: &[u8]) -> Result<u32, ValueVerifyError> {
+    if value.len() < MIN_VALUE_SIZE {
+        return Err(ValueVerifyError::TooShort {
+            len: value.len(),
+            min: MIN_VALUE_SIZE,
+        });
+    }
+
+    let value_base = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+
+    for i in 4..value.len() {
+        let expected = (value_base ^ (i as u32)) as u8;
+        if value[i] != expected {
+            return Err(ValueVerifyError::Mismatch {
+                value_base,
+                offset: i,
+                expected,
+                actual: value[i],
+            });
+        }
+    }
+
+    Ok(value_base)
+}
+
+/// Error details for value verification failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueVerifyError {
+    TooShort { len: usize, min: usize },
+    Mismatch {
+        value_base: u32,
+        offset: usize,
+        expected: u8,
+        actual: u8,
+    },
+}
+
+impl std::fmt::Display for ValueVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort { len, min } => {
+                write!(f, "value too short: {} bytes (min {})", len, min)
+            }
+            Self::Mismatch {
+                value_base,
+                offset,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "value mismatch at offset {}: expected 0x{:02x}, got 0x{:02x} (value_base={})",
+                    offset, expected, actual, value_base
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ValueVerifyError {}
+
+// =============================================================================
+// SST Ingest Helpers
+// =============================================================================
+
+const INGEST_RETRY_LIMIT: usize = 3;
+const INGEST_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+fn parse_error_body(body: &[u8]) -> (Option<errorpb::Error>, String) {
+    if body.is_empty() {
+        return (None, "<empty>".to_string());
+    }
+    let mut errpb = errorpb::Error::default();
+    if errpb.merge_from_bytes(body).is_ok() {
+        let message = if errpb.get_message().is_empty() {
+            format!("{:?}", errpb)
+        } else {
+            errpb.get_message().to_string()
+        };
+        return (Some(errpb), message);
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        return (None, text.to_string());
+    }
+    (None, format!("{:?}", body))
+}
+
+fn ingest_should_retry(status: StatusCode, errpb: Option<&errorpb::Error>, message: &str) -> bool {
+    if status == StatusCode::NOT_FOUND {
+        return true;
+    }
+    if status != StatusCode::INTERNAL_SERVER_ERROR {
+        return false;
+    }
+    if let Some(err) = errpb {
+        return err.has_not_leader() || err.has_epoch_not_match() || err.has_region_not_found();
+    }
+    message.contains("not leader")
+        || message.contains("epoch not match")
+        || message.contains("region not found")
+}
+
+/// Write SST file via tikv_worker /write_sst endpoint.
+pub fn write_sst(cluster: &ServerCluster, keys: &[Vec<u8>], values: &[Vec<u8>]) -> Result<SstMeta> {
+    info!("write_sst: starting"; "key_count" => keys.len());
+    let pd_client = cluster.get_pd_client();
+    info!("write_sst: got pd_client");
+    let dfs = cluster.get_dfs().context("DFS not available")?;
+    info!("write_sst: got dfs");
+    let runtime = dfs.get_runtime();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    info!("write_sst: got cluster_id"; "cluster_id" => cluster_id);
+
+    info!("write_sst: calling get_tso");
+    let commit_ts = runtime.block_on(pd_client.get_tso())?.into_inner();
+    info!("write_sst: got commit_ts"; "commit_ts" => commit_ts);
+
+    info!("write_sst: encoding data");
+    let mut body_buf = BytesMut::new();
+    for (key, val) in keys.iter().zip(values) {
+        body_buf.put_u16_le(key.len() as u16);
+        body_buf.put_slice(key);
+        body_buf.put_u32_le(val.len() as u32);
+        body_buf.put_slice(val);
+    }
+    let body_bytes = body_buf.freeze();
+    info!("write_sst: data encoded"; "body_size" => body_bytes.len());
+
+    info!("write_sst: getting tikv_worker_endpoints");
+    let endpoints = cluster.tikv_worker_endpoints();
+    info!("write_sst: got endpoints"; "endpoint_count" => endpoints.len());
+    let write_url = format!(
+        "http://{}/write_sst?cluster_id={}&commit_ts={}",
+        endpoints[0], cluster_id, commit_ts
+    );
+    info!("write_sst: prepared URL"; "url" => &write_url);
+
+    let http_client = Client::new();
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(&write_url)
+        .header("Content-Type", "application/octet-stream")
+        .body(Body::from(body_bytes))
+        .context("failed to build request")?;
+
+    info!("write_sst: sending HTTP request");
+    let resp = runtime
+        .block_on(http_client.request(req))
+        .context("write_sst request failed")?;
+    info!("write_sst: got HTTP response"; "status" => resp.status().as_u16());
+
+    if resp.status() != StatusCode::OK {
+        return Err(anyhow::anyhow!(
+            "write_sst failed: status {}",
+            resp.status()
+        ));
+    }
+
+    let bytes = runtime
+        .block_on(hyper::body::to_bytes(resp.into_body()))
+        .context("failed to read response body")?;
+    let resp_body: JsonValue =
+        serde_json::from_slice(&bytes).context("failed to parse response JSON")?;
+    let sst_meta_json = resp_body
+        .get("sst_meta")
+        .context("missing sst_meta in response")?;
+    let sst_meta: SstMeta =
+        serde_json::from_value(sst_meta_json.clone()).context("failed to parse SstMeta")?;
+
+    Ok(sst_meta)
+}
+
+/// Ingest SST file via tikv-server /ingest_s3 endpoint.
+pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
+    let pd_client = cluster.get_pd_client();
+    let dfs = cluster.get_dfs().context("DFS not available")?;
+    let runtime = dfs.get_runtime();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let http_client = Client::new();
+    let req_body = json!(sst_meta).to_string();
+
+    for attempt in 1..=INGEST_RETRY_LIMIT {
+        let region = pd_client.get_region(target_key)?;
+        let region_id = region.get_id();
+        let epoch = region.get_region_epoch().clone();
+
+        let node_id = 1u16;
+        let status_addr = cluster.status_addr(node_id);
+
+        let ingest_url = format!(
+            "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
+            status_addr,
+            cluster_id,
+            region_id,
+            epoch.get_version()
+        );
+
+        let ingest_req = Request::builder()
+            .method(Method::POST)
+            .uri(&ingest_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(req_body.clone()))
+            .context("failed to build ingest request")?;
+
+        let ingest_resp = runtime
+            .block_on(http_client.request(ingest_req))
+            .context("ingest_s3 request failed")?;
+
+        if ingest_resp.status() == StatusCode::OK {
+            return Ok(());
+        }
+
+        let status = ingest_resp.status();
+        let body = runtime
+            .block_on(hyper::body::to_bytes(ingest_resp.into_body()))
+            .context("failed to read ingest_s3 response body")?;
+        let (errpb, message) = parse_error_body(&body);
+        warn!(
+            "ingest_s3 failed";
+            "status" => status.as_u16(),
+            "attempt" => attempt,
+            "region_id" => region_id,
+            "epoch_version" => epoch.get_version(),
+            "error" => message.as_str()
+        );
+
+        if attempt < INGEST_RETRY_LIMIT && ingest_should_retry(status, errpb.as_ref(), &message) {
+            thread::sleep(INGEST_RETRY_BACKOFF);
+            continue;
+        }
+
+        return Err(anyhow::anyhow!(
+            "ingest_s3 failed: status {} error {}",
+            status,
+            message
+        ));
+    }
+
+    Err(anyhow::anyhow!("ingest_s3 failed: retry limit reached"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_and_verify() {
+        for value_base in [0, 1, 100, 1000, u32::MAX] {
+            let value = generate_value(value_base, 32);
+            assert!(verify_value(&value), "value_base={}", value_base);
+            assert_eq!(get_value_base(&value), Some(value_base));
+        }
+    }
+
+    #[test]
+    fn test_generate_with_size() {
+        let value = generate_value_with_size(12345, 100);
+        assert_eq!(value.len(), 100);
+        assert!(verify_value(&value));
+        assert_eq!(get_value_base(&value), Some(12345));
+    }
+
+    #[test]
+    fn test_deterministic() {
+        let v1 = generate_value(42, 64);
+        let v2 = generate_value(42, 64);
+        assert_eq!(v1, v2);
+
+        let v3 = generate_value(43, 64);
+        assert_ne!(v1, v3);
+    }
+
+    #[test]
+    fn test_value_size_calculation() {
+        assert_eq!(calculate_value_size(0, 32), 32);
+        assert_eq!(calculate_value_size(1, 32), 64);
+        assert_eq!(calculate_value_size(2, 32), 96);
+        assert_eq!(calculate_value_size(3, 32), 32);
+    }
+
+    #[test]
+    fn test_verify_corrupted() {
+        let mut value = generate_value(12345, 32);
+        assert!(verify_value(&value));
+
+        value[10] ^= 0xff;
+        assert!(!verify_value(&value));
+
+        let err = verify_value_detailed(&value).unwrap_err();
+        match err {
+            ValueVerifyError::Mismatch { offset: 10, .. } => {}
+            _ => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_too_short() {
+        assert!(!verify_value(&[]));
+        assert!(!verify_value(&[1, 2, 3]));
+        assert!(verify_value(&[0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn test_min_size_enforcement() {
+        let size = calculate_value_size(0, 1);
+        assert!(size >= MIN_VALUE_SIZE);
+    }
+}

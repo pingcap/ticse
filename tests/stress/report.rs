@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     config::StressConfig,
-    log_validator::{self, LogValidationResult},
+    validator::{validate_log_content, LogValidationResult},
 };
 
 /// Failpoint hit statistics parsed from logs and reports.
@@ -324,7 +324,7 @@ fn parse_log_stats(
     allowlist_path: Option<&Path>,
 ) -> Option<LogValidationResult> {
     let content = log_content?;
-    match log_validator::validate_log_content(content, allowlist_path) {
+    match validate_log_content(content, allowlist_path) {
         Ok(stats) => Some(stats),
         Err(err) => {
             warn!("Log validation failed while collecting stats"; "error" => ?err);
