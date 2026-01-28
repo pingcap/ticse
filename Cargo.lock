@@ -6293,6 +6293,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "rand 0.8.5",
  "regex",
  "security",
  "semver 0.10.0",
@@ -9868,6 +9869,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "time 0.1.43",
+ "tokio",
  "yatp",
 ]
 

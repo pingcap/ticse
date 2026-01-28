@@ -8,7 +8,6 @@ use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb, pdpb,
-    pdpb::SyncRegionResponse,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb as rspb,
     raft_serverpb::RaftMessage,
@@ -176,17 +175,6 @@ pub enum StoreMsg {
     GetRegionById {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
-    },
-    SyncRegion {
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
-    SyncRegionById {
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     ApplyResult {
         region_id: u64,
