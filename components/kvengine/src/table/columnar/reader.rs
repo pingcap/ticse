@@ -1590,8 +1590,16 @@ impl ColumnarRowTableReader {
                 }
             } else if let Some(default_val) = &self.default_vals[offset] {
                 col_buf.push_value(default_val);
-            } else {
+            } else if col_buf.is_nullable() {
                 col_buf.push_null();
+            } else {
+                // The column is skipped in row data and should be read as NULL value, but the
+                // ColumnBuffer is not nullable.
+                let err_info = format!(
+                    "tbl:{} col:{} read null for not null column",
+                    self.schema.table_id, col_id
+                );
+                return Err(table::Error::SchemaOutOfDate(err_info));
             }
         }
 
@@ -1667,8 +1675,16 @@ impl ColumnarRowTableReader {
                 }
             } else if let Some(default_val) = &self.default_vals[offset] {
                 col_buf.push_value(default_val);
-            } else {
+            } else if col_buf.is_nullable() {
                 col_buf.push_null();
+            } else {
+                // The column is skipped in row data and should be read as NULL value, but the
+                // ColumnBuffer is not nullable.
+                let err_info = format!(
+                    "tbl:{} col:{} read null for not null column",
+                    self.schema.table_id, col_id
+                );
+                return Err(table::Error::SchemaOutOfDate(err_info));
             }
         }
         Ok(())
