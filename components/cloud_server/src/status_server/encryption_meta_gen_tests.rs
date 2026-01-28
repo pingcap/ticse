@@ -1,0 +1,317 @@
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc,
+};
+
+use bytes::Bytes;
+use cloud_encryption::{EncryptionKeyManager, KeyspaceEncryptionConfig};
+use futures::executor::block_on;
+use pd_client::{PdClient, PdFuture};
+use protobuf::Message;
+use security::GetSecurityManager;
+use txn_types::TimeStamp;
+
+use super::{
+    DeriveResult, EncryptionMetaGenMode, EncryptionMetaGenRequest, EncryptionMetaGenResponse,
+    StatusServer,
+};
+
+struct TestPdClient {
+    next_tso: AtomicU64,
+    calls: AtomicUsize,
+}
+
+impl TestPdClient {
+    fn new(start_tso: u64) -> Self {
+        Self {
+            next_tso: AtomicU64::new(start_tso),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl GetSecurityManager for TestPdClient {}
+
+impl PdClient for TestPdClient {
+    fn batch_get_tso(&self, count: u32) -> PdFuture<TimeStamp> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let tso = self.next_tso.fetch_add(count as u64, Ordering::SeqCst);
+        Box::pin(async move { Ok(TimeStamp::new(tso)) })
+    }
+}
+
+fn sample_encryption_cfg(cmek_id: &str) -> KeyspaceEncryptionConfig {
+    KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some(cmek_id.to_string()),
+        vendor: Some("test".to_string()),
+        ..Default::default()
+    }
+}
+
+fn meta_bytes(meta: &kvenginepb::EncryptionMeta) -> Bytes {
+    Bytes::from(meta.write_to_bytes().unwrap())
+}
+
+#[test]
+fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let err = match block_on(StatusServer::derive_rotate_data_key(
+        None,
+        1,
+        None,
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(_) => panic!("expected not_found error"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.status, hyper::StatusCode::NOT_FOUND);
+    assert_eq!(pd_client.calls(), 0);
+}
+
+#[test]
+fn test_rotate_data_key_keyspace_mismatch_does_not_allocate_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let mut meta = kvenginepb::EncryptionMeta::default();
+    meta.keyspace_id = 1;
+
+    let err = match block_on(StatusServer::derive_rotate_data_key(
+        Some(meta_bytes(&meta)),
+        2,
+        None,
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(_) => panic!("expected bad_request error"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.status, hyper::StatusCode::BAD_REQUEST);
+    assert_eq!(pd_client.calls(), 0);
+}
+
+#[test]
+fn test_rotate_data_key_skip_does_not_allocate_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let mut meta = kvenginepb::EncryptionMeta::default();
+    meta.keyspace_id = 1;
+    meta.mut_current().set_file_id(10);
+    meta.mut_current().set_data_key_id(11);
+    meta.mut_current()
+        .set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+
+    let res = match block_on(StatusServer::derive_rotate_data_key(
+        Some(meta_bytes(&meta)),
+        1,
+        Some(u64::MAX),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(res) => res,
+        Err(err) => panic!("expected Ok, got {}", err.message),
+    };
+
+    match res {
+        DeriveResult::Skipped {
+            file_id,
+            data_key_id,
+        } => {
+            assert_eq!(file_id, 10);
+            assert_eq!(data_key_id, 11);
+        }
+        DeriveResult::NewMeta { .. } => panic!("expected rotation to be skipped"),
+    }
+
+    assert_eq!(pd_client.calls(), 0);
+}
+
+#[test]
+fn test_rotate_data_key_rotates_and_allocates_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let keyspace_id = 42;
+    let base_file_id = 100;
+    let base_meta = block_on(rfstore::store::worker::build_encryption_meta(
+        keyspace_id,
+        base_file_id,
+        &sample_encryption_cfg("random"),
+        encryption_key_manager.get_runtime().as_ref(),
+    ))
+    .unwrap();
+    let old_epoch = base_meta.get_current().clone();
+    let old_data_key_id = base_meta.get_current().get_data_key_id();
+    let old_file_id = base_meta.get_current().get_file_id();
+
+    let res = match block_on(StatusServer::derive_rotate_data_key(
+        Some(meta_bytes(&base_meta)),
+        keyspace_id,
+        Some(0),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(res) => res,
+        Err(err) => panic!("expected Ok, got {}", err.message),
+    };
+
+    match res {
+        DeriveResult::NewMeta {
+            meta,
+            file_id,
+            data_key_id,
+            rotated,
+        } => {
+            assert_eq!(rotated, Some(true));
+            assert_eq!(file_id, 1000);
+            assert_eq!(meta.get_current().get_file_id(), file_id);
+            assert_eq!(meta.get_current().get_data_key_id(), data_key_id);
+            assert_ne!(data_key_id, old_data_key_id);
+            assert!(meta.get_data_keys().contains_key(&old_data_key_id));
+            assert!(meta.get_data_keys().contains_key(&data_key_id));
+            assert_eq!(meta.get_history().len(), 1);
+            let history_epoch = meta.get_history().get(0).unwrap();
+            assert_eq!(history_epoch.get_file_id(), old_file_id);
+            assert_eq!(history_epoch.get_data_key_id(), old_epoch.get_data_key_id());
+        }
+        DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
+    }
+
+    assert_eq!(pd_client.calls(), 1);
+}
+
+#[test]
+fn test_enable_cmek_conflict_does_not_allocate_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(2000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let err = match block_on(StatusServer::derive_enable_cmek(
+        Some(Bytes::from_static(b"existing")),
+        1,
+        "cmek".to_string(),
+        "test".to_string(),
+        Some("us-west-2".to_string()),
+        None,
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(_) => panic!("expected conflict error"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.status, hyper::StatusCode::CONFLICT);
+    assert_eq!(pd_client.calls(), 0);
+}
+
+#[test]
+fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(2000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let keyspace_id = 7;
+    let res = match block_on(StatusServer::derive_enable_cmek(
+        None,
+        keyspace_id,
+        "test-cmek-key".to_string(),
+        "test".to_string(),
+        Some("us-west-2".to_string()),
+        Some("test-endpoint".to_string()),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(res) => res,
+        Err(err) => panic!("expected Ok, got {}", err.message),
+    };
+
+    match res {
+        DeriveResult::NewMeta {
+            meta,
+            file_id,
+            data_key_id,
+            rotated,
+        } => {
+            assert_eq!(rotated, None);
+            assert_eq!(file_id, 2000);
+            assert_eq!(meta.keyspace_id, keyspace_id);
+            assert_eq!(meta.get_current().get_file_id(), file_id);
+            assert_eq!(meta.get_current().get_data_key_id(), data_key_id);
+            assert!(meta.get_data_keys().contains_key(&data_key_id));
+            assert!(meta.get_history().is_empty());
+            assert_eq!(meta.get_master_key().get_cmek_id(), "test-cmek-key");
+            assert_eq!(meta.get_master_key().get_vendor(), "test");
+            assert_eq!(meta.get_master_key().get_region(), "us-west-2");
+            assert_eq!(meta.get_master_key().get_endpoint(), "test-endpoint");
+        }
+        DeriveResult::Skipped { .. } => panic!("expected enable_cmek to create new meta"),
+    }
+
+    assert_eq!(pd_client.calls(), 1);
+}
+
+#[test]
+fn test_response_serialization_omits_rotated_when_none() {
+    let response = EncryptionMetaGenResponse {
+        file_id: 1,
+        data_key_id: 2,
+        rotated: None,
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+    assert!(value.get("rotated").is_none());
+}
+
+#[test]
+fn test_request_deserialization_rotate_data_key_defaults() {
+    let request: EncryptionMetaGenRequest =
+        serde_json::from_str(r#"{"keyspace_id":1,"region_id":2,"mode":"rotate_data_key"}"#)
+            .unwrap();
+    assert_eq!(request.keyspace_id, 1);
+    assert_eq!(request.region_id, 2);
+    match request.mode {
+        EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
+            assert!(max_data_key_age.is_none())
+        }
+        EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected mode"),
+    }
+}
+
+#[test]
+fn test_request_deserialization_enable_cmek() {
+    let request: EncryptionMetaGenRequest = serde_json::from_str(
+        r#"{"keyspace_id":1,"region_id":2,"mode":"enable_cmek","cmek_id":"k","vendor":"test","region":"us-west-2","endpoint":"e"}"#,
+    )
+    .unwrap();
+    assert_eq!(request.keyspace_id, 1);
+    assert_eq!(request.region_id, 2);
+    match request.mode {
+        EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+        } => {
+            assert_eq!(cmek_id, "k");
+            assert_eq!(vendor, "test");
+            assert_eq!(region.as_deref(), Some("us-west-2"));
+            assert_eq!(endpoint.as_deref(), Some("e"));
+        }
+        EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected mode"),
+    }
+}
