@@ -69,6 +69,11 @@ lazy_static! {
         "In-flight WAL fetch tasks"
     )
     .unwrap();
+    pub static ref REP_FETCH_WAL_DURATION: Histogram = register_histogram!(
+        "tikv_cdc_rep_fetch_wal_duration_seconds",
+        "Bucketed histogram of fetch WAL duration",
+        exponential_buckets(0.1, 2.0, 16).unwrap() // 0.1s ~ 100m
+    ).unwrap();
     pub static ref REP_FETCH_STORE_WAL_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_cdc_rep_fetch_store_wal_counter",
         "Counter of fetch store WAL",

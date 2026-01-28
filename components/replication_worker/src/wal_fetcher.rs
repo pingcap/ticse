@@ -22,7 +22,7 @@ use native_br::{
 use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rfengine::MIN_EPOCH_ROTATE_LEN;
-use tikv_util::{box_err, box_try, debug, info, warn};
+use tikv_util::{box_err, box_try, debug, info, time::Instant, warn};
 use tokio::sync::{
     mpsc::{self, error::TryRecvError},
     watch,
@@ -497,6 +497,7 @@ impl WalFetcher {
         store_progresses: Vec<StoreProgress>,
         appended_target_ts: Option<TimeStamp>,
     ) -> Result<()> {
+        let start_time = Instant::now_coarse();
         REP_FETCH_WAL_COUNTER_VEC.fetch_request.inc();
 
         self.merge_store_progresses(store_progresses);
@@ -507,7 +508,10 @@ impl WalFetcher {
             }
         }
         self.ensure_active_target().await?;
-        self.emit_next_batch().await
+        self.emit_next_batch().await?;
+
+        REP_FETCH_WAL_DURATION.observe(start_time.saturating_elapsed().as_secs_f64());
+        Ok(())
     }
 
     fn merge_store_progresses(&mut self, progresses: Vec<StoreProgress>) {
@@ -715,6 +719,7 @@ impl WalFetcher {
             return Ok((Vec::new(), TargetDecision::Drop));
         }
 
+        let start_time = Instant::now_coarse();
         let mut join_set = tokio::task::JoinSet::new();
         for store_id in selected {
             let Some(target) = active.store_targets.get(&store_id).copied().flatten() else {
@@ -786,6 +791,9 @@ impl WalFetcher {
                 Err(_join_err) => return Err(Error::Stopped("task cancelled".into())),
             }
         }
+        REP_FETCH_STORE_WAL_DURATION
+            .with_label_values(&["all"])
+            .observe(start_time.saturating_elapsed().as_secs_f64());
 
         // Decide whether the target can be advanced after applying this batch.
         let decision = decide_advance_to(
