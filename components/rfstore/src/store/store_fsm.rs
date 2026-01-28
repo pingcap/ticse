@@ -1851,6 +1851,8 @@ impl<'a> StoreMsgHandler<'a> {
             pessimistic_locks.group_by_regions(&regions, &derived)
         };
 
+        fail_point!("on_split_invalidate_locks");
+
         self.ctx.store_meta.lock().unwrap().set_region(
             derived,
             &mut peer_fsm.peer,

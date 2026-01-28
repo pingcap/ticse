@@ -741,6 +741,35 @@ fn test_read_lock_after_become_follower() {
 fn test_split_with_in_memory_pessimistic_locks() {
     test_util::init_log_for_test();
 
+    fn wait_in_memory_pessimistic_lock(
+        cluster: &ServerCluster,
+        region_id: u64,
+        key: &[u8],
+        start_ts: txn_types::TimeStamp,
+        for_update_ts: txn_types::TimeStamp,
+        primary: &[u8],
+    ) {
+        let start = std::time::Instant::now();
+        loop {
+            let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+            let locks = txn_ext.pessimistic_locks.read();
+            if let Some((lock, deleted)) = locks.get(&Key::from_raw(key)) {
+                assert!(!deleted);
+                assert_eq!(lock.start_ts, start_ts);
+                assert_eq!(lock.for_update_ts, for_update_ts);
+                assert_eq!(lock.primary.as_ref(), primary);
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timeout waiting for in-memory pessimistic lock: region={} key={:?}",
+                region_id,
+                key
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     // Setup: 3-node cluster with in-memory locks enabled
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
@@ -774,6 +803,16 @@ fn test_split_with_in_memory_pessimistic_locks() {
         .expect("lock on key_a should succeed");
     assert!(key_errors.is_empty());
 
+    let region_id_before_split = client.get_region_id(&key_a);
+    wait_in_memory_pessimistic_lock(
+        &cluster,
+        region_id_before_split,
+        &key_a,
+        start_ts_a,
+        for_update_ts_a,
+        &key_a,
+    );
+
     let start_ts_c = client.get_ts();
     let for_update_ts_c = client.get_ts();
 
@@ -789,8 +828,14 @@ fn test_split_with_in_memory_pessimistic_locks() {
         .expect("lock on key_c should succeed");
     assert!(key_errors.is_empty());
 
-    // Wait for locks to be processed
-    thread::sleep(Duration::from_millis(200));
+    wait_in_memory_pessimistic_lock(
+        &cluster,
+        region_id_before_split,
+        &key_c,
+        start_ts_c,
+        for_update_ts_c,
+        &key_c,
+    );
 
     // Step 2: Split the region
     // Note: The split operation should trigger distribution of in-memory locks
@@ -806,7 +851,31 @@ fn test_split_with_in_memory_pessimistic_locks() {
         "keys should be in different regions after split"
     );
 
-    // Step 3: Both transactions can still commit
+    // Step 3: Verify in-memory locks are distributed to the correct regions.
+    {
+        let txn_ext = cluster.get_txn_ext(region_a).expect("TxnExt not found");
+        let locks = txn_ext.pessimistic_locks.read();
+        let (lock, deleted) = locks
+            .get(&Key::from_raw(&key_a))
+            .expect("lock for key_a should exist after split");
+        assert!(!deleted);
+        assert_eq!(lock.start_ts, start_ts_a);
+        assert_eq!(lock.for_update_ts, for_update_ts_a);
+        assert_eq!(lock.primary.as_ref(), key_a.as_slice());
+    }
+    {
+        let txn_ext = cluster.get_txn_ext(region_c).expect("TxnExt not found");
+        let locks = txn_ext.pessimistic_locks.read();
+        let (lock, deleted) = locks
+            .get(&Key::from_raw(&key_c))
+            .expect("lock for key_c should exist after split");
+        assert!(!deleted);
+        assert_eq!(lock.start_ts, start_ts_c);
+        assert_eq!(lock.for_update_ts, for_update_ts_c);
+        assert_eq!(lock.primary.as_ref(), key_c.as_slice());
+    }
+
+    // Step 4: Both transactions can still commit
     // This verifies the locks were correctly distributed during split
     let mutations_a = vec![new_put_mutation(key_a.clone(), i_to_val(1))];
     client

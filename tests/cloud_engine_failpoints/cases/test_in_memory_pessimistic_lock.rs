@@ -1,13 +1,28 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{thread, time::Duration};
+use std::{sync::mpsc::channel, thread, time::Duration};
 
 use kvproto::kvrpcpb::{self, Op};
 use test_cloud_server::cluster::ServerCluster;
-use tikv_util::info;
+use test_pd_client::PdClientExt;
+use tikv_util::{defer, info};
 use txn_types::{Key, PessimisticLock};
 
 use super::*;
+
+fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u8]) {
+    if let Some(info) = client
+        .kv_get_mvcc_by_key(key)
+        .expect("kv_get_mvcc_by_key failed")
+    {
+        assert!(
+            !info.has_lock(),
+            "key should be unlocked but has lock: key={:?} lock={:?}",
+            key,
+            info.get_lock()
+        );
+    }
+}
 
 #[test]
 fn test_merge_with_concurrent_pessimistic_locking() {
@@ -128,4 +143,330 @@ fn test_merge_with_concurrent_pessimistic_locking() {
     fail::remove("txn_before_process_write");
     let resp = lock_handle.join().unwrap();
     assert!(resp.has_region_error(), "{:?}", resp);
+}
+
+/// Concurrent pessimistic locking during region split.
+///
+/// The lock request uses an old epoch and should be rejected with EpochNotMatch
+/// when the split invalidates in-memory pessimistic locks.
+#[test]
+fn test_split_with_concurrent_pessimistic_locking() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    // Avoid background operators changing epochs/leaders unexpectedly.
+    cluster.get_pd_client().disable_default_operator();
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Choose split_key < target_key so target stays in the derived (right) region.
+    let split_key_1 = i_to_key(50);
+    let target_key = i_to_key(100);
+
+    let region_id = client.get_region_id(&target_key);
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let kv_client = client.get_kv_client(leader.get_store_id());
+    let ctx = client
+        .new_rpc_ctx(region_id, &target_key)
+        .expect("failed to create context");
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::PessimisticLock);
+    mutation.set_key(target_key.clone());
+    let mut req = kvrpcpb::PessimisticLockRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_start_version(10);
+    req.set_for_update_ts(10);
+    req.set_primary_lock(target_key.clone());
+
+    // 1) Split invalidates lock-table version, then lock request (old epoch)
+    // must hit EpochNotMatch.
+    let before = cluster.get_pd_client().get_regions_number();
+
+    let (fp_tx, fp_rx) = channel();
+    let (resume_tx, resume_rx) = channel();
+    let resume_rx = std::sync::Arc::new(std::sync::Mutex::new(resume_rx));
+    let resume_tx_guard = resume_tx.clone();
+    defer!({
+        // Avoid hanging store threads if the test aborts.
+        let _ = resume_tx_guard.send(());
+    });
+    let fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fp_hit_cb = fp_hit.clone();
+    let resume_rx_cb = resume_rx.clone();
+    fail::cfg_callback("on_split_invalidate_locks", move || {
+        if fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = fp_tx.send(());
+            let _ = resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+    })
+    .unwrap();
+    defer!(fail::remove("on_split_invalidate_locks"));
+
+    let mut split_client = cluster.new_client();
+    split_client.split_keyspace(keyspace_id);
+    let split_key_1_clone = split_key_1.clone();
+    let split_handle = thread::spawn(move || split_client.split(&split_key_1_clone));
+
+    fp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("on_split_invalidate_locks should be hit");
+
+    let req1 = req.clone();
+    let resp1 = thread::spawn(move || kv_client.kv_pessimistic_lock(&req1).unwrap());
+
+    resume_tx.send(()).unwrap();
+    split_handle.join().unwrap();
+
+    let resp = resp1.join().unwrap();
+    assert!(resp.get_region_error().has_epoch_not_match(), "{:?}", resp);
+    cluster.wait_pd_region_count(before + 1);
+
+    // 2) After split finished, using stale epoch should still get EpochNotMatch.
+    let before = cluster.get_pd_client().get_regions_number();
+
+    // Refresh context after the first split.
+    let region_id = client.get_region_id(&target_key);
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let kv_client = client.get_kv_client(leader.get_store_id());
+    let ctx = client
+        .new_rpc_ctx(region_id, &target_key)
+        .expect("failed to create context");
+    let mut req2 = req;
+    req2.set_context(ctx);
+
+    // Split again so req2's epoch becomes stale. Choose split_key > target_key
+    // so target_key stays in the left (original) region id.
+    let split_key_2 = i_to_key(150);
+    client.split(&split_key_2);
+    cluster.wait_pd_region_count(before + 1);
+
+    let resp = kv_client.kv_pessimistic_lock(&req2).unwrap();
+    assert!(resp.get_region_error().has_epoch_not_match(), "{:?}", resp);
+
+    must_unlocked(&mut client, &target_key);
+    cluster.stop();
+}
+
+/// Concurrent prewrite while region split invalidates in-memory pessimistic
+/// locks.
+#[test]
+fn test_split_pessimistic_locks_with_concurrent_prewrite() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key_a = i_to_key(1);
+    let key_c = i_to_key(3);
+    let split_key = i_to_key(2);
+
+    // Step 1: Create a committed record to derive a 1PC commit_ts.
+    let region_id = client.get_region_id(&key_a);
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let kv_client = client.get_kv_client(leader.get_store_id());
+    let ctx = client
+        .new_rpc_ctx(region_id, &key_a)
+        .expect("failed to create context");
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::Put);
+    mutation.set_key(key_a.clone());
+    mutation.set_value(i_to_val(1));
+    let mut req = kvrpcpb::PrewriteRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_try_one_pc(true);
+    req.set_start_version(20);
+    req.set_primary_lock(key_a.clone());
+
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    let commit_ts = resp.one_pc_commit_ts;
+    assert!(commit_ts > 0, "unexpected one_pc_commit_ts: {}", commit_ts);
+
+    // Step 2: Insert two in-memory pessimistic locks into the original region.
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let lock_a = PessimisticLock {
+        primary: key_a.clone().into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: (commit_ts + 10).into(),
+        min_commit_ts: (commit_ts + 10).into(),
+        last_change_ts: 5.into(),
+        versions_to_last_change: 3,
+    };
+    let lock_c = PessimisticLock {
+        primary: key_c.clone().into_boxed_slice(),
+        start_ts: 15.into(),
+        ttl: 3000,
+        for_update_ts: (commit_ts + 10).into(),
+        min_commit_ts: (commit_ts + 10).into(),
+        last_change_ts: 5.into(),
+        versions_to_last_change: 3,
+    };
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![
+            (Key::from_raw(&key_a), lock_a),
+            (Key::from_raw(&key_c), lock_c),
+        ])
+        .unwrap();
+
+    // Step 3: Pessimistic prewrite on key_a. Block prewrite early, then split.
+    let leader = cluster
+        .leader_of_region(region_id)
+        .expect("leader not found");
+    let kv_client = client.get_kv_client(leader.get_store_id());
+    let ctx = client
+        .new_rpc_ctx(region_id, &key_a)
+        .expect("failed to create context");
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::Put);
+    mutation.set_key(key_a.clone());
+    mutation.set_value(i_to_val(2));
+    let mut req = kvrpcpb::PrewriteRequest::default();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_pessimistic_actions(vec![
+        kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
+    ]);
+    req.set_start_version(10);
+    req.set_for_update_ts(commit_ts + 20);
+    req.set_primary_lock(key_a.clone());
+
+    // First let prewrite get snapshot.
+    let before = cluster.get_pd_client().get_regions_number();
+
+    let (prewrite_fp_tx, prewrite_fp_rx) = channel();
+    let (prewrite_resume_tx, prewrite_resume_rx) = channel();
+    let prewrite_resume_rx = std::sync::Arc::new(std::sync::Mutex::new(prewrite_resume_rx));
+    let prewrite_resume_tx_guard = prewrite_resume_tx.clone();
+    defer!({
+        let _ = prewrite_resume_tx_guard.send(());
+    });
+    let prewrite_fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prewrite_fp_hit_cb = prewrite_fp_hit.clone();
+    let prewrite_resume_rx_cb = prewrite_resume_rx.clone();
+    fail::cfg_callback("txn_before_process_write", move || {
+        if prewrite_fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = prewrite_fp_tx.send(());
+            let _ = prewrite_resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+    })
+    .unwrap();
+    defer!(fail::remove("txn_before_process_write"));
+
+    let req2 = req.clone();
+    let resp = thread::spawn(move || {
+        kv_client
+            .kv_prewrite_opt(
+                &req2,
+                grpcio::CallOption::default().timeout(Duration::from_secs(20)),
+            )
+            .unwrap()
+    });
+    prewrite_fp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("txn_before_process_write should be hit");
+
+    // In the meantime, split region.
+    let (split_fp_tx, split_fp_rx) = channel();
+    let (split_resume_tx, split_resume_rx) = channel();
+    let split_resume_rx = std::sync::Arc::new(std::sync::Mutex::new(split_resume_rx));
+    let split_resume_tx_guard = split_resume_tx.clone();
+    defer!({
+        let _ = split_resume_tx_guard.send(());
+    });
+    let split_fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let split_fp_hit_cb = split_fp_hit.clone();
+    let split_resume_rx_cb = split_resume_rx.clone();
+    fail::cfg_callback("on_split_invalidate_locks", move || {
+        if split_fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = split_fp_tx.send(());
+            let _ = split_resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+    })
+    .unwrap();
+    defer!(fail::remove("on_split_invalidate_locks"));
+
+    let mut split_client = cluster.new_client();
+    split_client.split_keyspace(keyspace_id);
+    let split_key_clone = split_key.clone();
+    let split_handle = thread::spawn(move || split_client.split(&split_key_clone));
+
+    split_fp_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("on_split_invalidate_locks should be hit");
+
+    // Prewrite should fail with epoch-related region errors.
+    prewrite_resume_tx.send(()).unwrap();
+    let resp = resp.join().unwrap();
+    assert!(
+        resp.get_region_error().has_epoch_not_match()
+            || resp.get_region_error().has_stale_command(),
+        "{:?}",
+        resp
+    );
+    assert!(resp.get_errors().is_empty(), "{:?}", resp);
+
+    // Resume paused split and wait completes.
+    split_resume_tx.send(()).unwrap();
+    split_handle.join().unwrap();
+    cluster.wait_pd_region_count(before + 1);
+
+    cluster.stop();
 }
