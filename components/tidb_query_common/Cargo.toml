@@ -24,6 +24,7 @@ serde_json = "1.0"
 thiserror = "1.0"
 tikv_util = { workspace = true }
 time = "0.1"
+tokio = { version = "1.5", features = ["full"] }
 yatp = { workspace = true }
 
 [dev-dependencies]
