@@ -158,12 +158,15 @@ impl ReadSubscriberData {
                     Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
                 };
                 let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+                let limited_keyspace_read_bytes_quota =
+                    (keyspace_read_bytes_quota as f64 * factor) as u64;
                 let window_secs = self.config.window_size.as_secs_f64();
+
                 for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
                     if idx > active_pos {
                         break;
                     }
-                    let (qps, target_bytes) = if *bytes > keyspace_read_bytes_quota * factor {
+                    let (qps, target_bytes) = if *bytes > limited_keyspace_read_bytes_quota {
                         let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
                             + keyspace_read_bytes_quota as f64
                                 * (1.0 - self.config.smoothing_factor))
