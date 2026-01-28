@@ -60,7 +60,11 @@ impl RescheduleChecker {
         if (force_check || self.prev_key_count % CHECK_KEYS == 0)
             && self.prev_start.saturating_elapsed() > MAX_TIME_SLICE
         {
-            reschedule().await;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::yield_now().await;
+            } else {
+                reschedule().await;
+            }
             self.prev_start = Instant::now();
             self.prev_key_count = 0;
         }
