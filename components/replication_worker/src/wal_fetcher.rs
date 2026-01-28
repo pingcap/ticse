@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -17,13 +17,12 @@ use native_br::{
         CollectWalChunksContext, TempLocalObject, TempLocalObjectWriter, assemble_wal_chunks,
         collect_wal_chunks_with_retry,
     },
-    error::Error as BrError,
     wal::AssembledWalData,
 };
 use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rfengine::MIN_EPOCH_ROTATE_LEN;
-use tikv_util::{box_err, box_try, info, warn};
+use tikv_util::{box_err, box_try, debug, info, warn};
 use tokio::sync::{
     mpsc::{self, error::TryRecvError},
     watch,
@@ -32,7 +31,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     Error, ReplicationWorkerConfig, Result, WalConfig,
-    error::error_label,
+    error::{error_is_force_advance_eligible, error_label},
     metrics::*,
     util::send_request_to_store_with_writer,
     wal::{
@@ -198,6 +197,17 @@ struct ActiveTarget {
     rr_cursor: usize,
     store_status_addr: HashMap<u64, String>,
     errors: HashMap<u64, FetchWalError>,
+}
+
+impl fmt::Debug for ActiveTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveTarget")
+            .field("ts", &self.ts)
+            .field("store_targets", &self.store_targets)
+            .field("rr_cursor", &self.rr_cursor)
+            .field("errors", &self.errors)
+            .finish()
+    }
 }
 
 impl ActiveTarget {
@@ -504,10 +514,11 @@ impl WalFetcher {
         for p in progresses {
             match self.store_progresses.entry(p.store_id) {
                 HashMapEntry::Occupied(mut e) => {
-                    if p.epoch > e.get().epoch
-                        || (p.epoch == e.get().epoch && p.offset > e.get().offset)
-                    {
+                    let current = *e.get();
+                    if p > current {
                         e.insert(p);
+                    } else {
+                        debug_assert_eq!(p, current, "progress fallback");
                     }
                 }
                 HashMapEntry::Vacant(e) => {
@@ -518,6 +529,8 @@ impl WalFetcher {
     }
 
     async fn ensure_active_target(&mut self) -> Result<()> {
+        const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
         if self.active.is_some() {
             return Ok(());
         }
@@ -540,7 +553,7 @@ impl WalFetcher {
                         None => Err(Error::Stopped("WalTargetFetcher stopped".into())),
                     };
                 }
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                _ = tokio::time::sleep(REPORT_INTERVAL) => {
                     REP_FETCH_WAL_COUNTER_VEC.no_target.inc();
                     warn!("WalFetcher: no target");
                 }
@@ -549,9 +562,10 @@ impl WalFetcher {
     }
 
     async fn refresh_store_status_address_map(&self) -> Result<HashMap<u64, String>> {
+        const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
         let mut stop_rx = self.stop_rx.clone();
         let mut retry_backoff = Duration::from_millis(200);
-        let max_backoff = Duration::from_secs(5);
         loop {
             if *stop_rx.borrow() {
                 return Err(Error::Stopped("WalFetcher stopped".into()));
@@ -593,7 +607,7 @@ impl WalFetcher {
                     }
                 }
             }
-            retry_backoff = retry_backoff.saturating_mul(2).min(max_backoff);
+            retry_backoff = retry_backoff.saturating_mul(2).min(MAX_BACKOFF);
         }
     }
 
@@ -615,7 +629,7 @@ impl WalFetcher {
                 // Encode force-advances for errors with explicit targets.
                 for err in active.errors.values() {
                     if let Some(target) = err.target
-                        && err.err_is_force_advance_eligible()
+                        && err.is_force_advance_eligible()
                     {
                         items.push(FetchedWalItem::ForceAdvance {
                             store_id: target.store_id,
@@ -624,14 +638,16 @@ impl WalFetcher {
                         });
                     }
                 }
-                info!("WalFetcher: target finished"; "target_ts" => ?target_ts);
+                REP_FETCH_WAL_ADVANCE_TARGET_TS.set(target_ts.physical() as i64);
+                debug!("WalFetcher: target finished"; "target" => ?active);
                 Some(target_ts)
             }
             TargetDecision::Drop => {
-                warn!("WalFetcher: drop target"; "target_ts" => ?active.ts);
+                warn!("WalFetcher: drop target"; "target" => ?active);
                 None
             }
             TargetDecision::Keep => {
+                debug!("WalFetcher: keep target"; "target" => ?active);
                 self.active = Some(active);
                 None
             }
@@ -641,7 +657,7 @@ impl WalFetcher {
             .wals_batch_tx
             .send(FetchedWalsBatch { items, advance_to })
         {
-            return Err(Error::Stopped(format!("send apply batch failed: {err}")));
+            return Err(Error::Stopped(format!("send WALs batch failed: {err}")));
         }
 
         REP_FETCH_WAL_COUNTER_VEC.emit_batch.inc();
@@ -754,8 +770,7 @@ impl WalFetcher {
                 }
                 Ok(Err((store_id, target, err))) => {
                     warn!("WalFetcher: fetch failed: {:?}", err; "store" => store_id);
-                    let eligible =
-                        matches!(err, Error::BrError(BrError::WalChunkIntegrityError(_)));
+                    let eligible = error_is_force_advance_eligible(&err);
                     active.errors.insert(
                         store_id,
                         FetchWalError {
@@ -796,7 +811,7 @@ async fn fetch_one_store(
     store_status_addr: Option<String>,
     current: StoreProgress,
     target: StoreProgress,
-) -> std::result::Result<FetchedWalItem, (u64, StoreProgress, Error)> {
+) -> std::result::Result<FetchedWalItem, (u64 /* store_id */, StoreProgress, Error)> {
     REP_FETCH_WAL_INFLIGHT.inc();
     tikv_util::defer!({
         REP_FETCH_WAL_INFLIGHT.dec();
@@ -1135,12 +1150,6 @@ fn decide_advance_to(
     TargetDecision::Keep
 }
 
-impl FetchWalError {
-    fn err_is_force_advance_eligible(&self) -> bool {
-        matches!(self.err, Error::BrError(BrError::WalChunkIntegrityError(_)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1149,6 +1158,7 @@ mod tests {
     use tikv_util::config::ReadableSize;
 
     use super::*;
+    use crate::error::BrError;
 
     #[test]
     fn test_round_robin_selection() {
@@ -1395,7 +1405,7 @@ mod tests {
                 offset: 123,
             }),
         };
-        assert!(err.err_is_force_advance_eligible());
+        assert!(err.is_force_advance_eligible());
 
         let err = FetchWalError {
             err: Error::StoreTimeout("timeout".to_string()),
@@ -1405,7 +1415,7 @@ mod tests {
                 offset: 123,
             }),
         };
-        assert!(!err.err_is_force_advance_eligible());
+        assert!(!err.is_force_advance_eligible());
     }
 
     struct FakeIo {

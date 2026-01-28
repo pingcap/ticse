@@ -34,8 +34,8 @@ use tokio::{
 use txn_types::TimeStamp;
 
 use crate::{
-    Error, ReplicationWorkerConfig, Result, metrics::REP_FEATCH_WAL_TARGET_COUNTER,
-    util::send_request_to_store,
+    Error, ReplicationWorkerConfig, Result, error::error_is_force_advance_eligible,
+    metrics::REP_FEATCH_WAL_TARGET_COUNTER, util::send_request_to_store,
 };
 
 const MAX_PENDING_TARGETS: usize = 64;
@@ -127,12 +127,14 @@ impl StoreTargetAndLag {
     }
 }
 
+// WalTargetFetcher -> WalFetcher
 #[derive(Clone)]
 pub(crate) struct WalTargetSender {
     tx: mpsc::UnboundedSender<WalTarget>,
     pending_count: Arc<AtomicUsize>,
 }
 
+// WalFetcher <- WalTargetFetcher.
 pub(crate) struct WalTargetReceiver {
     rx: mpsc::UnboundedReceiver<WalTarget>,
     pending_count: Arc<AtomicUsize>,
@@ -605,6 +607,12 @@ impl WalTargetFetcher {
 pub(crate) struct FetchWalError {
     pub(crate) err: Error,
     pub(crate) target: Option<StoreProgress>,
+}
+
+impl FetchWalError {
+    pub(crate) fn is_force_advance_eligible(&self) -> bool {
+        error_is_force_advance_eligible(&self.err)
+    }
 }
 
 fn filter_stores(

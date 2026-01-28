@@ -57,7 +57,7 @@ pub(crate) fn create_temp_wal_spool_object(
 ) -> Result<TempLocalObject> {
     let tmp_id = WAL_SPOOL_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let path = spool_dir.join(format!(
-        "store_{store_id}_epoch_{epoch_id}_start_{start_off}_tmp_{tmp_id}.wal.tmp"
+        "{store_id}_{epoch_id}_{start_off}.{tmp_id}.wal.tmp"
     ));
     TempLocalObject::create(path)
         .map_err(|e| box_err!("create temp wal spool file failed: {:?}", e))

@@ -61,6 +61,7 @@ use crate::{
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
     },
+    error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -130,8 +131,8 @@ pub struct ReplicationWorker {
 
     last_update_ts: TimeStamp,
 
-    /// Synced target timestamp of last run for initializing the
-    /// WalTargetFetcher.
+    /// Synced target timestamp of last run, used for WalTargetFetcher
+    /// initialization.
     init_target_ts: TimeStamp,
     wal_fetcher: Option<WalFetcherHandle>,
     pending_wals_batch: Option<PendingWalsBatch>,
@@ -454,7 +455,7 @@ impl ReplicationWorker {
                 match self.maybe_update_merged_engine() {
                     Ok(()) => {}
                     Err(Error::Stopped(cause)) => {
-                        info!("replication_worker stopped"; "cause" => ?cause);
+                        info!("replication_worker stopped"; "cause" => cause);
                         return;
                     }
                     Err(err) => {
@@ -1480,7 +1481,7 @@ impl ReplicationWorker {
                                 "start_off" => start_off, "end_off" => end_off,
                                 "err" => ?err);
                             REP_APPEND_STORE_WAL_COUNTER
-                                .with_label_values(&[&store_id_str, "error"])
+                                .with_label_values(&[&store_id_str, error_label(err)])
                                 .inc();
                         }
                     }

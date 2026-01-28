@@ -63,3 +63,7 @@ pub(crate) fn error_label(err: &Error) -> &'static str {
         _ => "error",
     }
 }
+
+pub(crate) fn error_is_force_advance_eligible(err: &Error) -> bool {
+    matches!(err, Error::BrError(BrError::WalChunkIntegrityError(_)))
+}

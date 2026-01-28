@@ -59,6 +59,11 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref REP_FETCH_WAL_ADVANCE_TARGET_TS: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_fetch_advance_target_ts",
+        "The latest advanced timestamp of WalFetcher (milliseconds)"
+    )
+    .unwrap();
     pub static ref REP_FETCH_WAL_INFLIGHT: IntGauge = register_int_gauge!(
         "tikv_cdc_rep_fetch_wal_inflight",
         "In-flight WAL fetch tasks"
