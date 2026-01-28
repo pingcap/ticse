@@ -9,7 +9,7 @@ use std::{
 
 use bytes::Buf;
 use cloud::{KmsProvider, error::KmsError};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
@@ -64,6 +64,9 @@ pub enum EncryptionKeyError {
 
     #[error("Invalid encryption state: {0}")]
     InvalidEncryptionState(String),
+
+    #[error("Encryption info unknown for keyspace {0}")]
+    EncryptionInfoUnknownForKeyspace(u32),
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -778,6 +781,9 @@ pub struct EncryptionKeyManager {
 
     // keyspace_id -> keyspace encryption entry
     keyspace_to_encryption_entry: DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
+
+    // Keyspaces that are known to have no encryption.
+    unencrypted_keyspaces: DashSet<u32>,
 }
 
 impl Default for EncryptionKeyManager {
@@ -812,6 +818,7 @@ impl EncryptionKeyManager {
             mode: Mutex::new(None),
             shard_to_current_key: DashMap::new(),
             keyspace_to_encryption_entry: DashMap::new(),
+            unencrypted_keyspaces: DashSet::new(),
         }
     }
 
@@ -870,6 +877,9 @@ impl EncryptionKeyManager {
                 ))
             })?;
         validate_encryption_meta(&incoming)?;
+
+        self.unencrypted_keyspaces
+            .remove(&incoming.get_keyspace_id());
 
         let entry = self
             .keyspace_to_encryption_entry
@@ -956,6 +966,31 @@ impl EncryptionKeyManager {
     /// Returns a reference to the internal runtime used for KMS operations.
     pub fn get_runtime(&self) -> &tokio::runtime::Runtime {
         self.runtime.as_ref()
+    }
+
+    /// Returns the current encryption key for the given keyspace, if available.
+    pub fn current_key_by_keyspace(&self, keyspace_id: u32) -> Result<Option<EncryptionKey>> {
+        if self.unencrypted_keyspaces.contains(&keyspace_id) {
+            return Ok(None);
+        }
+
+        if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
+            let data_key_id = {
+                let meta = entry.meta.read().unwrap();
+                meta.get_current().data_key_id
+            };
+            let data_key = entry.get_data_key(data_key_id)?;
+            return Ok(Some(data_key));
+        }
+
+        Err(EncryptionKeyError::EncryptionInfoUnknownForKeyspace(
+            keyspace_id,
+        ))
+    }
+
+    /// Marks a keyspace as unencrypted.
+    pub fn mark_keyspace_as_unencrypted(&self, keyspace_id: u32) {
+        self.unencrypted_keyspaces.insert(keyspace_id);
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
@@ -1341,6 +1376,27 @@ mod tests {
             current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
                 .expect("failed to get current key");
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
+
+        // Test fetching data key by keyspace.
+        let kk = mgr
+            .current_key_by_keyspace(keyspace_id)
+            .expect("get key should succeed")
+            .expect("keyspace should have encryption key");
+        assert_eq!(kk.core.plain_text, data_key2.core.plain_text);
+
+        let err = mgr.current_key_by_keyspace(keyspace_id + 1).unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionKeyError::EncryptionInfoUnknownForKeyspace(_)
+        ));
+        mgr.mark_keyspace_as_unencrypted(keyspace_id + 1);
+        assert!(
+            mgr.current_key_by_keyspace(keyspace_id + 1)
+                .unwrap()
+                .is_none()
+        );
+
+        // Test switching keys by encryption header.
         for dk in [&data_key1, &data_key2] {
             assert_eq!(
                 k.switch_if_header_mismatch(dk.encryption_header())
