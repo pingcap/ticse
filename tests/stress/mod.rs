@@ -156,9 +156,7 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use oracle::clear_pending_dir;
-use rand::Rng;
-use oracle::RefStore;
+use oracle::{clear_pending_dir, RefStore};
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,
@@ -167,9 +165,9 @@ use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 
-/// Statistics tracked across crash iterations.
+/// Statistics tracked across stress test iterations.
 struct StressTestStats {
-    crash_count: u32,
+    iteration_count: u32,
     max_region_count: u64,
     final_region_count: Option<u64>,
     max_disk_bytes: u64,
@@ -179,7 +177,7 @@ struct StressTestStats {
 impl StressTestStats {
     fn new() -> Self {
         Self {
-            crash_count: 0,
+            iteration_count: 0,
             max_region_count: 0,
             final_region_count: None,
             max_disk_bytes: 0,
@@ -188,7 +186,7 @@ impl StressTestStats {
     }
 
     fn record_iteration(&mut self, region_count: u64, disk_bytes: Option<u64>) {
-        self.crash_count += 1;
+        self.iteration_count += 1;
         self.max_region_count = self.max_region_count.max(region_count);
         self.final_region_count = Some(region_count);
         if let Some(bytes) = disk_bytes {
@@ -258,46 +256,83 @@ fn verify_failpoint_hits(config: &StressConfig) -> Result<()> {
 ///
 /// Spawns worker subprocess, sends SIGKILL for crash modes,
 /// then verifies data consistency. Repeats until duration expires.
-pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
+///
+/// Seed architecture:
+/// - init_seed: Root seed (user-specified or timestamp-derived)
+/// - workload_seed = init_seed (constant across all iterations)
+/// - iter_param_seed: Derived from init_seed RNG (varies per iteration)
+pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
     config.validate()?;
     if config.fault_mode.is_none() {
         return run_no_fault_test(args, config);
     }
 
+    // Initialize init_seed if not set
+    if config.init_seed.is_none() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        config.init_seed = Some(seed);
+    }
+    let init_seed = config.init_seed.unwrap();
+
+    // workload_seed is constant = init_seed
+    config.workload_seed = init_seed;
+
+    // RNG for deriving per-iteration param seeds
+    let mut param_rng = StdRng::seed_from_u64(init_seed);
+
     let start = Instant::now();
     let mut stats = StressTestStats::new();
-    let mut rng = rand::thread_rng();
+    let mut crash_rng = rand::thread_rng();
+
     info!(
         "Stress test started";
+        "init_seed" => init_seed,
         "duration" => ?config.duration,
         "threads" => config.threads,
-        "min_blackbox_interval" => ?config.min_blackbox_interval,
-        "max_blackbox_interval" => ?config.max_blackbox_interval,
-        "gc_interval" => ?config.gc_interval,
-        "dfs_gc_interval" => ?config.dfs_gc_interval,
-        "local_file_gc_interval" => ?config.local_file_gc_interval,
-        "local_file_gc_timeout" => ?config.local_file_gc_timeout,
-        "dfs_gc_start_time_safe_interval" => ?config.dfs_gc_start_time_safe_interval,
-        "dfs_gc_lifetime" => ?config.dfs_gc_lifetime
+        "reproduction_cmd" => config.reproduction_command()
     );
 
     while start.elapsed() < config.duration {
-        // Spawn worker subprocess with passthrough args
-        let mut worker = spawn_worker(args, &config.data_dir)?;
+        // Derive per-iteration param seed and randomize parameters
+        let iter_param_seed = param_rng.gen::<u64>();
+        let mut iter_config = config.clone();
+        iter_config.randomize_params(iter_param_seed);
+
+        info!(
+            "Iteration starting";
+            "iteration" => stats.iteration_count,
+            "iter_param_seed" => iter_param_seed,
+            "iter_workload_seed" => init_seed,
+            "enable_blob" => iter_config.enable_blob,
+            "value_size" => format!("{}-{}", iter_config.value_size_min, iter_config.value_size_max),
+            "write_batch" => format!("{}-{}", iter_config.write_batch_min, iter_config.write_batch_max),
+            "key_distribution" => iter_config.key_distribution.as_str()
+        );
+
+        // Build iteration-specific args
+        let iter_args = build_iteration_args(&iter_config);
+
+        // Spawn worker subprocess with iteration config
+        let mut worker = spawn_worker(&iter_args, &iter_config.data_dir)?;
         let worker_pid = worker.id();
         let mut sigkill_sent = false;
-        let wait_for_exit = should_wait_for_worker_exit(&config);
+        let wait_for_exit = should_wait_for_worker_exit(&iter_config);
 
-        info!("Worker spawned"; "pid" => worker_pid, "crash_count" => stats.crash_count);
+        info!("Worker spawned"; "pid" => worker_pid, "iteration" => stats.iteration_count);
 
         // Black-box: Send SIGKILL after random interval
-        if !wait_for_exit && config.fault_mode.is_blackbox() {
+        if !wait_for_exit && iter_config.fault_mode.is_blackbox() {
             if let Some(status) = worker.try_wait()? {
                 info!("Worker exited before crash injection"; "status" => ?status);
             } else {
-                let interval_ms = rng.gen_range(
-                    config.min_blackbox_interval.as_millis()
-                        ..=config.max_blackbox_interval.as_millis(),
+                let interval_ms = crash_rng.gen_range(
+                    iter_config.min_blackbox_interval.as_millis()
+                        ..=iter_config.max_blackbox_interval.as_millis(),
                 ) as u64;
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 if let Some(status) = worker.try_wait()? {
@@ -323,7 +358,7 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         // Wait for worker to exit. Whitebox-only runs to completion; crash modes
         // exit via SIGKILL or failpoint-triggered crash.
         let status = worker.wait().context("failed to wait for worker")?;
-        if config.fault_mode.is_blackbox() {
+        if iter_config.fault_mode.is_blackbox() {
             if !sigkill_sent && !status.success() {
                 anyhow::bail!(
                     "worker exited before crash injection with non-zero status: {:?}",
@@ -336,27 +371,27 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
 
         // Restart cluster for verification
         // PD is marked as bootstrapped so TiKV recovers regions from local storage
-        let mut cluster = StressCluster::new(&config)?;
+        let mut cluster = StressCluster::new(&iter_config)?;
         cluster.start_for_restart()?;
 
         // Load refstore state for verification
-        let refstore = RefStore::open(&config.refstore_path)?;
+        let refstore = RefStore::open(&iter_config.refstore_path)?;
 
         // Run all validations: test oracle + LSM structure + log validation
         let validation_options = ValidationOptions {
-            allow_locked_skips: config.fault_mode.is_whitebox(),
+            allow_locked_skips: iter_config.fault_mode.is_whitebox(),
         };
         validate_all(
             &refstore,
             &cluster,
-            &config.pending_dir,
-            config.log_allowlist_path.as_deref(),
+            &iter_config.pending_dir,
+            iter_config.log_allowlist_path.as_deref(),
             &validation_options,
         )?;
 
         // Query region count after validation to track region splits
         let region_count = cluster.get_region_ids()?.len() as u64;
-        let disk_bytes = match dir_size_bytes(&config.data_dir) {
+        let disk_bytes = match dir_size_bytes(&iter_config.data_dir) {
             Ok(size) => Some(size),
             Err(err) => {
                 warn!("Failed to compute disk usage"; "error" => ?err);
@@ -371,8 +406,8 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
 
         info!(
-            "Crash verification completed";
-            "crash_count" => stats.crash_count,
+            "Iteration completed";
+            "iteration" => stats.iteration_count - 1,
             "region_count" => region_count,
             "elapsed" => ?start.elapsed()
         );
@@ -380,11 +415,13 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
 
     info!(
         "Stress test completed successfully";
-        "crash_count" => stats.crash_count
+        "init_seed" => init_seed,
+        "iteration_count" => stats.iteration_count,
+        "reproduction_cmd" => config.reproduction_command()
     );
     write_test_report(
         &config,
-        stats.crash_count,
+        stats.iteration_count,
         stats.final_region_count,
         stats.final_region_count.map(|_| stats.max_region_count),
         stats.disk_usage(),
@@ -395,6 +432,50 @@ pub fn run_stress_test(args: &[String], config: StressConfig) -> Result<()> {
     verify_failpoint_hits(&config)?;
 
     Ok(())
+}
+
+/// Build STRESS_ARGS for an iteration with randomized parameters.
+fn build_iteration_args(config: &StressConfig) -> Vec<String> {
+    let mut args = Vec::new();
+
+    // Pass key config values that may have been randomized
+    args.push(format!("init_seed={}", config.init_seed.unwrap_or(0)));
+    args.push(format!("workload_seed={}", config.workload_seed));
+    args.push(format!("duration={}", config.duration.as_secs()));
+    args.push(format!("threads={}", config.threads));
+    args.push(format!("key_range={}", config.key_range));
+    args.push(format!("value_size_min={}", config.value_size_min));
+    args.push(format!("value_size_max={}", config.value_size_max));
+    args.push(format!("write_batch_min={}", config.write_batch_min));
+    args.push(format!("write_batch_max={}", config.write_batch_max));
+    args.push(format!(
+        "key_distribution={}",
+        config.key_distribution.as_str()
+    ));
+    args.push(format!("enable_blob={}", config.enable_blob));
+    args.push(format!("data_dir={}", config.data_dir.display()));
+    args.push(format!("refstore_path={}", config.refstore_path.display()));
+    args.push(format!("pending_dir={}", config.pending_dir.display()));
+
+    // Fault mode
+    let fault_mode = if config.fault_mode.blackbox && config.fault_mode.whitebox {
+        "all"
+    } else if config.fault_mode.whitebox {
+        "whitebox"
+    } else if config.fault_mode.blackbox {
+        "blackbox"
+    } else {
+        "none"
+    };
+    args.push(format!("fault_mode={}", fault_mode));
+
+    // Failpoint config
+    args.push(format!("failpoint_rate={}", config.failpoint_error_rate));
+    if let Some(ref fp_only) = config.failpoint_only {
+        args.push(format!("failpoint_only={}", fp_only));
+    }
+
+    args
 }
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
@@ -545,22 +626,32 @@ pub fn is_worker_process() -> bool {
 pub fn stress_test_main(config: StressConfig) -> Result<()> {
     if is_worker_process() {
         worker::worker_main();
-        Ok(())
-    } else {
-        // Collect original args for passthrough to worker
-        let args = collect_stress_args();
-
-        // Clean up from any previous runs
-        let _ = std::fs::remove_dir_all(&config.refstore_path);
-        clear_pending_dir(&config.pending_dir);
-
-        // Initialize clean cluster data dir
-        if let Err(e) = StressCluster::new_clean(&config) {
-            warn!("failed to clean cluster data"; "error" => %e);
-        }
-
-        run_stress_test(&args, config)
+        return Ok(());
     }
+
+    // Collect original args for passthrough to worker
+    let args = collect_stress_args();
+
+    // Clean up from any previous runs.
+    //
+    // We ignore "not found" errors (first run or already-cleaned), but treat
+    // other I/O errors as fatal to avoid running with a partially cleaned
+    // environment.
+    if let Err(e) = std::fs::remove_dir_all(&config.refstore_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| {
+                format!("failed to remove refstore at {:?}", config.refstore_path)
+            });
+        }
+    }
+
+    clear_pending_dir(&config.pending_dir);
+
+    // Initialize clean cluster data dir. Any failure here is fatal; we don't
+    // want to proceed with a dirty or partially initialized cluster.
+    StressCluster::new_clean(&config).context("failed to clean cluster data")?;
+
+    run_stress_test(&args, config)
 }
 
 /// Verify failpoint hits after stress test completion.

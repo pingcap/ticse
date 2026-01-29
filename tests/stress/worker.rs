@@ -29,7 +29,10 @@ use crate::{
     config::StressConfig,
     error_injection,
     oracle::{PendingTracker, RefStore},
-    workload::{generate_value_with_size, get_value_base, make_user_key, parse_user_key_num, Operation, WorkloadGenerator},
+    workload::{
+        generate_value_with_size, get_value_base, make_user_key, parse_user_key_num, Operation,
+        WorkloadGenerator,
+    },
 };
 
 // =============================================================================
@@ -66,10 +69,11 @@ struct SyncMetrics {
 /// Only clear the calling thread's pending file.
 ///
 /// Why not clear all threads' pending files?
-/// - Avoids false positives in Delete/tombstone scenarios: If Thread 1's pending
-///   is cleared by Thread 0's sync, and Thread 1's delete creates a tombstone in
-///   kvengine but hasn't deleted from RefStore yet, validation would see
-///   RefStore has key but kvengine returns None (tombstone) → false positive.
+/// - Avoids false positives in Delete/tombstone scenarios: If Thread 1's
+///   pending is cleared by Thread 0's sync, and Thread 1's delete creates a
+///   tombstone in kvengine but hasn't deleted from RefStore yet, validation
+///   would see RefStore has key but kvengine returns None (tombstone) → false
+///   positive.
 /// - Preserves pending semantics: pending files indicate in-flight operations
 ///   that may be in inconsistent state. Only the thread that completed its sync
 ///   should clear its own pending.
@@ -78,7 +82,11 @@ struct SyncMetrics {
 /// synced by this thread but belong to other threads.
 /// This is acceptable because we prioritize avoiding false
 /// positives over minimizing blind spot.
-fn sync_refstore(gate: &SyncGate, refstore: &RefStore, pending: &PendingTracker) -> Option<SyncMetrics> {
+fn sync_refstore(
+    gate: &SyncGate,
+    refstore: &RefStore,
+    pending: &PendingTracker,
+) -> Option<SyncMetrics> {
     let _guard = gate.lock().unwrap();
     let sync_start = Instant::now();
     match refstore.sync() {
@@ -695,12 +703,7 @@ impl WorkloadStats {
         }
     }
 
-    fn do_sync(
-        &mut self,
-        refstore: &RefStore,
-        pending: &PendingTracker,
-        sync_gate: &SyncGate,
-    ) {
+    fn do_sync(&mut self, refstore: &RefStore, pending: &PendingTracker, sync_gate: &SyncGate) {
         if let Some(metrics) = sync_refstore(sync_gate, refstore, pending) {
             self.record_sync_time(metrics);
             self.reset_sync_counter();
@@ -1139,20 +1142,14 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     let use_stats = stop_at.is_some();
     let _gc_thread = spawn_gc_background(cluster.clone(), config.clone(), stop_at);
     let (handles, panic_rx, stats_rx) = spawn_workload_threads(
-        cluster,
-        refstore,
-        config,
-        sync_gate,
-        key_lock,
-        stop_at,
-        use_stats,
+        cluster, refstore, config, sync_gate, key_lock, stop_at, use_stats,
     );
 
     // Enable failpoints after grace period (whitebox mode only).
     // Worker threads start immediately but failpoints won't trigger until enabled.
     if config.fault_mode.is_whitebox() {
         std::thread::sleep(config.min_whitebox_interval);
-        let seed = config.seed.unwrap_or(0);
+        let seed = config.workload_seed;
         engine_error_injection::reset_failpoint_hits();
 
         // Priority: failpoint_only > group_rates > legacy uniform rate.
@@ -1311,7 +1308,7 @@ fn run_workload_thread(
         key_base,
         config.key_range,
     );
-    let seed = config.seed.unwrap_or(1000);
+    let seed = config.workload_seed;
     let mut context = ThreadContext::new(thread_id, &config, seed);
     let mut stats = WorkloadStats::new();
 

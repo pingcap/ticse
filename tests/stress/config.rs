@@ -241,8 +241,20 @@ pub struct StressConfig {
     /// Fault injection mode.
     pub fault_mode: FaultMode,
 
-    /// Seed for deterministic replay (None = auto-generate from timestamp).
-    pub seed: Option<u64>,
+    /// Initial seed for the entire stress test run.
+    ///
+    /// This is the root seed that derives all other seeds:
+    /// - workload_seed = init_seed (fixed across iterations)
+    /// - iter_param_seed = RNG derived from init_seed (varies per iteration)
+    ///
+    /// If None, auto-generated from timestamp at test start.
+    pub init_seed: Option<u64>,
+
+    /// Workload seed passed to worker for deterministic operation sequence.
+    ///
+    /// Set by control process: workload_seed = init_seed.
+    /// Worker uses this to seed WorkloadGenerator RNG.
+    pub workload_seed: u64,
 
     /// Failpoint error rate (e.g., 0.001 = 1 in 1000 operations).
     ///
@@ -328,7 +340,8 @@ impl Default for StressConfig {
             op_mix_scan_pct: 0,
             op_mix_batch_get_pct: 0,
             fault_mode: FaultMode::blackbox_only(),
-            seed: None,
+            init_seed: None,
+            workload_seed: 0,
             failpoint_error_rate: 0.05,
             failpoint_only: None,
             failpoint_group_rates: FailpointGroupRates::default(),
@@ -755,9 +768,20 @@ impl StressConfig {
                             _ => config.fault_mode,
                         };
                     }
+                    "init_seed" => {
+                        if let Ok(s) = value.parse::<u64>() {
+                            config.init_seed = Some(s);
+                        }
+                    }
+                    // Legacy: "seed" maps to init_seed for backward compatibility
                     "seed" => {
                         if let Ok(s) = value.parse::<u64>() {
-                            config.seed = Some(s);
+                            config.init_seed = Some(s);
+                        }
+                    }
+                    "workload_seed" => {
+                        if let Ok(s) = value.parse::<u64>() {
+                            config.workload_seed = s;
                         }
                     }
                     "failpoint_rate" => {
@@ -838,31 +862,26 @@ impl StressConfig {
     /// Finalize configuration and save to file.
     ///
     /// Called by worker after parsing args. This method:
-    /// 1. Generates seed if not specified
-    /// 2. Randomizes enable_blob based on seed if not explicitly set
+    /// 1. Generates init_seed if not specified
+    /// 2. Sets workload_seed = init_seed
     /// 3. Saves the complete configuration to data_dir/stress-test.toml
+    ///
+    /// Note: Parameter randomization (randomize_params) is done by control
+    /// process before spawning worker, not here. Worker receives already-
+    /// randomized config via STRESS_ARGS.
     pub fn finalize_and_save(&mut self, data_dir: &Path) -> Result<()> {
-        // Generate seed if not set
-        if self.seed.is_none() {
+        // Generate init_seed if not set
+        if self.init_seed.is_none() {
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            self.seed = Some(seed);
-            info!("Generated seed from timestamp"; "seed" => seed);
+            self.init_seed = Some(seed);
+            info!("Generated init_seed from timestamp"; "init_seed" => seed);
         }
 
-        // Randomize enable_blob if not explicitly set
-        if !self.enable_blob_overridden {
-            let seed = self.seed.unwrap_or(0);
-            self.enable_blob = seed % 2 == 0;
-            self.enable_blob_overridden = true;
-            info!(
-                "Randomized blob table setting";
-                "enable_blob" => self.enable_blob,
-                "seed" => seed
-            );
-        }
+        // Set workload_seed from init_seed
+        self.workload_seed = self.init_seed.unwrap_or(0);
 
         // Save to TOML
         let config_path = data_dir.join("stress-test.toml");
@@ -877,6 +896,58 @@ impl StressConfig {
         stress_args_from_env()
             .iter()
             .any(|arg| arg.starts_with("config="))
+    }
+
+    /// Randomize test parameters using the given param_seed.
+    ///
+    /// Called by control process before spawning each iteration's worker.
+    /// This provides parameter diversity across iterations while keeping
+    /// workload_seed constant for reproducible operation sequences.
+    ///
+    /// Parameters randomized:
+    /// - enable_blob (if not explicitly set)
+    /// - value_size_min/max
+    /// - write_batch_min/max
+    /// - key_distribution (70% uniform, 15% hot, 15% zipf)
+    pub fn randomize_params(&mut self, param_seed: u64) {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(param_seed);
+
+        // Bool parameters (only if not explicitly set)
+        if !self.enable_blob_overridden {
+            self.enable_blob = rng.gen_bool(0.5);
+        }
+
+        // Value size: choose from common sizes
+        let sizes = [64usize, 128, 256, 512, 1024];
+        self.value_size_min = *sizes.choose(&mut rng).unwrap();
+        self.value_size_max = self.value_size_min * rng.gen_range(1..=4);
+        self.value_size = self.value_size_max;
+
+        // Batch size
+        self.write_batch_min = rng.gen_range(10..50);
+        self.write_batch_max = self.write_batch_min + rng.gen_range(10..50);
+
+        // Key distribution (conservative: mostly uniform)
+        self.key_distribution = if rng.gen_bool(0.7) {
+            KeyDistribution::Uniform
+        } else if rng.gen_bool(0.5) {
+            KeyDistribution::Hot
+        } else {
+            KeyDistribution::Zipf
+        };
+    }
+
+    /// Build a reproduction command string for logging.
+    ///
+    /// Returns a command that can be copy-pasted to reproduce this exact run.
+    pub fn reproduction_command(&self) -> String {
+        let init_seed = self.init_seed.unwrap_or(0);
+        // No quotes needed since init_seed=N has no spaces
+        format!(
+            "STRESS_ARGS=init_seed={} cargo nextest run -p tests test_stress",
+            init_seed
+        )
     }
 }
 
@@ -925,7 +996,9 @@ struct TomlTestConfig {
     enable_blob: bool,
     batch_size: usize,
     ops_per_refstore_sync: u64,
-    seed: Option<u64>,
+    init_seed: Option<u64>,
+    #[serde(default)]
+    workload_seed: u64,
     #[serde(default)]
     use_remote_compaction: bool,
 }
@@ -1055,7 +1128,8 @@ impl From<TomlStressConfig> for StressConfig {
             write_batch_min: toml.operations.write_batch_min,
             write_batch_max: toml.operations.write_batch_max,
             ops_per_refstore_sync: toml.test.ops_per_refstore_sync,
-            seed: toml.test.seed,
+            init_seed: toml.test.init_seed,
+            workload_seed: toml.test.workload_seed,
             min_blackbox_interval: Duration::from_secs(toml.fault.min_blackbox_interval_secs),
             max_blackbox_interval: Duration::from_secs(toml.fault.max_blackbox_interval_secs),
             fault_mode,
@@ -1125,7 +1199,8 @@ impl From<StressConfig> for TomlStressConfig {
                 enable_blob: config.enable_blob,
                 batch_size: config.batch_size,
                 ops_per_refstore_sync: config.ops_per_refstore_sync,
-                seed: config.seed,
+                init_seed: config.init_seed,
+                workload_seed: config.workload_seed,
                 use_remote_compaction: config.use_remote_compaction,
             },
             fault: TomlFaultConfig {
