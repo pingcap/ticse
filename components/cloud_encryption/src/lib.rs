@@ -18,11 +18,11 @@ use openssl::{
     symm,
     symm::{Cipher, Crypter, Mode},
 };
-use rand::RngCore;
+use rand::{rngs::OsRng, RngCore};
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant};
+use tikv_util::{defer, error, info, time::Instant};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
@@ -49,6 +49,15 @@ const ENCRYPTION_DATA_FORMAT: u8 = 1;
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
+// Next-gen key format using AEAD (preferred).
+//
+// AES-256-GCM provides authentication so decrypting a wrapped data key with a
+// wrong master key fails fast.
+pub const KEY_TYPE_AES_256_GCM: u8 = 4;
+const KEY_NONCE_SIZE_GCM: usize = 12;
+const KEY_TAG_SIZE_GCM: usize = 16;
+const KEY_EXPORTED_SIZE_GCM: usize = 1 + KEY_NONCE_SIZE_GCM + 32 + KEY_TAG_SIZE_GCM;
+
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
 #[derive(Debug, Error)]
@@ -68,11 +77,20 @@ pub enum EncryptionKeyError {
     #[error("Encryption info unknown for keyspace {0}")]
     EncryptionInfoUnknownForKeyspace(u32),
 
+    #[error("Encryption key manager unavailable")]
+    MissingKeyManager,
+
+    #[error("Encryption key is missing keyspace_id")]
+    MissingKeyspaceId,
+
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
 
     #[error(transparent)]
     Cloud(#[from] cloud::Error),
+
+    #[error("OpenSSL error: {0}")]
+    OpenSsl(#[from] openssl::error::ErrorStack),
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -109,6 +127,7 @@ impl EncryptionKey {
                 EncryptionKeyCore::transform_legacy_encryption_key(&plain_text)
             }
             KEY_TYPE_AES_256_CTR => plain_text,
+            KEY_TYPE_AES_256_GCM => plain_text,
             _ => unimplemented!(),
         };
 
@@ -153,18 +172,61 @@ impl EncryptionKey {
     // Returns the encryption key that matches the given encryption header.
     // Fetch from the key manager if necessary.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
-        if self.encryption_header() == encryption_header {
-            Ok(self.clone())
-        } else {
-            ENCRYPTION_KEY_SWITCH_COUNTER.inc();
-            let m = self.key_manager.clone().unwrap();
-            let key = m.get_data_key_by_header(
-                self.keyspace_id.expect("keyspace id should be set"),
-                encryption_header,
-            )?;
-            assert_eq!(key.encryption_header(), encryption_header);
-            Ok(key.with_key_manager(m))
+        let current_header = self.encryption_header();
+        if current_header == encryption_header {
+            return Ok(self.clone());
         }
+
+        ENCRYPTION_KEY_SWITCH_COUNTER.inc();
+        let keyspace_id = match self.keyspace_id {
+            Some(keyspace_id) => keyspace_id,
+            None => {
+                error!(
+                    "encryption header mismatch but keyspace_id is missing";
+                    "current_header" => %format_args!("{:#010x}", current_header),
+                    "requested_header" => %format_args!("{:#010x}", encryption_header),
+                    "current_key_type" => self.get_type(),
+                    "current_key_id" => self.get_key_id(),
+                );
+                return Err(EncryptionKeyError::MissingKeyspaceId);
+            }
+        };
+        let m = match self.key_manager.clone() {
+            Some(m) => m,
+            None => {
+                error!(
+                    "encryption header mismatch but key manager is missing";
+                    "keyspace_id" => keyspace_id,
+                    "current_header" => %format_args!("{:#010x}", current_header),
+                    "requested_header" => %format_args!("{:#010x}", encryption_header),
+                    "current_key_type" => self.get_type(),
+                    "current_key_id" => self.get_key_id(),
+                );
+                return Err(EncryptionKeyError::MissingKeyManager);
+            }
+        };
+
+        let requested_format = (encryption_header >> 24) as u8;
+        let requested_data_key_id = encryption_header & 0x00FF_FFFF;
+        let key = m
+            .get_data_key_by_header(keyspace_id, encryption_header)
+            .map_err(|e| {
+                error!(
+                    "failed to switch encryption key by header";
+                    "keyspace_id" => keyspace_id,
+                    "current_header" => %format_args!("{:#010x}", current_header),
+                    "requested_header" => %format_args!("{:#010x}", encryption_header),
+                    "requested_format" => requested_format,
+                    "requested_data_key_id" => requested_data_key_id,
+                    "current_key_type" => self.get_type(),
+                    "current_key_id" => self.get_key_id(),
+                    "err" => ?e,
+                );
+                e
+            })?;
+
+        assert_eq!(key.encryption_header(), encryption_header);
+        Ok(key.with_key_manager(m))
     }
 }
 
@@ -253,6 +315,12 @@ impl EncryptionKeyCore {
                 data.extend_from_slice(&self.cipher_text);
                 data
             }
+            KEY_TYPE_AES_256_GCM => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE_GCM);
+                data.push(KEY_TYPE_AES_256_GCM);
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
             KEY_TYPE_UNENCRYPTED => vec![KEY_TYPE_UNENCRYPTED],
             _ => unreachable!(),
         }
@@ -315,6 +383,7 @@ impl EncryptionKeyCore {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => ENCRYPTION_DATA_FORMAT_LEGACY as u32,
             KEY_TYPE_AES_256_CTR => ((ENCRYPTION_DATA_FORMAT as u32) << 24) | self.get_key_id(),
+            KEY_TYPE_AES_256_GCM => ((ENCRYPTION_DATA_FORMAT as u32) << 24) | self.get_key_id(),
             KEY_TYPE_UNENCRYPTED => 0,
             _ => unreachable!(),
         }
@@ -508,13 +577,48 @@ pub struct MasterKeyCore {
 }
 
 impl MasterKeyCore {
+    /// Generate a data key wrapped using AES-256-CTR.
+    ///
+    /// This is kept as the default for compatibility: older binaries that do
+    /// not understand GCM-wrapped keys can still decrypt CTR-wrapped keys.
+    ///
+    /// TODO(CMEK): Switch the default wrapping to AES-256-GCM after all nodes
+    /// are upgraded to binaries that can decrypt GCM-wrapped keys (to avoid
+    /// rollback incompatibility). Keep CTR decryption support for backwards
+    /// compatibility.
     pub fn generate_encryption_key(&self) -> EncryptionKey {
-        let mut rng = rand::thread_rng();
+        self.generate_encryption_key_ctr()
+    }
+
+    pub fn generate_encryption_key_ctr(&self) -> EncryptionKey {
         let mut plain_text = vec![0u8; 32];
-        rng.fill_bytes(&mut plain_text[..]);
+        OsRng.fill_bytes(&mut plain_text);
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
         EncryptionKey::new(cipher_text, plain_text, KEY_TYPE_AES_256_CTR)
+    }
+
+    pub fn generate_encryption_key_gcm(&self) -> EncryptionKey {
+        let mut plain_text = vec![0u8; 32];
+        OsRng.fill_bytes(&mut plain_text);
+        let mut nonce = [0u8; KEY_NONCE_SIZE_GCM];
+        OsRng.fill_bytes(&mut nonce);
+        let mut tag = [0u8; KEY_TAG_SIZE_GCM];
+        let cipher_text = symm::encrypt_aead(
+            Cipher::aes_256_gcm(),
+            &self.master_key,
+            Some(&nonce),
+            &[],
+            &plain_text,
+            &mut tag,
+        )
+        .unwrap();
+        let mut exported_cipher_text =
+            Vec::with_capacity(KEY_NONCE_SIZE_GCM + cipher_text.len() + KEY_TAG_SIZE_GCM);
+        exported_cipher_text.extend_from_slice(&nonce);
+        exported_cipher_text.extend_from_slice(&cipher_text);
+        exported_cipher_text.extend_from_slice(&tag);
+        EncryptionKey::new(exported_cipher_text, plain_text, KEY_TYPE_AES_256_GCM)
     }
 
     pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey> {
@@ -523,6 +627,7 @@ impl MasterKeyCore {
         let expected_len = match key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
             KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
+            KEY_TYPE_AES_256_GCM => KEY_EXPORTED_SIZE_GCM,
             KEY_TYPE_UNENCRYPTED => 1,
             _ => return Err(EncryptionKeyError::InvalidKeyType(key_type)),
         };
@@ -539,8 +644,26 @@ impl MasterKeyCore {
             assert!(key_ver == 0);
         }
         let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
+        let plain_text = match key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY | KEY_TYPE_AES_256_CTR => {
+                symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text)?
+            }
+            KEY_TYPE_AES_256_GCM => {
+                let nonce = &cipher_text[..KEY_NONCE_SIZE_GCM];
+                let tag = &cipher_text[cipher_text.len() - KEY_TAG_SIZE_GCM..];
+                let encrypted_key =
+                    &cipher_text[KEY_NONCE_SIZE_GCM..cipher_text.len() - KEY_TAG_SIZE_GCM];
+                symm::decrypt_aead(
+                    Cipher::aes_256_gcm(),
+                    &self.master_key,
+                    Some(nonce),
+                    &[],
+                    encrypted_key,
+                    tag,
+                )?
+            }
+            _ => unreachable!(),
+        };
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -745,7 +868,12 @@ impl EncryptionKeyManager {
             }
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & 0x00FF_FFFF;
-                let entry = self.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+                let entry = self
+                    .keyspace_to_encryption_entry
+                    .get(&keyspace_id)
+                    .ok_or_else(|| {
+                        EncryptionKeyError::EncryptionInfoUnknownForKeyspace(keyspace_id)
+                    })?;
                 entry.get_data_key(data_key_id)
             }
             _ => unreachable!(),
@@ -852,7 +980,22 @@ impl KeyspaceEncryptionEntry {
             tokio::task::block_in_place(|| self.runtime.block_on(fut))
         } else {
             self.runtime.block_on(fut)
-        }?;
+        };
+        let master_key = match master_key {
+            Ok(master_key) => master_key,
+            Err(e) => {
+                error!(
+                    "[CMEK] decrypt master key failed";
+                    "keyspace_id" => m.keyspace_id,
+                    "cmek_id" => master_key_config.key_id.as_str(),
+                    "vendor" => master_key_config.vendor.as_str(),
+                    "region" => master_key_config.region.as_str(),
+                    "endpoint" => master_key_config.endpoint.as_str(),
+                    "err" => ?e,
+                );
+                return Err(e);
+            }
+        };
         let arc_key = Arc::new(master_key);
         *guard = Some(arc_key.clone());
         Ok(arc_key)
@@ -861,14 +1004,13 @@ impl KeyspaceEncryptionEntry {
 
 #[cfg(test)]
 mod tests {
-    use rand::Rng;
+    use rand::{rngs::OsRng, RngCore};
 
     use super::*;
 
     pub fn generate_encryption_key_v1(master_key: &MasterKey) -> EncryptionKey {
-        let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; 64];
-        rng.fill_bytes(&mut plain_text[..]);
+        OsRng.fill_bytes(&mut plain_text);
         let cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &master_key.export(),
@@ -896,11 +1038,13 @@ mod tests {
     }
     #[test]
     fn test_encryption() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let mut master_key_plain_text = vec![0u8; 32];
+        OsRng.fill_bytes(&mut master_key_plain_text);
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [
             generate_encryption_key_v1(&master_key),
             master_key.generate_encryption_key(),
+            master_key.generate_encryption_key_gcm(),
         ] {
             let mut encrypted = vec![];
             encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
@@ -915,6 +1059,27 @@ mod tests {
             encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
             assert_eq!(decrypted, b"hello");
         }
+    }
+
+    #[test]
+    fn test_gcm_wrapped_key_wrong_master_key_fails() {
+        let mut master_key1_plain_text = vec![0u8; 32];
+        OsRng.fill_bytes(&mut master_key1_plain_text);
+        let mut master_key2_plain_text = vec![0u8; 32];
+        OsRng.fill_bytes(&mut master_key2_plain_text);
+        let master_key1 = MasterKey::new(&master_key1_plain_text);
+        let master_key2 = MasterKey::new(&master_key2_plain_text);
+
+        let encryption_key = master_key1.generate_encryption_key_gcm();
+        assert_eq!(encryption_key.get_type(), KEY_TYPE_AES_256_GCM);
+        let exported = encryption_key.export();
+
+        // Decrypt succeeds with the correct master key.
+        let decrypted_key = master_key1.decrypt_encryption_key(&exported).unwrap();
+        assert_eq!(decrypted_key.get_type(), KEY_TYPE_AES_256_GCM);
+        assert_eq!(decrypted_key.plain_text, encryption_key.plain_text);
+
+        master_key2.decrypt_encryption_key(&exported).unwrap_err();
     }
 
     fn new_test_runtime() -> Arc<tokio::runtime::Runtime> {
@@ -1039,5 +1204,46 @@ mod tests {
         let mut decrypted = vec![];
         encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
         assert_eq!(decrypted, b"hello");
+    }
+
+    #[test]
+    fn test_get_data_key_by_header_unknown_keyspace_returns_error() {
+        let mgr = EncryptionKeyManager::new();
+        let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | 1;
+        let err = mgr.get_data_key_by_header(42, header).unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionKeyError::EncryptionInfoUnknownForKeyspace(42)
+        ));
+    }
+
+    #[test]
+    fn test_switch_if_header_mismatch_missing_keyspace_id_returns_error() {
+        let key = EncryptionKey::new_unencrypted_key();
+        let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | 1;
+        let err = key.switch_if_header_mismatch(header).unwrap_err();
+        assert!(matches!(err, EncryptionKeyError::MissingKeyspaceId));
+    }
+
+    #[test]
+    fn test_switch_if_header_mismatch_missing_key_manager_returns_error() {
+        let key = EncryptionKey::new_unencrypted_key().with_keyspace_id(42);
+        let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | 1;
+        let err = key.switch_if_header_mismatch(header).unwrap_err();
+        assert!(matches!(err, EncryptionKeyError::MissingKeyManager));
+    }
+
+    #[test]
+    fn test_switch_if_header_mismatch_unknown_keyspace_returns_error() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let key = EncryptionKey::new_unencrypted_key()
+            .with_keyspace_id(42)
+            .with_key_manager(mgr);
+        let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | 1;
+        let err = key.switch_if_header_mismatch(header).unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionKeyError::EncryptionInfoUnknownForKeyspace(42)
+        ));
     }
 }
