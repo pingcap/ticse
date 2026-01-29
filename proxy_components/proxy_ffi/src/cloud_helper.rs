@@ -478,14 +478,20 @@ impl CloudHelper {
                     "begin to make columnar reader, elapsed: {:?}",
                     start.saturating_elapsed_secs()
                 );
+                let ann_query_info_opt = (ann_query_info.get_query_type()
+                    != tipb::AnnQueryType::InvalidQueryType)
+                    .then_some(ann_query_info);
+                let fts_query_info_opt = (fts_query_info.get_query_type()
+                    != tipb::FtsQueryType::FtsQueryTypeInvalid)
+                    .then_some(fts_query_info);
                 let reader = CloudColumnarReaders::new(
                     self.runtime.handle().clone(),
                     snap,
                     tables,
                     columns.to_vec(),
                     scan_ctx,
-                    Some(ann_query_info),
-                    Some(fts_query_info),
+                    ann_query_info_opt,
+                    fts_query_info_opt,
                     self.ia_ctx.clone(),
                     start_ts,
                     self.read_concurrency,
