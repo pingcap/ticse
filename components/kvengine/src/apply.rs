@@ -17,6 +17,7 @@ use crate::{
     context::PrepareType,
     dfs::FileType,
     meta::is_move_down,
+    metrics::ENGINE_INGEST_LEVEL_HISTOGRAM,
     table::{
         BoundedDataSet, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
@@ -1105,6 +1106,7 @@ impl EngineCore {
             }
         }
         let old_data = shard.get_data();
+        let old_persisted_version = old_data.persisted_version;
         let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
         for blob_table_create in ingest_files.get_blob_creates() {
             let id = blob_table_create.get_id();
@@ -1114,6 +1116,7 @@ impl EngineCore {
         for l0_create in ingest_files.get_l0_creates() {
             let l0_table = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
             new_l0s.push(l0_table);
+            ENGINE_INGEST_LEVEL_HISTOGRAM.observe(0.0)
         }
         new_l0s.sort_unstable_by(|a, b| b.snap_version().cmp(&a.snap_version()));
         let mut scf_builder = ShardCfBuilder::new(0);
@@ -1125,6 +1128,7 @@ impl EngineCore {
         for tbl_create in ingest_files.get_table_creates() {
             let table = cs.ln_tables.get(&tbl_create.get_id()).unwrap().clone();
             scf_builder.add_table(table, tbl_create.level as usize);
+            ENGINE_INGEST_LEVEL_HISTOGRAM.observe(tbl_create.level as f64);
         }
         let new_cf = scf_builder.build();
         let mut new_cfs = old_data.cfs.clone();
@@ -1138,7 +1142,15 @@ impl EngineCore {
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
         builder.set_columnar_table_ids(columnar_table_ids);
+        // Ingest changes persisted tables without touching memtables; advance the
+        // persisted version and write sequence to invalidate read caches.
+        let new_persisted_version = SnapVersion::new(shard.get_base_version(), cs.sequence);
+        builder.set_persisted_version(old_persisted_version.max(new_persisted_version));
         shard.set_data(builder.build());
+        let write_seq = shard.get_write_sequence();
+        if cs.sequence > write_seq {
+            store_u64(&shard.write_sequence, cs.sequence);
+        }
         Ok(())
     }
 

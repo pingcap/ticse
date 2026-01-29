@@ -42,6 +42,10 @@ pub struct Config {
     ///
     /// Default is false.
     pub force_legacy_tso: bool,
+    /// Load all keyspace on start.
+    ///
+    /// Default is false.
+    pub load_all_keyspaces_on_start: bool,
 }
 
 impl Default for Config {
@@ -54,6 +58,7 @@ impl Default for Config {
             update_interval: ReadableDuration::minutes(10),
             enable_forwarding: false,
             force_legacy_tso: false,
+            load_all_keyspaces_on_start: false,
         }
     }
 }

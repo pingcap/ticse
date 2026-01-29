@@ -52,7 +52,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdClientExt;
 use tidb_query_datatype::{
-    Collation, FieldTypeAccessor, FieldTypeTp,
+    Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
         row::v2::encoder_for_test::{Column, RowEncoder},
         table::encode_row_key,
@@ -1382,6 +1382,354 @@ fn test_columnar_destroy_range() {
 }
 
 #[test]
+fn test_l0_to_columnar_schema_refresh_on_nullable_change() {
+    test_util::init_log_for_test();
+
+    // Ensure this test is not affected by failpoints configured in other cases.
+    fail::remove("kvengine_l0_to_columnar");
+    fail::remove("max_columnar_tables_threshold");
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[1];
+    let status_addr = cluster.status_addr(node_id);
+
+    // 1) Install a schema file where col2 is NOT NULL.
+    let schema_version = 10;
+    let schema_file_id = 100;
+    let schema_not_null: Schema = build_columnar_schema_buf_with_not_null_col2(table_id).into();
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, vec![schema_not_null], 0);
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build schema file".to_string(),
+    );
+
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+
+    // 2) Write rows that match the old schema (col2 is NOT NULL), then wait until
+    // columnar is enabled for this table.
+    client.put_kv(
+        0..500,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, table_id);
+
+    // 3) Write rows that set col2 to NULL, simulating a DML that requires the new
+    // schema (nullable) while the schema file in kvengine is still stale.
+    client.put_kv(
+        500..1000,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val_with_null(&ctx, i),
+    );
+
+    // With the stale schema file, L0-to-columnar conversion should fail with
+    // SchemaOutOfDate and keep unconverted L0s around.
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            kvengine.refresh_shard_states(&shard);
+            shard.get_stats().unconverted_l0_count > 0
+        },
+        10,
+        || "failed to generate unconverted l0".to_string(),
+    );
+    let shard = kvengine.get_shard(shard_id).unwrap();
+    for _ in 0..50 {
+        kvengine.refresh_shard_states(&shard);
+        std::thread::sleep(Duration::from_millis(100));
+        let stats = shard.get_stats();
+        assert!(
+            stats.unconverted_l0_count > 0,
+            "unconverted l0 unexpectedly cleared with stale schema: {:?}",
+            stats
+        );
+    }
+
+    // 4) Refresh schema file (col2 becomes nullable) and verify conversion can make
+    //    progress.
+    let new_schema_version = 11;
+    let new_schema_file_id = 101;
+    let schema_nullable: Schema = build_columnar_schema_buf(table_id).into();
+    let schema_file_data = build_schema_file(
+        keyspace_id,
+        new_schema_version,
+        vec![schema_nullable.clone()],
+        0,
+    );
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                new_schema_file_id,
+            ));
+            shard
+                .get_schema_file()
+                .is_some_and(|sf| sf.get_version() == new_schema_version)
+        },
+        10,
+        || "failed to refresh schema file".to_string(),
+    );
+
+    must_wait(
+        || {
+            kvengine.refresh_shard_states(&shard);
+            shard.get_stats().unconverted_l0_count == 0
+        },
+        10,
+        || "failed to convert unconverted l0 after schema refresh".to_string(),
+    );
+
+    // 5) Verify NULL is preserved after conversion.
+    let snap_access = shard.new_snap_access();
+    let ts = client.get_ts().into_inner();
+    let mut columnar_reader = snap_access
+        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .unwrap()
+        .unwrap();
+    block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
+    let mut block = columnar::Block::new(&schema_nullable);
+    let read_rows = block_on(columnar_reader.read_block(&mut block, usize::MAX)).unwrap();
+
+    let mut found_non_null = false;
+    let mut found_null = false;
+    for i in 0..read_rows {
+        let handle = block.get_handle_buf().get_int_handle_value(i);
+        let cols = block.get_columns();
+        if handle == 100 {
+            let str_val = gen_str_val(handle as usize);
+            assert_eq!(cols[1].get_not_null_value(i), &str_val);
+            found_non_null = true;
+        }
+        if handle == 750 {
+            assert!(cols[1].is_null(i));
+            found_null = true;
+        }
+        if found_non_null && found_null {
+            break;
+        }
+    }
+    assert!(found_non_null, "expected to find non-null row");
+    assert!(found_null, "expected to find null row");
+}
+
+#[test]
+fn test_l0_to_columnar_on_skipped_column_in_row() {
+    test_util::init_log_for_test();
+
+    // Ensure this test is not affected by failpoints configured in other cases.
+    fail::remove("kvengine_l0_to_columnar");
+    fail::remove("max_columnar_tables_threshold");
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[1];
+    let status_addr = cluster.status_addr(node_id);
+
+    // 1) Install a schema file where col2 is NOT NULL.
+    let schema_version = 10;
+    let schema_file_id = 100;
+    let schema_not_null: Schema = build_columnar_schema_buf_with_not_null_col2(table_id).into();
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, vec![schema_not_null], 0);
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build schema file".to_string(),
+    );
+
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+
+    // 2) Write rows that match the old schema (col2 is NOT NULL), then wait until
+    // columnar is enabled for this table.
+    client.put_kv(
+        0..500,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, table_id);
+
+    // 3) Write rows that skip col2, simulating data written under an old schema
+    // that does not include this column.
+    client.put_kv(
+        500..1000,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val_skip_col2(&ctx, i),
+    );
+
+    // With the stale schema file, L0-to-columnar conversion should fail with
+    // SchemaOutOfDate and keep unconverted L0s around.
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            kvengine.refresh_shard_states(&shard);
+            shard.get_stats().unconverted_l0_count > 0
+        },
+        10,
+        || "failed to generate unconverted l0".to_string(),
+    );
+    let shard = kvengine.get_shard(shard_id).unwrap();
+    for _ in 0..50 {
+        kvengine.refresh_shard_states(&shard);
+        std::thread::sleep(Duration::from_millis(100));
+        let stats = shard.get_stats();
+        assert!(
+            stats.unconverted_l0_count > 0,
+            "unconverted l0 unexpectedly cleared with stale schema: {:?}",
+            stats
+        );
+    }
+
+    // 4) Refresh schema file (col2 becomes nullable) and verify conversion can make
+    //    progress.
+    let new_schema_version = 11;
+    let new_schema_file_id = 101;
+    let schema_nullable: Schema = build_columnar_schema_buf(table_id).into();
+    let schema_file_data = build_schema_file(
+        keyspace_id,
+        new_schema_version,
+        vec![schema_nullable.clone()],
+        0,
+    );
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                new_schema_file_id,
+            ));
+            shard
+                .get_schema_file()
+                .is_some_and(|sf| sf.get_version() == new_schema_version)
+        },
+        10,
+        || "failed to refresh schema file".to_string(),
+    );
+
+    must_wait(
+        || {
+            kvengine.refresh_shard_states(&shard);
+            shard.get_stats().unconverted_l0_count == 0
+        },
+        10,
+        || "failed to convert unconverted l0 after schema refresh".to_string(),
+    );
+
+    // 5) Verify skipped columns are read as NULL after conversion.
+    let snap_access = shard.new_snap_access();
+    let ts = client.get_ts().into_inner();
+    let mut columnar_reader = snap_access
+        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .unwrap()
+        .unwrap();
+    block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
+    let mut block = columnar::Block::new(&schema_nullable);
+    let read_rows = block_on(columnar_reader.read_block(&mut block, usize::MAX)).unwrap();
+
+    let mut found_non_null = false;
+    let mut found_null = false;
+    for i in 0..read_rows {
+        let handle = block.get_handle_buf().get_int_handle_value(i);
+        let cols = block.get_columns();
+        if handle == 100 {
+            let str_val = gen_str_val(handle as usize);
+            assert_eq!(cols[1].get_not_null_value(i), &str_val);
+            found_non_null = true;
+        }
+        if handle == 750 {
+            assert!(cols[1].is_null(i));
+            found_null = true;
+        }
+        if found_non_null && found_null {
+            break;
+        }
+    }
+    assert!(found_non_null, "expected to find non-null row");
+    assert!(found_null, "expected to find null row");
+}
+
+#[test]
 fn test_columnar_scan_with_filter() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
@@ -1472,6 +1820,25 @@ pub(crate) fn gen_row_val(ctx: &Mutex<EvalContext>, i: usize) -> Vec<u8> {
     row_val
 }
 
+pub(crate) fn gen_row_val_with_null(ctx: &Mutex<EvalContext>, i: usize) -> Vec<u8> {
+    let mut row_val = vec![];
+    let cols = vec![
+        Column::new(1, Some(i as i64)),
+        Column::new(2, None::<Vec<u8>>),
+    ];
+    let mut guard = ctx.lock().unwrap();
+    row_val.write_row(&mut guard, cols).unwrap();
+    row_val
+}
+
+pub(crate) fn gen_row_val_skip_col2(ctx: &Mutex<EvalContext>, i: usize) -> Vec<u8> {
+    let mut row_val = vec![];
+    let cols = vec![Column::new(1, Some(i as i64))];
+    let mut guard = ctx.lock().unwrap();
+    row_val.write_row(&mut guard, cols).unwrap();
+    row_val
+}
+
 pub(crate) fn gen_str_val(i: usize) -> Vec<u8> {
     let repeat = 1 + i % 16;
     format!("abc_{}", i).repeat(repeat).into_bytes()
@@ -1495,6 +1862,30 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
     c2.set_tp(FieldTypeTp::VarChar.to_u8().unwrap() as i32);
     c2.set_column_len(255);
     c2.set_collation(Collation::Utf8Mb4Bin as i32);
+    SchemaBuf::new(
+        table_id,
+        new_int_handle_column_info(),
+        new_version_column_info(),
+        vec![c1, c2],
+        vec![],
+        0,
+        vec![],
+        vec![],
+        StorageClassSpec::default(),
+        None,
+    )
+}
+
+fn build_columnar_schema_buf_with_not_null_col2(table_id: i64) -> SchemaBuf {
+    let mut c1 = ColumnInfo::new();
+    c1.set_column_id(1);
+    c1.set_tp(FieldTypeTp::LongLong.to_u8().unwrap() as i32);
+    let mut c2 = ColumnInfo::new();
+    c2.set_column_id(2);
+    c2.set_tp(FieldTypeTp::VarChar.to_u8().unwrap() as i32);
+    c2.set_column_len(255);
+    c2.set_collation(Collation::Utf8Mb4Bin as i32);
+    c2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
     SchemaBuf::new(
         table_id,
         new_int_handle_column_info(),
