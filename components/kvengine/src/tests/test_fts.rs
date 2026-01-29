@@ -3010,6 +3010,141 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     }
 }
 
+#[test]
+fn test_fts_index_ready_l0_coverage() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 70;
+    let index_id = 3;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_fts_index(true);
+        });
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard_ver = engine.get_shard(shard_id).unwrap().ver;
+    let split_key = [keyspace_prefix(keyspace_id), encode_row_key(table_id, 50)].concat();
+    let mut splitter = Splitter::new(
+        vec![split_key],
+        IdVer::new(shard_id, shard_ver),
+        100,
+        apply_tx,
+    );
+    let handle = std::thread::spawn(move || {
+        splitter.run();
+    });
+    let ok = try_wait(|| engine.shards.len() == 6, 5);
+    assert!(
+        ok,
+        "fts index ready split failed: expected 6 shards, got {}",
+        engine.shards.len()
+    );
+    handle.join().unwrap();
+    let shard_high = engine.get_shard(shard_id).unwrap();
+    let shard_low_id = 101;
+    let shard_low = engine.get_shard(shard_low_id).unwrap();
+
+    // expect false when shard has no schema.
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let mut builder = ShardDataBuilder::new(shard_high.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(FtsLevels::default());
+    shard_high.set_data(builder.build());
+    // expect false when fts_levels has no tracked_indexes;
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    let columnar_file_id = id();
+    let columnar_file = put_columnar(
+        &engine,
+        new_columnar(columnar_file_id, 10).table::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(1);
+                datum("fts ready");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, columnar_file);
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+
+    let mut builder = ShardDataBuilder::new(shard_high.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_columnar_levels(col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(fts_levels.clone());
+    shard_high.set_data(builder.build());
+
+    // fts_levels.l0_snap_version = 0, means no index build.
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    fts_levels.l0_snap_version = SnapVersion::from(10);
+    let mut builder = ShardDataBuilder::new(shard_high.get_data());
+    builder.set_fts_levels(fts_levels.clone());
+    shard_high.set_data(builder.build());
+
+    // fts_levels.l0_snap_version = columnar l0 snap_version
+    assert!(shard_high.fts_index_ready(table_id, index_id));
+
+    shard_high.opt.set_build_fts_index(false);
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    shard_high.opt.set_build_fts_index(true);
+    fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(columnar_file_id));
+    let mut builder = ShardDataBuilder::new(shard_high.get_data());
+    builder.set_fts_levels(fts_levels);
+    shard_high.set_data(builder.build());
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    let ready_file_id = id();
+    let ready_file = put_columnar(
+        &engine,
+        new_columnar(ready_file_id, 20).table::<IntPk>(&schema, |row| {
+            row(1, 20, false, |datum| {
+                datum(2);
+                datum("fts ready");
+            });
+        }),
+    );
+    let mut ready_col_levels = ColumnarLevels::new();
+    ready_col_levels.add_file(0, ready_file);
+    let mut ready_fts_levels = FtsLevels::default();
+    ready_fts_levels.track_index(table_id, index_id);
+    ready_fts_levels.l0_snap_version = SnapVersion::from(20);
+    let mut builder = ShardDataBuilder::new(shard_low.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_levels(ready_col_levels);
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(ready_fts_levels);
+    shard_low.set_data(builder.build());
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 1);
+}
+
 fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
     block_on(async {
         let mut iter = file.lp_iter().unwrap();

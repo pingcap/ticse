@@ -1987,6 +1987,52 @@ impl Shard {
         false
     }
 
+    /// Returns true if the FTS index fully covers all columnar L0 files for the
+    /// table in this shard.
+    pub fn fts_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        if !self.opt.build_fts_index() {
+            return false;
+        }
+        let data = self.get_data();
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        // The construction of the FTS index will not begin until the column table for
+        // table_id has been created in the shard.
+        if !data.columnar_table_ids.contains(&table_id) {
+            return false;
+        }
+        if !schema
+            .fulltext_indexes
+            .iter()
+            .any(|idx| idx.index_id == index_id)
+        {
+            return false;
+        }
+        if !data.fts_levels.has_tracked_index(table_id, index_id) {
+            return false;
+        }
+        // The FTS index file is obtained by converting the columnar L0 file.
+        // For columnar L1/L2, the FTS index file conversion has already been completed,
+        // so no additional processing is required.
+        for col_file in &data.col_levels.levels[0].files {
+            if !col_file.has_table(table_id) {
+                continue;
+            }
+            let snap_version = col_file.get_snap_version().unwrap_or_default();
+            if !data
+                .fts_levels
+                .is_columnar_l0_tracked(col_file.id(), snap_version)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn has_unconverted_l0s(&self) -> bool {
         self.get_data().has_unconverted_l0s()
     }
