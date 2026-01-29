@@ -93,8 +93,6 @@ Add unit tests in `src/storage/txn/scheduler.rs`:
 - Default behavior remains safe: global threshold still enforced.
 - With a fixed ratio, per-keyspace behavior is predictable and stable across
   workloads.
-- API V1 uses keyspace id 0, so behavior is unchanged unless per-keyspace
-  thresholds are enabled.
 
 ## Implementation steps
 1. Add per-keyspace counters to `SchedulerInner` and helper methods.
