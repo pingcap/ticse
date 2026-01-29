@@ -13,7 +13,7 @@ use crate::error::StorageError;
 const KEY_BUFFER_CAPACITY: usize = 64;
 /// Batch executors are run in coroutines. `MAX_TIME_SLICE` is the maximum time
 /// a coroutine can run without being yielded.
-const MAX_TIME_SLICE: Duration = Duration::from_millis(1);
+const MAX_TIME_SLICE: Duration = Duration::from_millis(3);
 /// the number of scanned keys that should trigger a reschedule.
 const CHECK_KEYS: usize = 32;
 
@@ -49,7 +49,7 @@ struct RescheduleChecker {
 impl RescheduleChecker {
     fn new() -> Self {
         Self {
-            prev_start: Instant::now(),
+            prev_start: Instant::now_coarse(),
             prev_key_count: 0,
         }
     }
@@ -65,7 +65,7 @@ impl RescheduleChecker {
             } else {
                 reschedule().await;
             }
-            self.prev_start = Instant::now();
+            self.prev_start = Instant::now_coarse();
             self.prev_key_count = 0;
         }
     }
