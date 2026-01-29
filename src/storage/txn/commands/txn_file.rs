@@ -32,7 +32,8 @@ use crate::storage::{
         commands::{
             CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks, ResolveLock,
             ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback, TxnHeartBeat,
-            WriteCommand, WriteContext, WriteResult, check_txn_status::update_max_ts_from_check_txn_status,
+            WriteCommand, WriteContext, WriteResult,
+            check_txn_status::update_max_ts_from_check_txn_status,
         },
     },
     types,
@@ -405,11 +406,7 @@ impl TxnFileCommand {
             if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
                 self.check_constraint(snap_access).await?;
                 let start_ts = self.lock_prefix.as_ref().unwrap().ts;
-                concurrency_manager
-                    .update_max_ts(start_ts, || {
-                        format!("prewrite-{}", start_ts)
-                    })?;
-
+                concurrency_manager.update_max_ts(start_ts, || format!("prewrite-{}", start_ts))?;
             }
             self.modified = true;
         }
@@ -703,7 +700,7 @@ impl TxnFileCommand {
         concurrency_manager: &ConcurrencyManager,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         update_max_ts_from_check_txn_status(
-            concurrency_manager, 
+            concurrency_manager,
             lock_ts,
             current_ts,
             caller_start_ts,
@@ -985,7 +982,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             MvccTxn::new(self.ts(), context.concurrency_manager)
         };
         let pr = match *cmd {
-            Command::Prewrite(_) => self.process_prewrite(snap, &txn.concurrency_manager).await?,
+            Command::Prewrite(_) => {
+                self.process_prewrite(snap, &txn.concurrency_manager)
+                    .await?
+            }
             Command::Commit(commit) => {
                 let pr = self
                     .process_commit(snap, commit.commit_ts, Some(commit.keys), &mut txn)

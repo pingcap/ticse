@@ -84,7 +84,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
     /// accurate.
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        update_max_ts_from_check_txn_status(&context.concurrency_manager, self.lock_ts, self.current_ts, self.caller_start_ts)?;
+        update_max_ts_from_check_txn_status(
+            &context.concurrency_manager,
+            self.lock_ts,
+            self.current_ts,
+            self.caller_start_ts,
+        )?;
         let mut new_max_ts = self.lock_ts;
         if !self.current_ts.is_max() && self.current_ts > new_max_ts {
             new_max_ts = self.current_ts;
@@ -170,7 +175,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
     }
 }
 
-pub(crate) fn update_max_ts_from_check_txn_status(concurrency_manager: &ConcurrencyManager, lock_ts: TimeStamp, current_ts: TimeStamp, caller_start_ts: TimeStamp) -> std::result::Result<(), InvalidMaxTsUpdate> {
+pub(crate) fn update_max_ts_from_check_txn_status(
+    concurrency_manager: &ConcurrencyManager,
+    lock_ts: TimeStamp,
+    current_ts: TimeStamp,
+    caller_start_ts: TimeStamp,
+) -> std::result::Result<(), InvalidMaxTsUpdate> {
     let mut new_max_ts = lock_ts;
     if !current_ts.is_max() && current_ts > new_max_ts {
         new_max_ts = current_ts;
