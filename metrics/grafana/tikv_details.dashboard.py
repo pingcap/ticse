@@ -44,13 +44,131 @@ from grafanalib.core import (
     SHOW,
     Dashboard,
     GraphThreshold,
+    Panel,
     RowPanel,
+    SeriesOverride,
     StatValueMappingItem,
     StatValueMappings,
     Templating,
 )
 
 #### Metrics Definition Start ####
+
+
+class MinimalSeriesOverride:
+    def __init__(self, alias: str, color: str):
+        self.alias = alias
+        self.color = color
+
+    def to_json_data(self):
+        return {
+            "alias": self.alias,
+            "color": self.color,
+        }
+
+
+def stacked_thread_cpu_panel(
+    title: str,
+    label_selector: str,
+    description=None,
+    by_labels: list[str] = ["instance"],
+    thresholds: list[GraphThreshold] | None = None,
+    additional_groupby: bool = False,
+) -> Panel:
+    base_legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
+    all_labels = by_labels + ["kind"]
+    legend_format = f"{base_legend} {{{{kind}}}}" if base_legend else "{{{{kind}}}}"
+    targets = [
+        target(
+            expr=expr_sum_rate(
+                "tikv_thread_cpu_detail_seconds_total",
+                label_selectors=[label_selector],
+                by_labels=all_labels,
+            ),
+            legend_format=legend_format,
+            additional_groupby=additional_groupby,
+        ),
+    ]
+
+    overrides = [
+        MinimalSeriesOverride(alias="/ user$/", color="#2ca02c"),
+        MinimalSeriesOverride(alias="/ sys$/", color="#f2c12e"),
+        MinimalSeriesOverride(alias="/ run_queue_wait$/", color="#ff8c00"),
+        MinimalSeriesOverride(alias="/ blkio_wait$/", color="#d62728"),
+    ]
+
+    return graph_panel(
+        title=title,
+        description=description,
+        yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+        targets=targets,
+        stack=True,
+        line_width=1,
+        fill=5,
+        fill_gradient=0,
+        series_overrides=overrides,
+        thresholds=thresholds or [],
+    )
+
+
+def total_thread_cpu_panel(
+    title: str,
+    label_selector: str,
+    description=None,
+    by_labels: list[str] = ["instance"],
+    thresholds: list[GraphThreshold] | None = None,
+    additional_groupby: bool = False,
+) -> Panel:
+    legend = " ".join([f"{{{{{b}}}}}" for b in by_labels]).strip()
+    return graph_panel(
+        title=title,
+        description=description,
+        yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+        targets=[
+            target(
+                expr=expr_sum_rate(
+                    "tikv_thread_cpu_seconds_total",
+                    label_selectors=[label_selector],
+                    by_labels=by_labels,
+                ),
+                legend_format=legend if legend else None,
+                additional_groupby=additional_groupby,
+            )
+        ],
+        stack=False,
+        line_width=1,
+        fill=0,
+        fill_gradient=0,
+        thresholds=thresholds or [],
+    )
+
+
+def thread_cpu_panel_pair(
+    title: str,
+    label_selector: str,
+    description=None,
+    by_labels: list[str] = ["instance"],
+    thresholds: list[GraphThreshold] | None = None,
+    additional_groupby: bool = False,
+) -> list[Panel]:
+    return [
+        total_thread_cpu_panel(
+            title=title,
+            label_selector=label_selector,
+            description=description,
+            by_labels=by_labels,
+            thresholds=thresholds,
+            additional_groupby=additional_groupby,
+        ),
+        stacked_thread_cpu_panel(
+            title=f"{title} (by kind)",
+            label_selector=label_selector,
+            description=description,
+            by_labels=by_labels,
+            thresholds=thresholds,
+            additional_groupby=additional_groupby,
+        ),
+    ]
 
 
 def Templates() -> Templating:
@@ -1322,291 +1440,124 @@ def gRPC() -> RowPanel:
 
 def ThreadCPU() -> RowPanel:
     layout = Layout(title="Thread CPU")
+
     layout.row(
-        [
-            graph_panel(
-                title="Raft store CPU",
-                description="The CPU utilization of raftstore thread",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"(raftstore|rs|rfstore)_.*"'],
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Async apply CPU",
-                description="The CPU utilization of async apply",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"apply_[0-9]+|apply_follower_[0-9]+"'
-                            ],
-                            by_labels=["instance", "name"],
-                        ),
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Raft store CPU",
+            description="The CPU utilization of raftstore thread",
+            label_selector='name=~"(raftstore|rs|rfstore)_.*"',
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="Raft async writer CPU",
-                description="The CPU utilization of raft log writer thread",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"raft_io.*"'],
-                        ),
-                    ),
-                ],
-                thresholds=[GraphThreshold(value=0.8)],
-            ),
-            graph_panel(
-                title="gRPC poll CPU",
-                description="The CPU utilization of gRPC",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"grpc.*"'],
-                        ),
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Async apply CPU",
+            description="The CPU utilization of async apply",
+            label_selector='name=~"apply_[0-9]+|apply_follower_[0-9]+"',
+            by_labels=["instance", "name"],
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="Scheduler pool CPU",
-                description="The CPU utilization of the scheduler pools",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"sched_tokio_pool.*|sched_yatp_pool.*"'
-                            ],
-                        ),
-                        legend_format="{{instance}}-scheduler",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sched_background.*"'],
-                        ),
-                        legend_format="{{instance}}-background",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Unified read pool CPU",
-                description="The CPU utilization of the unified read pool",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"unified_read_po.*"'],
-                        ),
-                    ),
-                ],
-                thresholds=[GraphThreshold(value=7.2)],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Raft async writer CPU",
+            description="The CPU utilization of raft log writer thread",
+            label_selector='name=~"raft_io.*"',
+            thresholds=[GraphThreshold(value=0.8)],
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="Background worker CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"background.*"'],
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="GC worker CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"gc_worker.*"'],
-                        ),
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Scheduler pool CPU",
+            description="The CPU utilization of the scheduler pools",
+            label_selector='name=~"sched_tokio_pool.*|sched_yatp_pool.*|sched_background.*"',
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="Import CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sst_.*"'],
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Backup CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"(backup-worker|bkwkr|backup_endpoint).*"'
-                            ],
-                        ),
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="gRPC poll CPU",
+            description="The CPU utilization of gRPC",
+            label_selector='name=~"grpc.*"',
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="CDC worker CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"cdcwkr.*"'],
-                        ),
-                        legend_format="{{instance}}-worker",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"tso"'],
-                        ),
-                        legend_format="{{instance}}-tso",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"cdc_.*"'],
-                        ),
-                        legend_format="{{instance}}-endpoint",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="TSO worker CPU",
-                description="The CPU utilization of raftstore thread",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"tso_worker"'],
-                        ),
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="KvEngine worker CPU",
+            label_selector='name=~"txn-chunk-worker.*"',
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="IME CPU",
-                description="The CPU utilization of IME threads",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"ime.*"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"ime.*"'],
-                            by_labels=["instance", "name"],
-                        ),
-                        legend_format="{{instance}}-{{name}}",
-                        hide=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="IA CPU",
-                description="The CPU utilization of IA threads",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"s3fifo.*"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Unified read pool CPU",
+            description="The CPU utilization of the unified read pool",
+            label_selector='name=~"unified_read_po.*"',
+            thresholds=[GraphThreshold(value=7.2)],
+        )
     )
     layout.row(
-        [
-            graph_panel(
-                title="DFS worker CPU",
-                description="The CPU utilization of DFS worker threads",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"builtin-dfs.*|memory-fs.*|s3-client.*"'
-                            ],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Cloud worker CPU",
-                description="The CPU utilization of Cloud worker threads",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"worker-server.*"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Background worker CPU",
+            label_selector='name=~"background.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="GC worker CPU",
+            label_selector='name=~"gc_worker.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Import CPU",
+            label_selector='name=~"sst_.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Backup CPU",
+            label_selector='name=~"(backup-worker|bkwkr|backup_endpoint).*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="CDC worker CPU",
+            label_selector='name=~"(cdcwkr.*|tso|cdc_.*)"',
+            by_labels=["instance", "name"],
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="TSO worker CPU",
+            description="The CPU utilization of raftstore thread",
+            label_selector='name=~"tso_worker"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="IME CPU",
+            description="The CPU utilization of IME threads",
+            label_selector='name=~"ime.*"',
+            by_labels=["instance", "name"],
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="IA CPU",
+            description="The CPU utilization of IA threads",
+            label_selector='name=~"s3fifo.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="DFS worker CPU",
+            description="The CPU utilization of DFS worker threads",
+            label_selector='name=~"(builtin-dfs.*|memory-fs.*|s3-client.*)"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Cloud worker CPU",
+            description="The CPU utilization of Cloud worker threads",
+            label_selector='name=~"worker-server.*"',
+        )
     )
     layout.row(
         [
@@ -2021,12 +1972,6 @@ def RaftWaterfall() -> RowPanel:
     layout.row(
         [
             graph_panel_histogram_quantiles(
-                title="Store write kv db end duration",
-                description="Time from request scheduling to when the batch's snapshot state is written to KV DB",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
-            ),
-            graph_panel_histogram_quantiles(
                 title="Store before write duration",
                 description="Time from request scheduling to just before it is written to Raft Engine",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
@@ -2131,55 +2076,6 @@ def RaftIO() -> RowPanel:
             yaxis_format=UNITS.SECONDS,
             metric="tikv_raftstore_apply_log_duration_seconds",
         )
-    )
-    layout.row(
-        heatmap_panel_graph_panel_histogram_quantile_pairs(
-            heatmap_title="Raft Client Wait Connection Ready Duration",
-            heatmap_description="The time consumed for Raft Client wait connection ready",
-            graph_title="99% Raft Client Wait Connection Ready Duration",
-            graph_description="The time consumed for Raft Client wait connection ready per TiKV instance",
-            yaxis_format=UNITS.SECONDS,
-            metric="tikv_server_raft_client_wait_ready_duration",
-            graph_by_labels=["to"],
-        )
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Store io task reschedule",
-                description="The throughput of disk write per IO type",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_region_total",
-                        ),
-                        legend_format="rechedule-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_io_reschedule_pending_tasks_total",
-                        ),
-                        legend_format="pending-task-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Write task block duration per server " + OPTIONAL_QUANTILE_INPUT,
-                description="The time consumed when store write task block on each TiKV instance",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
-                            by_labels=["instance"],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="{{instance}}-" + OPTIONAL_QUANTILE_INPUT,
-                    ),
-                ],
-            ),
-        ]
     )
     return layout.row_panel
 
@@ -3330,48 +3226,6 @@ def Storage() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Process Stat Cpu Usage",
-                description="CPU usage measured over a 30 second window",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_storage_process_stat_cpu_usage",
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction duration seconds",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel_histogram_quantiles(
-                title="Full compaction pause duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_pause_duration_seconds",
-                hide_count=True,
-            ),
-            graph_panel_histogram_quantiles(
-                title="Full compaction per-increment duration",
-                description="",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_storage_full_compact_increment_duration_seconds",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Concurrency manager max-ts",
                 description="The max_ts in the concurrency manager",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
@@ -3448,39 +3302,10 @@ def FlowControl() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Scheduler discard ratio",
-                description="",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_scheduler_discard_ratio",
-                            by_labels=["type"],
-                        ).extra(" / 10000000"),
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
             heatmap_panel(
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
-            ),
-            graph_panel(
-                title="Scheduler throttled CF",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_simple(
-                            "tikv_scheduler_throttle_cf",
-                        ).extra(" != 0"),
-                        legend_format="{{instance}}-{{cf}}",
-                    ),
-                ],
             ),
         ]
     )
@@ -5345,11 +5170,20 @@ def KvEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_avg(
+                        expr=expr_max(
                             "kv_engine_mem_size_bytes",
                             label_selectors=['db="kv"'],  # only select `kv` db
                             by_labels=["type"],
                         ),
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_mem_size_quota_bytes",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        hide=True,
+                        legend_format="memtable-quota",
                         additional_groupby=True,
                     ),
                     target(
@@ -7034,27 +6868,14 @@ def LocalFileGC() -> RowPanel:
 def PessimisticLocking() -> RowPanel:
     layout = Layout(title="Pessimistic Locking")
     layout.row(
+        thread_cpu_panel_pair(
+            title="Lock Manager Thread CPU",
+            label_selector='name=~"(waiter_manager.*|deadlock_detect.*)"',
+            by_labels=["instance", "name"],
+        )
+    )
+    layout.row(
         [
-            graph_panel(
-                title="Lock Manager Thread CPU",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"waiter_manager.*"'],
-                            by_labels=["instance", "name"],
-                        ),
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"deadlock_detect.*"'],
-                            by_labels=["instance", "name"],
-                        ),
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Lock Manager Handled tasks",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
@@ -7207,22 +7028,14 @@ def PessimisticLocking() -> RowPanel:
 def PointInTimeRestore() -> RowPanel:
     layout = Layout(title="Point In Time Restore")
     layout.row(
+        thread_cpu_panel_pair(
+            title="CPU Usage",
+            description=None,
+            label_selector='name=~"sst_.*"',
+        )
+    )
+    layout.row(
         [
-            graph_panel(
-                title="CPU Usage",
-                description=None,
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"sst_.*"',
-                            ],
-                        ),
-                    ),
-                ],
-            ),
             graph_panel(
                 title="P99 RPC Duration",
                 description=None,
@@ -7487,53 +7300,25 @@ def PointInTimeRestore() -> RowPanel:
 def ResolvedTS() -> RowPanel:
     layout = Layout(title="Resolved TS")
     layout.row(
-        [
-            graph_panel(
-                title="Resolved TS Worker CPU",
-                description="The CPU utilization of resolved ts worker",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"resolved_ts.*"',
-                            ],
-                        ),
-                    )
-                ],
-            ),
-            graph_panel(
-                title="Advance ts Worker CPU",
-                description="The CPU utilization of advance ts worker",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"advance_ts.*"',
-                            ],
-                        ),
-                    )
-                ],
-            ),
-            graph_panel(
-                title="Scan lock Worker CPU",
-                description="The CPU utilization of scan lock worker",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"inc_scan.*"',
-                            ],
-                        ),
-                    )
-                ],
-            ),
-        ]
+        thread_cpu_panel_pair(
+            title="Resolved TS Worker CPU",
+            description="The CPU utilization of resolved ts worker",
+            label_selector='name=~"resolved_ts.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Advance ts Worker CPU",
+            description="The CPU utilization of advance ts worker",
+            label_selector='name=~"advance_ts.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
+            title="Scan lock Worker CPU",
+            description="The CPU utilization of scan lock worker",
+            label_selector='name=~"inc_scan.*"',
+        )
     )
     layout.row(
         [
@@ -7857,37 +7642,14 @@ def Memory() -> RowPanel:
 def BackupImport() -> RowPanel:
     layout = Layout(title="Backup & Import")
     layout.row(
+        thread_cpu_panel_pair(
+            title="Backup CPU Utilization",
+            label_selector='name=~"(b.*k.*w.*k.*|backup_io)"',
+            by_labels=["instance", "name"],
+        )
+    )
+    layout.row(
         [
-            graph_panel(
-                title="Backup CPU Utilization",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"b.*k.*w.*k.*"',
-                            ],
-                        ),
-                        legend_format="backup-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"backup_io"',
-                            ],
-                        ),
-                        legend_format="backup-io-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_simple(
-                            "tikv_backup_softlimit",
-                        ),
-                        legend_format="backup-auto-throttle-{{instance}}",
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Backup Thread Count",
                 targets=[
@@ -8053,38 +7815,15 @@ def BackupImport() -> RowPanel:
         ]
     )
     layout.row(
+        thread_cpu_panel_pair(
+            title="Import CPU Utilization",
+            label_selector='name=~"sst_.*"',
+            by_labels=["instance", "tid"],
+            additional_groupby=True,
+        )
+    )
+    layout.row(
         [
-            graph_panel(
-                title="Import CPU Utilization",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sst_.*"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="import-{{instance}}",
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sst_.*"'],
-                            by_labels=["instance", "tid"],
-                        ).extra("> 0"),
-                        legend_format="import-{{instance}}-{{tid}}",
-                        hide=True,
-                    ),
-                    target(
-                        expr=expr_count_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"sst_.*"'],
-                        ),
-                        legend_format="import-count-{{instance}}",
-                        hide=True,
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Import Thread Count",
                 targets=[
@@ -8284,24 +8023,24 @@ def Encryption() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Encryption data keys",
-                description="Total number of encryption data keys in use",
+                title="Encrypted region count",
+                description="Number of regions with encryption enabled",
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_encryption_data_key_storage_total",
+                            "tikv_encryption_region_count",
                         ),
                         legend_format="{{instance}}",
                     ),
                 ],
             ),
             graph_panel(
-                title="Encrypted files",
-                description="Number of files being encrypted",
+                title="Encrypted keyspace count",
+                description="Number of keyspaces with encryption enabled",
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_encryption_file_num",
+                            "tikv_encryption_keyspace_active_count",
                         ),
                         legend_format="{{instance}}",
                     ),
@@ -8311,69 +8050,60 @@ def Encryption() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
-                title="Encryption initialized",
-                description="Flag to indicate if encryption is initialized",
-                targets=[
-                    target(
-                        expr=expr_simple(
-                            "tikv_encryption_is_initialized",
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Encryption meta files size",
-                description="Total size of encryption meta files",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_simple(
-                            "tikv_encryption_meta_file_size_bytes",
-                        ),
-                        legend_format="{{name}}-{{instance}}",
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Encrypt/decrypt data nanos",
-                description="",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_rocksdb_perf",
-                            label_selectors=[
-                                'metric="encrypt_data_nanos"',
-                            ],
-                            by_labels=["req"],
-                        ),
-                        legend_format="encrypt-{{req}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_rocksdb_perf",
-                            label_selectors=[
-                                'metric="decrypt_data_nanos"',
-                            ],
-                            by_labels=["req"],
-                        ),
-                        legend_format="decrypt-{{req}}",
-                        additional_groupby=True,
-                    ),
-                ],
+            graph_panel_histogram_quantiles(
+                title="Raft log encrypt/decrypt duration",
+                description="Time spent encrypting or decrypting raft log entries in the write path.",
+                metric="rfstore_raft_entry_crypt_duration_seconds",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                by_labels=["type"],
+                hide_p9999=True,
+                hide_avg=True,
             ),
             graph_panel_histogram_quantiles(
-                title="Read/write encryption meta duration",
-                description="Writing or reading file duration (second)",
+                title="KV engine SST encrypt/decrypt duration",
+                description="Time spent encrypting or decrypting SST data in the KV engine.",
+                metric="kv_engine_sst_crypt_duration_seconds",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_encryption_write_read_file_duration_seconds",
-                hide_count=True,
+                by_labels=["type"],
+                hide_p9999=True,
+                hide_avg=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Master Key Generate/Decrypt duration (calls KMS)",
+                description="Master key generating or decrypting duration, including KMS round trips.",
+                metric="tikv_master_key_ops_duration_seconds",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                by_labels=["type"],
+                hide_p9999=True,
+                hide_avg=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Encryption Key Read Duration",
+                description="Encryption Key read duration.",
+                metric="tikv_encryption_key_get_duration",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                hide_p9999=True,
+                hide_avg=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Encrypted key switch count",
+                description="Number of times TiKV switches to a previous data key to decrypt older data.",
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_encryption_key_switch_count",
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
             ),
         ]
     )
@@ -8507,20 +8237,11 @@ def BackupLog() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
+            stacked_thread_cpu_panel(
                 title="CPU Usage",
                 description="The CPU utilization of log backup threads. \n**(Note this is the average usage for a period of time, some peak of CPU usage may be lost.)**",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_thread_cpu_seconds_total",
-                            label_selectors=[
-                                'name=~"backup_stream|log-backup-scan(-[0-9]+)?"'
-                            ],
-                        ),
-                    )
-                ],
+                label_selector='name=~"(backup_stream|log-backup-scan(-[0-9]+)?)"',
+                by_labels=["instance", "name"],
             ),
             graph_panel(
                 title="Handle Event Rate",
@@ -9060,6 +8781,50 @@ def ResourceControl() -> RowPanel:
     return layout.row_panel
 
 
+def PressureStall() -> RowPanel:
+    layout = Layout(title="Pressure Stall (PSI)")
+
+    def psi_panel(resource: str, title: str) -> Panel:
+        targets = []
+        for level in ["some", "full"]:
+            for window in ["avg10", "avg60"]:
+                base = expr_simple(
+                    "tikv_pressure_stall_average",
+                    label_selectors=[
+                        f'resource="{resource}"',
+                        f'level="{level}"',
+                        f'window="{window}"',
+                    ],
+                )
+                targets.append(
+                    target(
+                        expr=expr_operator(base, "/", 100),
+                        legend_format=f"{level}-{window}",
+                    )
+                )
+
+        return graph_panel(
+            title=title,
+            description="PSI averages (percent) for some/full stalls over 10s/60s windows.",
+            yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+            targets=targets,
+            line_width=1,
+            fill=0,
+            fill_gradient=0,
+            stack=False,
+        )
+
+    layout.row(
+        [
+            psi_panel("cpu", "CPU PSI"),
+            psi_panel("io", "IO PSI"),
+            psi_panel("memory", "Memory PSI"),
+        ]
+    )
+
+    return layout.row_panel
+
+
 #### Metrics Definition End ####
 
 
@@ -9083,6 +8848,7 @@ dashboard = Dashboard(
         LocalReader(),
         # CPU and IO
         ThreadCPU(),
+        PressureStall(),
         IOBreakdown(),
         # Raftstore
         RaftWaterfall(),
@@ -9095,7 +8861,8 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
-        InMemoryEngine(),
+        # Not supported.
+        # InMemoryEngine(),
         CloudWorkerService(),
         LocalFileGC(),
         # Scheduler and Read Pools

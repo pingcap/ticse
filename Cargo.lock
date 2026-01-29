@@ -148,9 +148,9 @@ checksum = "55cc3b69f167a1ef2e161439aa98aed94e6028e5f9a59be9a6ffb47aef1651f9"
 
 [[package]]
 name = "anyhow"
-version = "1.0.26"
+version = "1.0.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7825f6833612eb2414095684fcf6c635becf3ce97fe48cf6421321e93bfbd53c"
+checksum = "a23eb6b1614318a8071c9b2521f36b424b2c83db5eb3a0fead4a6c0809af6e61"
 
 [[package]]
 name = "api_version"
@@ -163,7 +163,7 @@ dependencies = [
  "kvproto",
  "match-template",
  "panic_hook",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "txn_types",
@@ -473,7 +473,7 @@ dependencies = [
  "rusoto_credential",
  "slog",
  "slog-global",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_util",
  "tokio",
  "tokio-util",
@@ -736,7 +736,7 @@ dependencies = [
  "regex-lite",
  "roxmltree",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -978,7 +978,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
  "uuid 0.8.2",
 ]
@@ -998,7 +998,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
 ]
 
@@ -1023,7 +1023,7 @@ dependencies = [
  "serde-xml-rs",
  "serde_derive",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
  "uuid 0.8.2",
 ]
@@ -1092,7 +1092,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tikv",
  "tikv_alloc",
@@ -1136,7 +1136,7 @@ dependencies = [
  "openssl",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -1149,7 +1149,7 @@ dependencies = [
  "tempfile",
  "test_raftstore",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv",
  "tikv_alloc",
@@ -1232,7 +1232,7 @@ dependencies = [
  "byteorder",
  "libc 0.2.172",
  "regex",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -1576,7 +1576,7 @@ dependencies = [
  "slog",
  "slog-global",
  "test_pd_client",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -1639,7 +1639,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -1653,7 +1653,7 @@ dependencies = [
  "test_raftstore",
  "test_rfstore",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv",
  "tikv_kv",
  "tikv_util",
@@ -1813,8 +1813,8 @@ dependencies = [
  "lazy_static",
  "openssl",
  "prometheus",
- "protobuf",
- "thiserror",
+ "protobuf 2.8.0",
+ "thiserror 1.0.44",
  "tikv_util",
  "url",
 ]
@@ -1834,8 +1834,11 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "openssl",
- "protobuf",
+ "prometheus",
+ "prometheus-static-metric",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -1844,7 +1847,8 @@ dependencies = [
  "slog",
  "slog-global",
  "strum 0.25.0",
- "thiserror",
+ "thiserror 1.0.44",
+ "tikv_util",
  "tokio",
  "zeroize",
 ]
@@ -1903,10 +1907,11 @@ dependencies = [
  "pd_client",
  "pin-project",
  "pnet_datalink",
+ "pprof",
  "prometheus",
  "prometheus-static-metric",
  "promptly",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft_log_engine",
  "raftstore",
@@ -1931,7 +1936,7 @@ dependencies = [
  "sst_importer",
  "sysinfo 0.26.9",
  "tempfile",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tikv",
  "tikv_alloc",
@@ -1988,7 +1993,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "replication_worker",
  "rfenginepb",
@@ -2006,7 +2011,7 @@ dependencies = [
  "tempfile",
  "test_raftstore",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv",
@@ -2036,10 +2041,10 @@ dependencies = [
  "error_code",
  "libc 0.2.172",
  "panic_hook",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "static_assertions",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
 ]
 
@@ -2081,7 +2086,7 @@ dependencies = [
  "serde",
  "slog",
  "slog-global",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -2456,7 +2461,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rfengine",
  "rfenginepb",
@@ -2868,7 +2873,7 @@ dependencies = [
  "online_config",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -2876,7 +2881,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -2896,7 +2901,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "openssl",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "slog",
  "slog-global",
@@ -2937,7 +2942,7 @@ dependencies = [
  "online_config",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -2970,7 +2975,7 @@ dependencies = [
  "lazy_static",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raftstore",
  "slog",
  "slog-global",
@@ -3005,14 +3010,14 @@ dependencies = [
  "file_system",
  "kvproto",
  "log_wrappers",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "serde",
  "serde_derive",
  "slog",
  "slog-global",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "toml",
@@ -3181,7 +3186,7 @@ dependencies = [
  "matches",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rust-ini",
  "slog",
@@ -3222,7 +3227,7 @@ dependencies = [
  "matches",
  "nix 0.24.3",
  "once_cell",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "signal-hook",
  "slog",
@@ -3325,7 +3330,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed3d8a5e20435ff00469e51a0d82049bae66504b5c429920dadf9bb54d47b3f"
 dependencies = [
  "libc 0.2.172",
- "thiserror",
+ "thiserror 1.0.44",
  "winapi 0.3.9",
 ]
 
@@ -3373,7 +3378,7 @@ checksum = "86b428b715fdbdd1c364b84573b5fdc0f84f8e423661b9f398735278bc7f2b6a"
 dependencies = [
  "bitflags 1.3.2",
  "smallvec",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -3798,7 +3803,7 @@ dependencies = [
  "libc 0.2.172",
  "log",
  "parking_lot 0.11.1",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -3807,7 +3812,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed97a17310fd00ff4109357584a00244e2a785d05b7ee0ef4d1e8fb1d84266df"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -3820,7 +3825,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "log",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -4386,7 +4391,7 @@ checksum = "55ff1e1486799e3f64129f8ccad108b38290df9cd7015cd31bed17239f0789d6"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
  "treediff",
 ]
 
@@ -4445,7 +4450,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "panic_hook",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
 ]
@@ -4491,7 +4496,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "thiserror",
+ "thiserror 1.0.44",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -4515,7 +4520,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -4550,7 +4555,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "thiserror",
+ "thiserror 1.0.44",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4613,7 +4618,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "quick_cache",
  "rand 0.8.5",
@@ -4635,7 +4640,7 @@ dependencies = [
  "slog-term",
  "tempfile",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv_alloc",
@@ -4656,7 +4661,7 @@ dependencies = [
 name = "kvenginepb"
 version = "0.0.1"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
 ]
 
@@ -4668,7 +4673,7 @@ dependencies = [
  "bytes",
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
  "raft-proto",
 ]
@@ -4892,7 +4897,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rfengine",
  "rfstore",
@@ -4904,7 +4909,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "test_pd_client",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv-client",
  "tikv_util",
@@ -4931,7 +4936,7 @@ name = "log_wrappers"
 version = "0.0.1"
 dependencies = [
  "hex 0.4.3",
- "protobuf",
+ "protobuf 2.8.0",
  "slog",
  "slog-term",
  "tikv_alloc",
@@ -5122,7 +5127,7 @@ dependencies = [
  "log",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "resolved_ts",
  "rfengine",
@@ -5136,7 +5141,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv",
  "tikv_util",
  "tokio",
@@ -5303,7 +5308,7 @@ dependencies = [
  "skeptic",
  "smallvec",
  "tagptr",
- "thiserror",
+ "thiserror 1.0.44",
  "triomphe",
  "uuid 1.2.2",
 ]
@@ -5402,7 +5407,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -5423,7 +5428,7 @@ dependencies = [
  "test_cloud_server",
  "test_pd_client",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv",
  "tikv-client",
  "tikv_util",
@@ -5765,7 +5770,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.9.1",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
 ]
 
@@ -6022,7 +6027,7 @@ dependencies = [
  "serde_json",
  "slog",
  "slog-global",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -6280,9 +6285,9 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pprof"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebbe2f8898beba44815fdc9e5a4ae9c929e21c5dc29b0c774a15555f7f58d6d0"
+checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -6293,13 +6298,13 @@ dependencies = [
  "log",
  "nix 0.26.4",
  "once_cell",
- "parking_lot 0.12.5",
- "protobuf",
- "protobuf-codegen-pure",
+ "protobuf 3.7.2",
+ "protobuf-codegen 3.7.2",
  "smallvec",
+ "spin 0.10.0",
  "symbolic-demangle",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -6444,9 +6449,9 @@ dependencies = [
  "libc 0.2.172",
  "memchr",
  "parking_lot 0.11.1",
- "protobuf",
+ "protobuf 2.8.0",
  "reqwest",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -6579,6 +6584,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "protobuf"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
+dependencies = [
+ "once_cell",
+ "protobuf-support",
+ "thiserror 1.0.44",
+]
+
+[[package]]
 name = "protobuf-build"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6586,8 +6602,8 @@ checksum = "c852d9625b912c3e50480cdc701f60f49890b5d7ad46198dd583600f15e7c6ec"
 dependencies = [
  "bitflags 1.3.2",
  "grpcio-compiler",
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
  "protobuf-src",
  "regex",
 ]
@@ -6598,7 +6614,22 @@ version = "2.8.0"
 source = "git+https://github.com/pingcap/rust-protobuf?branch=v2.8#de31a47f395c2f46dbfea2545517ea1b27ad0096"
 dependencies = [
  "heck 0.3.1",
- "protobuf",
+ "protobuf 2.8.0",
+]
+
+[[package]]
+name = "protobuf-codegen"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3976825c0014bbd2f3b34f0001876604fe87e0c86cd8fa54251530f1544ace"
+dependencies = [
+ "anyhow",
+ "once_cell",
+ "protobuf 3.7.2",
+ "protobuf-parse",
+ "regex",
+ "tempfile",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -6607,8 +6638,24 @@ version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00993dc5fbbfcf9d8a005f6b6c29fd29fd6d86deba3ae3f41fd20c624c414616"
 dependencies = [
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
+]
+
+[[package]]
+name = "protobuf-parse"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4aeaa1f2460f1d348eeaeed86aea999ce98c1bded6f089ff8514c9d9dbdc973"
+dependencies = [
+ "anyhow",
+ "indexmap 2.9.0",
+ "log",
+ "protobuf 3.7.2",
+ "protobuf-support",
+ "tempfile",
+ "thiserror 1.0.44",
+ "which",
 ]
 
 [[package]]
@@ -6618,6 +6665,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7ac8852baeb3cc6fb83b93646fb93c0ffe5d14bf138c945ceb4b9948ee0e3c1"
 dependencies = [
  "autotools",
+]
+
+[[package]]
+name = "protobuf-support"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
+dependencies = [
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -6701,11 +6757,11 @@ dependencies = [
  "bytes",
  "fxhash",
  "getset",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rand 0.8.5",
  "slog",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -6732,14 +6788,14 @@ dependencies = [
  "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "rayon",
  "rhai",
  "scopeguard",
  "serde",
  "serde_repr",
  "strum 0.24.1",
- "thiserror",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -6758,7 +6814,7 @@ version = "0.7.0"
 source = "git+https://github.com/tikv/raft-rs?branch=master#2fbeee5b89b22c392da39435b79be9896acedd1d"
 dependencies = [
  "bytes",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -6773,7 +6829,7 @@ dependencies = [
  "lazy_static",
  "num_cpus",
  "online_config",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-engine",
  "serde",
@@ -6829,7 +6885,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "rand 0.8.5",
@@ -6844,7 +6900,7 @@ dependencies = [
  "sst_importer",
  "tempfile",
  "test_sst_importer",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
@@ -6877,7 +6933,7 @@ dependencies = [
  "log_wrappers",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -7208,7 +7264,7 @@ dependencies = [
  "slog-global",
  "slog-term",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv",
  "tikv_kv",
@@ -7269,7 +7325,7 @@ dependencies = [
  "online_config",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rfstore",
@@ -7280,7 +7336,7 @@ dependencies = [
  "test_raftstore",
  "test_sst_importer",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv",
  "tikv_kv",
  "tikv_util",
@@ -7333,6 +7389,7 @@ dependencies = [
  "dashmap 4.0.2",
  "engine_traits",
  "error_code",
+ "fail 0.5.0",
  "file_system",
  "fslock",
  "futures 0.3.28",
@@ -7344,7 +7401,7 @@ dependencies = [
  "lz4",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "raft-proto",
@@ -7360,7 +7417,7 @@ dependencies = [
  "slog-term",
  "tempfile",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -7371,7 +7428,7 @@ dependencies = [
 name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
 ]
 
@@ -7379,6 +7436,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "batch-system",
@@ -7420,7 +7478,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -7436,6 +7494,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "smallvec",
  "sst_importer",
  "strum 0.20.0",
  "strum_macros 0.24.3",
@@ -7443,7 +7502,7 @@ dependencies = [
  "test_cloud_server",
  "test_pd_client",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
@@ -8130,7 +8189,7 @@ checksum = "f0bf1ba0696ccf0872866277143ff1fd14d22eec235d2b23702f95e6660f7dfa"
 dependencies = [
  "log",
  "serde",
- "thiserror",
+ "thiserror 1.0.44",
  "xml-rs",
 ]
 
@@ -8312,7 +8371,7 @@ dependencies = [
  "log_wrappers",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft_log_engine",
  "raftstore",
@@ -8594,14 +8653,14 @@ dependencies = [
  "kvproto",
  "log",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft_log_engine",
  "raftstore",
  "slog",
  "slog-global",
  "structopt",
  "tempfile",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv",
  "tikv_alloc",
  "tikv_util",
@@ -8658,6 +8717,15 @@ name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+
+[[package]]
+name = "spin"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5fe4ccb98d9c292d56fec89a5e07da7fc4cf0dc11e156b41793132775d3e591"
+dependencies = [
+ "lock_api",
+]
 
 [[package]]
 name = "spki"
@@ -8733,7 +8801,7 @@ dependencies = [
  "sqlformat",
  "sqlx-rt",
  "stringprep",
- "thiserror",
+ "thiserror 1.0.44",
  "tokio-stream",
  "url",
  "webpki",
@@ -8801,7 +8869,7 @@ dependencies = [
  "tempfile",
  "test_sst_importer",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "tokio",
@@ -9084,7 +9152,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
 ]
 
@@ -9188,7 +9256,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "kvproto",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "tempfile",
  "test_raftstore",
@@ -9220,6 +9288,7 @@ dependencies = [
  "engine_traits",
  "fail 0.5.0",
  "file_system",
+ "filetime",
  "futures 0.3.28",
  "glob",
  "grpcio",
@@ -9234,7 +9303,7 @@ dependencies = [
  "log_wrappers",
  "nix 0.24.3",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "raftstore",
  "rand 0.8.5",
@@ -9255,7 +9324,7 @@ dependencies = [
  "test_pd_client",
  "test_raftstore",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv",
@@ -9280,7 +9349,7 @@ dependencies = [
  "engine_rocks",
  "futures 0.3.28",
  "kvproto",
- "protobuf",
+ "protobuf 2.8.0",
  "resource_metering",
  "security",
  "test_storage",
@@ -9359,7 +9428,7 @@ dependencies = [
  "lazy_static",
  "log_wrappers",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -9420,7 +9489,7 @@ dependencies = [
  "log_wrappers",
  "nix 0.24.3",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -9442,7 +9511,7 @@ dependencies = [
  "test_pd_client",
  "test_raftstore",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv",
@@ -9571,7 +9640,7 @@ dependencies = [
  "procinfo",
  "profiler",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft_log_engine",
  "raftstore",
@@ -9645,7 +9714,16 @@ version = "1.0.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "611040a08a0439f8248d1990b111c95baa9c704c805fa1f62104b39655fd7f90"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 1.0.44",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8"
+dependencies = [
+ "thiserror-impl 2.0.17",
 ]
 
 [[package]]
@@ -9653,6 +9731,17 @@ name = "thiserror-impl"
 version = "1.0.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "090198534930841fab3a5d1bb637cde49e339654e606195f8d9c76eeb081dc96"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.101",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ff15c8ecd7de3849db632e14d18d2571fa09dfc5ed93479bc4485c7a517c913"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9714,7 +9803,7 @@ dependencies = [
  "prometheus-static-metric",
  "raft",
  "serde_json",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_util",
  "time 0.1.43",
  "yatp",
@@ -9748,7 +9837,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "ordered-float",
- "protobuf",
+ "protobuf 2.8.0",
  "regex",
  "serde",
  "serde_json",
@@ -9756,7 +9845,7 @@ dependencies = [
  "slog",
  "slog-global",
  "static_assertions",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_common",
  "tikv_alloc",
  "tikv_util",
@@ -9780,7 +9869,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "match-template",
- "protobuf",
+ "protobuf 2.8.0",
  "slog",
  "slog-global",
  "smallvec",
@@ -9816,7 +9905,7 @@ dependencies = [
  "openssl",
  "panic_hook",
  "profiler",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "safemem",
@@ -9921,7 +10010,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft_log_engine",
  "raftstore",
@@ -9951,7 +10040,7 @@ dependencies = [
  "tempfile",
  "test_sst_importer",
  "test_util",
- "thiserror",
+ "thiserror 1.0.44",
  "tidb_query_aggr",
  "tidb_query_common",
  "tidb_query_datatype",
@@ -9998,7 +10087,7 @@ dependencies = [
  "semver 1.0.4",
  "serde",
  "serde_derive",
- "thiserror",
+ "thiserror 1.0.44",
  "tokio",
  "tonic 0.10.2",
 ]
@@ -10031,7 +10120,7 @@ dependencies = [
  "log_wrappers",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-engine-ctl",
  "raft_log_engine",
@@ -10171,7 +10260,7 @@ dependencies = [
  "slog-global",
  "slog_derive",
  "tempfile",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_util",
  "trace_event",
  "tracker",
@@ -10221,7 +10310,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "serde",
@@ -10234,7 +10323,7 @@ dependencies = [
  "slog-term",
  "sysinfo 0.26.9",
  "tempfile",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "time 0.1.43",
  "tokio",
@@ -10320,7 +10409,7 @@ source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f
 dependencies = [
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -10826,7 +10915,7 @@ dependencies = [
  "log",
  "rand 0.8.5",
  "sha1",
- "thiserror",
+ "thiserror 1.0.44",
  "url",
  "utf-8",
 ]
@@ -10862,7 +10951,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
- "thiserror",
+ "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
  "trace_event",

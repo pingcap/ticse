@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_server::status_server::SstMeta;
 use futures::StreamExt;
@@ -17,7 +18,7 @@ use tikv_util::info;
 use tokio::sync::Mutex;
 use url::form_urlencoded;
 
-use crate::{common::make_response, worker_limiter::WorkerLimiter};
+use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
 
 /// Handle the /write_sst HTTP endpoint for chunked SST file writing and
 /// building. TiDB calls this API to write kv pairs, returns the SST filename in
@@ -74,9 +75,6 @@ pub async fn handle_write_sst(
             }
         };
 
-    // TODO: support encryption
-    let encryption_key: Option<cloud_encryption::EncryptionKey> = None;
-
     if method == http::Method::PUT {
         let file_id = match ctx.write_sst_manager.alloc_file_id().await {
             Ok(file_id) => file_id,
@@ -87,15 +85,9 @@ pub async fn handle_write_sst(
                 ));
             }
         };
-        let mut builder = Builder::new(
-            file_id,
-            ctx.block_size, // it's from `config.cop_block_size` which is the same as TiKV's
-            compression,
-            ctx.compression_lvl,
-            ctx.checksum_type,
-            encryption_key,
-        );
 
+        let mut builder: Option<Builder> = None;
+        let mut keyspace_id: Option<u32> = None;
         let mut entries = 0;
         let mut uncompressed_size = 0;
         let um = UserMeta::new(commit_ts, commit_ts);
@@ -134,7 +126,62 @@ pub async fn handle_write_sst(
                 val_buf.resize(base_val_len, 0);
                 val_buf.extend_from_slice(val);
 
+                let current_keyspace_id = match ApiV2::get_u32_keyspace_id_by_key(key) {
+                    Some(id) => id,
+                    None => {
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
+                            "missing keyspace_id in key".to_string(),
+                        ));
+                    }
+                };
+                // Validate that all keys belong to the same keyspace.
+                match keyspace_id {
+                    None => keyspace_id = Some(current_keyspace_id),
+                    Some(id) if id == current_keyspace_id => {}
+                    Some(id) => {
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "multiple keyspace_id in one request is not allowed: first={}, current={}",
+                                id, current_keyspace_id
+                            ),
+                        ));
+                    }
+                }
+
+                if builder.is_none() {
+                    // Fetch the encryption key for the keyspace.
+                    let encryption_key = match encryption::load_encryption_key_for_keyspace(
+                        current_keyspace_id,
+                        ctx.pd.clone(),
+                        ctx.encryption_key_manager.clone(),
+                        &ctx.master_key,
+                    )
+                    .await
+                    {
+                        Ok(key) => key,
+                        Err(e) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("failed to fetch encryption key: {}", e),
+                            ));
+                        }
+                    };
+
+                    builder = Some(Builder::new(
+                        file_id,
+                        ctx.block_size, /* it's from `config.cop_block_size` which is the same
+                                         * as TiKV's */
+                        compression,
+                        ctx.compression_lvl,
+                        ctx.checksum_type,
+                        encryption_key,
+                    ));
+                }
+
                 let inner_key = InnerKey::from_outer_key(key);
+                let builder = builder.as_mut().unwrap();
                 if let Err(e) = builder.add(inner_key, &Value::decode(&val_buf), None) {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -154,12 +201,14 @@ pub async fn handle_write_sst(
                 "incomplete chunk".to_string(),
             ));
         }
-        if builder.is_empty() {
+
+        if entries == 0 {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "empty chunk".to_string(),
             ));
         }
+        let mut builder = builder.unwrap();
         let mut buf = vec![];
         let res = builder.finish(0, &mut buf);
         let data: Bytes = buf.into();

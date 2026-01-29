@@ -10,6 +10,7 @@ publish = false
 testexport = ["kvengine/testexport"]
 
 [dependencies]
+anyhow = "1.0"
 api_version = { path = "../../components/api_version", default-features = false }
 async-trait = "0.1"
 batch-system = { workspace = true }
@@ -74,6 +75,7 @@ slog = { version = "2.3", features = [
 ] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
+smallvec = "1.4"
 sst_importer = { path = "../sst_importer" }
 strum = { version = "0.20", features = ["derive"] }
 strum_macros = "0.24"

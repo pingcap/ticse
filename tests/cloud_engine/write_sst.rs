@@ -14,7 +14,7 @@ use test_cloud_server::{
 use tikv::config::TikvConfig;
 use tikv_util::codec::bytes::encode_bytes;
 
-use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 const DATA_SIZE: usize = 50;
 const NODES_SIZE: usize = 1;
@@ -60,6 +60,17 @@ fn test_write_sst() {
     let mut tikv_client = cluster.new_client(); // Get client for later use if needed
     let pd_client = tikv_client.pd_client.clone();
     let cluster_id = pd_client.get_cluster_id().unwrap();
+
+    let keyspace_id = 42;
+    let i_to_tidb_key = i_to_key_with_keyspace(keyspace_id);
+    let cfg = cloud_encryption::KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        ..Default::default()
+    };
+    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+    tikv_client.split_keyspace(keyspace_id);
 
     // Generate data [0..DATA_SIZE)
     let kvs: Vec<_> = (0..DATA_SIZE)
@@ -227,12 +238,13 @@ fn test_write_sst() {
         .map(|i| (i_to_tidb_key(i), i_to_val(i)))
         .collect();
 
+    let region_cnt_before = pd_client.get_regions_number();
     // Split Region at key(DATA_SIZE)
     let split_key = encode_bytes(&i_to_tidb_key(DATA_SIZE));
     runtime
         .block_on(tikv_client.pd_client.split_regions(vec![split_key]))
         .unwrap();
-    cluster.wait_pd_region_count(2);
+    cluster.wait_pd_region_count(region_cnt_before + 1);
 
     // Get the regions after split
     let key_in_left = encode_bytes(&i_to_tidb_key(0));

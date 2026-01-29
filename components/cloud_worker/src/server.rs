@@ -31,12 +31,8 @@ use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tidb_query_common::storage::StubAccessor;
-use tikv::{
-    coprocessor::{
-        remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM,
-        REQ_TYPE_DAG,
-    },
-    server::status_server::StatusServer,
+use tikv::coprocessor::{
+    remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
 };
 use tikv_util::{
     deadline::Deadline,
@@ -168,7 +164,7 @@ where
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
-                            StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
+                            CloudStatusServer::dump_cpu_prof_to_resp(req).await
                         }
                         "/debug/pprof/heap" => CloudStatusServer::dump_heap_prof_to_resp(req),
                         "/debug/pprof/cmdline" => CloudStatusServer::get_cmdline(req),
@@ -353,7 +349,8 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     http_response!(http::StatusCode::OK, "OK")
 }
 
-const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
+const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
 // retried later.
@@ -510,10 +507,23 @@ async fn handle_remote_coprocessor_internal(
 
     let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
+    let before_duration = process_start.saturating_duration_since(start_ts);
+    // Calculate the remaining duration of the request timeout for cop processing
+    let remaining_duration = match timeout.checked_sub(before_duration) {
+        Some(dur) => dur,
+        None => {
+            info!("before process timeout"; "tag" => tag);
+            let body = hyper::Body::from("before process timeout");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
-        Duration::from_secs(60),
+        remaining_duration,
         ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,

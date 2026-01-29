@@ -83,7 +83,7 @@ use crate::{
         cmd_resp,
         entry_storage::{self, CachedEntries},
         fsm::RaftPollerBuilder,
-        local_metrics::{RaftMetrics, TimeTracker},
+        local_metrics::RaftMetrics,
         memory::*,
         metrics::*,
         msg::{Callback, ErrorCallback, PeerMsg, ReadResponse, SignificantMsg},
@@ -3197,9 +3197,7 @@ impl<C: WriteCallback> Apply<C> {
                         t.metrics.write_instant = Some(now);
                         &mut t.metrics.store_time_nanos
                     });
-                    if let TimeTracker::Instant(t) = tracker {
-                        *t = now;
-                    }
+                    tracker.reset(now);
                 }
             }
         }

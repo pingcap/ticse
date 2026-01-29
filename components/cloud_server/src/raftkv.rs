@@ -65,7 +65,7 @@ use tikv_util::{
     time::Instant,
 };
 use trace_event::types::TraceContext;
-use tracker::set_tls_trace_ctx;
+use tracker::{get_tls_tracker_token, set_tls_trace_ctx, GLOBAL_TRACKERS};
 use txn_types::{
     Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
     WriteRef, WriteType,
@@ -384,6 +384,23 @@ impl Engine for RaftKv {
         panic!();
     }
 
+    fn precheck_write_with_ctx(&self, ctx: &Context) -> tikv_kv::Result<()> {
+        let region_id = ctx.get_region_id();
+        if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
+            match region_info_accessor
+                .region_leaders()
+                .read()
+                .unwrap()
+                .get(&region_id)
+            {
+                Some(_) => Ok(()),
+                None => Err(RaftServerError::NotLeader(region_id, None).into()),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
@@ -586,16 +603,41 @@ impl Engine for RaftKv {
         let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);
         cmd.set_requests(vec![req].into());
+        let tracker = get_tls_tracker_token();
         if res.is_ok() {
             res = self
                 .router
                 .read(
                     ctx.read_id,
                     cmd,
-                    StoreCallback::Read(Box::new(move |resp| {
+                    StoreCallback::read(Box::new(move |resp| {
                         let res = on_read_result(resp).map_err(Error::into);
                         if res.is_ok() {
                             let elapse = begin_instant.saturating_elapsed_secs();
+                            GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                                if tracker.metrics.read_index_propose_wait_nanos > 0 {
+                                    ASYNC_REQUESTS_DURATIONS_VEC
+                                        .snapshot_read_index_propose_wait
+                                        .observe(
+                                            tracker.metrics.read_index_propose_wait_nanos as f64
+                                                / 1_000_000_000.0,
+                                        );
+                                    // snapshot may be handled by lease read in raftstore
+                                    if tracker.metrics.read_index_confirm_wait_nanos > 0 {
+                                        ASYNC_REQUESTS_DURATIONS_VEC
+                                            .snapshot_read_index_confirm
+                                            .observe(
+                                                tracker.metrics.read_index_confirm_wait_nanos
+                                                    as f64
+                                                    / 1_000_000_000.0,
+                                            );
+                                    }
+                                } else if tracker.metrics.local_read {
+                                    ASYNC_REQUESTS_DURATIONS_VEC
+                                        .snapshot_local_read
+                                        .observe(elapse);
+                                }
+                            });
                             ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                             ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                         }

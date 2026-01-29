@@ -28,8 +28,10 @@ use raft::eraftpb::ConfChangeType;
 use rfstore::{
     router::{RaftRouter, RaftStoreRouter},
     store::{
-        bootstrap_store, initial_region, load_apply_state, load_last_peer_state,
-        load_last_raft_state, load_raft_truncated_state, prepare_bootstrap_cluster,
+        bootstrap_store,
+        config_manager::RfstoreConfigManager,
+        initial_region, load_apply_state, load_last_peer_state, load_last_raft_state,
+        load_raft_truncated_state, prepare_bootstrap_cluster,
         state::{RaftApplyState, RaftState, RaftTruncatedState},
         transport::CasualRouter,
         Callback, CasualMessage, Engines, RaftBatchSystem, RegionSnapshot, StoreMeta, StoreMsg,
@@ -80,6 +82,7 @@ pub trait Simulator {
         system: RaftBatchSystem,
     ) -> ServerResult<u64>;
     fn stop_node(&mut self, node_id: u64);
+    fn get_rfstore_config_manager(&mut self, node_id: u64) -> RfstoreConfigManager;
     fn get_node_ids(&self) -> HashSet<u64>;
     fn async_command_on_node(
         &self,
@@ -155,6 +158,7 @@ pub struct Cluster<T: Simulator> {
     pub engines: HashMap<u64, Engines>,
     pub engine_dirs: HashMap<u64, TempDir>,
     pub closed_engines: HashSet<u64>,
+    pub raft_cfg_mgrs: HashMap<u64, RfstoreConfigManager>,
     // key_managers_map: HashMap<u64, Option<Arc<DataKeyManager>>>,
     pub labels: HashMap<u64, HashMap<String, String>>,
     group_props: HashMap<u64, GroupProperties>,
@@ -194,6 +198,7 @@ impl<T: Simulator> Cluster<T> {
             io_rate_limiter,
             engines: HashMap::default(),
             closed_engines: HashSet::default(),
+            raft_cfg_mgrs: HashMap::default(),
             engine_dirs: HashMap::default(),
             labels: HashMap::default(),
             group_props: HashMap::default(),
@@ -381,6 +386,8 @@ impl<T: Simulator> Cluster<T> {
         self.sim
             .wl()
             .run_node(node_id, cfg, engines, store_meta, router, system)?;
+        let raft_cfg_mgr = self.sim.wl().get_rfstore_config_manager(node_id);
+        self.raft_cfg_mgrs.insert(node_id, raft_cfg_mgr);
         debug!("node {} started", node_id);
         Ok(())
     }
@@ -397,6 +404,7 @@ impl<T: Simulator> Cluster<T> {
         // NOTE: we do not close engines here because some test cases need to read
         // from engines after node is stop, so we postpone this action at run_node.
         self.closed_engines.insert(node_id);
+        self.raft_cfg_mgrs.remove(&node_id);
     }
 
     pub fn get_engine(&self, node_id: u64) -> kvengine::Engine {
@@ -405,6 +413,13 @@ impl<T: Simulator> Cluster<T> {
 
     pub fn get_raft_engine(&self, node_id: u64) -> rfengine::RfEngine {
         self.engines[&node_id].raft.clone()
+    }
+
+    pub fn mut_rfstore_config_manager(
+        &mut self,
+        node_id: u64,
+    ) -> Option<&mut RfstoreConfigManager> {
+        self.raft_cfg_mgrs.get_mut(&node_id)
     }
 
     pub fn get_all_engines(&self, node_id: u64) -> Engines {
@@ -1752,7 +1767,7 @@ impl<T: Simulator> Cluster<T> {
                 store_id,
                 None,
                 req,
-                Callback::Read(Box::new(move |resp| tx.send(resp).unwrap())),
+                Callback::read(Box::new(move |resp| tx.send(resp).unwrap())),
             );
 
             let resp = rx.recv().unwrap();
