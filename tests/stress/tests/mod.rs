@@ -3,5 +3,6 @@
 //! Integration tests for stress test framework.
 
 mod blackbox_test;
+mod seed_test;
 mod unit_tests;
 mod whitebox_test;

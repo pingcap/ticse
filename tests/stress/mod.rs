@@ -314,6 +314,15 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             "key_distribution" => iter_config.key_distribution.as_str()
         );
 
+        // Write iteration params to file for testing/debugging
+        append_iteration_record(
+            &config.data_dir,
+            stats.iteration_count,
+            iter_param_seed,
+            init_seed,
+            &iter_config,
+        );
+
         // Build iteration-specific args
         let iter_args = build_iteration_args(&iter_config);
 
@@ -476,6 +485,41 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
     }
 
     args
+}
+
+/// Append iteration parameters to iterations.jsonl for testing/debugging.
+///
+/// Each line is a JSON object with iteration parameters that can be
+/// parsed by E2E tests to verify seed reproducibility.
+fn append_iteration_record(
+    data_dir: &std::path::Path,
+    iteration: u32,
+    iter_param_seed: u64,
+    init_seed: u64,
+    config: &StressConfig,
+) {
+    use std::io::Write;
+
+    let iterations_file = data_dir.join("iterations.jsonl");
+    let record = serde_json::json!({
+        "iteration": iteration,
+        "iter_param_seed": iter_param_seed,
+        "iter_workload_seed": init_seed,
+        "enable_blob": config.enable_blob,
+        "value_size_min": config.value_size_min,
+        "value_size_max": config.value_size_max,
+        "write_batch_min": config.write_batch_min,
+        "write_batch_max": config.write_batch_max,
+        "key_distribution": config.key_distribution.as_str(),
+    });
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(iterations_file)
+    {
+        let _ = writeln!(file, "{}", record);
+    }
 }
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
