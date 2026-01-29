@@ -87,10 +87,17 @@ pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 
 /// By default, block cache size will be set to 35% of system memory.
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
-/// By default, TiKV will try to limit memory usage to 75% of system memory.
+/// By default, TiKV will try to limit its overall memory usage to 75% of
+/// system memory. This is the primary soft limit that other components
+/// should respect when sizing their own memory usage.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
-/// By default, TiKV will try to throttle to avoid memory usage reaching 90% of
-/// system memory.
+/// By default, TiKV will enable additional throttling once memory usage
+/// reaches 90% of system memory. Note that this threshold is intentionally
+/// higher than `MEMORY_USAGE_LIMIT_RATE` and is meant to act as a last-resort
+/// safeguard close to the OOM boundary, not as the main memory control knob.
+/// Other mechanisms are expected to take effect before this level is reached,
+/// and operators should tune both values together with that interaction in
+/// mind.
 pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
