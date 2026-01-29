@@ -697,8 +697,16 @@ impl<ER: RaftEngine> TiKvServer<ER> {
 
         let dfs_conf = &config.dfs;
         let dfs_s3_bucket = env::var("DFS_S3_BUCKET").unwrap_or_default();
-        let dfs = if config.dfs.s3_bucket.is_empty()
-            && config.dfs.s3_endpoint.is_empty()
+        let dfs: Arc<dyn kvengine::dfs::Dfs> = if dfs_conf.s3_endpoint == "memory" {
+            Arc::new(kvengine::dfs::InMemFs::new())
+        } else if dfs_conf.s3_endpoint == "local"
+            || (dfs_conf.s3_bucket.is_empty()
+                && dfs_conf.s3_endpoint.is_empty()
+                && dfs_s3_bucket.is_empty())
+        {
+            Arc::new(builtin_dfs::BuiltinDfs::new(pd_client.clone()))
+        } else if dfs_conf.s3_bucket.is_empty()
+            && dfs_conf.s3_endpoint.is_empty()
             && !dfs_s3_bucket.is_empty()
         {
             let dfs_prefix = env::var("DFS_PREFIX").unwrap_or_default();

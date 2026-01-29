@@ -70,6 +70,7 @@ hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
 itertools = "0.10"
 keys = { workspace = true, default-features = false }
+builtin_dfs = { path = "../../components/builtin_dfs" }
 kvengine = { path = "../../components/kvengine" }
 kvproto = { workspace = true }
 lazy_static = "1.3"
