@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, iter::FromIterator, sync::Arc};
+use std::{collections::HashMap, iter::FromIterator, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Buf;
@@ -21,7 +21,7 @@ use rfengine::{
     TRUNCATE_ALL_INDEX,
 };
 use slog_global::info;
-use tikv_util::{debug, warn};
+use tikv_util::{debug, time::Instant, warn};
 use trace_event::types::TraceContext;
 
 use crate::store::{
@@ -29,6 +29,87 @@ use crate::store::{
     load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
     RaftState, RegionIdVer, TERM_KEY,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReplayStats {
+    entries: u64,
+    bytes: u64,
+    fetch_duration: Duration,
+    apply_duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOutcome {
+    Completed,
+    EarlyExit { at: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyOutcome {
+    Continue,
+    EarlyExit { at: u64 },
+}
+
+fn replay_in_chunks<Fetch, Apply, Progress>(
+    low_idx: u64,
+    high_idx: u64,
+    max_fetch_size: usize,
+    mut fetch: Fetch,
+    mut apply: Apply,
+    mut on_progress: Progress,
+) -> kvengine::Result<(ReplayOutcome, ReplayStats)>
+where
+    Fetch: FnMut(
+        u64,   // low
+        u64,   // high
+        usize, // max_size
+        &mut Vec<eraftpb::Entry>,
+    ) -> kvengine::Result<()>,
+    Apply: FnMut(&[eraftpb::Entry]) -> kvengine::Result<ApplyOutcome>,
+    Progress: FnMut(u64 /* next_idx */, u64 /* target_idx */, ReplayStats),
+{
+    if high_idx <= low_idx {
+        return Ok((ReplayOutcome::Completed, ReplayStats::default()));
+    }
+
+    let mut stats = ReplayStats::default();
+    let mut entries = Vec::new();
+    let mut next_idx = low_idx;
+
+    while next_idx < high_idx {
+        entries.clear();
+
+        let fetch_timer = Instant::now_coarse();
+        fetch(next_idx, high_idx, max_fetch_size, &mut entries)?;
+        stats.fetch_duration += fetch_timer.saturating_elapsed();
+
+        if entries.is_empty() {
+            return Err(kvengine::Error::ErrOpen(format!(
+                "empty entries fetched, low: {}, high {}",
+                next_idx, high_idx
+            )));
+        }
+
+        let chunk_last_idx = entries.last().unwrap().get_index();
+        let chunk_bytes: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
+        stats.entries += entries.len() as u64;
+        stats.bytes += chunk_bytes;
+
+        let apply_timer = Instant::now_coarse();
+        let outcome = apply(&entries)?;
+        stats.apply_duration += apply_timer.saturating_elapsed();
+
+        next_idx = chunk_last_idx + 1;
+        on_progress(next_idx, high_idx - 1, stats);
+
+        match outcome {
+            ApplyOutcome::Continue => {}
+            ApplyOutcome::EarlyExit { at } => return Ok((ReplayOutcome::EarlyExit { at }, stats)),
+        }
+    }
+
+    Ok((ReplayOutcome::Completed, stats))
+}
 
 #[derive(Clone)]
 pub struct RecoverHandler {
@@ -186,6 +267,8 @@ impl RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
+        const DEFAULT_RECOVER_FETCH_MAX_SIZE_MB: usize = 32;
+
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -193,89 +276,172 @@ impl RecoverHandler {
         let (region_meta, preprocessed_index) = self.load_region_meta(shard.id, shard.ver);
         let low_idx = applied_index + 1;
         let high_idx = preprocessed_index + 1;
+
+        let max_fetch_size = std::env::var("RFSTORE_RECOVER_FETCH_MAX_SIZE_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .unwrap_or(DEFAULT_RECOVER_FETCH_MAX_SIZE_MB)
+            * 1024
+            * 1024;
+
         info!(
             "{} recover from applied {} to index {}",
-            tag, applied_index, preprocessed_index,
+            tag, applied_index, preprocessed_index;
+            "total" => preprocessed_index.saturating_sub(applied_index),
+            "fetch_max_size" => max_fetch_size,
         );
-        let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
+
+        if high_idx <= low_idx {
+            return Ok(());
+        }
+
+        let recover_timer = Instant::now_coarse();
+        let mut last_progress_log = Instant::now_coarse();
         let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
-            .map_err(|e| {
-                let stats = self.rf_engine.get_peer_stats(peer_id);
-                let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                let err_msg = format!(
-                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
-                );
-                kvengine::Error::ErrOpen(err_msg)
-            })?;
 
         let snap = shard.new_snap_access();
         let encryption_key = snap.get_encryption_key();
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
 
-        for e in &entries {
-            if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
-                continue;
-            }
-            ctx.exec_log_index = e.get_index();
-            ctx.exec_log_term = e.get_term();
-            let req = applier.parse_cmd(e);
-            if req.get_header().get_region_epoch().version != shard.ver {
-                continue;
-            }
-            if req.has_admin_request() {
-                let admin = req.get_admin_request();
-                let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
-                if is_split_or_prepare_merge && shard.has_txn_file_locks() {
-                    info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
-                } else if is_split_or_prepare_merge || admin.has_commit_merge() {
-                    // We are recovering an parent shard, we need to switch the mem-table for
-                    // children to copy.
-                    ctx.engine.switch_mem_table(
-                        shard,
-                        meta.base_version + ctx.exec_log_index,
-                        true,
-                        ctx.exec_log_index,
-                    );
-                    // It is the last command for a parent shard, we should return here.
-                    return Ok(());
-                } else {
-                    Self::execute_admin_request(&mut applier, ctx, req)?;
-                }
-            } else if let Some(custom) = rlog::get_custom_log(&req) {
-                if rlog::is_txn_file_ref(custom.data) {
-                    let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
-                }
-                let cs = if rlog::is_engine_meta_log(custom.data) {
-                    Some(recover_change_set(
-                        ctx,
-                        e,
-                        meta,
-                        encryption_key.as_ref(),
-                        &custom,
-                    )?)
-                } else {
-                    None
-                };
-                if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
-                    if let Err(err) =
-                        applier.exec_custom_log(ctx, TraceContext::default(), &custom, cs)
-                    {
-                        // Only duplicated pre-split may fail, we can ignore this error.
-                        warn!("{} failed to execute custom log {:?}", tag, err);
+        let (outcome, stats) = replay_in_chunks(
+            low_idx,
+            high_idx,
+            max_fetch_size,
+            |low, high, max_size, buf| {
+                self.rf_engine
+                    .fetch_raft_entries_to(peer_id, low, high, Some(max_size), buf, None)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        let stats = self.rf_engine.get_peer_stats(peer_id);
+                        let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
+                        let err_msg = format!(
+                            "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                            tag,
+                            e,
+                            stats,
+                            truncated_state,
+                            low,
+                            high
+                        );
+                        kvengine::Error::ErrOpen(err_msg)
+                    })
+            },
+            |entries| {
+                for e in entries {
+                    if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
+                        continue;
                     }
+                    ctx.exec_log_index = e.get_index();
+                    ctx.exec_log_term = e.get_term();
+                    let req = applier.parse_cmd(e);
+                    if req.get_header().get_region_epoch().version != shard.ver {
+                        continue;
+                    }
+                    if req.has_admin_request() {
+                        let admin = req.get_admin_request();
+                        let is_split_or_prepare_merge =
+                            admin.has_splits() || admin.has_prepare_merge();
+                        if is_split_or_prepare_merge && shard.has_txn_file_locks() {
+                            info!(
+                                "{} recover: split/prepare_merge is ignored due to txn file locks",
+                                tag;
+                                "log_index" => ctx.exec_log_index,
+                            );
+                        } else if is_split_or_prepare_merge || admin.has_commit_merge() {
+                            // We are recovering an parent shard, we need to switch the mem-table
+                            // for children to copy.
+                            ctx.engine.switch_mem_table(
+                                shard,
+                                meta.base_version + ctx.exec_log_index,
+                                true,
+                                ctx.exec_log_index,
+                            );
+                            return Ok(ApplyOutcome::EarlyExit {
+                                at: ctx.exec_log_index,
+                            });
+                        } else {
+                            Self::execute_admin_request(&mut applier, ctx, req)?;
+                        }
+                    } else if let Some(custom) = rlog::get_custom_log(&req) {
+                        if rlog::is_txn_file_ref(custom.data) {
+                            let txn_file_ref = custom.get_txn_file_ref().unwrap();
+                            prepare_txn_file_ref(
+                                &ctx.engine,
+                                &txn_file_ref,
+                                encryption_key.clone(),
+                            )?;
+                        }
+                        let cs = if rlog::is_engine_meta_log(custom.data) {
+                            Some(recover_change_set(
+                                ctx,
+                                e,
+                                meta,
+                                encryption_key.as_ref(),
+                                &custom,
+                            )?)
+                        } else {
+                            None
+                        };
+                        if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
+                            if let Err(err) =
+                                applier.exec_custom_log(ctx, TraceContext::default(), &custom, cs)
+                            {
+                                // Only duplicated pre-split may fail, we can ignore this error.
+                                warn!("{} failed to execute custom log {:?}", tag, err);
+                            }
+                        }
+                    }
+                    applier.apply_state.applied_index = ctx.exec_log_index;
+                    applier.apply_state.applied_index_term = ctx.exec_log_term;
                 }
+                Ok(ApplyOutcome::Continue)
+            },
+            |next_idx, _target, stats| {
+                if last_progress_log.saturating_elapsed() >= Duration::from_secs(5) {
+                    last_progress_log = Instant::now_coarse();
+                    info!(
+                        "{} recover progress",
+                        tag;
+                        "applied" => next_idx.saturating_sub(1),
+                        "target" => preprocessed_index,
+                        "entries" => stats.entries,
+                        "bytes" => stats.bytes,
+                        "fetch" => ?stats.fetch_duration,
+                        "apply" => ?stats.apply_duration,
+                        "total_time" => ?recover_timer.saturating_elapsed(),
+                    );
+                }
+            },
+        )?;
+
+        match outcome {
+            ReplayOutcome::Completed => {
+                info!(
+                    "{} recover replay finished",
+                    tag;
+                    "range" => format!("[{},{}]", low_idx, preprocessed_index),
+                    "entries" => stats.entries,
+                    "bytes" => stats.bytes,
+                    "fetch" => ?stats.fetch_duration,
+                    "apply" => ?stats.apply_duration,
+                    "total_time" => ?recover_timer.saturating_elapsed(),
+                );
             }
-            applier.apply_state.applied_index = ctx.exec_log_index;
-            applier.apply_state.applied_index_term = ctx.exec_log_term;
+            ReplayOutcome::EarlyExit { at } => {
+                info!(
+                    "{} recover replay finished",
+                    tag;
+                    "range" => format!("[{},{}]", low_idx, preprocessed_index),
+                    "entries" => stats.entries,
+                    "bytes" => stats.bytes,
+                    "fetch" => ?stats.fetch_duration,
+                    "apply" => ?stats.apply_duration,
+                    "total_time" => ?recover_timer.saturating_elapsed(),
+                    "early_exit" => true,
+                    "at" => at,
+                );
+            }
         }
         Ok(())
     }
@@ -290,6 +456,67 @@ impl kvengine::RecoverHandler for RecoverHandler {
     ) -> kvengine::Result<()> {
         let mut ctx = ApplyContext::new(engine.clone(), None, None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_replay_in_chunks_splits_large_range() {
+        let low_idx = 1;
+        let high_idx = 101;
+        let bytes_per_entry = 1024;
+        let max_fetch_size = 4 * 1024;
+        let expected_fetches = 25;
+
+        let mut fetch_calls = 0;
+        let mut progress_calls = 0;
+        let mut expected_next = low_idx;
+
+        let (outcome, stats) = replay_in_chunks(
+            low_idx,
+            high_idx,
+            max_fetch_size,
+            |low, high, max_size, buf| {
+                fetch_calls += 1;
+                assert!(high > low);
+                let max_entries = (max_size / bytes_per_entry).max(1) as u64;
+                let remaining = high - low;
+                let n = remaining.min(max_entries);
+
+                for i in 0..n {
+                    let mut e = eraftpb::Entry::default();
+                    e.index = low + i;
+                    e.term = 1;
+                    e.entry_type = eraftpb::EntryType::EntryNormal;
+                    e.data = vec![0; bytes_per_entry].into();
+                    buf.push(e);
+                }
+                Ok(())
+            },
+            |entries| {
+                assert!(!entries.is_empty());
+                assert_eq!(entries.first().unwrap().get_index(), expected_next);
+                expected_next = entries.last().unwrap().get_index() + 1;
+                Ok(ApplyOutcome::Continue)
+            },
+            |_next_idx, _target_idx, _stats| {
+                progress_calls += 1;
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        assert_eq!(fetch_calls, expected_fetches);
+        assert_eq!(progress_calls, expected_fetches);
+        assert_eq!(expected_next, high_idx);
+        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
+        assert_eq!(
+            stats.bytes,
+            (high_idx - low_idx) as u64 * bytes_per_entry as u64
+        );
     }
 }
 
