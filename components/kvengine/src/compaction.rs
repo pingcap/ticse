@@ -7244,60 +7244,64 @@ mod tests {
         assert_eq!(req.safe_ts, 456);
 
         macro_rules! test_compaction_type {
-            ($type_enum:ident, $inner_type:ident, $json_template:expr $(, $extra_args:expr)*) => { (|| {
-                let mut req = CompactionRequest::default();
-                let mut inner = $inner_type::default();
-                inner.safe_ts = 100;
-                req.compaction_tp = CompactionType::$type_enum(inner);
-                let json = serde_json::to_string(&req).unwrap();
-                let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
-                // Be careful that the inner types are not renamed to kebab-case.
-                assert_eq!(
-                    parsed_json["compaction-tp"][stringify!($type_enum)]
-                        .get("safe_ts")
-                        .and_then(|v| v.as_u64()),
-                    Some(100)
-                );
-                assert_eq!(
-                    parsed_json["compaction-tp"][stringify!($type_enum)].get("gc_safe_point"),
-                    None
-                );
-
-                // Tolerate both default snake_case and kebab-case field names.
-                for json_field_name in ["gc_safe_point", "safe_ts", "gc-safe-point", "safe-ts"] {
-                    let json = format!(
-                        $json_template,
-                        json_field_name,
-                        123
-                        $(, $extra_args)*
+            ($type_enum:ident, $inner_type:ident, $json_template:expr $(, $extra_args:expr)*) => {
+                // Wrap in a closure so that if the test fails, the stack trace can include
+                // the line number.
+                #[allow(clippy::redundant_closure_call)]
+                (|| {
+                    let mut req = CompactionRequest::default();
+                    let mut inner = $inner_type::default();
+                    inner.safe_ts = 100;
+                    req.compaction_tp = CompactionType::$type_enum(inner);
+                    let json = serde_json::to_string(&req).unwrap();
+                    let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    // Be careful that the inner types are not renamed to kebab-case.
+                    assert_eq!(
+                        parsed_json["compaction-tp"][stringify!($type_enum)]
+                            .get("safe_ts")
+                            .and_then(|v| v.as_u64()),
+                        Some(100)
                     );
-                    let req = serde_json::from_str::<CompactionRequest>(&json);
-                    let req = match req {
-                        Ok(r) => r,
-                        Err(e) => panic!("parsing failed. type: {}, field_name: {}, error: {}, json: {}",
-                            stringify!($type_enum),
+                    assert_eq!(
+                        parsed_json["compaction-tp"][stringify!($type_enum)].get("gc_safe_point"),
+                        None
+                    );
+
+                    // Tolerate both default snake_case and kebab-case field names.
+                    for json_field_name in ["gc_safe_point", "safe_ts", "gc-safe-point", "safe-ts"] {
+                        let json = format!(
+                            $json_template,
                             json_field_name,
-                            e,
-                            json
-                        )
-                    };
-                    match req.compaction_tp {
-                        CompactionType::$type_enum(inner) => {
-                            assert_eq!(
-                                inner.safe_ts,
-                                123,
-                                "failed to parse field {} from {}",
+                            123
+                            $(, $extra_args)*
+                        );
+                        let req = serde_json::from_str::<CompactionRequest>(&json);
+                        let req = match req {
+                            Ok(r) => r,
+                            Err(e) => panic!("parsing failed. type: {}, field_name: {}, error: {}, json: {}",
+                                stringify!($type_enum),
                                 json_field_name,
-                                stringify!($inner_type)
-                            );
+                                e,
+                                json
+                            )
+                        };
+                        match req.compaction_tp {
+                            CompactionType::$type_enum(inner) => {
+                                assert_eq!(
+                                    inner.safe_ts,
+                                    123,
+                                    "failed to parse field {} from {}",
+                                    json_field_name,
+                                    stringify!($inner_type)
+                                );
+                            }
+                            _ => panic!(
+                                "compaction_type mismatches after parsing field {}",
+                                json_field_name
+                            ),
                         }
-                        _ => panic!(
-                            "compaction_type mismatches after parsing field {}",
-                            json_field_name
-                        ),
                     }
-                }
-            })()};
+                })()};
         }
 
         // The inner compaction types didn't specify #[serde(default)], and as a result
