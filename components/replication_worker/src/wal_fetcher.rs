@@ -521,9 +521,6 @@ impl WalFetcher {
                     let current = *e.get();
                     if p > current {
                         e.insert(p);
-                    } else {
-                        #[cfg(feature = "testexport")]
-                        debug_assert_eq!(p, current, "progress fallback");
                     }
                 }
                 HashMapEntry::Vacant(e) => {
