@@ -258,8 +258,11 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             return f64::INFINITY;
         }
 
-        // Calculate the bursting threshold (110% of hard_limit)
-        let bursting_threshold = (hard_limit as f64 * (1.0_f64 + DEFAULT_BURST_RATIO)) as u64;
+        // Calculate the bursting threshold (hard_limit plus a burst ratio),
+        // using saturating_add to avoid potential overflow when converting
+        // from floating point back to u64.
+        let burst_extra = (hard_limit as f64 * DEFAULT_BURST_RATIO) as u64;
+        let bursting_threshold = hard_limit.saturating_add(burst_extra);
 
         if usage < soft_limit {
             // Zone 1: No throttling below soft_limit
@@ -301,8 +304,8 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
 
             // Use a smooth sigmoid-like curve for the bursting mechanism
             // This provides a gradual deceleration from throttle_at_hard_limit to
-            // min_speed_limit Using a cubic easing function for smoothness:
-            // 3t^2 - 2t^3
+            // min_speed_limit using the standard smoothstep (Hermite) interpolation:
+            // S(t) = 3t^2 - 2t^3
             let t = bursting_ratio.min(1.0);
             let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
 
