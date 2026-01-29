@@ -15,10 +15,10 @@ use fxhash::FxHasher;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
 use openssl::{
+    rand::rand_bytes,
     symm,
     symm::{Cipher, Crypter, Mode},
 };
-use rand::{rngs::OsRng, RngCore};
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
@@ -592,7 +592,7 @@ impl MasterKeyCore {
 
     pub fn generate_encryption_key_ctr(&self) -> EncryptionKey {
         let mut plain_text = vec![0u8; 32];
-        OsRng.fill_bytes(&mut plain_text);
+        rand_bytes(&mut plain_text).unwrap();
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
         EncryptionKey::new(cipher_text, plain_text, KEY_TYPE_AES_256_CTR)
@@ -600,9 +600,9 @@ impl MasterKeyCore {
 
     pub fn generate_encryption_key_gcm(&self) -> EncryptionKey {
         let mut plain_text = vec![0u8; 32];
-        OsRng.fill_bytes(&mut plain_text);
+        rand_bytes(&mut plain_text).unwrap();
         let mut nonce = [0u8; KEY_NONCE_SIZE_GCM];
-        OsRng.fill_bytes(&mut nonce);
+        rand_bytes(&mut nonce).unwrap();
         let mut tag = [0u8; KEY_TAG_SIZE_GCM];
         let cipher_text = symm::encrypt_aead(
             Cipher::aes_256_gcm(),
@@ -1004,13 +1004,11 @@ impl KeyspaceEncryptionEntry {
 
 #[cfg(test)]
 mod tests {
-    use rand::{rngs::OsRng, RngCore};
-
     use super::*;
 
     pub fn generate_encryption_key_v1(master_key: &MasterKey) -> EncryptionKey {
         let mut plain_text = vec![0u8; 64];
-        OsRng.fill_bytes(&mut plain_text);
+        rand_bytes(&mut plain_text).unwrap();
         let cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &master_key.export(),
@@ -1039,7 +1037,7 @@ mod tests {
     #[test]
     fn test_encryption() {
         let mut master_key_plain_text = vec![0u8; 32];
-        OsRng.fill_bytes(&mut master_key_plain_text);
+        rand_bytes(&mut master_key_plain_text).unwrap();
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [
             generate_encryption_key_v1(&master_key),
@@ -1064,9 +1062,9 @@ mod tests {
     #[test]
     fn test_gcm_wrapped_key_wrong_master_key_fails() {
         let mut master_key1_plain_text = vec![0u8; 32];
-        OsRng.fill_bytes(&mut master_key1_plain_text);
+        rand_bytes(&mut master_key1_plain_text).unwrap();
         let mut master_key2_plain_text = vec![0u8; 32];
-        OsRng.fill_bytes(&mut master_key2_plain_text);
+        rand_bytes(&mut master_key2_plain_text).unwrap();
         let master_key1 = MasterKey::new(&master_key1_plain_text);
         let master_key2 = MasterKey::new(&master_key2_plain_text);
 
