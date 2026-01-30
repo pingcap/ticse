@@ -769,6 +769,7 @@ pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{KeyDistribution, StressConfig};
 
     #[test]
     fn test_generate_and_verify() {
@@ -831,5 +832,95 @@ mod tests {
     fn test_min_size_enforcement() {
         let size = calculate_value_size(0, 1);
         assert!(size >= MIN_VALUE_SIZE);
+    }
+
+    #[test]
+    fn test_ingest_keys_sorted_and_aligned() {
+        let mut config = StressConfig::default();
+        config.key_range = 100;
+        config.ingest_one_in = 1;
+        let mut gen = WorkloadGenerator::new(0, &config, 42);
+
+        let op = gen.generate_ingest_op();
+        match op {
+            Operation::Ingest { keys, values } => {
+                assert!(!keys.is_empty(), "ingest keys should not be empty");
+                assert_eq!(keys.len(), values.len(), "keys/values length mismatch");
+                for window in keys.windows(2) {
+                    assert!(
+                        window[0] < window[1],
+                        "ingest keys must be strictly sorted"
+                    );
+                }
+            }
+            _ => panic!("expected ingest op"),
+        }
+    }
+
+    #[test]
+    fn test_batch_split_has_two_keys_when_range_allows() {
+        let mut config = StressConfig::default();
+        config.key_range = 10;
+        config.batch_split_size = 3;
+        let mut gen = WorkloadGenerator::new(0, &config, 7);
+
+        let op = gen.generate_batch_split_op();
+        match op {
+            Operation::BatchSplit { split_keys } => {
+                assert!(split_keys.len() >= 2, "expected at least 2 split keys");
+                for window in split_keys.windows(2) {
+                    assert!(
+                        window[0] < window[1],
+                        "batch split keys must be sorted and unique"
+                    );
+                }
+            }
+            _ => panic!("expected batch split op"),
+        }
+    }
+
+    #[test]
+    fn test_batch_split_single_key_when_range_too_small() {
+        let mut config = StressConfig::default();
+        config.key_range = 1;
+        config.batch_split_size = 3;
+        let mut gen = WorkloadGenerator::new(0, &config, 9);
+
+        let op = gen.generate_batch_split_op();
+        match op {
+            Operation::BatchSplit { split_keys } => {
+                assert_eq!(split_keys.len(), 1, "expected single split key");
+            }
+            _ => panic!("expected batch split op"),
+        }
+    }
+
+    #[test]
+    fn test_hot_distribution_offsets_in_range() {
+        let mut config = StressConfig::default();
+        config.key_range = 10;
+        config.key_distribution = KeyDistribution::Hot;
+        config.hot_key_percent = 20;
+        config.hot_op_percent = 80;
+        let mut gen = WorkloadGenerator::new(0, &config, 123);
+
+        for _ in 0..1000 {
+            let offset = gen.sample_key_offset(config.key_range);
+            assert!(offset < config.key_range, "hot offset out of range");
+        }
+    }
+
+    #[test]
+    fn test_zipf_distribution_offsets_in_range() {
+        let mut config = StressConfig::default();
+        config.key_range = 10;
+        config.key_distribution = KeyDistribution::Zipf;
+        config.zipf_exponent = 1.1;
+        let mut gen = WorkloadGenerator::new(0, &config, 321);
+
+        for _ in 0..1000 {
+            let offset = gen.sample_key_offset(config.key_range);
+            assert!(offset < config.key_range, "zipf offset out of range");
+        }
     }
 }

@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use file_system::calc_crc32_bytes;
 use rocksdb::{DBOptions, SeekKey, Writable, DB};
 
 // =============================================================================
@@ -195,8 +196,9 @@ impl Iterator for RefStoreIterator<'_> {
 /// Tracks in-flight operations for a single thread.
 ///
 /// Uses O_APPEND mode to batch multiple pending keys in a single file.
-/// Keys are stored as length-prefixed binary records: [u16-LE length][key
-/// bytes]. This is binary-safe (keys may contain arbitrary bytes including \n).
+/// Keys are stored as length-prefixed binary records:
+/// [u16-LE length][u32-LE crc32][key bytes].
+/// This is binary-safe (keys may contain arbitrary bytes including \n).
 /// CLEAR truncates to 0 bytes and syncs.
 ///
 /// Uses RefCell<File> for interior mutability because set() and clear()
@@ -228,15 +230,20 @@ impl PendingTracker {
 
     /// Mark a key as pending (append only, no sync).
     ///
-    /// Appends [u16-LE length][key bytes] to the pending file buffer.
+    /// Appends [u16-LE length][u32-LE crc32][key bytes] to the pending file buffer.
     /// Call flush() to sync all pending keys to disk.
     pub fn set(&self, key: &[u8]) {
         let mut file = self.file.borrow_mut();
         let len = key.len() as u16;
+        let crc = calc_crc32_bytes(key);
 
-        file.write_all(&len.to_le_bytes())
-            .expect("failed to write pending key length");
-        file.write_all(key).expect("failed to write pending key");
+        let mut buf = Vec::with_capacity(2 + 4 + key.len());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(key);
+
+        file.write_all(&buf)
+            .expect("failed to write pending key record");
     }
 
     /// Flush pending keys to disk.
@@ -271,7 +278,9 @@ impl PendingTracker {
 ///
 /// Reads all thread pending files and returns the set of keys that were
 /// in-flight when crash occurred. Each file contains length-prefixed binary
-/// records: [u16-LE length][key bytes].
+/// records: [u16-LE length][u32-LE crc32][key bytes].
+/// If a partial or corrupted tail record is detected, the file is truncated
+/// back to the last valid record.
 pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
     let mut keys = HashSet::new();
 
@@ -284,7 +293,13 @@ pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
         let path = entry.path();
         if path.is_file() {
             if let Ok(data) = fs::read(&path) {
-                parse_pending_records(&data, &mut keys);
+                let last_good = parse_pending_records(&data, &mut keys);
+                if last_good < data.len() {
+                    if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+                        let _ = file.set_len(last_good as u64);
+                        let _ = file.sync_data();
+                    }
+                }
             }
         }
     }
@@ -294,21 +309,38 @@ pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
 
 /// Parse length-prefixed binary records from pending file data.
 ///
-/// Tolerates partial records at the end (crash during write).
-fn parse_pending_records(data: &[u8], keys: &mut HashSet<Vec<u8>>) {
+/// Returns the offset of the last fully valid record.
+fn parse_pending_records(data: &[u8], keys: &mut HashSet<Vec<u8>>) -> usize {
     let mut offset = 0;
-    while offset + 2 <= data.len() {
+    let mut last_good = 0;
+    while offset + 2 + 4 <= data.len() {
         let len = u16::from_le_bytes([data[offset], data[offset + 1]]) as usize;
         offset += 2;
 
-        if offset + len > data.len() {
+        if offset + 4 + len > data.len() {
             // Partial record at end — crash interrupted the write.
             break;
         }
 
-        keys.insert(data[offset..offset + len].to_vec());
+        let crc = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]);
+        offset += 4;
+
+        let key = &data[offset..offset + len];
+        if calc_crc32_bytes(key) != crc {
+            // Corrupted tail record — stop and truncate.
+            break;
+        }
+
+        keys.insert(key.to_vec());
         offset += len;
+        last_good = offset;
     }
+    last_good
 }
 
 /// Clear all pending files in the directory.
@@ -317,5 +349,76 @@ pub fn clear_pending_dir(dir: &Path) {
         for entry in entries.flatten() {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_pending_partial_record_truncate_allows_new_records() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let pending_dir = tmp.path();
+        let pending = PendingTracker::new(pending_dir, 0);
+        let file_path = pending_dir.join("thread_0");
+
+        let key1 = b"key1".to_vec();
+        let key2 = b"key2".to_vec();
+        let key3 = b"key3".to_vec();
+
+        pending.set(&key1);
+        pending.flush();
+        pending.set(&key2);
+        pending.flush();
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file_path)
+            .expect("open pending file");
+        let len = file.metadata().expect("file metadata").len();
+        assert!(len > 0, "pending file should be non-empty");
+        file.set_len(len - 1)
+            .expect("truncate pending file to simulate partial record");
+        file.sync_data().expect("sync pending file");
+
+        let keys = load_pending_keys(pending_dir);
+        assert!(keys.contains(&key1), "expected key1 present");
+        assert!(!keys.contains(&key2), "partial record should be ignored");
+
+        pending.set(&key3);
+        pending.flush();
+
+        let keys_after = load_pending_keys(pending_dir);
+        assert!(keys_after.contains(&key1), "expected key1 present after repair");
+        assert!(keys_after.contains(&key3), "expected key3 visible after repair");
+    }
+
+    #[test]
+    fn test_pending_clear_is_per_thread() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let pending_dir = tmp.path();
+        let pending0 = PendingTracker::new(pending_dir, 0);
+        let pending1 = PendingTracker::new(pending_dir, 1);
+
+        let key0 = b"thread0_key".to_vec();
+        let key1 = b"thread1_key".to_vec();
+
+        pending0.set(&key0);
+        pending0.flush();
+        pending1.set(&key1);
+        pending1.flush();
+
+        pending0.clear();
+
+        let keys = load_pending_keys(pending_dir);
+        assert!(
+            !keys.contains(&key0),
+            "expected thread0 key cleared"
+        );
+        assert!(keys.contains(&key1), "expected thread1 key preserved");
     }
 }
