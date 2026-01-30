@@ -7,9 +7,7 @@ edition = "2018"
 publish = false
 
 [features]
-default = [
-  "engine_rocks",
-]
+default = ["engine_rocks"]
 failpoints = ["fail/failpoints"]
 testexport = []
 
