@@ -303,7 +303,7 @@ impl CompactWorker {
             wb.wb
         } else {
             let mut wb = self.load_wal(epoch_id)?;
-            for (_, peer_batch) in &mut wb.peers {
+            for peer_batch in wb.peers.values_mut() {
                 // update the truncated_index with the newest truncated index.
                 for wb in self.cached_write_batches.iter().rev() {
                     if let Some(pb) = wb.wb.get_peer(peer_batch.peer_id) {
