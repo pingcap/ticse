@@ -9,7 +9,11 @@ pub mod native_br; // pub for tests.
 mod remote_cop;
 mod schema_manager;
 mod server;
+mod spfresh_index_config;
+mod spfresh_row_key;
 mod txn_chunk;
+mod vector_load;
+mod vector_search;
 mod worker_limiter;
 mod worker_scaler;
 mod write_sst;
@@ -79,6 +83,8 @@ use crate::{
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
+    vector_load::VectorLoadManager,
+    vector_search::VectorSearchManager,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
         WriteSstLimiterConfig,
@@ -330,6 +336,28 @@ fn start_server_impl(
         WorkerType::WriteSst,
     );
 
+    let vector_load_manager = Arc::new(
+        VectorLoadManager::new(
+            pd.clone(),
+            config.pd.endpoints.clone(),
+            config.security.clone(),
+            thread_pool.clone(),
+            &config.data_dir,
+            coprocessor_limiter.clone(),
+            config.vector_load.clone(),
+        )
+        .unwrap(),
+    );
+
+    // Share the same TransactionClient + IndexManager with `/vector_load` so
+    // indexes opened for search can reuse the in-process cache.
+    let vector_search_manager = Arc::new(VectorSearchManager::new(
+        cluster_id,
+        vector_load_manager.txn_client(),
+        vector_load_manager.index_manager(),
+        coprocessor_limiter.clone(),
+    ));
+
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let memory_limiter = MemoryLimiter::new(
         memory_upper_threshold,
@@ -395,6 +423,8 @@ fn start_server_impl(
         dfs: dfs.clone(),
         pd: pd.clone(),
         load_manager: load_manager.clone(),
+        vector_load_manager: vector_load_manager.clone(),
+        vector_search_manager: vector_search_manager.clone(),
         br_manager,
         rep_scheduler,
         txn_chunk_handler,
@@ -430,6 +460,7 @@ fn start_server_impl(
 
     // try recover task from checkpoint
     load_manager.try_recover_or_clean_tasks_by_checkpoint();
+    vector_load_manager.try_recover_or_clean_tasks_by_checkpoint();
 
     if config.register {
         let remote_compact_url = security_mgr
@@ -892,6 +923,7 @@ pub struct Config {
     pub write_sst_limiter: WriteSstLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
+    pub vector_load: vector_load::VectorLoadConfig,
 
     /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
     /// ia.disk_cap > 0`.
@@ -937,6 +969,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
+            vector_load: vector_load::VectorLoadConfig::default(),
             ia: IaConfig::default(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
@@ -992,6 +1025,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.vector_load.validate()?;
         Ok(())
     }
 

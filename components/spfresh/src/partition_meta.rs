@@ -116,7 +116,7 @@ impl fmt::Display for PartitionState {
             PartitionState::Merging => "Merging",
             PartitionState::Updating => "Updating",
             PartitionState::DrainingForSplit => "DrainingForSplit",
-            PartitionState::DeletingForSplit => "DeletingForSplitState",
+            PartitionState::DeletingForSplit => "DeletingForSplit",
             PartitionState::AddingLevel => "AddingLevel",
         };
         write!(f, "{}", s)
@@ -125,7 +125,7 @@ impl fmt::Display for PartitionState {
 
 /// PartitionStateDetails records information about the current state of a
 /// partition. It is embedded within PartitionMetadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionStateDetails {
     /// State is the current state of the partition state machine. See the above
     /// state machine diagram for details.
@@ -142,8 +142,7 @@ pub struct PartitionStateDetails {
     ///   that will be merged into the root partition.
     pub target1: PartitionKey,
     /// Target2 is set the same way as Target1 for these states:
-    /// SplittingState, DrainingForSplitState, DeletingForSplitState,
-    /// AddingLevelState.
+    /// Splitting, DrainingForSplit, DeletingForSplit, AddingLevel.
     pub target2: PartitionKey,
     /// Source is set differently depending on the state:
     /// - UpdatingState: key of the partition that is currently moving vectors
@@ -256,10 +255,6 @@ impl PartitionStateDetails {
         };
     }
 }
-
-/// DefaultStalledOpTimeout specifies how long a split/merge operation can
-/// remain in the same state before another worker may attempt to assist.
-pub const DEFAULT_STALLED_OP_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl PartitionStateDetails {
     /// MaybeSplitStalled returns true if this partition has been in a splitting

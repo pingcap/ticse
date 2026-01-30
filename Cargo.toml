@@ -156,6 +156,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 slog = { workspace = true }
 slog-global = { workspace = true }
 smallvec = "1.4"
+spfresh = { workspace = true }
 sst_importer = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 sync_wrapper = "0.1.1"
@@ -178,7 +179,6 @@ tokio-timer = { workspace = true }
 toml = "0.5"
 tracker = { workspace = true }
 txn_types = { workspace = true }
-spfresh = { workspace = true }
 url = "2"
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
 walkdir = "2"
@@ -281,6 +281,8 @@ members = [
     "components/rfstore",
     "components/schema",
     "components/security",
+    "components/spfresh",
+    "components/spfreshpb",
     "components/sst_importer",
     "components/test_cloud_server",
     "components/test_coprocessor",
@@ -302,7 +304,6 @@ members = [
     "components/tipb_helper",
     "components/tracker",
     "components/txn_types",
-    "components/spfresh",
     "fuzz",
     "fuzz/fuzzer-afl",
     "fuzz/fuzzer-honggfuzz",
@@ -398,6 +399,7 @@ tipb_helper = { path = "components/tipb_helper" }
 tracker = { path = "components/tracker" }
 txn_types = { path = "components/txn_types" }
 spfresh = { path = "components/spfresh" }
+spfreshpb = { path = "components/spfreshpb" }
 # External libs
 grpcio = { version = "0.10.4", default-features = false, features = [
     "openssl-vendored",

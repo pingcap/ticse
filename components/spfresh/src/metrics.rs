@@ -1,0 +1,183 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Prometheus metrics for `spfresh`.
+//!
+//! Note: `spfresh` can host multiple logical indexes per TiKV process. The
+//! fixup queue is per-index, but these metrics are process-wide aggregates
+//! (summed across all in-process indexes). This keeps gauges correct without
+//! needing per-index labels in the `spfresh` public API.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
+
+use lazy_static::lazy_static;
+use prometheus::*;
+
+lazy_static! {
+    /// Number of outstanding fixups (queued or in-progress), aggregated across
+    /// all `spfresh` indexes in the process.
+    pub static ref SPFRESH_FIXUP_PENDING: IntGauge = register_int_gauge!(
+        "tikv_spfresh_fixup_pending_count",
+        "Outstanding SPFresh fixups (queued or in-progress) in this process."
+    )
+    .unwrap();
+
+    /// Total number of successful split fixups in this process.
+    pub static ref SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_fixup_success_total",
+        "Total number of successful SPFresh split fixups in this process."
+    )
+    .unwrap();
+
+    /// Total number of fixups rejected because the in-memory enqueue capacity
+    /// is exceeded.
+    pub static ref SPFRESH_FIXUP_ENQUEUE_OVERFLOW_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_fixup_enqueue_overflow_total",
+        "Total number of SPFresh fixups rejected due to enqueue overflow."
+    )
+    .unwrap();
+
+    /// Total number of dropped fixups by reason.
+    pub static ref SPFRESH_FIXUP_DROPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_fixup_dropped_total",
+        "Total number of dropped SPFresh fixups by reason.",
+        &["reason"],
+    )
+    .unwrap();
+
+    /// Total number of process-local partition cache hits by partition type.
+    pub static ref SPFRESH_PARTITION_CACHE_HIT_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_partition_cache_hit_total",
+        "Total number of SPFresh partition cache hits by partition type.",
+        &["leaf"],
+    )
+    .unwrap();
+
+    /// Total number of process-local partition cache misses by partition type.
+    pub static ref SPFRESH_PARTITION_CACHE_MISS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_partition_cache_miss_total",
+        "Total number of SPFresh partition cache misses by partition type.",
+        &["leaf"],
+    )
+    .unwrap();
+
+    /// Total number of process-local partition cache evictions.
+    pub static ref SPFRESH_PARTITION_CACHE_EVICT_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_partition_cache_evict_total",
+        "Total number of SPFresh partition cache evictions."
+    )
+    .unwrap();
+
+    /// Estimated total bytes held by the process-local partition caches.
+    pub static ref SPFRESH_PARTITION_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "tikv_spfresh_partition_cache_bytes",
+        "Estimated bytes held in the SPFresh process-local partition caches."
+    )
+    .unwrap();
+
+    /// Total number of entries held by the process-local partition caches.
+    pub static ref SPFRESH_PARTITION_CACHE_ENTRIES: IntGauge = register_int_gauge!(
+        "tikv_spfresh_partition_cache_entries",
+        "Number of entries held in the SPFresh process-local partition caches."
+    )
+    .unwrap();
+
+    /// Total number of tikv-client calls issued by spfresh, by operation and
+    /// result.
+    pub static ref SPFRESH_TIKV_CLIENT_RPC_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_tikv_client_rpc_total",
+        "Total count of tikv-client calls issued by spfresh, by operation and result.",
+        &["op", "result"],
+    )
+    .unwrap();
+
+    /// Bucketed histogram of tikv-client call duration, in seconds.
+    pub static ref SPFRESH_TIKV_CLIENT_RPC_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_spfresh_tikv_client_rpc_duration_seconds",
+        "Bucketed histogram of tikv-client call duration issued by spfresh, in seconds.",
+        &["op"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
+    /// Total number of index manager calls, by operation and result.
+    pub static ref SPFRESH_INDEX_MANAGER_CALLS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_index_manager_calls_total",
+        "Total count of spfresh index manager operations, by operation and result.",
+        &["op", "result"],
+    )
+    .unwrap();
+
+    /// Bucketed histogram of index manager load duration, in seconds, by
+    /// operation.
+    pub static ref SPFRESH_INDEX_MANAGER_LOAD_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_spfresh_index_manager_load_duration_seconds",
+        "Bucketed histogram of spfresh index manager load duration, in seconds, by operation.",
+        &["op"],
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+}
+
+/// Ensures `spfresh` metrics are registered with the global Prometheus
+/// registry.
+///
+/// This is cheap to call multiple times. It does not reset any metric values.
+pub(crate) fn register() {
+    let _ = SPFRESH_FIXUP_PENDING.get();
+    let _ = SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.get();
+    let _ = SPFRESH_FIXUP_ENQUEUE_OVERFLOW_TOTAL.get();
+    let _ = SPFRESH_FIXUP_DROPPED_TOTAL
+        .with_label_values(&["pending_limit"])
+        .get();
+    let _ = SPFRESH_FIXUP_DROPPED_TOTAL
+        .with_label_values(&["channel_full"])
+        .get();
+    let _ = SPFRESH_FIXUP_DROPPED_TOTAL
+        .with_label_values(&["channel_closed"])
+        .get();
+
+    let _ = SPFRESH_PARTITION_CACHE_HIT_TOTAL
+        .with_label_values(&["true"])
+        .get();
+    let _ = SPFRESH_PARTITION_CACHE_HIT_TOTAL
+        .with_label_values(&["false"])
+        .get();
+    let _ = SPFRESH_PARTITION_CACHE_MISS_TOTAL
+        .with_label_values(&["true"])
+        .get();
+    let _ = SPFRESH_PARTITION_CACHE_MISS_TOTAL
+        .with_label_values(&["false"])
+        .get();
+    let _ = SPFRESH_PARTITION_CACHE_EVICT_TOTAL.get();
+    let _ = SPFRESH_PARTITION_CACHE_BYTES.get();
+    let _ = SPFRESH_PARTITION_CACHE_ENTRIES.get();
+}
+
+/// Installs metric observers on the given index instance.
+///
+/// `spfresh` supports multiple logical indexes per TiKV process, so per-index
+/// pending counts are aggregated into a single process-wide gauge by applying
+/// the delta from each index callback.
+pub(crate) fn install_for_index(index: &crate::index::Index) {
+    register();
+
+    let last_pending = Arc::new(AtomicI64::new(0));
+    index.on_pending_splits_merges({
+        let last_pending = last_pending.clone();
+        move |pending| {
+            let pending = pending.min(i64::MAX as usize) as i64;
+            let prev = last_pending.swap(pending, Ordering::Relaxed);
+            let delta = pending - prev;
+            if delta != 0 {
+                SPFRESH_FIXUP_PENDING.add(delta);
+            }
+        }
+    });
+
+    index.on_successful_split(|| {
+        SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.inc();
+    });
+}

@@ -1988,6 +1988,7 @@ dependencies = [
  "chrono",
  "cloud_encryption",
  "cloud_server",
+ "collections",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
@@ -2029,6 +2030,8 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "spfresh",
+ "spfreshpb",
  "tempfile",
  "test_util",
  "thiserror 1.0.44",
@@ -2036,6 +2039,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
+ "tipb",
  "tokio",
  "tokio-util",
  "toml",
@@ -9146,8 +9150,10 @@ dependencies = [
  "bytes 1.10.1",
  "dashmap 5.1.0",
  "gob",
+ "lazy_static",
  "num_cpus",
  "ordered-float 5.0.0",
+ "prometheus",
  "rand 0.8.5",
  "serde",
  "simsimd",
@@ -9158,6 +9164,14 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "spfreshpb"
+version = "0.0.1"
+dependencies = [
+ "protobuf",
+ "protobuf-codegen-pure",
 ]
 
 [[package]]

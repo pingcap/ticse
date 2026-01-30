@@ -1,0 +1,28 @@
+# ----------------------------------------------------------------------
+# Compare recall across ROT algorithms on the same 512-d image dataset.
+# Keep all other index/search settings identical.
+# ----------------------------------------------------------------------
+
+new-index dataset=images-512d-10k.gob train-count=1000 distance-metric=Euclidean min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=matrix
+----
+Created index with 1000 vectors with 512 dimensions.
+
+recall topk=10 beam-size=4 samples=20
+----
+54.00% recall@10
+
+recall topk=10 beam-size=16 samples=20
+----
+94.50% recall@10
+
+new-index dataset=images-512d-10k.gob train-count=1000 distance-metric=Euclidean min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=givens
+----
+Created index with 1000 vectors with 512 dimensions.
+
+recall topk=10 beam-size=4 samples=20
+----
+54.00% recall@10
+
+recall topk=10 beam-size=16 samples=20
+----
+94.50% recall@10

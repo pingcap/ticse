@@ -30,6 +30,30 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECKPOINT: bool = false;
+pub const DEFAULT_GLOBAL_MAX_INFLIGHT_BYTES_CAP: u64 = 1024 * 1024 * 1024; // 1GiB
+pub const DEFAULT_TASK_MAX_INFLIGHT_BYTES_CAP: u64 = 256 * 1024 * 1024; // 256MiB
+
+/// Computes conservative default inflight-bytes limits based on a memory cap.
+///
+/// Returns `(global_max_inflight_bytes, task_max_inflight_bytes)`.
+pub fn default_inflight_bytes_limits(memory_limit_in_bytes: u64) -> (u64, u64) {
+    let ten_pct = if memory_limit_in_bytes == 0 {
+        DEFAULT_GLOBAL_MAX_INFLIGHT_BYTES_CAP
+    } else {
+        memory_limit_in_bytes / 10
+    };
+    let global_max_inflight_bytes = std::cmp::min(DEFAULT_GLOBAL_MAX_INFLIGHT_BYTES_CAP, ten_pct);
+    let task_max_inflight_bytes = std::cmp::min(
+        DEFAULT_TASK_MAX_INFLIGHT_BYTES_CAP,
+        global_max_inflight_bytes,
+    );
+    (global_max_inflight_bytes, task_max_inflight_bytes)
+}
+
+/// Computes default inflight-bytes limits using process memory quota.
+pub fn default_inflight_bytes_limits_from_sys_quota() -> (u64, u64) {
+    default_inflight_bytes_limits(SysQuota::memory_limit_in_bytes())
+}
 
 pub enum LoadTaskMsg {
     AddChunk {
@@ -119,16 +143,8 @@ pub struct LoadDataConfig {
 
 impl Default for LoadDataConfig {
     fn default() -> Self {
-        // Bound queued chunk bodies to avoid unbounded memory growth. Keep defaults
-        // conservative and proportional to the worker memory limit.
-        let mem_limit = SysQuota::memory_limit_in_bytes();
-        let ten_pct = if mem_limit == 0 {
-            1024 * 1024 * 1024 // 1GiB fallback
-        } else {
-            mem_limit / 10
-        };
-        let global_max_inflight_bytes = std::cmp::min(1024 * 1024 * 1024, ten_pct); // <= 1GiB
-        let task_max_inflight_bytes = std::cmp::min(256 * 1024 * 1024, global_max_inflight_bytes); // <= 256MiB
+        let (global_max_inflight_bytes, task_max_inflight_bytes) =
+            default_inflight_bytes_limits_from_sys_quota();
 
         Self {
             kvpairs_worker_num: DEFAULT_KVPAIRS_WORKER_NUM,

@@ -41,12 +41,17 @@ async fn datadriven_action_tests() -> Result<()> {
 }
 
 async fn run_ddt_dir(dir: &Path) -> Result<()> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("failed to read ddt dir {}", dir.display()))?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("ddt"))
-        .collect();
+    let mut files = Vec::new();
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("failed to read ddt dir {}", dir.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("failed to read ddt dir entry {}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("ddt") {
+            files.push(path);
+        }
+    }
     files.sort();
 
     for path in files {

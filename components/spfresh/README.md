@@ -1,119 +1,172 @@
-# SPFresh: Distributed Vector Index for TiKV
+# SPFresh: TiKV Vector Index (`spfresh`)
 
-`spfresh` implements a scalable, updatable, and distributed vector index for TiKV, based on the Microsoft's **SPFresh**. It enables TiDB/TiKV to perform efficient Approximate Nearest Neighbor (ANN) searches over massive datasets with high freshness and accuracy.
+`spfresh` is TiKV's SPFresh-style approximate nearest-neighbor (ANN) vector index.
+It is designed for distributed storage on top of TiKV transactions, with online updates and transaction-friendly maintenance.
 
-## Overview
+## Current Status
 
-Traditional vector indexes (like HNSW or DiskANN) are often monolithic and difficult to scale or update in real-time in a distributed environment. `spfresh` addresses this by:
+- Split fixups are implemented and used in production paths.
+- Merge fixups can be enqueued but are currently not executed by workers.
+- Vectors are stored as raw `f32` bytes in ROT space (no PQ/RabitQ compression yet).
 
-1.  **Partitioning**: Vectors are grouped into small "leaf partitions" (typically ~100 vectors).
-2.  **K-Means Tree**: Partitions are indexed by a balanced K-means tree structure.
-3.  **ROT Space**: All vectors are stored and searched in a **Randomized Orthogonal Transform (ROT)** space. This "smears" vector information across all dimensions, reducing skew and making quantization (future work) more effective.
-4.  **Background Maintenance**: Structural changes (splitting over-full partitions or merging under-filled ones) happen asynchronously via "fixup" tasks, ensuring foreground write latency remains low.
+## Mental model
 
-## Key Features
+- The index is a K-means tree of **partitions**.
+- Leaf partitions store user vectors keyed by `ChildKey::VectorKey` (typically the primary-key bytes of the source row).
+- Interior partitions store child-partition centroids keyed by `ChildKey::PartitionKey`.
+- Foreground operations (insert/search/delete) are synchronous; oversized partitions are split by background **fixups**.
+- During splits, temporary duplicate keys are expected; query correctness relies on `SearchSet` de-duplication by `ChildKey`.
 
-*   **Distributed**: Built on top of TiKV's transactional Key-Value store.
-*   **Real-time**: Inserts and deletes are immediately visible (eventual consistency for optimal tree structure).
-*   **Concurrency**: Uses optimistic concurrency control (CAS/Conditional Put) for partition metadata updates, allowing high concurrent throughput.
-*   **Multiple Distance Metric Support**: Supports `L2Squared`, `Cosine`, and `InnerProduct` distances.
+## Key Modules
 
-## Directory Structure & File Guide
+- `src/index.rs`: main API (`Index`, `Context`, `IndexOptions`, `SearchOptions`)
+- `src/searcher.rs`: tree traversal and beam search
+- `src/search_set.rs`: candidate set, ranking, and de-duplication
+- `src/partition_meta.rs`: partition state machine and metadata types
+- `src/fixup/`: background split/merge fixup processor and worker
+- `src/encoding.rs`: key/value encoding for vectors and metadata
+- `src/store.rs` + `src/txn.rs`: storage/transaction traits
+- `src/kvstore.rs` + `src/kvtxn.rs`: TiKV-backed store/txn implementations
+- `src/partition_cache.rs`: process-local partition cache for snapshot reads
+- `src/index_manager.rs`: process-local index lifecycle manager
 
-This component is organized to separate the logical index structure from the underlying physical storage.
+## Public API Surface
 
-### Core Index Logic
-*   **`src/lib.rs`**: Crate root, module exports.
-*   **`src/index.rs`**: The main entry point. Defines the `Index` struct, `IndexOptions`, and orchestrates high-level operations (insert, search, delete).
-*   **`src/index_meta.rs`**: Defines global index metadata keys (e.g., max partition ID).
-*   **`src/vector.rs`**: Defines `Vector` types and core distance math (`L2Squared`, `Dot`, `Cosine`). Uses `simsimd` for SIMD acceleration.
-*   **`src/rot.rs`**: Implements **Random Orthogonal Transformation**. Handles the transformation of query vectors and raw data vectors to/from ROT space.
+Main entry points are module-based (most are not re-exported from crate root):
 
-### Partition Management
-*   **`src/partition.rs`**: Represents a loaded partition (metadata + vectors). Handles local search within a partition.
-*   **`src/partition_meta.rs`**: Defines the `PartitionMetadata` and the **State Machine** for partitions (`Ready`, `Splitting`, `Merging`, etc.). Critical for the lock-free split/merge logic.
-*   **`src/kmeans.rs`**: Implements the balanced K-means clustering algorithm used to split partitions and assign vectors during tree construction.
+- `spfresh::index::{Index, Context, IndexOptions, SearchOptions}`
+- `spfresh::search_set::{SearchSet, SearchResult}`
+- `spfresh::store::Store`
+- `spfresh::txn::Txn`
+- `spfresh::index_manager::{IndexManager, IndexKey, IndexInitConfig}`
+- `spfresh::kvstore::KvStore` (TiKV-backed `Store` implementation)
 
-### Search Engine
-*   **`src/searcher.rs`**: Implements the beam search algorithm that traverses the K-means tree from root to leaves.
-*   **`src/search_set.rs`**: A priority queue (heap) for managing search candidates, handling deduplication and error bounds.
-
-### Background Maintenance (Fixups)
-*   **`src/fixup/mod.rs`**: Module definition.
-*   **`src/fixup/processor.rs`**: Manages the queue of background tasks (splits/merges) and spawns workers.
-*   **`src/fixup/worker.rs`**: The worker loop that pulls tasks and executes them.
-*   **`src/fixup/split.rs`**: Implementation of the atomic, multi-step partition split protocol.
-
-### Storage & Encoding
-*   **`src/store.rs`**: Abstract trait defining the storage interface required by the index.
-*   **`src/kvstore.rs`**: The concrete implementation of `Store` using TiKV's distributed KV.
-*   **`src/encoding.rs`**: Handles serialization of keys (metadata keys, vector keys) and values (metadata protobufs, raw vector bytes).
-*   **`src/childkey.rs`**: abstraction for keys that can point to either another partition (interior node) or a primary row ID (leaf node).
-*   **`src/childkey_dedup.rs`**: Utility for efficiently deduplicating visited keys during search.
-
-### Transaction Abstractions
-*   **`src/txn.rs`**: Abstract interface for transactions.
-*   **`src/kvtxn.rs`**: Implementation of `txn::Txn` wrapping a TiKV transaction.
-*   **`src/kv_txn_client.rs`**: Wrapper around the raw `tikv-client` transaction.
-*   **`src/kv_client_mock.rs`**: In-memory mock store for unit testing without a running TiKV instance.
-*   **`src/store_error.rs`**: Error types mapping TiKV errors to index-specific errors (e.g., `ConditionFailed`).
-
-## Architecture details
-
-### The Partition State Machine
-To avoid locking the entire tree during splits, partitions move through a defined state machine:
-1.  **Ready**: Normal operation.
-2.  **Splitting**: Initializing target sub-partitions.
-3.  **DrainingForSplit**: Vectors are being moved to sub-partitions. New inserts are redirected.
-4.  **DeletingForSplit**: Partition is empty and waiting for parent pointer updates.
-
-This allows searchers to traverse the tree even while nodes are being split, occasionally seeing duplicate data (handled by `SearchSet` deduplication) but never blocking.
-
-### Vector Storage (ROT)
-Vectors are **never** stored in their original form. They are multiplied by a random orthogonal matrix (seeded per index) before storage.
-*   **Write**: `Original -> ROT -> Store`
-*   **Query**: `Query -> ROT -> Search in Store`
-
-This makes the data look like Gaussian noise, which is ideal for Product Quantization (PQ) compression (planned future work).
-
-## Usage Example
+## Minimal Transactional Example
 
 ```rust
 use std::sync::Arc;
-use spfresh::{Index, IndexOptions, DistanceMetric, VectorRef};
 
-// 1. Initialize the Store (wrapping TiKV client)
-let store = Arc::new(KvStore::new(client, ...).await?);
-
-// 2. Open the Index
-let options = IndexOptions {
-    max_partition_size: 100,
-    ..Default::default()
+use anyhow::Result;
+use bytes::Bytes;
+use spfresh::{
+    DistanceMetric, VectorRef,
+    fixup::processor::DEFAULT_MAX_FIXUPS,
+    index::{Context as IndexContext, Index, IndexOptions, SearchOptions},
+    kv_client_mock::MockKvTxnClient,
+    kvstore::KvStore,
+    partition_meta::LEAF_LEVEL,
+    rot::RotAlgorithm,
+    search_set::SearchSet,
+    store::Store,
 };
-let index = Index::new(store, 128 /* dims */, DistanceMetric::L2Squared, 42 /* seed */, options).await?;
 
-// 3. Insert
-index.insert(&mut ctx, VectorRef::from_f32(&[...]), key_bytes).await?;
+async fn demo() -> Result<()> {
+    // `MockKvTxnClient` is an in-memory KV mock used by tests and examples.
+    let kv_store = Arc::new(KvStore::new(Box::new(MockKvTxnClient::new()), 1, 1, 1, 4).await?);
+    let store_for_index: Arc<dyn Store> = kv_store.clone();
 
-// 4. Search
-let mut search_set = SearchSet::new();
-index.search(&mut ctx, VectorRef::from_f32(&[...]), &mut search_set, search_options).await?;
+    let options = IndexOptions {
+        rot_algorithm: RotAlgorithm::Matrix,
+        min_partition_size: 16,
+        max_partition_size: 128,
+        base_beam_size: 8,
+        is_deterministic: true,
+        max_workers: 1,
+        max_fixups: DEFAULT_MAX_FIXUPS,
+        stalled_op_timeout: IndexOptions::DEFAULT_STALLED_OP_TIMEOUT,
+        max_insert_attempts: IndexOptions::DEFAULT_MAX_INSERT_ATTEMPTS,
+        max_delete_attempts: IndexOptions::DEFAULT_MAX_DELETE_ATTEMPTS,
+    };
+
+    let index = Index::new(store_for_index, 4, DistanceMetric::L2Squared, 42, options).await?;
+
+    // Insert in a transaction.
+    kv_store
+        .run_transaction(Box::new({
+            let index = index.clone();
+            move |txn| {
+                Box::pin(async move {
+                    let mut ctx = IndexContext::new(txn, index.distance_metric(), LEAF_LEVEL);
+                    index
+                        .insert(
+                            &mut ctx,
+                            VectorRef::from_f32(&[1.0, 2.0, 3.0, 4.0]),
+                            Bytes::from("k1"),
+                        )
+                        .await?;
+                    Ok(())
+                })
+            }
+        }))
+        .await?;
+
+    // Search in a snapshot transaction (read-only).
+    kv_store
+        .run_snapshot_transaction(Box::new({
+            let index = index.clone();
+            move |txn| {
+                Box::pin(async move {
+                    let mut ctx = IndexContext::new(txn, index.distance_metric(), LEAF_LEVEL);
+                    let mut set = SearchSet::new();
+                    set.max_results = 5;
+
+                    index
+                        .search(
+                            &mut ctx,
+                            VectorRef::from_f32(&[1.0, 2.0, 3.0, 4.0]),
+                            &mut set,
+                            SearchOptions::new(32),
+                        )
+                        .await?;
+
+                    let results = set.pop_results();
+                    println!("got {} results", results.len());
+                    Ok(())
+                })
+            }
+        }))
+        .await?;
+
+    Ok(())
+}
 ```
 
-## Testing
+## Important Runtime Notes
 
-Run unit tests using the standard Cargo workflow. Most logic is tested using `MockKvStore` to simulate distributed storage locally.
+- `SearchSet::max_results` defaults to `0`; set it explicitly before calling `pop_results()`.
+- `SearchOptions::allow_fixups` defaults to `true`. Disable it only for special flows/tests.
+- `IndexOptions` does not implement `Default`; provide all fields.
+- `Index::new` fills only a subset of zero values:
+  - `min_partition_size`, `max_partition_size`, `base_beam_size`
+  - `max_insert_attempts`, `max_delete_attempts`
+  - plus runtime fallback for `max_workers`/`max_fixups`.
+- `KvStore::new` initializes index-scoped metadata (partition-id allocator). Root partition metadata is created lazily by write/locking paths.
+
+## Tests
+
+Run from workspace root.
 
 ```bash
-# Run all tests in the package
+# Unit tests
 cargo test --package spfresh --lib
 
-# Run a specific test
-cargo test --package spfresh --lib -- index::tests::test_growth_root_split
+# Integration test harness (bulk_load + ddt + dataset modules)
+cargo test --package spfresh --test lib
+
+# End-to-end metric/ROT integration tests
+cargo test --package spfresh --test rot_distance
+
+# Focused DDT action tests
+cargo test --package spfresh --test lib -- ddt::datadriven_action_tests -- --nocapture
+
+# Focused DDT recall tests
+cargo test --package spfresh --test lib -- ddt::datadriven_recall_tests -- --nocapture
+
+# Rewrite DDT expected outputs
+SPFRESH_DDT_UPDATE=1 cargo test --package spfresh --test lib -- ddt::datadriven_action_tests
 ```
 
-## Future Work
+## Maintainer Docs
 
-1.  **RabitQ**: Currently, vectors are stored as full `f32` arrays. Implementing RabitQ will drastically reduce storage size and improve search throughput.
-2.  **Merge Fixups**: The `fixup/split.rs` logic is mature, but partition merging (`fixup/merge.rs` - conceptually) needs full implementation to reclaim space when vectors are deleted.
-3.  **Adaptive Search**: Dynamically adjusting the beam size based on data distribution.
+- Development guidance for agents/contributors: `components/spfresh/AGENTS.md`
+- Design rationale and invariants: `components/spfresh/MAINTAINER_GUIDE.md`

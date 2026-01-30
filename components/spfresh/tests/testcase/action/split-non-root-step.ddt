@@ -94,7 +94,7 @@ force-split partition-key=2 parent-partition-key=1 steps=1
 │   └───• vec3 [4, 3]
 └───• 4 [10.5, 2.5] (Updating:2)
 
-# Add ~1/2 vectors to right sub-partition #3.
+# Add ~1/2 vectors to right sub-partition #4.
 force-split partition-key=2 parent-partition-key=1 steps=1
 ----
 • 1 [6.8, 4.2]
@@ -134,7 +134,7 @@ force-split partition-key=2 parent-partition-key=1 steps=1
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 3 [2.5, 2.5] (Updating:2)
 │   │
 │   ├───• vec1 [1, 2]
@@ -149,7 +149,7 @@ force-split partition-key=2 parent-partition-key=1 steps=1
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 3 [2.5, 2.5]
 │   │
 │   ├───• vec1 [1, 2]
@@ -164,7 +164,7 @@ force-split partition-key=2 parent-partition-key=1 steps=1
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 3 [2.5, 2.5]
 │   │
 │   ├───• vec1 [1, 2]
@@ -191,7 +191,7 @@ force-split partition-key=2 parent-partition-key=1 steps=1
 # The metadata record for partition #2 should be left behind as a tombstone.
 format-tree root=2
 ----
-• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 
 # ----------------------------------------------------------------------
 # Interleaved parent and child splits.
@@ -282,8 +282,8 @@ force-split partition-key=2 parent-partition-key=1 steps=5
 │   │   ├───• vec3 [6, 8]
 │   │   └───• vec4 [6, 5]
 │   └───• 5 [6, 6.5] (Updating:4)
-├───• 7 [5.5, 6.25] (Updating:2)
-└───• 8 [5, 2] (Updating:2)
+├───• 7 [5, 2] (Updating:2)
+└───• 8 [4, 5.5] (Updating:2)
 
 # Attempt to continue split of child. This should abort, since the parent is
 # still not in the Ready state.
@@ -302,85 +302,43 @@ force-split partition-key=4 parent-partition-key=2
 │   │   ├───• vec3 [6, 8]
 │   │   └───• vec4 [6, 5]
 │   └───• 5 [6, 6.5] (Updating:4)
-├───• 7 [5.5, 6.25] (Updating:2)
-└───• 8 [5, 2] (Updating:2)
+├───• 7 [5, 2] (Updating:2)
+└───• 8 [4, 5.5] (Updating:2)
 
 # Finish split of parent.
 force-split partition-key=2 parent-partition-key=1
 ----
 • 1 [2.4583, 4.6667]
 │
-├───• 7 [5.5, 6.25]
-│   │
-│   ├───• 4 [5, 6] (Splitting:5,6)
-│   │   │
-│   │   ├───• vec2 [3, 5]
-│   │   ├───• vec3 [6, 8]
-│   │   └───• vec4 [6, 5]
-│   └───• 5 [6, 6.5] (Updating:4)
-└───• 8 [5, 2]
-    │
-    └───• 3 [5, 2]
-        │
-        └───• vec1 [5, 2]
-
-# Now split of child #4 should be able to continue with new parent #7. Notice
-# that partition #7's centroid is not exact, since it was computed while child
-# #4's split was in progress.
-force-split partition-key=4 parent-partition-key=7 steps=5
-----
-• 1 [2.4583, 4.6667]
-│
-├───• 7 [5.5, 6.25]
-│   │
-│   ├───• 4 [5, 6] (DrainingForSplit:5,6)
-│   │   │
-│   │   ├───• vec2 [3, 5]
-│   │   ├───• vec3 [6, 8]
-│   │   └───• vec4 [6, 5]
-│   ├───• 5 [6, 6.5] (Updating:4)
-│   │   │
-│   │   ├───• vec3 [6, 8]
-│   │   └───• vec4 [6, 5]
-│   └───• 6 [3, 5] (Updating:4)
-│       │
-│       └───• vec2 [3, 5]
-└───• 8 [5, 2]
-    │
-    └───• 3 [5, 2]
-        │
-        └───• vec1 [5, 2]
-
-# Start new split of parent #7, moving it to the DrainingForSplit state.
-force-split partition-key=7 parent-partition-key=1 steps=8
-----
-• 1 [2.4583, 4.6667]
-│
-├───• 7 [5.5, 6.25] (DrainingForSplit:9,10)
-│   │
-│   ├───• 4 [5, 6] (DrainingForSplit:5,6)
-│   │   │
-│   │   ├───• vec2 [3, 5]
-│   │   ├───• vec3 [6, 8]
-│   │   └───• vec4 [6, 5]
-│   ├───• 5 [6, 6.5] (Updating:4)
-│   │   │
-│   │   ├───• vec3 [6, 8]
-│   │   └───• vec4 [6, 5]
-│   └───• 6 [3, 5] (Updating:4)
-│       │
-│       └───• vec2 [3, 5]
-├───• 8 [5, 2]
+├───• 7 [5, 2]
 │   │
 │   └───• 3 [5, 2]
 │       │
 │       └───• vec1 [5, 2]
-├───• 9 [3, 5] (Updating:7)
+└───• 8 [4, 5.5]
+    │
+    ├───• 4 [5, 6] (Splitting:5,6)
+    │   │
+    │   ├───• vec2 [3, 5]
+    │   ├───• vec3 [6, 8]
+    │   └───• vec4 [6, 5]
+    └───• 5 [6, 6.5] (Updating:4)
+
+# Continue split of child partition #4. Use parent #7 (a split target of the
+# original parent #2). Note that partition #7's centroid is not exact, since it
+# was computed while child #4's split was in progress.
+force-split partition-key=4 parent-partition-key=7 steps=5
+----
+• 1 [2.4583, 4.6667]
+│
+├───• 7 [5, 2]
 │   │
+│   ├───• 3 [5, 2]
+│   │   │
+│   │   └───• vec1 [5, 2]
+│   ├───• 5 [6, 6.5] (Updating:4)
 │   └───• 6 [3, 5] (Updating:4)
-│       │
-│       └───• vec2 [3, 5]
-└───• 10 [5.5, 6.25] (Updating:7)
+└───• 8 [4, 5.5]
     │
     ├───• 4 [5, 6] (DrainingForSplit:5,6)
     │   │
@@ -388,9 +346,31 @@ force-split partition-key=7 parent-partition-key=1 steps=8
     │   ├───• vec3 [6, 8]
     │   └───• vec4 [6, 5]
     └───• 5 [6, 6.5] (Updating:4)
-        │
-        ├───• vec3 [6, 8]
-        └───• vec4 [6, 5]
+
+# Start new split of parent #7, moving it to the DrainingForSplit state.
+force-split partition-key=7 parent-partition-key=1 steps=8
+----
+• 1 [2.4583, 4.6667]
+│
+├───• 7 [5, 2] (DrainingForSplit:9,10)
+│   │
+│   ├───• 3 [5, 2]
+│   │   │
+│   │   └───• vec1 [5, 2]
+│   ├───• 5 [6, 6.5] (Updating:4)
+│   └───• 6 [3, 5] (Updating:4)
+├───• 8 [4, 5.5]
+│   │
+│   ├───• 5 [6, 6.5] (Updating:4)
+│   └───• 6 [3, 5] (Updating:4)
+├───• 9 [4.5, 6.5] (Updating:7)
+│   │
+│   └───• 4 [5, 6] (DrainingForSplit:5,6)
+│       │
+│       ├───• vec2 [3, 5]
+│       ├───• vec3 [6, 8]
+│       └───• vec4 [6, 5]
+└───• 10 [5, 2] (Updating:7)
 
 # Continue split of child #4. This should only progress to DeletingForSplit,
 # since it will not be removed from its parent #7, which was still in the
@@ -399,9 +379,56 @@ force-split partition-key=4 parent-partition-key=7 steps=99
 ----
 • 1 [2.4583, 4.6667]
 │
-├───• 7 [5.5, 6.25] (DrainingForSplit:9,10)
+├───• 7 [5, 2] (DrainingForSplit:9,10)
 │   │
-│   ├───• 4 [5, 6] (DeletingForSplitState:5,6)
+│   ├───• 3 [5, 2]
+│   │   │
+│   │   └───• vec1 [5, 2]
+│   ├───• 5 [6, 6.5] (Updating:4)
+│   └───• 6 [3, 5] (Updating:4)
+├───• 8 [4, 5.5]
+│   │
+│   ├───• 5 [6, 6.5] (Updating:4)
+│   └───• 6 [3, 5] (Updating:4)
+├───• 9 [4.5, 6.5] (Updating:7)
+│   │
+│   └───• 4 [5, 6] (DrainingForSplit:5,6)
+│       │
+│       ├───• vec2 [3, 5]
+│       ├───• vec3 [6, 8]
+│       └───• vec4 [6, 5]
+└───• 10 [5, 2] (Updating:7)
+
+# Finish the split of parent #7.
+force-split partition-key=7 parent-partition-key=1
+----
+• 1 [2.4583, 4.6667]
+│
+├───• 8 [4, 5.5]
+│   │
+│   ├───• 5 [6, 6.5] (Updating:4)
+│   └───• 6 [3, 5] (Updating:4)
+├───• 9 [4.5, 6.5]
+│   │
+│   ├───• 4 [5, 6] (DrainingForSplit:5,6)
+│   │   │
+│   │   ├───• vec2 [3, 5]
+│   │   ├───• vec3 [6, 8]
+│   │   └───• vec4 [6, 5]
+│   └───• 5 [6, 6.5] (Updating:4)
+└───• 10 [5, 2]
+    │
+    └───• 3 [5, 2]
+        │
+        └───• vec1 [5, 2]
+
+# Finally, the split of #4 should be able to complete with new parent #9.
+force-split partition-key=4 parent-partition-key=9
+----
+• 1 [2.4583, 4.6667]
+│
+├───• 8 [4, 5.5]
+│   │
 │   ├───• 5 [6, 6.5]
 │   │   │
 │   │   ├───• vec3 [6, 8]
@@ -409,74 +436,22 @@ force-split partition-key=4 parent-partition-key=7 steps=99
 │   └───• 6 [3, 5]
 │       │
 │       └───• vec2 [3, 5]
-├───• 8 [5, 2]
+├───• 9 [4.5, 6.5]
 │   │
-│   └───• 3 [5, 2]
+│   └───• 5 [6, 6.5]
 │       │
-│       └───• vec1 [5, 2]
-├───• 9 [3, 5] (Updating:7)
-│   │
-│   └───• 6 [3, 5]
-│       │
-│       └───• vec2 [3, 5]
-└───• 10 [5.5, 6.25] (Updating:7)
+│       ├───• vec3 [6, 8]
+│       └───• vec4 [6, 5]
+└───• 10 [5, 2]
     │
-    ├───• 4 [5, 6] (DeletingForSplitState:5,6)
-    └───• 5 [6, 6.5]
+    └───• 3 [5, 2]
         │
-        ├───• vec3 [6, 8]
-        └───• vec4 [6, 5]
-
-# Finish the split of parent #7.
-force-split partition-key=7 parent-partition-key=1
-----
-• 1 [2.4583, 4.6667]
-│
-├───• 8 [5, 2]
-│   │
-│   └───• 3 [5, 2]
-│       │
-│       └───• vec1 [5, 2]
-├───• 9 [3, 5]
-│   │
-│   └───• 6 [3, 5]
-│       │
-│       └───• vec2 [3, 5]
-└───• 10 [5.5, 6.25]
-    │
-    ├───• 4 [5, 6] (DeletingForSplitState:5,6)
-    └───• 5 [6, 6.5]
-        │
-        ├───• vec3 [6, 8]
-        └───• vec4 [6, 5]
-
-# Finally, the split of #4 should be able to complete with new parent #9.
-force-split partition-key=4 parent-partition-key=9
-----
-• 1 [2.4583, 4.6667]
-│
-├───• 8 [5, 2]
-│   │
-│   └───• 3 [5, 2]
-│       │
-│       └───• vec1 [5, 2]
-├───• 9 [3, 5]
-│   │
-│   └───• 6 [3, 5]
-│       │
-│       └───• vec2 [3, 5]
-└───• 10 [5.5, 6.25]
-    │
-    ├───• 4 [5, 6] (DeletingForSplitState:5,6)
-    └───• 5 [6, 6.5]
-        │
-        ├───• vec3 [6, 8]
-        └───• vec4 [6, 5]
+        └───• vec1 [5, 2]
 
 # Tombstone left behind for partition #4.
 format-tree root=4
 ----
-• 4 [5, 6] (DeletingForSplitState:5,6)
+• 4 [5, 6] (DeletingForSplit:5,6)
 
 # ----------------------------------------------------------------------
 # Try to split a non-leaf partition with only 1 vector.
@@ -551,12 +526,12 @@ load-index min-partition-size=1 max-partition-size=16 beam-size=3 rot-algorithm=
 ----
 Loaded 4 vectors.
 
-# Run split of partition #2 until it's in DeletingForSplitState state.
+# Run split of partition #2 until it's in DeletingForSplit state.
 force-split partition-key=2 parent-partition-key=1 steps=12
 ----
 • 1 [2, -4]
 │
-├───• 2 [2, -4] (DeletingForSplitState:4,5)
+├───• 2 [2, -4] (DeletingForSplit:4,5)
 ├───• 3 [2, -4]
 │   │
 │   ├───• vec3 [2, -6]
@@ -573,7 +548,7 @@ force-split partition-key=3 parent-partition-key=1 steps=8
 ----
 • 1 [2, -4]
 │
-├───• 2 [2, -4] (DeletingForSplitState:4,5)
+├───• 2 [2, -4] (DeletingForSplit:4,5)
 ├───• 3 [2, -4] (DrainingForSplit:6,7)
 │   │
 │   ├───• vec3 [2, -6]
@@ -584,19 +559,19 @@ force-split partition-key=3 parent-partition-key=1 steps=8
 ├───• 5 [4, 0]
 │   │
 │   └───• vec1 [4, 0]
-├───• 6 [2, -3] (Updating:3)
+├───• 6 [2, -6] (Updating:3)
 │   │
-│   └───• vec4 [2, -3]
-└───• 7 [2, -6] (Updating:3)
+│   └───• vec3 [2, -6]
+└───• 7 [2, -3] (Updating:3)
     │
-    └───• vec3 [2, -6]
+    └───• vec4 [2, -3]
 
 # Run split of partition #4 until it's also in DrainingForSplit state.
 force-split partition-key=4 parent-partition-key=1 steps=6
 ----
 • 1 [2, -4]
 │
-├───• 2 [2, -4] (DeletingForSplitState:4,5)
+├───• 2 [2, -4] (DeletingForSplit:4,5)
 ├───• 3 [2, -4] (DrainingForSplit:6,7)
 │   │
 │   ├───• vec3 [2, -6]
@@ -607,12 +582,12 @@ force-split partition-key=4 parent-partition-key=1 steps=6
 ├───• 5 [4, 0]
 │   │
 │   └───• vec1 [4, 0]
-├───• 6 [2, -3] (Updating:3)
-│   │
-│   └───• vec4 [2, -3]
-├───• 7 [2, -6] (Updating:3)
+├───• 6 [2, -6] (Updating:3)
 │   │
 │   └───• vec3 [2, -6]
+├───• 7 [2, -3] (Updating:3)
+│   │
+│   └───• vec4 [2, -3]
 ├───• 8 [0, -8] (Updating:4)
 └───• 9 [0, -8] (Updating:4)
 
@@ -621,7 +596,7 @@ force-split partition-key=5 parent-partition-key=1 steps=6
 ----
 • 1 [2, -4]
 │
-├───• 2 [2, -4] (DeletingForSplitState:4,5)
+├───• 2 [2, -4] (DeletingForSplit:4,5)
 ├───• 3 [2, -4] (DrainingForSplit:6,7)
 │   │
 │   ├───• vec3 [2, -6]
@@ -632,12 +607,12 @@ force-split partition-key=5 parent-partition-key=1 steps=6
 ├───• 5 [4, 0] (DrainingForSplit:10,11)
 │   │
 │   └───• vec1 [4, 0]
-├───• 6 [2, -3] (Updating:3)
-│   │
-│   └───• vec4 [2, -3]
-├───• 7 [2, -6] (Updating:3)
+├───• 6 [2, -6] (Updating:3)
 │   │
 │   └───• vec3 [2, -6]
+├───• 7 [2, -3] (Updating:3)
+│   │
+│   └───• vec4 [2, -3]
 ├───• 8 [0, -8] (Updating:4)
 ├───• 9 [0, -8] (Updating:4)
 ├───• 10 [4, 0] (Updating:5)
@@ -645,19 +620,19 @@ force-split partition-key=5 parent-partition-key=1 steps=6
 
 # Search for vector that exactly matches the centroid for partitions #2 and #3.
 # However, both of these partitions are in a state that does not allow adds or
-# removes, so SearchForInsert falls back to partition #7.
+# removes, so SearchForInsert falls back to partition #6.
 search-for-insert discard-fixups
 [2, -4]
 ----
-partition 6, centroid=[2, -3], dist=1
+partition 6, centroid=[2, -6], dist=1
 
-# Perform the insert into partition #7.
+# Perform the insert into partition #6.
 insert discard-fixups
 vec5: [2, -4]
 ----
 • 1 [2, -4]
 │
-├───• 2 [2, -4] (DeletingForSplitState:4,5)
+├───• 2 [2, -4] (DeletingForSplit:4,5)
 ├───• 3 [2, -4] (DrainingForSplit:6,7)
 │   │
 │   ├───• vec3 [2, -6]
@@ -668,13 +643,13 @@ vec5: [2, -4]
 ├───• 5 [4, 0] (DrainingForSplit:10,11)
 │   │
 │   └───• vec1 [4, 0]
-├───• 6 [2, -3] (Updating:3)
+├───• 6 [2, -6] (Updating:3)
 │   │
-│   ├───• vec4 [2, -3]
+│   ├───• vec3 [2, -6]
 │   └───• vec5 [2, -4]
-├───• 7 [2, -6] (Updating:3)
+├───• 7 [2, -3] (Updating:3)
 │   │
-│   └───• vec3 [2, -6]
+│   └───• vec4 [2, -3]
 ├───• 8 [0, -8] (Updating:4)
 ├───• 9 [0, -8] (Updating:4)
 ├───• 10 [4, 0] (Updating:5)
@@ -692,13 +667,13 @@ format-tree
 ----
 • 1 [2, -4]
 │
-├───• 6 [2, -3]
+├───• 6 [2, -6]
 │   │
-│   ├───• vec4 [2, -3]
+│   ├───• vec3 [2, -6]
 │   └───• vec5 [2, -4]
-├───• 7 [2, -6]
+├───• 7 [2, -3]
 │   │
-│   └───• vec3 [2, -6]
+│   └───• vec4 [2, -3]
 ├───• 8 [0, -8]
 │   │
 │   └───• vec2 [0, -8]
@@ -731,7 +706,7 @@ force-split partition-key=2 parent-partition-key=1 steps=12
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 3 [0.6667, 2.3333]
 │   │
 │   ├───• vec1 [1, 2]
@@ -742,13 +717,13 @@ force-split partition-key=2 parent-partition-key=1 steps=12
     ├───• vec2 [7, 4]
     └───• vec5 [14, 1]
 
-# Split partition #3 in this state, so that the DeletingForSplitState target now
+# Split partition #3 in this state, so that the DeletingForSplit target now
 # points to a non-existent partition.
 force-split partition-key=3 parent-partition-key=1 steps=99
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 4 [10.5, 2.5]
 │   │
 │   ├───• vec2 [7, 4]
@@ -768,7 +743,7 @@ vec6: [7, 4]
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 4 [10.5, 2.5]
 │   │
 │   ├───• vec2 [7, 4]
@@ -788,7 +763,7 @@ force-split partition-key=4 parent-partition-key=1 steps=99
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 5 [-3, 2]
 │   │
 │   └───• vec4 [-3, 2]
@@ -796,13 +771,13 @@ force-split partition-key=4 parent-partition-key=1 steps=99
 │   │
 │   ├───• vec1 [1, 2]
 │   └───• vec3 [4, 3]
-├───• 7 [7, 4]
+├───• 7 [14, 1]
 │   │
-│   ├───• vec2 [7, 4]
-│   └───• vec6 [7, 4]
-└───• 8 [14, 1]
+│   └───• vec5 [14, 1]
+└───• 8 [7, 4]
     │
-    └───• vec5 [14, 1]
+    ├───• vec2 [7, 4]
+    └───• vec6 [7, 4]
 
 # Insert another vector that would go to partition #2.
 insert
@@ -810,7 +785,7 @@ vec7: [7, 4]
 ----
 • 1 [6.8, 4.2]
 │
-├───• 2 [6.8, 4.2] (DeletingForSplitState:3,4)
+├───• 2 [6.8, 4.2] (DeletingForSplit:3,4)
 ├───• 5 [-3, 2]
 │   │
 │   └───• vec4 [-3, 2]
@@ -818,24 +793,20 @@ vec7: [7, 4]
 │   │
 │   ├───• vec1 [1, 2]
 │   └───• vec3 [4, 3]
-├───• 7 [7, 4]
+├───• 7 [14, 1]
 │   │
-│   ├───• vec2 [7, 4]
-│   ├───• vec6 [7, 4]
+│   ├───• vec5 [14, 1]
 │   └───• vec7 [7, 4]
-└───• 8 [14, 1]
+└───• 8 [7, 4]
     │
-    └───• vec5 [14, 1]
+    ├───• vec2 [7, 4]
+    └───• vec6 [7, 4]
 
-# Trigger completion of partition #2 split.
-# NOTE: vec7 is an extra duplicate zero (within error bound of zero).
 search
 [7, 4]
 ----
 vec2: 0
-vec6: 0
-vec7: 0
-5 leaf vectors, 10 vectors, 4 partitions
+4 leaf vectors, 9 vectors, 4 partitions
 
 format-tree
 ----
@@ -848,14 +819,14 @@ format-tree
 │   │
 │   ├───• vec1 [1, 2]
 │   └───• vec3 [4, 3]
-├───• 7 [7, 4]
+├───• 7 [14, 1]
 │   │
-│   ├───• vec2 [7, 4]
-│   ├───• vec6 [7, 4]
+│   ├───• vec5 [14, 1]
 │   └───• vec7 [7, 4]
-└───• 8 [14, 1]
+└───• 8 [7, 4]
     │
-    └───• vec5 [14, 1]
+    ├───• vec2 [7, 4]
+    └───• vec6 [7, 4]
 
 # ----------------------------------------------------------------------
 # reassignToSiblings fails because parent has been split.

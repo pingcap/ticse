@@ -8,21 +8,53 @@
 //! This matches the style used by other DDT suites in the workspace.
 use anyhow::{Result, anyhow};
 
-// Keep this list in sync with the runner implementation. It's used only for
-// detecting command boundaries inside the expected-output block.
-const SUPPORTED_COMMANDS: &[&str] = &[
-    "new-index",
-    "load-index",
-    "insert",
-    "delete",
-    "search",
-    "search-for-insert",
-    "search-for-delete",
-    "format-tree",
-    "recall",
-    "metrics",
-    "force-split",
-];
+macro_rules! define_commands {
+    ($( $variant:ident => $name:literal ),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(super) enum Command {
+            $( $variant ),*
+        }
+
+        impl Command {
+            pub(super) fn as_str(self) -> &'static str {
+                match self {
+                    $( Command::$variant => $name ),*
+                }
+            }
+
+            pub(super) fn parse(s: &str) -> Option<Self> {
+                match s {
+                    $( $name => Some(Command::$variant), )*
+                    _ => None,
+                }
+            }
+
+            pub(super) fn parse_line(line: &str) -> Option<Self> {
+                Self::parse(line.split_whitespace().next()?)
+            }
+        }
+
+        impl std::fmt::Display for Command {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+define_commands! {
+    NewIndex => "new-index",
+    LoadIndex => "load-index",
+    Insert => "insert",
+    Delete => "delete",
+    Search => "search",
+    SearchForInsert => "search-for-insert",
+    SearchForDelete => "search-for-delete",
+    FormatTree => "format-tree",
+    Recall => "recall",
+    Metrics => "metrics",
+    ForceSplit => "force-split",
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct CmdArg {
@@ -32,7 +64,7 @@ pub(super) struct CmdArg {
 
 #[derive(Debug, Clone)]
 pub(super) struct DdtCase {
-    pub(super) cmd: String,
+    pub(super) cmd: Command,
     pub(super) args: Vec<CmdArg>,
     pub(super) input: String,
     pub(super) expected: String,
@@ -67,10 +99,9 @@ pub(super) fn parse_ddt(content: &str) -> Result<Vec<DdtCase>> {
         i += 1;
 
         let mut parts = cmd_line.split_whitespace();
-        let cmd = parts
-            .next()
-            .ok_or_else(|| anyhow!("empty command line"))?
-            .to_string();
+        let cmd_str = parts.next().ok_or_else(|| anyhow!("empty command line"))?;
+        let cmd = Command::parse(cmd_str)
+            .ok_or_else(|| anyhow!("unsupported command `{}` at line {}", cmd_str, cmd_line_no))?;
         let args = parts
             .map(|tok| {
                 if let Some((k, v)) = tok.split_once('=') {
@@ -132,19 +163,7 @@ pub(super) fn parse_ddt(content: &str) -> Result<Vec<DdtCase>> {
 }
 
 fn is_cmd_line(line: &str) -> bool {
-    for cmd in SUPPORTED_COMMANDS {
-        if line == *cmd {
-            return true;
-        }
-        if line.starts_with(cmd) {
-            if let Some(next) = line.chars().nth(cmd.len()) {
-                if next.is_whitespace() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    Command::parse_line(line).is_some()
 }
 
 fn join_lines(lines: &[&str]) -> String {
@@ -207,14 +226,14 @@ done
         let cases = parse_ddt(content).unwrap();
         assert_eq!(cases.len(), 2);
 
-        assert_eq!(cases[0].cmd, "new-index");
+        assert_eq!(cases[0].cmd, Command::NewIndex);
         assert_eq!(cases[0].cmd_line_no, 3);
         assert_eq!(cases[0].expected_line_start, 5);
         assert_eq!(cases[0].expected_line_end, 6);
         assert_eq!(cases[0].input, "k1: [1, 2]\n");
         assert_eq!(cases[0].expected, "ok\n");
 
-        assert_eq!(cases[1].cmd, "insert");
+        assert_eq!(cases[1].cmd, Command::Insert);
         assert_eq!(cases[1].cmd_line_no, 7);
         assert_eq!(cases[1].expected_line_start, 9);
         assert_eq!(cases[1].expected_line_end, 10);

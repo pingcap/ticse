@@ -1,0 +1,74 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+//
+// This proto must be wire-compatible with TiDB's
+// `pkg/executor/spfresh/spfreshpb/vector_search.proto`.
+//
+// Notes:
+// - The TiDB proto imports gogoproto options for Go code generation. We omit
+//   those imports/options here because they are irrelevant to the wire format.
+// - Field numbers must not change.
+
+syntax = "proto3";
+
+// ColumnInfo is wire-compatible with tipb.ColumnInfo.
+// IMPORTANT: field numbers must not change.
+message ColumnInfo {
+  int64 column_id = 1;
+  int32 tp = 2;
+  int32 collation = 3;
+  int32 columnLen = 4;
+  int32 decimal = 5;
+  int32 flag = 6;
+  repeated string elems = 7;
+  bytes default_val = 8;
+  bool pk_handle = 21;
+  bool array = 22;
+}
+
+message VectorSearchRequest {
+  uint32 keyspace_id = 1;
+  int64 table_id = 2;
+  int64 index_id = 3;
+  uint64 start_ts = 4;
+  uint32 top_k = 5;
+
+  // query_vector_f32_le is f32 little-endian bytes, without the dims prefix.
+  bytes query_vector_f32_le = 6;
+
+  repeated ColumnInfo required_columns = 7;
+
+  // Optional tuning/debug parameters.
+  uint32 max_batches = 8;
+  uint32 oversample_factor = 9;
+  bool debug = 10;
+  // If zero, the server uses its default base beam size.
+  uint32 base_beam_size = 11;
+}
+
+message VectorSearchResponse {
+  repeated VectorSearchRow rows = 1;
+  VectorSearchStats stats = 2;
+}
+
+message VectorSearchRow {
+  bytes handle_bytes = 1;
+  float distance = 2;
+  repeated bytes column_values = 3;
+}
+
+message VectorSearchStats {
+  uint64 partitions_scanned = 1;
+  uint64 vectors_scanned = 2;
+  uint64 table_lookup_keys = 3;
+  uint64 table_lookup_bytes = 4;
+  // Time costs of each major stage in microseconds.
+  uint64 permit_micros = 5;
+  uint64 config_micros = 6;
+  uint64 index_open_micros = 7;
+  uint64 search_micros = 8;
+  uint64 table_lookup_micros = 9;
+  // Aggregated tikv-client RPC stats (best-effort) for this /vector_search
+  // request.
+  uint64 tikv_client_rpc_count = 10;
+  uint64 tikv_client_rpc_micros = 11;
+}

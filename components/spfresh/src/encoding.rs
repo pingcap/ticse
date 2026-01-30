@@ -2,19 +2,27 @@
 
 // Vector indexes are encoded as shown below.
 //
-// Metadata KV Key:
-// Metadata keys always sort before vector keys, since Level 0 is InvalidLevel,
-// and vector keys always have Level >= 1. Also, using Level=0 prevents the
-// metadata key from ever being a prefix of vector keys. The KV split logic does
-// not support one KV key being a prefix of another KV key (after chopping the
-// family ID, which it also does).
-// ┌────────────┬────────────┬───────┐
-// │Index Prefix│PartitionKey│Level 0│
-// └────────────┴────────────┴───────┘
-// Metadata KV Value:
-// ┌─────┬─────┬───────┬───────┬──────┬─────────┬────────┐
-// │Level│State│Target1│Target2│Source|Timestamp│Centroid|
-// └─────┴─────┴───────┴───────┴──────┴─────────┴────────┘
+// Partition metadata is stored as multiple fixed-length "item" keys per
+// partition. This isolates frequently updated fields (e.g. hints) from the
+// split/merge state record and the (large) immutable centroid blob.
+//
+// Partition metadata item key:
+// ┌────────────┬────────────┬───────┬──────┐
+// │Index Prefix│PartitionKey│Level 0│ Item │
+// └────────────┴────────────┴───────┴──────┘
+//
+// Where `Level 0` is `INVALID_LEVEL` (used as a metadata marker) and `Item`
+// (u8) selects which metadata value is stored:
+// - Item=0 (state): level:u32 | state:u32 | target1:u64 | target2:u64 |
+//   source:u64 | timestamp_nanos:u64
+// - Item=1 (centroid): centroid_len:u32 | centroid_f32_bytes...
+// - Item=2 (hints): data_version:u64 | count_hint:u32 | reserved:u32
+//
+// Note: there is intentionally no legacy metadata key
+// `[index_prefix][partition_key:u64][level=0]` because it would be a prefix of
+// the item keys. TiKV split logic does not support one KV key being a prefix of
+// another.
+//
 // Vector KV Key (interior, non-leaf partition):
 // ┌────────────┬────────────┬─────┬──────────────────┐
 // │Index Prefix│PartitionKey│Level│Child PartitionKey│
@@ -25,7 +33,7 @@
 // └────────────┴────────────┴─────┴──────────┘
 // Vector KV Value:
 // ┌────────────────────────┐
-// │Quantized+Encoded Vector│
+// │Encoded Vector (f32...) │
 // └────────────────────────┘
 
 use std::time::{Duration, UNIX_EPOCH};
@@ -43,9 +51,26 @@ use crate::{
     index_meta::IndexMetaItem,
     partition_meta::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
-        PartitionMetadata, PartitionState, PartitionStateDetails,
+        PartitionState, PartitionStateDetails,
     },
 };
+
+/// Identifies which partition metadata item is stored under
+/// [`encode_partition_meta_item_key`].
+///
+/// Partition metadata items are stored as multiple fixed-length keys per
+/// partition to isolate frequently updated fields (e.g. hints) from the
+/// split/merge state machine record and the (large) immutable centroid blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PartitionMetaItem {
+    /// Authoritative split/merge state record, also used as the lock/CAS key.
+    State = 0,
+    /// Immutable centroid bytes (written once at partition creation).
+    Centroid = 1,
+    /// Frequently updated hints (`data_version`, `count_hint`).
+    Hints = 2,
+}
 
 /// Encodes a vector key for the given partition, child key, and level.
 pub fn encode_vector_key(
@@ -96,12 +121,19 @@ pub fn encode_end_vector_key(index_prefix: &[u8], partition_key: PartitionKey) -
     key
 }
 
-/// Encodes the metadata key for the given partition.
-pub fn encode_metadata_key(index_prefix: &[u8], partition_key: PartitionKey) -> Vec<u8> {
-    let mut key = Vec::with_capacity(index_prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN);
+/// Encodes the partition metadata item key for the given partition and item.
+pub fn encode_partition_meta_item_key(
+    index_prefix: &[u8],
+    partition_key: PartitionKey,
+    item: PartitionMetaItem,
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(
+        index_prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN + std::mem::size_of::<u8>(),
+    );
     key.extend_from_slice(index_prefix);
     key.encode_u64(partition_key).unwrap();
     key.encode_u32(INVALID_LEVEL).unwrap();
+    key.push(item as u8);
     key
 }
 
@@ -114,68 +146,36 @@ pub fn encode_index_metadata_key(index_prefix: &[u8], item: IndexMetaItem) -> Ve
     key
 }
 
-/// Encodes partition metadata into bytes.
-pub fn encode_metadata_value(metadata: &PartitionMetadata) -> Vec<u8> {
-    // The encoding consists of:
-    // - 4 bytes for the level
-    // - 4 bytes for the state
-    // - 8 bytes for first target partition key (0 if InvalidKey)
-    // - 8 bytes for second target partition key (0 if InvalidKey)
-    // - 8 bytes for source partition key (0 if InvalidKey)
-    // - 8 bytes for timestamp
-    // - 4 bytes count of dimensions
-    // - 4 bytes for each dimension in the vector
-    let mut value = Vec::with_capacity(
-        LEVEL_LEN
-            + 4
-            + PARTITION_KEY_LEN
-            + PARTITION_KEY_LEN
-            + PARTITION_KEY_LEN
-            + 8
-            + 4
-            + metadata.centroid.as_ref().len() * 4,
-    );
-    value.encode_u32(metadata.level).unwrap();
-    value
-        .encode_u32(metadata.state_details.state as u32)
-        .unwrap();
-    value.encode_u64(metadata.state_details.target1).unwrap();
-    value.encode_u64(metadata.state_details.target2).unwrap();
-    value.encode_u64(metadata.state_details.source).unwrap();
-    value
-        .encode_u64(
-            metadata
-                .state_details
-                .timestamp
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64,
-        )
-        .unwrap();
-    value
-        .encode_u32(metadata.centroid.as_ref().len() as u32)
-        .unwrap();
-    value.extend_from_slice(bytemuck::cast_slice(metadata.centroid.as_ref().data()));
+/// Encodes the partition state metadata value (`PartitionMetaItem::State`).
+pub fn encode_partition_state_value(
+    level: Level,
+    state_details: &PartitionStateDetails,
+) -> Vec<u8> {
+    // Layout:
+    // level:u32 | state:u32 | target1:u64 | target2:u64 | source:u64 |
+    // timestamp_nanos:u64
+    let mut value = Vec::with_capacity(LEVEL_LEN + 4 + PARTITION_KEY_LEN * 3 + 8);
+    value.encode_u32(level).unwrap();
+    value.encode_u32(state_details.state as u32).unwrap();
+    value.encode_u64(state_details.target1).unwrap();
+    value.encode_u64(state_details.target2).unwrap();
+    value.encode_u64(state_details.source).unwrap();
+    let timestamp_nanos = match state_details.timestamp.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+        // `SystemTime` can be before `UNIX_EPOCH` (e.g. manual timestamps or
+        // clock skew). For storage, clamp to epoch rather than panicking.
+        Err(_) => 0,
+    };
+    value.encode_u64(timestamp_nanos).unwrap();
     value
 }
 
-/// Encodes the index key prefix for the given keyspace, table, and index ID.
-pub fn encode_index_key_prefix(keyspace_id: u32, table_id: i64, index_id: i64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN + SEP_LEN + ID_LEN);
-    key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
-    key.put(TABLE_PREFIX);
-    key.encode_i64(table_id).unwrap();
-    key.put(INDEX_PREFIX_SEP);
-    key.encode_i64(index_id).unwrap();
-    key
-}
-
-/// Decodes partition metadata from bytes.
-pub fn decode_metadata_value(data: &[u8]) -> anyhow::Result<PartitionMetadata> {
-    let min_len = LEVEL_LEN + 4 + PARTITION_KEY_LEN * 3 + 8 + 4;
+/// Decodes the partition state metadata value (`PartitionMetaItem::State`).
+pub fn decode_partition_state_value(data: &[u8]) -> anyhow::Result<(Level, PartitionStateDetails)> {
+    let min_len = LEVEL_LEN + 4 + PARTITION_KEY_LEN * 3 + 8;
     if data.len() < min_len {
         anyhow::bail!(
-            "metadata value too short: {} bytes (need at least {})",
+            "partition state value too short: {} bytes (need at least {})",
             data.len(),
             min_len
         );
@@ -188,19 +188,6 @@ pub fn decode_metadata_value(data: &[u8]) -> anyhow::Result<PartitionMetadata> {
     let target2 = buf.get_u64();
     let source = buf.get_u64();
     let timestamp_nanos = buf.get_u64();
-    let centroid_len = buf.get_u32() as usize;
-    let centroid_bytes_len = centroid_len
-        .checked_mul(4)
-        .ok_or_else(|| anyhow::anyhow!("centroid length overflow"))?;
-    if buf.len() < centroid_bytes_len {
-        anyhow::bail!(
-            "metadata value too short for centroid: have {} bytes, need {}",
-            buf.len(),
-            centroid_bytes_len
-        );
-    }
-    let (centroid_bytes, _remainder) = buf.split_at(centroid_bytes_len);
-    let centroid = decode_vector_value(centroid_bytes)?;
     let timestamp = UNIX_EPOCH + Duration::from_nanos(timestamp_nanos);
     let state_details = PartitionStateDetails {
         state,
@@ -209,11 +196,87 @@ pub fn decode_metadata_value(data: &[u8]) -> anyhow::Result<PartitionMetadata> {
         source,
         timestamp,
     };
-    Ok(PartitionMetadata {
-        level,
-        centroid,
-        state_details,
-    })
+    Ok((level, state_details))
+}
+
+/// Encodes the partition centroid metadata value
+/// (`PartitionMetaItem::Centroid`).
+pub fn encode_partition_centroid_value(centroid: VectorRef<'_>) -> Vec<u8> {
+    // Layout:
+    // centroid_len:u32 | centroid_f32_bytes...
+    let mut value = Vec::with_capacity(4 + centroid.len() * 4);
+    value.encode_u32(centroid.len() as u32).unwrap();
+    value.extend_from_slice(bytemuck::cast_slice(centroid.data()));
+    value
+}
+
+/// Decodes the partition centroid metadata value
+/// (`PartitionMetaItem::Centroid`).
+pub fn decode_partition_centroid_value(data: &[u8]) -> anyhow::Result<Vector> {
+    let min_len = 4;
+    if data.len() < min_len {
+        anyhow::bail!(
+            "partition centroid value too short: {} bytes (need at least {})",
+            data.len(),
+            min_len
+        );
+    }
+
+    let mut buf = data;
+    let centroid_len = buf.get_u32() as usize;
+    let centroid_bytes_len = centroid_len
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("centroid length overflow"))?;
+    if buf.len() < centroid_bytes_len {
+        anyhow::bail!(
+            "partition centroid value too short: have {} bytes, need {}",
+            buf.len(),
+            centroid_bytes_len
+        );
+    }
+    let (centroid_bytes, _remainder) = buf.split_at(centroid_bytes_len);
+    decode_vector_value(centroid_bytes)
+}
+
+/// Encodes the partition hints metadata value (`PartitionMetaItem::Hints`).
+pub fn encode_partition_hints_value(data_version: u64, count_hint: u32) -> Vec<u8> {
+    // Layout:
+    // data_version:u64 | count_hint:u32 | reserved:u32
+    let mut value = Vec::with_capacity(16);
+    value.encode_u64(data_version).unwrap();
+    value.encode_u32(count_hint).unwrap();
+    value.encode_u32(0).unwrap();
+    value
+}
+
+/// Decodes the partition hints metadata value (`PartitionMetaItem::Hints`).
+pub fn decode_partition_hints_value(data: &[u8]) -> anyhow::Result<(u64, u32)> {
+    const LEN: usize = 16;
+    if data.len() < LEN {
+        anyhow::bail!(
+            "partition hints value too short: {} bytes (need at least {})",
+            data.len(),
+            LEN
+        );
+    }
+
+    let mut buf = data;
+    let data_version = buf.get_u64();
+    let count_hint = buf.get_u32();
+    // reserved:u32
+    let _ = buf.get_u32();
+    Ok((data_version, count_hint))
+}
+
+/// Encodes the index key prefix for the given keyspace, table, and index ID.
+pub fn encode_index_key_prefix(keyspace_id: u32, table_id: i64, index_id: i64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN + SEP_LEN + ID_LEN);
+    key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
+    key.put(TABLE_PREFIX);
+    key.encode_i64(table_id).unwrap();
+    key.put(INDEX_PREFIX_SEP);
+    key.encode_i64(index_id).unwrap();
+    key
 }
 
 /// Encodes a vector value. For now, we store vectors as raw f32 bytes.
@@ -275,7 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_round_trip() {
+    fn test_partition_metadata_items_round_trip() {
+        use crate::partition_meta::PartitionMetadata;
+
+        let level = SECOND_LEVEL;
         let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
         let state_details = PartitionStateDetails {
             state: PartitionState::Splitting,
@@ -284,85 +350,24 @@ mod tests {
             source: 30,
             timestamp: UNIX_EPOCH + Duration::from_secs(1234),
         };
-        let metadata = PartitionMetadata {
-            level: 3,
-            centroid: centroid.clone(),
-            state_details: state_details.clone(),
+
+        let state_value = encode_partition_state_value(level, &state_details);
+        let centroid_value = encode_partition_centroid_value(centroid.as_ref());
+
+        let (decoded_level, decoded_state_details) =
+            decode_partition_state_value(&state_value).expect("decode should succeed");
+        let decoded_centroid =
+            decode_partition_centroid_value(&centroid_value).expect("decode should succeed");
+
+        let decoded = PartitionMetadata {
+            level: decoded_level,
+            centroid: decoded_centroid,
+            state_details: decoded_state_details,
         };
 
-        let encoded = encode_metadata_value(&metadata);
-        let decoded = decode_metadata_value(&encoded).expect("decode should succeed");
-
-        assert!(metadata.equal(&decoded));
-        assert_eq!(decoded.level, metadata.level);
+        assert_eq!(decoded.level, level);
         assert_eq!(decoded.centroid, centroid);
-        assert_eq!(decoded.state_details.state, state_details.state);
-        assert_eq!(decoded.state_details.target1, state_details.target1);
-        assert_eq!(decoded.state_details.target2, state_details.target2);
-        assert_eq!(decoded.state_details.source, state_details.source);
-        assert_eq!(decoded.state_details.timestamp, state_details.timestamp);
-    }
-
-    #[test]
-    fn test_metadata_decode_allows_misaligned_data() {
-        let metadata =
-            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[1.0, 2.0]));
-        let encoded = encode_metadata_value(&metadata);
-
-        let align = std::mem::align_of::<f32>();
-        let mut decoded: Option<PartitionMetadata> = None;
-        for pad_len in 0..align {
-            let mut padded = vec![0u8; pad_len];
-            padded.extend_from_slice(&encoded);
-
-            let slice = &padded[pad_len..];
-            let addr = slice.as_ptr() as usize;
-            if addr % align == 0 {
-                continue;
-            }
-
-            decoded = Some(decode_metadata_value(slice).expect("decode should succeed"));
-            break;
-        }
-
-        let decoded = decoded.expect("failed to craft misaligned slice");
-        assert!(metadata.equal(&decoded));
-    }
-
-    #[test]
-    fn test_metadata_decode_ignores_trailing_bytes() {
-        let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
-        let state_details = PartitionStateDetails {
-            state: PartitionState::Splitting,
-            target1: 10,
-            target2: 20,
-            source: 30,
-            timestamp: UNIX_EPOCH + Duration::from_secs(1234),
-        };
-        let metadata = PartitionMetadata {
-            level: 3,
-            centroid: centroid.clone(),
-            state_details,
-        };
-
-        let mut encoded = encode_metadata_value(&metadata);
-        encoded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-        let decoded = decode_metadata_value(&encoded).expect("decode should succeed");
-        assert!(metadata.equal(&decoded));
-    }
-
-    #[test]
-    fn test_metadata_decode_rejects_truncated_data() {
-        let metadata = PartitionMetadata::new_ready(3, Vector::copy_from_f32(&[1.0, 2.0, 3.0]));
-        let mut encoded = encode_metadata_value(&metadata);
-        encoded.truncate(encoded.len() - 1);
-        decode_metadata_value(&encoded).unwrap_err();
-    }
-
-    #[test]
-    fn test_metadata_decode_rejects_short_header() {
-        let data = vec![0u8; 20];
-        decode_metadata_value(&data).unwrap_err();
+        assert_eq!(decoded.state_details, state_details);
     }
 
     #[test]
@@ -371,7 +376,8 @@ mod tests {
         let level = SECOND_LEVEL;
         let partition_key = 1;
 
-        let metadata_key = encode_metadata_key(&prefix, partition_key);
+        let metadata_key =
+            encode_partition_meta_item_key(&prefix, partition_key, PartitionMetaItem::State);
         let start_vector_key = encode_start_vector_key(&prefix, partition_key);
         let start_vector_prefix = encode_prefix_vector_key(&prefix, partition_key, level);
         let end_vector_key = encode_end_vector_key(&prefix, partition_key);
@@ -409,11 +415,89 @@ mod tests {
             "level not match"
         );
 
-        let child_bytes = child.as_bytes();
+        let child_bytes = match &child {
+            ChildKey::PartitionKey(pk) => pk.to_be_bytes().to_vec(),
+            ChildKey::VectorKey(bytes) => bytes.as_ref().to_vec(),
+        };
         assert_eq!(
             &vector_key[expected_prefix_len + 4..],
             child_bytes.as_slice(),
             "child bytes should follow the marker"
         );
+    }
+
+    #[test]
+    fn test_partition_state_value_round_trip() {
+        let state_details = PartitionStateDetails {
+            state: PartitionState::Splitting,
+            target1: 10,
+            target2: 20,
+            source: 30,
+            timestamp: UNIX_EPOCH + Duration::from_secs(1234),
+        };
+        let level = 3;
+
+        let encoded = encode_partition_state_value(level, &state_details);
+        let (decoded_level, decoded_details) =
+            decode_partition_state_value(&encoded).expect("decode should succeed");
+
+        assert_eq!(decoded_level, level);
+        assert_eq!(decoded_details, state_details);
+    }
+
+    #[test]
+    fn test_partition_state_value_round_trip_clamps_pre_epoch_timestamp() {
+        let state_details = PartitionStateDetails {
+            state: PartitionState::Splitting,
+            target1: 10,
+            target2: 20,
+            source: 30,
+            timestamp: UNIX_EPOCH - Duration::from_secs(1),
+        };
+        let level = 3;
+
+        let encoded = encode_partition_state_value(level, &state_details);
+        let (decoded_level, decoded_details) =
+            decode_partition_state_value(&encoded).expect("decode should succeed");
+
+        assert_eq!(decoded_level, level);
+        assert_eq!(decoded_details.state, state_details.state);
+        assert_eq!(decoded_details.target1, state_details.target1);
+        assert_eq!(decoded_details.target2, state_details.target2);
+        assert_eq!(decoded_details.source, state_details.source);
+        assert_eq!(decoded_details.timestamp, UNIX_EPOCH);
+    }
+
+    #[test]
+    fn test_partition_centroid_value_round_trip() {
+        let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
+        let encoded = encode_partition_centroid_value(centroid.as_ref());
+        let decoded = decode_partition_centroid_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, centroid);
+    }
+
+    #[test]
+    fn test_partition_centroid_decode_ignores_trailing_bytes() {
+        let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
+        let mut encoded = encode_partition_centroid_value(centroid.as_ref());
+        encoded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let decoded = decode_partition_centroid_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, centroid);
+    }
+
+    #[test]
+    fn test_partition_hints_round_trip() {
+        let data_version = 42;
+        let count_hint = 7;
+        let encoded = encode_partition_hints_value(data_version, count_hint);
+        let (decoded_version, decoded_hint) =
+            decode_partition_hints_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded_version, data_version);
+        assert_eq!(decoded_hint, count_hint);
+    }
+
+    #[test]
+    fn test_partition_hints_decode_rejects_truncated_data() {
+        decode_partition_hints_value(&[0u8; 15]).unwrap_err();
     }
 }

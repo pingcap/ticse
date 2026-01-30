@@ -3,13 +3,52 @@
 use async_trait::async_trait;
 
 use crate::{
-    DistanceMetric, VectorRef,
+    DistanceMetric, Vector, VectorRef,
     childkey::ChildKey,
-    partition_meta::{Level, PartitionKey, PartitionMetadata},
+    partition_meta::{Level, PartitionKey, PartitionMetadata, PartitionStateDetails},
     search_set::SearchSet,
     store::PartitionToSearch,
     store_error::Result,
 };
+
+/// Record batch for a single target partition in
+/// [`Txn::add_to_partitions_batch`].
+pub type PartitionBatch = (PartitionKey, PartitionBatchRecords);
+/// `(child_key, encoded_vector_value)` pairs for a single partition.
+pub type PartitionBatchRecords = Vec<(ChildKey, Vec<u8>)>;
+
+/// Outcome of [`Txn::add_to_partitions_batch`].
+#[derive(Debug)]
+pub enum AddToPartitionsBatchOutcome {
+    /// All records were written successfully.
+    ///
+    /// Contains `(partition_key, committed_count_hint)` pairs for all touched
+    /// partitions in partition-key order. The count hint reflects the
+    /// best-effort committed size observed at the start of this transaction
+    /// (i.e. it does not include the writes performed by this call).
+    Applied(Vec<(PartitionKey, u32)>),
+    /// Batch insert could not proceed because one or more referenced partitions
+    /// were missing or did not allow adding vectors.
+    ///
+    /// No vector writes are applied. Callers should reroute the record batches
+    /// for the rejected partitions and retry with the returned `partitions`.
+    Retry {
+        /// The original `(partition_key, records)` input, returned for retry.
+        partitions: Vec<PartitionBatch>,
+        /// Rejected partitions that require rerouting.
+        rejected: Vec<BatchRejectedPartition>,
+    },
+}
+
+/// Rejected partition metadata returned by
+/// [`AddToPartitionsBatchOutcome::Retry`].
+#[derive(Debug)]
+pub struct BatchRejectedPartition {
+    pub partition_key: PartitionKey,
+    /// State details for partitions that exist but do not allow adding vectors.
+    /// `None` indicates the partition metadata record was missing.
+    pub state_details: Option<PartitionStateDetails>,
+}
 
 /// Txn enables callers to make changes to the stored index in a transactional
 /// context. Changes might be directly committed to the store or simply buffered
@@ -20,9 +59,13 @@ use crate::{
 /// operations like searching so that the search could be conducted at remote
 /// nodes, close to the data.
 ///
-/// Txn implementations are not thread-safe.
+/// Txn implementations must not be used concurrently.
+///
+/// The transaction is passed around as `&mut dyn Txn`, which already enforces
+/// exclusive access at the Rust type level. We still require `Send` so futures
+/// that borrow the transaction can be safely moved between executor threads.
 #[async_trait]
-pub trait Txn: Send + Sync {
+pub trait Txn: Send {
     /// Returns metadata for the given partition.
     /// If `for_update` is true, the store may perform locking.
     async fn get_partition_metadata(
@@ -31,8 +74,32 @@ pub trait Txn: Send + Sync {
         for_update: bool,
     ) -> Result<PartitionMetadata>;
 
+    /// Returns the level and state details for the given partition.
+    ///
+    /// This reads only the authoritative state record
+    /// (`PartitionMetaItem::State`) and does not fetch the centroid blob.
+    ///
+    /// If `for_update` is true, the store may perform locking.
+    async fn get_partition_state_details(
+        &mut self,
+        partition_key: PartitionKey,
+        for_update: bool,
+    ) -> Result<(Level, PartitionStateDetails)>;
+
+    /// Returns the centroid vector for the given partition.
+    ///
+    /// This reads only the centroid blob (`PartitionMetaItem::Centroid`)
+    /// and does not fetch the state record.
+    ///
+    /// If `for_update` is true, the store may perform locking.
+    async fn get_partition_centroid(
+        &mut self,
+        partition_key: PartitionKey,
+        for_update: bool,
+    ) -> Result<Vector>;
+
     /// Adds a vector to the given partition, overwriting if the key exists.
-    /// Returns `Error::ConditionFailed`, `Error::PartitionNotFound`, or
+    /// Returns `Error::ConditionFailed(..)`, `Error::PartitionNotFound(..)`, or
     async fn add_to_partition(
         &mut self,
         partition_key: PartitionKey,
@@ -41,24 +108,31 @@ pub trait Txn: Send + Sync {
         child_key: ChildKey,
     ) -> Result<()>;
 
-    /// Adds multiple vectors to the given partition, overwriting if the keys
-    /// exist.
+    /// Adds multiple record batches across partitions.
     ///
-    /// `records` contains `(child_key, encoded_vector_value)` pairs, where
+    /// `partitions` contains `(partition_key, records)` pairs, where `records`
+    /// contains `(child_key, encoded_vector_value)` pairs and
     /// `encoded_vector_value` is the result of
     /// [`crate::encoding::encode_vector_value`] for a vector already in the
     /// storage (ROT) space.
     ///
-    /// Returns `Error::ConditionFailed` or `Error::PartitionNotFound`.
-    async fn add_to_partition_batch(
+    /// Implementations must pessimistically lock all referenced partition
+    /// metadata keys (for update) in a deterministic order before applying any
+    /// writes. This prevents deadlocks between concurrent batch inserts and
+    /// ensures split/merge state transitions cannot race with the KV writes.
+    ///
+    /// If any target partition is missing or does not allow adding vectors,
+    /// returns [`AddToPartitionsBatchOutcome::Retry`]. In that case, no vector
+    /// writes are applied and callers should reroute the rejected partition
+    /// batches and retry.
+    async fn add_to_partitions_batch(
         &mut self,
-        partition_key: PartitionKey,
         level: Level,
-        records: Vec<(ChildKey, Vec<u8>)>,
-    ) -> Result<()>;
+        partitions: Vec<PartitionBatch>,
+    ) -> Result<AddToPartitionsBatchOutcome>;
 
     /// Removes a vector from the partition. No-op if the key is not present.
-    /// Returns `Error::ConditionFailed`, `Error::PartitionNotFound`, or
+    /// Returns `Error::ConditionFailed(..)`, `Error::PartitionNotFound(..)`, or
     async fn remove_from_partition(
         &mut self,
         partition_key: PartitionKey,

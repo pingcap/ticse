@@ -235,14 +235,12 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 13 vectors, 5 partitions
 
 metrics
 ----
 0 successful splits
-1 pending splits/merges
+0 pending splits/merges
 
 # Move to the DrainingForSplit state, where sub-partition #6 has vectors.
 force-split partition-key=1 steps=4
@@ -289,8 +287,6 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # Move to the point where partition #1 children have been cleared.
@@ -306,8 +302,6 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 13 vectors, 7 partitions
 
 # Move to the AddingLevel state, where root partition's level has increased.
@@ -323,8 +317,6 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 13 vectors, 7 partitions
 
 # Move to point where sub-partitions #6 and #7 have been added to the root.
@@ -362,8 +354,6 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # Finish the split.
@@ -401,8 +391,6 @@ vec1: 4
 vec7: 5
 vec8: 5
 vec3: 26
-vec4: 26
-vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # ----------------------------------------------------------------------
@@ -595,7 +583,7 @@ force-split partition-key=2 parent-partition-key=1
 │   ├───• vec1 [1, 2]
 │   ├───• vec4 [-3, 6]
 │   └───• vec6 [0, 0]
-├───• 4 [12, 3]
+├───• 4 [7.5, 6]
 │   │
 │   ├───• vec2 [7, 4]
 │   ├───• vec5 [10, 5]

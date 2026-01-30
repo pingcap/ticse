@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use slog_global::info;
 use tokio::sync::watch;
@@ -9,44 +9,124 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     DistanceMetric, VectorRef,
     childkey::ChildKey,
-    fixup::processor::FixupProcessor,
+    fixup::processor::{DEFAULT_MAX_FIXUPS, FixupProcessor},
     partition::{KeyBytes, ROOT_KEY},
     partition_meta::{
-        INVALID_KEY, INVALID_LEVEL, LEAF_LEVEL, Level, PartitionState, PartitionStateDetails,
+        INVALID_KEY, INVALID_LEVEL, LEAF_LEVEL, Level, PartitionKey, PartitionState,
+        PartitionStateDetails,
     },
     rot::{QueryVector, RandomOrthoTransformer, RotAlgorithm},
     search_set::{SearchResult, SearchSet},
     searcher::Searcher,
     store::{BoxFuture, PartitionToSearch, Store},
     store_error::{Error, Result},
-    txn::Txn,
+    txn::{AddToPartitionsBatchOutcome, BatchRejectedPartition, Txn},
 };
+
+/// Calculates the routing distance between a query vector and a centroid.
+fn routing_distance_for_centroid(
+    distance_metric: DistanceMetric,
+    query_vector: VectorRef<'_>,
+    centroid1: VectorRef<'_>,
+    centroid2: VectorRef<'_>,
+    target1: PartitionKey,
+    target2: PartitionKey,
+) -> PartitionKey {
+    let d1 = match distance_metric {
+        DistanceMetric::L2Squared => crate::vector::l2_squared(query_vector, centroid1),
+        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+            let mut distance = crate::vector::measure_distance(
+                DistanceMetric::InnerProduct,
+                centroid1,
+                query_vector,
+            );
+            let norm = crate::vector::norm(centroid1);
+            if norm != 0.0 {
+                distance /= norm;
+            }
+            if distance_metric == DistanceMetric::Cosine {
+                // Cosine distance for normalized queries is:
+                //   1 - (q ⋅ c / ||c||)
+                // We computed negative dot and divided by ||c||, so add one.
+                distance += 1.0;
+            }
+            distance
+        }
+    };
+
+    let d2 = match distance_metric {
+        DistanceMetric::L2Squared => crate::vector::l2_squared(query_vector, centroid2),
+        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+            let mut distance = crate::vector::measure_distance(
+                DistanceMetric::InnerProduct,
+                centroid2,
+                query_vector,
+            );
+            let norm = crate::vector::norm(centroid2);
+            if norm != 0.0 {
+                distance /= norm;
+            }
+            if distance_metric == DistanceMetric::Cosine {
+                distance += 1.0;
+            }
+            distance
+        }
+    };
+
+    if d1 <= d2 { target1 } else { target2 }
+}
+
+/// Helper function to decode an encoded vector and apply a function to it.
+fn with_transformed_vector_ref<R>(
+    encoded: &[u8],
+    scratch: &mut Vec<f32>,
+    f: impl FnOnce(VectorRef<'_>) -> R,
+) -> Result<R> {
+    let f32_len = std::mem::size_of::<f32>();
+    if encoded.len() % f32_len != 0 {
+        return Err(Error::Other(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "vector value length {} not divisible by {}",
+                encoded.len(),
+                f32_len
+            ),
+        ))));
+    }
+
+    if let Ok(f32_data) = bytemuck::try_cast_slice::<u8, f32>(encoded) {
+        return Ok(f(VectorRef::from_f32(f32_data)));
+    }
+
+    scratch.clear();
+    scratch.reserve(encoded.len() / f32_len);
+    for chunk in encoded.chunks_exact(f32_len) {
+        scratch.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(f(VectorRef::from_f32(scratch.as_slice())))
+}
+
+/// Helper struct for batch insert routing
+struct RoutedPartitionBatch {
+    parent_partition_key: PartitionKey,
+    records: Vec<(ChildKey, Vec<u8>)>,
+}
 
 /// Options that control how the tree search proceeds.
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
-    /// BaseBeamSize is the default number of child partitions that will be  
+    /// BaseBeamSize is the default number of child partitions that will be
     /// searched at each level during insert, delete, and search operations.
     pub base_beam_size: usize,
     /// Controls whether searches may enqueue background fixups.
     pub allow_fixups: bool,
-    /// Controls whether insert operations perform a post-insert size check on
-    /// the insert target partition (via [`Store::estimate_partition_count`]) to
-    /// enqueue split fixups.
-    ///
-    /// This check is intentionally inconsistent (it is not performed in the
-    /// scope of the current transaction) and can be expensive when performed
-    /// per-record. Bulk inserters should disable it and instead enqueue split
-    /// fixups once per touched partition.
-    pub check_insert_partition_for_split: bool,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
         Self {
-            base_beam_size: 8,
+            base_beam_size: IndexOptions::DEFAULT_BASE_BEAM_SIZE,
             allow_fixups: true,
-            check_insert_partition_for_split: true,
         }
     }
 }
@@ -57,7 +137,6 @@ impl SearchOptions {
         Self {
             base_beam_size,
             allow_fixups: true,
-            check_insert_partition_for_split: true,
         }
     }
 }
@@ -91,12 +170,7 @@ pub struct Context<'a> {
 
 impl<'a> Context<'a> {
     /// Creates a new per-operation context with reusable scratch buffers.
-    pub fn new(
-        txn: &'a mut dyn Txn,
-        distance_metric: DistanceMetric,
-        level: Level,
-        options: SearchOptions,
-    ) -> Self {
+    pub fn new(txn: &'a mut dyn Txn, distance_metric: DistanceMetric, level: Level) -> Self {
         Self {
             txn,
             query: QueryVector::default(),
@@ -104,7 +178,7 @@ impl<'a> Context<'a> {
             level,
             for_insert: false,
             for_delete: false,
-            options,
+            options: SearchOptions::default(),
             searcher: Searcher::default(),
             temp_to_search: Vec::new(),
             temp_search_set: SearchSet::new(),
@@ -166,6 +240,8 @@ pub struct IndexOptions {
     // max_workers specifies the maximum number of background workers that can be
     // created to process fixups for this vector index instance.
     pub max_workers: usize,
+    // max_fixups specifies the maximum number of pending fixups that can be queued.
+    pub max_fixups: usize,
     // stalled_op_timeout is how long a split/merge operation can stay in the same state before
     // another worker may attempt to assist.
     pub stalled_op_timeout: Duration,
@@ -178,18 +254,55 @@ pub struct IndexOptions {
 }
 
 impl IndexOptions {
+    /// Default value for [`IndexOptions::min_partition_size`] when unset (`0`).
+    pub const DEFAULT_MIN_PARTITION_SIZE: usize = 16;
+    /// Default value for [`IndexOptions::max_partition_size`] when unset (`0`).
+    pub const DEFAULT_MAX_PARTITION_SIZE: usize = 128;
+    /// Default value for [`IndexOptions::base_beam_size`] when unset (`0`).
+    pub const DEFAULT_BASE_BEAM_SIZE: usize = 8;
+    /// Default value for [`IndexOptions::stalled_op_timeout`] used by fixup
+    /// stalling checks.
+    pub const DEFAULT_STALLED_OP_TIMEOUT_MS: u64 = 1500;
+    pub const DEFAULT_STALLED_OP_TIMEOUT: Duration =
+        Duration::from_millis(Self::DEFAULT_STALLED_OP_TIMEOUT_MS);
+    /// Default value for [`IndexOptions::max_insert_attempts`] when unset
+    /// (`0`).
+    pub const DEFAULT_MAX_INSERT_ATTEMPTS: usize = 32;
+    /// Default value for [`IndexOptions::max_delete_attempts`] when unset
+    /// (`0`).
+    pub const DEFAULT_MAX_DELETE_ATTEMPTS: usize = 2;
+
     #[cfg(test)]
     pub fn new_deterministic(is_deterministic: bool, max_workers: usize) -> Self {
         Self {
             rot_algorithm: RotAlgorithm::None,
-            min_partition_size: 16,
-            max_partition_size: 128,
-            base_beam_size: 8,
+            min_partition_size: Self::DEFAULT_MIN_PARTITION_SIZE,
+            max_partition_size: Self::DEFAULT_MAX_PARTITION_SIZE,
+            base_beam_size: Self::DEFAULT_BASE_BEAM_SIZE,
             is_deterministic,
             max_workers,
-            stalled_op_timeout: crate::partition_meta::DEFAULT_STALLED_OP_TIMEOUT,
-            max_insert_attempts: 32,
-            max_delete_attempts: 2,
+            max_fixups: DEFAULT_MAX_FIXUPS,
+            stalled_op_timeout: Self::DEFAULT_STALLED_OP_TIMEOUT,
+            max_insert_attempts: Self::DEFAULT_MAX_INSERT_ATTEMPTS,
+            max_delete_attempts: Self::DEFAULT_MAX_DELETE_ATTEMPTS,
+        }
+    }
+
+    fn fill_zero_defaults(&mut self) {
+        if self.min_partition_size == 0 {
+            self.min_partition_size = Self::DEFAULT_MIN_PARTITION_SIZE;
+        }
+        if self.max_partition_size == 0 {
+            self.max_partition_size = Self::DEFAULT_MAX_PARTITION_SIZE;
+        }
+        if self.base_beam_size == 0 {
+            self.base_beam_size = Self::DEFAULT_BASE_BEAM_SIZE;
+        }
+        if self.max_insert_attempts == 0 {
+            self.max_insert_attempts = Self::DEFAULT_MAX_INSERT_ATTEMPTS;
+        }
+        if self.max_delete_attempts == 0 {
+            self.max_delete_attempts = Self::DEFAULT_MAX_DELETE_ATTEMPTS;
         }
     }
 }
@@ -241,7 +354,14 @@ pub struct Index {
     shutdown: CancellationToken,
     fixup_close_tx: watch::Sender<()>,
     fixup_close_rx: watch::Receiver<()>,
-    fixups: FixupProcessor,
+    fixups: Arc<FixupProcessor>,
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        let _ = self.fixup_close_tx.send(());
+    }
 }
 
 struct InsertUpdater<'a> {
@@ -257,16 +377,7 @@ impl<'txn> UpdateFn<'txn> for InsertUpdater<'_> {
     ) -> BoxFuture<'b, Result<SearchResult>> {
         let child_key = self.child_key.clone();
         Box::pin(async move {
-            let partition_key = match &result.child_key {
-                ChildKey::PartitionKey(pk) => *pk,
-                ChildKey::VectorKey(_) => {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "expected partition child key",
-                    ))));
-                }
-            };
-
+            let partition_key = result.child_key.to_partition_key()?;
             let level = ctx.level - 1;
             let query_vector = ctx.query.transformed();
 
@@ -309,14 +420,19 @@ impl<'txn> UpdateFn<'txn> for DeleteUpdater<'_> {
         let child_key = self.child_key.clone();
         Box::pin(async move {
             let partition_key = result.parent_partition_key;
-            let metadata = ctx
+            let (_level, state_details) = ctx
                 .txn
-                .get_partition_metadata(partition_key, true /* for_update */)
+                .get_partition_state_details(partition_key, true /* for_update */)
                 .await?;
-            if metadata.state_details.state.can_skip_remove() {
+            if state_details.state.can_skip_remove() {
                 // The partition will be cleared or deleted anyway, so no need to
                 // remove from it. Go to the next candidate.
-                return Err(Error::ConditionFailed);
+                return Err(Error::ConditionFailed(
+                    crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+                        operation: "removing vectors",
+                        state: state_details.state,
+                    },
+                ));
             }
 
             index
@@ -336,21 +452,18 @@ impl<'txn> UpdateFn<'txn> for SearchForInsertUpdater {
         mut result: SearchResult,
     ) -> BoxFuture<'b, Result<SearchResult>> {
         Box::pin(async move {
-            let partition_key = match &result.child_key {
-                ChildKey::PartitionKey(pk) => *pk,
-                ChildKey::VectorKey(_) => {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "expected partition child key",
-                    ))));
-                }
-            };
+            let partition_key = result.child_key.to_partition_key()?;
             let metadata = ctx
                 .txn
                 .get_partition_metadata(partition_key, true /* for_update */)
                 .await?;
             if !metadata.state_details.state.allow_add() {
-                return Err(Error::ConditionFailed);
+                return Err(Error::ConditionFailed(
+                    crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+                        operation: "adding vectors",
+                        state: metadata.state_details.state,
+                    },
+                ));
             }
             result.vector = Some(metadata.centroid);
             Ok(result)
@@ -361,9 +474,20 @@ impl<'txn> UpdateFn<'txn> for SearchForInsertUpdater {
 /// Updater used by [`Index::batch_insert`] during its routing phase.
 ///
 /// This avoids acquiring metadata locks while determining the target leaf
-/// partition for each record. The write phase then locks partitions in a
-/// deterministic order to prevent deadlocks between concurrent batch inserts.
-struct BatchInsertRouteUpdater;
+/// partition for each record. The write phase then locks all touched partition
+/// metadata keys (for update) in a deterministic order to prevent deadlocks
+/// between concurrent batch inserts.
+struct BatchInsertRouteUpdater {
+    allow_add_by_partition: HashMap<PartitionKey, bool>,
+}
+
+impl BatchInsertRouteUpdater {
+    fn new() -> Self {
+        Self {
+            allow_add_by_partition: HashMap::new(),
+        }
+    }
+}
 
 impl<'txn> UpdateFn<'txn> for BatchInsertRouteUpdater {
     fn call<'b>(
@@ -372,33 +496,47 @@ impl<'txn> UpdateFn<'txn> for BatchInsertRouteUpdater {
         result: SearchResult,
     ) -> BoxFuture<'b, Result<SearchResult>> {
         Box::pin(async move {
-            let partition_key = match &result.child_key {
-                ChildKey::PartitionKey(pk) => *pk,
-                ChildKey::VectorKey(_) => {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "expected partition child key",
-                    ))));
-                }
-            };
+            let partition_key = result.child_key.to_partition_key()?;
 
-            let metadata = match ctx
+            if let Some(allow_add) = self.allow_add_by_partition.get(&partition_key) {
+                if !allow_add {
+                    return Err(Error::ConditionFailed(
+                        crate::store_error::ConditionFailedReason::Other(
+                            "partition state does not allow adding vectors",
+                        ),
+                    ));
+                }
+                return Ok(result);
+            }
+
+            let (allow_add, state) = match ctx
                 .txn
-                .get_partition_metadata(partition_key, false /* for_update */)
+                .get_partition_state_details(partition_key, false /* for_update */)
                 .await
             {
-                Ok(metadata) => metadata,
+                Ok((_level, state_details)) => {
+                    let allow = state_details.state.allow_add();
+                    (allow, Some(state_details.state))
+                }
                 // When inserting into an empty index, the root partition metadata may not yet
                 // exist. The transactional layer can create it when it is fetched for update
                 // during the write phase.
-                Err(Error::PartitionNotFound) if partition_key == ROOT_KEY => {
-                    return Ok(result);
+                Err(Error::PartitionNotFound(pk))
+                    if pk == ROOT_KEY && partition_key == ROOT_KEY =>
+                {
+                    (true, None)
                 }
                 Err(e) => return Err(e),
             };
 
-            if !metadata.state_details.state.allow_add() {
-                return Err(Error::ConditionFailed);
+            self.allow_add_by_partition.insert(partition_key, allow_add);
+            if !allow_add {
+                return Err(Error::ConditionFailed(
+                    crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+                        operation: "adding vectors",
+                        state: state.unwrap_or(crate::partition_meta::PartitionState::Missing),
+                    },
+                ));
             }
             Ok(result)
         })
@@ -415,14 +553,19 @@ impl<'txn> UpdateFn<'txn> for SearchForDeleteUpdater {
     ) -> BoxFuture<'b, Result<SearchResult>> {
         Box::pin(async move {
             let partition_key = result.parent_partition_key;
-            let metadata = ctx
+            let (_level, state_details) = ctx
                 .txn
-                .get_partition_metadata(partition_key, true /* for_update */)
+                .get_partition_state_details(partition_key, true /* for_update */)
                 .await?;
-            if metadata.state_details.state.can_skip_remove() {
+            if state_details.state.can_skip_remove() {
                 // The partition will be cleared or deleted anyway, so no need to
                 // remove from it. Go to the next candidate.
-                return Err(Error::ConditionFailed);
+                return Err(Error::ConditionFailed(
+                    crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+                        operation: "removing vectors",
+                        state: state_details.state,
+                    },
+                ));
             }
             Ok(result)
         })
@@ -442,23 +585,16 @@ impl Index {
             return Err(anyhow::anyhow!("dims must be > 0, got: {}", dims));
         }
 
-        if options.min_partition_size == 0 {
-            options.min_partition_size = 16;
-        }
-        if options.max_partition_size == 0 {
-            options.max_partition_size = 128;
-        }
-        if options.base_beam_size == 0 {
-            options.base_beam_size = 8;
-        }
-        if options.max_insert_attempts == 0 {
-            options.max_insert_attempts = 32;
-        }
-        if options.max_delete_attempts == 0 {
-            options.max_delete_attempts = 2;
-        }
+        options.fill_zero_defaults();
         if options.max_partition_size < 2 {
             return Err(anyhow::anyhow!("max_partition_size cannot be less than 2"));
+        }
+        if options.min_partition_size > options.max_partition_size {
+            return Err(anyhow::anyhow!(
+                "min_partition_size cannot exceed max_partition_size: {} > {}",
+                options.min_partition_size,
+                options.max_partition_size
+            ));
         }
 
         let shutdown = CancellationToken::new();
@@ -478,10 +614,14 @@ impl Index {
         if !options.is_deterministic && options.max_workers == 0 {
             options.max_workers = num_cpus::get();
         }
+        if options.max_fixups == 0 {
+            options.max_fixups = DEFAULT_MAX_FIXUPS;
+        }
 
         info!("creating index with options: {:?}", options);
         let is_deterministic = options.is_deterministic;
-        Ok(Arc::new_cyclic(|weak| Index {
+        let max_fixups = options.max_fixups;
+        let index = Arc::new_cyclic(|weak| Index {
             options,
             store,
             dims,
@@ -490,13 +630,21 @@ impl Index {
             shutdown: shutdown.clone(),
             fixup_close_tx,
             fixup_close_rx,
-            fixups: FixupProcessor::new(
+            fixups: Arc::new(FixupProcessor::new(
                 shutdown.clone(),
                 weak.clone(),
                 fixup_seed,
                 is_deterministic,
-            ),
-        }))
+                max_fixups,
+            )),
+        });
+
+        index
+            .fixups
+            .start_workers(index.options.max_workers, index.fixup_close_rx.clone())
+            .await;
+
+        Ok(index)
     }
 
     /// Returns the expected vector dimensionality for this index.
@@ -512,6 +660,11 @@ impl Index {
     #[cfg(test)]
     pub fn fixups(&self) -> &FixupProcessor {
         &self.fixups
+    }
+
+    #[cfg(test)]
+    pub fn fixups_arc(&self) -> Arc<FixupProcessor> {
+        self.fixups.clone()
     }
 
     // transform_vector performs a random orthogonal transformation (ROT) on the
@@ -577,9 +730,10 @@ impl Index {
         Ok(())
     }
 
-    // close shuts down any background fixup workers. While this also happens when
-    // the context is closed or the stopper is quiesced, this method can be
-    // used to perform the shutdown independently of those mechanisms.
+    /// Shuts down background fixup workers for this index instance.
+    ///
+    /// This is idempotent and is also invoked when the final `Arc<Index>` is
+    /// dropped.
     pub fn close(&self) {
         self.shutdown.cancel();
         let _ = self.fixup_close_tx.send(());
@@ -599,7 +753,10 @@ impl Index {
     /// Registers a callback invoked when the number of pending split/merge
     /// fixups changes.
     ///
-    /// This is primarily intended for tests / diagnostics.
+    /// This is used for metrics/observability and in tests.
+    ///
+    /// The callback must be fast and non-blocking; it may run on hot paths that
+    /// enqueue or retire fixups.
     pub fn on_pending_splits_merges(&self, f: impl Fn(usize) + Send + Sync + 'static) {
         self.fixups.on_pending_splits_merges(f);
     }
@@ -619,7 +776,36 @@ impl Index {
             .init_for_insert(self.distance_metric, vec, &self.rot);
 
         let child_key = ChildKey::VectorKey(key);
-        let _ = self.insert_helper(ctx, child_key).await?;
+        let result = self.insert_helper(ctx, child_key).await?;
+
+        // Do an inconsistent scan of the partition to see if it might be ready to
+        // split. This is necessary because the search does not scan leaf partitions.
+        // Unless we do this, we may never realize the partition is oversized.
+        //
+        // NOTE: The scan is not performed in the scope of the current transaction,
+        // so it will not reflect the effects of this operation. That's OK, since it's
+        // not necessary to split at exactly the point where the partition becomes
+        // oversized.
+        if ctx.options.allow_fixups {
+            if let ChildKey::PartitionKey(partition_key) = &result.child_key {
+                let count = self
+                    .store
+                    .estimate_partition_count(*partition_key, self.options.max_partition_size)
+                    .await?;
+                // The estimate is read outside the scope of the current transaction, so it may
+                // not reflect the insert that just happened. Project the post-commit size.
+                let projected_count = count.saturating_add(1);
+                self.try_add_split(
+                    ctx.txn,
+                    result.parent_partition_key,
+                    *partition_key,
+                    projected_count,
+                    false, // single_step
+                )
+                .await?;
+            }
+        }
+
         Ok(())
     }
 
@@ -641,23 +827,30 @@ impl Index {
         use std::collections::BTreeMap;
 
         self.setup_insert_context(ctx, LEAF_LEVEL);
-        ctx.options.check_insert_partition_for_split = false;
 
         // Route all records first without acquiring metadata locks. This keeps lock
-        // hold time short and lets the write phase lock partitions in a
-        // deterministic order, preventing TiKV pessimistic deadlocks between
-        // concurrent batch inserts.
+        // hold time short and lets the write phase lock *all* touched partition
+        // metadata keys up-front (in a deterministic order), preventing TiKV
+        // pessimistic deadlocks between concurrent batch inserts.
         //
-        // Map: leaf_partition_key -> (parent_partition_key, records)
-        let mut routed: BTreeMap<u64, (u64, Vec<(crate::Vector, KeyBytes)>)> = BTreeMap::new();
+        // Map: leaf_partition_key -> (parent_partition_key, encoded_records)
+        //
+        // We store already-encoded vector values so we can avoid re-running ROT
+        // + normalization a second time during the write phase.
+        let mut route_updater = BatchInsertRouteUpdater::new();
+        let mut routed: BTreeMap<PartitionKey, RoutedPartitionBatch> = BTreeMap::new();
         for (vec, key) in records {
             self.validate_query_dims(vec.as_ref())?;
             ctx.query
                 .init_for_insert(self.distance_metric, vec.as_ref(), &self.rot);
 
-            let mut updater = BatchInsertRouteUpdater;
             let result = self
-                .search_for_update_helper(ctx, &mut updater, None, self.options.max_insert_attempts)
+                .search_for_update_helper(
+                    ctx,
+                    &mut route_updater,
+                    None,
+                    self.options.max_insert_attempts,
+                )
                 .await?
                 .ok_or_else(|| {
                     Error::Other(Box::new(std::io::Error::new(
@@ -665,54 +858,274 @@ impl Index {
                         "insert failed to find a partition",
                     )))
                 })?;
-            let partition_key = match result.child_key {
-                ChildKey::PartitionKey(pk) => pk,
-                ChildKey::VectorKey(_) => {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "expected insert result child key to be a partition key",
-                    ))));
-                }
-            };
-
+            let partition_key = result.child_key.to_partition_key()?;
+            let value = crate::encoding::encode_vector_value(ctx.query.transformed());
             let entry = routed
                 .entry(partition_key)
-                .or_insert_with(|| (result.parent_partition_key, Vec::new()));
-            entry.1.push((vec, key));
+                .or_insert_with(|| RoutedPartitionBatch {
+                    parent_partition_key: result.parent_partition_key,
+                    records: Vec::new(),
+                });
+            entry.records.push((ChildKey::VectorKey(key), value));
         }
 
         let level = ctx.level.saturating_sub(1);
+        // The write phase can race with split/merge state transitions even if the
+        // routing phase succeeded. Ensure we can always perform at least one
+        // reroute attempt after the first write attempt.
+        let mut remaining_attempts = self.options.max_insert_attempts.max(2);
+        let mut decode_scratch = Vec::new();
 
-        // Keep ordering stable so fixup scheduling is deterministic (important for
-        // tests and for predictable partition-key allocation).
-        let mut touched: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
-        for (partition_key, (parent_partition_key, mut records)) in routed {
-            touched.insert(partition_key, (parent_partition_key, records.len()));
-            let mut batch = Vec::with_capacity(records.len());
-            for (vec, key) in records.drain(..) {
-                ctx.query
-                    .init_for_insert(self.distance_metric, vec.as_ref(), &self.rot);
-                let child_key = ChildKey::VectorKey(key);
-                let value = crate::encoding::encode_vector_value(ctx.query.transformed());
-                batch.push((child_key, value));
+        loop {
+            // Keep ordering stable so fixup scheduling is deterministic (important for
+            // tests and for predictable partition-key allocation).
+            let mut batches = Vec::with_capacity(routed.len());
+            let mut touched = Vec::with_capacity(routed.len());
+            for (partition_key, batch) in routed.iter_mut() {
+                if batch.records.is_empty() {
+                    continue;
+                }
+                touched.push((
+                    *partition_key,
+                    batch.parent_partition_key,
+                    batch.records.len(),
+                ));
+                batches.push((*partition_key, std::mem::take(&mut batch.records)));
             }
-            ctx.txn
-                .add_to_partition_batch(partition_key, level, batch)
-                .await?;
+
+            match ctx.txn.add_to_partitions_batch(level, batches).await? {
+                AddToPartitionsBatchOutcome::Applied(committed_count_hints) => {
+                    debug_assert_eq!(
+                        committed_count_hints.len(),
+                        touched.len(),
+                        "batch insert should return one count hint per touched partition"
+                    );
+
+                    for (
+                        (partition_key, parent_partition_key, inserted),
+                        (hint_key, committed_hint),
+                    ) in touched
+                        .into_iter()
+                        .zip(committed_count_hints.iter().copied())
+                    {
+                        debug_assert_eq!(
+                            partition_key, hint_key,
+                            "count hints should be returned in partition-key order"
+                        );
+
+                        let projected = (committed_hint as usize).saturating_add(inserted);
+                        self.try_add_split(
+                            ctx.txn,
+                            parent_partition_key,
+                            partition_key,
+                            projected,
+                            false, // single_step
+                        )
+                        .await?;
+                    }
+                    break;
+                }
+                AddToPartitionsBatchOutcome::Retry {
+                    partitions,
+                    rejected,
+                } => {
+                    remaining_attempts = remaining_attempts.saturating_sub(1);
+                    if remaining_attempts == 0 {
+                        return Err(Error::ConditionFailed(
+                            crate::store_error::ConditionFailedReason::Other(
+                                "batch insert failed to reroute rejected partitions",
+                            ),
+                        ));
+                    }
+
+                    // Restore drained record batches back into the routing map.
+                    for (partition_key, records) in partitions {
+                        if let Some(batch) = routed.get_mut(&partition_key) {
+                            debug_assert!(
+                                batch.records.is_empty(),
+                                "expected drained record batch for partition {}",
+                                partition_key
+                            );
+                            batch.records = records;
+                            continue;
+                        }
+
+                        // Unexpected: the transactional layer returned a partition key that was
+                        // not in our routing map. Keep going with a conservative parent key; any
+                        // necessary fixup scheduling will be retried after successful write.
+                        routed.insert(
+                            partition_key,
+                            RoutedPartitionBatch {
+                                parent_partition_key: ROOT_KEY,
+                                records,
+                            },
+                        );
+                    }
+
+                    // Reroute rejected partitions
+                    let mut reroute_updater = BatchInsertRouteUpdater::new();
+                    for BatchRejectedPartition {
+                        partition_key,
+                        state_details,
+                    } in rejected
+                    {
+                        let Some(batch) = routed.remove(&partition_key) else {
+                            continue;
+                        };
+                        if batch.records.is_empty() {
+                            continue;
+                        }
+
+                        let parent_partition_key = batch.parent_partition_key;
+                        let records = batch.records;
+
+                        // Try to reroute using split targets if available
+                        match self
+                            .reroute_to_split_targets(
+                                ctx,
+                                &mut routed,
+                                parent_partition_key,
+                                records,
+                                state_details.as_ref(),
+                                &mut decode_scratch,
+                            )
+                            .await?
+                        {
+                            None => {
+                                // Successfully rerouted
+                            }
+                            Some(records) => {
+                                // Fall back to rerouting each record via a fresh search
+                                self.reroute_via_search(
+                                    ctx,
+                                    &mut routed,
+                                    &mut reroute_updater,
+                                    parent_partition_key,
+                                    records,
+                                    &mut decode_scratch,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        for (partition_key, (parent_partition_key, inserted)) in touched {
-            let committed = self
-                .store
-                .estimate_partition_count(partition_key, self.options.max_partition_size)
-                .await?;
-            let projected = committed.saturating_add(inserted);
-            if projected >= self.options.max_partition_size {
-                self.add_split(parent_partition_key, partition_key, false)
-                    .await;
-            }
+        Ok(())
+    }
+
+    /// Reroute records to split targets if the partition is draining for split.
+    /// Returns Ok(None) if successfully rerouted, Ok(Some(records)) if fallback
+    /// is needed.
+    async fn reroute_to_split_targets(
+        &self,
+        ctx: &mut Context<'_>,
+        routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
+        parent_partition_key: PartitionKey,
+        records: Vec<(ChildKey, Vec<u8>)>,
+        state_details: Option<&PartitionStateDetails>,
+        decode_scratch: &mut Vec<f32>,
+    ) -> Result<Option<Vec<(ChildKey, Vec<u8>)>>> {
+        let Some(state_details) = state_details else {
+            return Ok(Some(records));
+        };
+
+        if state_details.state != PartitionState::DrainingForSplit {
+            return Ok(Some(records));
         }
 
+        let target1 = state_details.target1;
+        let target2 = state_details.target2;
+        if target1 == INVALID_KEY || target2 == INVALID_KEY {
+            return Ok(Some(records));
+        }
+
+        let centroid1 = ctx.txn.get_partition_centroid(target1, false).await;
+        let centroid2 = ctx.txn.get_partition_centroid(target2, false).await;
+
+        match (centroid1, centroid2) {
+            (Ok(c1), Ok(c2)) => {
+                for (child_key, value) in records {
+                    let target =
+                        with_transformed_vector_ref(&value, decode_scratch, |query_vector| {
+                            routing_distance_for_centroid(
+                                ctx.distance_metric,
+                                query_vector,
+                                c1.as_ref(),
+                                c2.as_ref(),
+                                target1,
+                                target2,
+                            )
+                        })?;
+
+                    let entry = routed
+                        .entry(target)
+                        .or_insert_with(|| RoutedPartitionBatch {
+                            parent_partition_key,
+                            records: Vec::new(),
+                        });
+                    debug_assert_eq!(
+                        entry.parent_partition_key, parent_partition_key,
+                        "unexpected parent mismatch for partition {}",
+                        target
+                    );
+                    entry.records.push((child_key, value));
+                }
+                Ok(None)
+            }
+            (Err(Error::PartitionNotFound(_)), _) | (_, Err(Error::PartitionNotFound(_))) => {
+                // Fall back to full reroute if the split targets cannot be resolved reliably.
+                Ok(Some(records))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
+
+    /// Reroute records via fresh search
+    async fn reroute_via_search(
+        &self,
+        ctx: &mut Context<'_>,
+        routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
+        reroute_updater: &mut BatchInsertRouteUpdater,
+        _parent_partition_key: PartitionKey,
+        records: Vec<(ChildKey, Vec<u8>)>,
+        decode_scratch: &mut Vec<f32>,
+    ) -> Result<()> {
+        for (child_key, value) in records {
+            with_transformed_vector_ref(&value, decode_scratch, |query_vector| {
+                ctx.query.init_transformed(query_vector);
+            })?;
+
+            let result = self
+                .search_for_update_helper(
+                    ctx,
+                    reroute_updater,
+                    None,
+                    self.options.max_insert_attempts,
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "insert failed to find a partition",
+                    )))
+                })?;
+
+            let new_partition_key = result.child_key.to_partition_key()?;
+            let entry = routed
+                .entry(new_partition_key)
+                .or_insert_with(|| RoutedPartitionBatch {
+                    parent_partition_key: result.parent_partition_key,
+                    records: Vec::new(),
+                });
+            debug_assert_eq!(
+                entry.parent_partition_key, result.parent_partition_key,
+                "unexpected parent mismatch for partition {}",
+                new_partition_key
+            );
+            entry.records.push((child_key, value));
+        }
         Ok(())
     }
 
@@ -821,6 +1234,36 @@ impl Index {
                     "search_for_insert failed to find a partition",
                 )))
             })?;
+
+        // Do an inconsistent scan of the partition to see if it might be ready to
+        // split. This is necessary because the search does not scan leaf partitions.
+        // Unless we do this, we may never realize the partition is oversized.
+        //
+        // NOTE: The scan is not performed in the scope of the current transaction,
+        // so it will not reflect the effects of this operation. That's OK, since it's
+        // not necessary to split at exactly the point where the partition becomes
+        // oversized.
+        if ctx.options.allow_fixups {
+            if let ChildKey::PartitionKey(partition_key) = &result.child_key {
+                let count = self
+                    .store
+                    .estimate_partition_count(*partition_key, self.options.max_partition_size)
+                    .await?;
+                // `search_for_insert` does not perform the KV write, so the store-level
+                // estimate reflects only committed state. Project the
+                // post-insert size.
+                let projected_count = count.saturating_add(1);
+                self.try_add_split(
+                    ctx.txn,
+                    result.parent_partition_key,
+                    *partition_key,
+                    projected_count,
+                    false, // single_step
+                )
+                .await?;
+            }
+        }
+
         Ok(result)
     }
 
@@ -857,9 +1300,16 @@ impl Index {
     }
 
     /// process_fixups waits until all pending fixups have been processed by
-    /// background workers. It is used for testing.
+    /// background workers.
     pub async fn process_fixups(&self) {
         self.fixups.process(self.fixup_close_rx.clone()).await;
+    }
+
+    /// pending_fixup_count returns the number of fixups currently pending
+    /// (queued or in-progress). This is a non-blocking method suitable for
+    /// quick checks during bulk loading.
+    pub fn pending_fixup_count(&self) -> usize {
+        self.fixups.pending_count()
     }
 
     /// force_split enqueues a split fixup.
@@ -870,12 +1320,7 @@ impl Index {
         single_step: bool,
     ) {
         self.fixups
-            .add_split(
-                parent_partition_key,
-                partition_key,
-                single_step,
-                self.fixup_close_rx.clone(),
-            )
+            .add_split(parent_partition_key, partition_key, single_step)
             .await;
     }
 
@@ -887,12 +1332,7 @@ impl Index {
         single_step: bool,
     ) {
         self.fixups
-            .add_merge(
-                parent_partition_key,
-                partition_key,
-                single_step,
-                self.fixup_close_rx.clone(),
-            )
+            .add_merge(parent_partition_key, partition_key, single_step)
             .await;
     }
 
@@ -915,15 +1355,15 @@ impl Index {
     }
 
     /// Sets up the given context at the start of an operation.
-    fn setup_context(&self, ctx: &mut Context<'_>, level: Level, mut options: SearchOptions) {
+    fn setup_context(&self, ctx: &mut Context<'_>, level: Level, options: SearchOptions) {
         ctx.distance_metric = self.distance_metric;
         ctx.level = level;
         ctx.for_insert = false;
         ctx.for_delete = false;
-        if options.base_beam_size == 0 {
-            options.base_beam_size = self.options.base_beam_size;
-        }
         ctx.options = options;
+        if ctx.options.base_beam_size == 0 {
+            ctx.options.base_beam_size = self.options.base_beam_size;
+        }
         ctx.query.clear();
     }
 
@@ -939,6 +1379,46 @@ impl Index {
                 ),
             ))));
         }
+        Ok(())
+    }
+
+    /// Returns true if a split fixup should be enqueued.
+    ///
+    /// We only enqueue size-based splits for `Ready` partitions. Partitions in
+    /// other states (e.g. `Updating` split targets) cannot be split and would
+    /// cause redundant fixups and noisy logs.
+    ///
+    /// For in-progress split states we still allow fixups when the split might
+    /// be stalled so another worker can assist.
+    pub(crate) fn should_enqueue_split_fixup(
+        &self,
+        state_details: &PartitionStateDetails,
+        count: usize,
+    ) -> bool {
+        let oversize = count > self.options.max_partition_size;
+        (oversize && state_details.state == PartitionState::Ready)
+            || state_details.maybe_split_stalled(self.options.stalled_op_timeout)
+    }
+
+    async fn try_add_split(
+        &self,
+        txn: &mut dyn Txn,
+        parent_partition_key: PartitionKey,
+        partition_key: PartitionKey,
+        count: usize,
+        single_step: bool,
+    ) -> Result<()> {
+        if count <= self.options.max_partition_size {
+            return Ok(());
+        }
+        let (_level, state_details) = txn
+            .get_partition_state_details(partition_key, false /* for_update */)
+            .await?;
+        if !self.should_enqueue_split_fixup(&state_details, count) {
+            return Ok(());
+        }
+        self.add_split(parent_partition_key, partition_key, single_step)
+            .await;
         Ok(())
     }
 
@@ -1042,43 +1522,10 @@ impl Index {
             let update_res = update_fn.call(ctx, result).await;
             match update_res {
                 Ok(result) => {
-                    if ctx.for_delete {
-                        // Don't perform the inconsistent scan for the delete case, since we've
-                        // already scanned the partition in order to find the vector to delete and
-                        // enqueued any needed split/merge fixup.
-                        return Ok(Some(result));
-                    }
-
-                    // Do an inconsistent scan of the partition to see if it might be ready to
-                    // split. This is necessary because the search does not scan leaf partitions.
-                    // Unless we do this, we may never realize the partition is oversized.
-                    //
-                    // NOTE: The scan is not performed in the scope of the current transaction,
-                    // so it will not reflect the effects of this operation. That's OK, since it's
-                    // not necessary to split at exactly the point where the partition becomes
-                    // oversized.
-                    if ctx.options.allow_fixups && ctx.options.check_insert_partition_for_split {
-                        let partition_key = match &result.child_key {
-                            ChildKey::PartitionKey(pk) => *pk,
-                            ChildKey::VectorKey(_) => return Ok(Some(result)),
-                        };
-                        let count = self
-                            .store
-                            .estimate_partition_count(
-                                partition_key,
-                                self.options.max_partition_size,
-                            )
-                            .await?;
-                        if count >= self.options.max_partition_size {
-                            self.add_split(parent_partition_key, partition_key, false)
-                                .await;
-                        }
-                    }
-
                     return Ok(Some(result));
                 }
                 Err(e) => match e {
-                    Error::ConditionFailed => {
+                    Error::ConditionFailed(_reason) => {
                         if ctx.for_insert {
                             let source_partition_key = match child_key {
                                 ChildKey::PartitionKey(pk) => pk,
@@ -1089,9 +1536,9 @@ impl Index {
                             } else {
                                 parent_partition_key
                             };
-                            let metadata = ctx
+                            let (_level, state_details) = ctx
                                 .txn
-                                .get_partition_metadata(source_partition_key, false)
+                                .get_partition_state_details(source_partition_key, false)
                                 .await?;
                             let mut temp_search_set =
                                 std::mem::replace(&mut ctx.temp_search_set, SearchSet::new());
@@ -1100,26 +1547,22 @@ impl Index {
                                 &mut temp_search_set,
                                 parent_partition_key,
                                 source_partition_key,
-                                metadata.state_details,
+                                state_details,
                             )
                             .await?;
                             ctx.temp_search_set = temp_search_set;
                         }
                     }
-                    Error::PartitionNotFound => continue,
+                    Error::PartitionNotFound(_) => continue,
                     other => return Err(other),
                 },
             }
         }
 
         if ctx.for_insert {
-            return Err(Error::Other(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "search failed to find a partition (level={}) that allows inserts",
-                    ctx.level
-                ),
-            ))));
+            return Err(Error::Other(Box::new(
+                crate::store_error::InsertRoutingError { level: ctx.level },
+            )));
         }
 
         Ok(None)
@@ -1135,11 +1578,11 @@ impl Index {
         ctx: &mut Context<'_>,
         search_set: &mut SearchSet,
         parent_partition_key: u64,
-        _source_partition_key: u64,
+        source_partition_key: u64,
         state: PartitionStateDetails,
     ) -> Result<()> {
         match state.state {
-            PartitionState::DrainingForSplit => {
+            PartitionState::DrainingForSplit | PartitionState::DeletingForSplit => {
                 let target1 = state.target1;
                 let target2 = state.target2;
                 if target1 == INVALID_KEY || target2 == INVALID_KEY {
@@ -1148,16 +1591,22 @@ impl Index {
 
                 let mut targets = Vec::with_capacity(2);
                 for target in [target1, target2] {
-                    match ctx.txn.get_partition_metadata(target, false).await {
-                        Ok(metadata) => targets.push(SearchResult {
+                    // A malformed split state could include the source partition itself as a
+                    // target. If that happens, retrying the insert would loop forever on a
+                    // partition that does not allow inserts.
+                    if target == source_partition_key {
+                        continue;
+                    }
+                    match ctx.txn.get_partition_centroid(target, false).await {
+                        Ok(centroid) => targets.push(SearchResult {
                             query_distance: 0.0,
                             error_bound: 0.0,
                             centroid_distance: 0.0,
                             parent_partition_key,
                             child_key: ChildKey::PartitionKey(target),
-                            vector: Some(metadata.centroid),
+                            vector: Some(centroid),
                         }),
-                        Err(Error::PartitionNotFound) => {}
+                        Err(Error::PartitionNotFound(_)) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -1186,7 +1635,7 @@ impl Index {
 
                 search_set.add_all(targets);
             }
-            PartitionState::DeletingForSplit | PartitionState::Merging => {
+            PartitionState::Merging => {
                 // No targets to fallback on.
             }
             _ => {
@@ -1229,19 +1678,18 @@ impl Index {
             !(search_set.include_vectors && search_set.return_original_vectors),
         );
         searcher.init();
-        let next_res = searcher.next(self, ctx, search_set).await;
 
-        // Restore searcher state before returning.
+        let search_res = searcher.next(self, ctx, search_set).await;
         ctx.searcher = searcher;
 
-        let ok = next_res?;
-        if !ok {
-            return Err(Error::Other(Box::new(std::io::Error::new(
+        match search_res {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Other(Box::new(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "expected searcher.next to return true",
-            ))));
+            )))),
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1264,7 +1712,7 @@ impl Index {
         Box::pin(async move {
             let partition = match self.store.try_get_partition(partition_key).await {
                 Ok(p) => p,
-                Err(Error::PartitionNotFound) => {
+                Err(Error::PartitionNotFound(_)) => {
                     buf.push_str(&parent_prefix);
                     buf.push_str("• ");
                     buf.push_str(&partition_key.to_string());
@@ -1357,28 +1805,22 @@ impl Index {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use async_trait::async_trait;
     use bytes::Bytes;
     use tikv_client::Key;
-    use tokio::sync::oneshot;
+    use tokio::sync::{Barrier, oneshot};
 
     use super::*;
     use crate::{
         Vector,
-        encoding::{encode_index_key_prefix, encode_metadata_key},
+        encoding::{PartitionMetaItem, encode_index_key_prefix, encode_partition_meta_item_key},
         fixup::processor::FixupType,
         kv_client_mock::MockKvTxnClient,
         kvstore::KvStore,
         partition::ROOT_KEY,
         partition_meta::{LEAF_LEVEL, PartitionMetadata, PartitionStateDetails, SECOND_LEVEL},
+        test_util::new_mock_store_arc,
     };
-
-    async fn new_mock_store(dims: usize) -> Arc<KvStore> {
-        let mock_client = MockKvTxnClient::new();
-        let store = KvStore::new(Box::new(mock_client), 1, 1, 1, dims)
-            .await
-            .unwrap();
-        Arc::new(store)
-    }
 
     fn drain_all(search_set: &mut SearchSet) -> Vec<SearchResult> {
         let mut all = Vec::new();
@@ -1438,12 +1880,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .batch_insert(
                                 &mut ctx,
@@ -1459,7 +1896,8 @@ mod tests {
 
         let locks = mock_client.take_for_update_trace();
         let prefix = encode_index_key_prefix(1, 1, 1);
-        let root_metadata_key: Key = encode_metadata_key(&prefix, ROOT_KEY).into();
+        let root_metadata_key: Key =
+            encode_partition_meta_item_key(&prefix, ROOT_KEY, PartitionMetaItem::State).into();
         let root_metadata_locks = locks
             .iter()
             .filter(|key| *key == &root_metadata_key)
@@ -1471,8 +1909,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_batch_insert_reroutes_draining_for_split_on_write() {
+        struct RejectOnceBatchWriteTxn<'a> {
+            inner: &'a mut dyn Txn,
+            rejected: bool,
+            reject_partition_key: PartitionKey,
+            reject_state_details: PartitionStateDetails,
+        }
+
+        #[async_trait]
+        impl Txn for RejectOnceBatchWriteTxn<'_> {
+            async fn get_partition_metadata(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<PartitionMetadata> {
+                self.inner
+                    .get_partition_metadata(partition_key, for_update)
+                    .await
+            }
+
+            async fn get_partition_state_details(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<(Level, PartitionStateDetails)> {
+                self.inner
+                    .get_partition_state_details(partition_key, for_update)
+                    .await
+            }
+
+            async fn get_partition_centroid(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<Vector> {
+                self.inner
+                    .get_partition_centroid(partition_key, for_update)
+                    .await
+            }
+
+            async fn add_to_partition(
+                &mut self,
+                partition_key: PartitionKey,
+                level: Level,
+                vec: VectorRef<'_>,
+                child_key: ChildKey,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .add_to_partition(partition_key, level, vec, child_key)
+                    .await
+            }
+
+            async fn add_to_partitions_batch(
+                &mut self,
+                level: Level,
+                partitions: Vec<crate::txn::PartitionBatch>,
+            ) -> crate::store_error::Result<crate::txn::AddToPartitionsBatchOutcome> {
+                if !self.rejected
+                    && partitions
+                        .iter()
+                        .any(|(pk, _)| *pk == self.reject_partition_key)
+                {
+                    self.rejected = true;
+                    return Ok(crate::txn::AddToPartitionsBatchOutcome::Retry {
+                        partitions,
+                        rejected: vec![crate::txn::BatchRejectedPartition {
+                            partition_key: self.reject_partition_key,
+                            state_details: Some(self.reject_state_details.clone()),
+                        }],
+                    });
+                }
+
+                self.inner.add_to_partitions_batch(level, partitions).await
+            }
+
+            async fn remove_from_partition(
+                &mut self,
+                partition_key: PartitionKey,
+                level: Level,
+                child_key: ChildKey,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .remove_from_partition(partition_key, level, child_key)
+                    .await
+            }
+
+            async fn search_partitions(
+                &mut self,
+                to_search: &mut [PartitionToSearch],
+                query_vector: VectorRef<'_>,
+                search_set: &mut SearchSet,
+                distance_metric: DistanceMetric,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .search_partitions(to_search, query_vector, search_set, distance_metric)
+                    .await
+            }
+        }
+
+        let store = new_mock_store_arc(1).await;
+        let index = Index::new(
+            store.clone(),
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+        )
+        .await
+        .unwrap();
+
+        let source_partition_key = 2;
+        let target1 = 3;
+        let target2 = 4;
+
+        let root_metadata = PartitionMetadata::new_ready(SECOND_LEVEL, Vector::from(vec![0.0]));
+        store
+            .try_create_empty_partition(ROOT_KEY, &root_metadata)
+            .await
+            .unwrap();
+
+        let source_metadata = PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0]));
+        store
+            .try_create_empty_partition(source_partition_key, &source_metadata)
+            .await
+            .unwrap();
+
+        let target1_metadata = PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0]));
+        store
+            .try_create_empty_partition(target1, &target1_metadata)
+            .await
+            .unwrap();
+        let target2_metadata = PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![10.0]));
+        store
+            .try_create_empty_partition(target2, &target2_metadata)
+            .await
+            .unwrap();
+
+        store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[source_metadata.centroid.clone()],
+                &[ChildKey::PartitionKey(source_partition_key)],
+                &root_metadata,
+            )
+            .await
+            .unwrap();
+
+        let mut reject_state = PartitionStateDetails::default();
+        reject_state.make_draining_for_split(target1, target2);
+
+        let k1 = Bytes::from(vec![10u8]);
+        let k2 = Bytes::from(vec![11u8]);
+        store
+            .run_transaction_typed({
+                let index = index.clone();
+                let reject_state = reject_state.clone();
+                let records = vec![
+                    (Vector::copy_from_f32(&[0.1]), k1.clone()),
+                    (Vector::copy_from_f32(&[0.2]), k2.clone()),
+                ];
+                move |txn| {
+                    let records = records.clone();
+                    Box::pin(async move {
+                        let mut txn = RejectOnceBatchWriteTxn {
+                            inner: txn,
+                            rejected: false,
+                            reject_partition_key: source_partition_key,
+                            reject_state_details: reject_state,
+                        };
+                        let mut ctx = Context::new(&mut txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        index.batch_insert(&mut ctx, records).await?;
+                        Ok(())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+
+        let source = store.try_get_partition(source_partition_key).await.unwrap();
+        assert!(
+            source.child_keys().is_empty(),
+            "expected source partition to remain empty after reroute"
+        );
+
+        let target1_part = store.try_get_partition(target1).await.unwrap();
+        let target2_part = store.try_get_partition(target2).await.unwrap();
+        let contains_key = |partition: &crate::partition::Partition, key: &Bytes| {
+            partition
+                .child_keys()
+                .iter()
+                .any(|k| matches!(k, ChildKey::VectorKey(bytes) if bytes == key))
+        };
+
+        assert!(
+            contains_key(&target1_part, &k1) && contains_key(&target1_part, &k2),
+            "expected both inserted keys to be routed into the closest split target"
+        );
+        assert!(
+            !contains_key(&target2_part, &k1) && !contains_key(&target2_part, &k2),
+            "expected keys to avoid the farther split target"
+        );
+    }
+
+    #[tokio::test]
     async fn test_transform_vector_l2_is_identity_with_rot_none() {
-        let store = new_mock_store(3).await;
+        let store = new_mock_store_arc(3).await;
         let index = Index::new(
             store,
             3,
@@ -1498,8 +2140,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_new_rejects_min_partition_size_larger_than_max() {
+        let store = new_mock_store_arc(1).await;
+        let mut options = IndexOptions::new_deterministic(true, 1);
+        options.min_partition_size = 10;
+        options.max_partition_size = 4;
+
+        let err = match Index::new(store, 1, DistanceMetric::L2Squared, 0, options).await {
+            Ok(_) => panic!("expected invalid min/max partition size config to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("min_partition_size cannot exceed max_partition_size"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
     async fn test_transform_vector_cosine_normalizes() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store,
             2,
@@ -1531,7 +2192,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_insert_applies_rot_transform() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let mut options = IndexOptions::new_deterministic(true, 1);
         options.rot_algorithm = RotAlgorithm::Matrix;
         let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 7, options)
@@ -1558,12 +2219,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -1595,12 +2251,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 1;
                         index
@@ -1631,7 +2282,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_leaf_exact_distances_work_with_randomized_results() {
-        let store = new_mock_store(3).await;
+        let store = new_mock_store_arc(3).await;
         let mut options = IndexOptions::new_deterministic(true, 1);
         options.rot_algorithm = RotAlgorithm::Matrix;
         let index = Index::new(store.clone(), 3, DistanceMetric::L2Squared, 7, options)
@@ -1646,12 +2297,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
 
                         index
                             .insert(&mut ctx, VectorRef::from_f32(&query), Bytes::from(vec![1]))
@@ -1731,7 +2377,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_search_without_vectors_ignores_return_original_vectors() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1747,12 +2393,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -1772,12 +2413,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 1;
                         search_set.include_vectors = false;
@@ -1807,7 +2443,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fallback_on_targets_drops_vectors_when_disabled() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1836,12 +2472,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            SECOND_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, SECOND_LEVEL);
                         ctx.query.init_original(
                             DistanceMetric::L2Squared,
                             VectorRef::from_f32(&[0.0, 0.0]),
@@ -1878,7 +2509,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_insert_search_delete_root_leaf_round_trip() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1894,12 +2525,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -1929,12 +2555,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 10;
                         search_set.max_extra_results = 0;
@@ -1962,12 +2583,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .delete(
                                 &mut ctx,
@@ -1987,12 +2603,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 10;
                         index
@@ -2048,12 +2659,7 @@ mod tests {
                 let data = data.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         for (v, key) in data {
                             index
                                 .insert(&mut ctx, VectorRef::from_f32(&v), key.into())
@@ -2074,12 +2680,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 5;
                         search_set.max_extra_results = 0;
@@ -2108,12 +2709,7 @@ mod tests {
                 let to_delete = to_delete.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index.delete(&mut ctx, query, to_delete.into()).await
                     })
                 }
@@ -2127,12 +2723,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 50;
                         index
@@ -2172,12 +2763,7 @@ mod tests {
                 let index = index2.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 50;
                         index
@@ -2201,7 +2787,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_search_for_insert_returns_partition_and_centroid() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -2217,12 +2803,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .search_for_insert(&mut ctx, VectorRef::from_f32(&[0.0, 0.0]))
                             .await
@@ -2238,7 +2819,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_returns_false_when_key_missing() {
-        let store = new_mock_store(2).await;
+        let store = new_mock_store_arc(2).await;
 
         let index = Index::new(
             store.clone(),
@@ -2255,12 +2836,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -2280,12 +2856,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .delete(
                                 &mut ctx,
@@ -2306,11 +2877,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_insert_enqueues_split_fixup_when_partition_reaches_max_size() {
-        let store = new_mock_store(2).await;
-        // Disable deterministic mode so `next_fixup` doesn't block, and prevent
-        // worker spawning so we can observe queued fixups.
-        let mut opts = IndexOptions::new_deterministic(false, 0);
+        let store = new_mock_store_arc(2).await;
+        // Use deterministic mode with no background workers so we can observe
+        // queued fixups via `next_fixup()` without racing a worker.
+        let mut opts = IndexOptions::new_deterministic(true, 0);
         opts.max_partition_size = 2;
+        opts.min_partition_size = 2;
         let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
             .await
             .unwrap();
@@ -2321,12 +2893,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -2340,9 +2907,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_millis(50), index.fixups().next_fixup())
-            .await
-            .unwrap_err();
+        assert_eq!(index.pending_fixup_count(), 0);
 
         // Second insert brings the partition to max size, but the store-level count
         // is read outside the transaction, so the split fixup can be observed on
@@ -2352,12 +2917,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -2371,9 +2931,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_millis(50), index.fixups().next_fixup())
-            .await
-            .unwrap_err();
+        assert_eq!(index.pending_fixup_count(), 0);
 
         // Third insert should observe the partition as oversized and enqueue exactly
         // one split.
@@ -2382,12 +2940,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -2402,12 +2955,25 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(index.pending_fixup_count(), 1);
+
+        // `next_fixup()` blocks in deterministic mode unless a `process()` caller
+        // is waiting. Start one and abort it once we have observed the fixup.
+        let (close_tx, close_rx) = tokio::sync::watch::channel(());
+        let fp = index.fixups_arc();
+        let process_task = tokio::spawn(async move {
+            fp.process(close_rx).await;
+        });
+        tokio::task::yield_now().await;
+
         let fixup = tokio::time::timeout(Duration::from_secs(1), index.fixups().next_fixup())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(fixup.typ, FixupType::Split);
         assert_eq!(fixup.partition_key, ROOT_KEY);
+        drop(close_tx);
+        process_task.await.unwrap();
 
         // Further inserts should not enqueue duplicate split fixups for the same
         // partition.
@@ -2416,12 +2982,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .insert(
                                 &mut ctx,
@@ -2435,19 +2996,64 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_millis(50), index.fixups().next_fixup())
-            .await
-            .unwrap_err();
+        let state = index.fixups().queue_state().await;
+        assert_eq!(state.pending_fixups, 1);
+        assert_eq!(state.queued_fixups, 0);
     }
 
     #[tokio::test]
-    async fn test_batch_insert_enqueues_split_fixup_without_subsequent_insert() {
-        let store = new_mock_store(2).await;
+    async fn test_insert_does_not_enqueue_split_fixup_for_updating_partition() {
+        let store = new_mock_store_arc(2).await;
         // Disable deterministic mode so `next_fixup` doesn't block, and prevent
         // worker spawning so we can observe queued fixups.
         let mut opts = IndexOptions::new_deterministic(false, 0);
         opts.max_partition_size = 2;
+        opts.min_partition_size = 2;
         let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
+            .await
+            .unwrap();
+
+        // Root at level 2 routes all inserts to a single leaf partition in
+        // `Updating` state.
+        let leaf_key = 142;
+        let source_key = 93;
+
+        let root_metadata =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::from(vec![0.0, 0.0]));
+        store
+            .try_create_empty_partition(ROOT_KEY, &root_metadata)
+            .await
+            .unwrap();
+
+        let mut leaf_metadata =
+            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0, 0.0]));
+        leaf_metadata.state_details.make_updating(source_key);
+        store
+            .try_create_empty_partition(leaf_key, &leaf_metadata)
+            .await
+            .unwrap();
+
+        store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[leaf_metadata.centroid.clone()],
+                &[ChildKey::PartitionKey(leaf_key)],
+                &root_metadata,
+            )
+            .await
+            .unwrap();
+
+        // Pre-populate the partition so the committed count is at max size.
+        store
+            .try_add_to_partition(
+                leaf_key,
+                &[Vector::from(vec![1.0, 0.0]), Vector::from(vec![2.0, 0.0])],
+                &[
+                    ChildKey::VectorKey(Bytes::from(vec![1u8])),
+                    ChildKey::VectorKey(Bytes::from(vec![2u8])),
+                ],
+                &leaf_metadata,
+            )
             .await
             .unwrap();
 
@@ -2456,18 +3062,55 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        index
+                            .insert(
+                                &mut ctx,
+                                VectorRef::from_f32(&[3.0, 0.0]),
+                                Bytes::from(vec![3u8]),
+                            )
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_millis(50), index.fixups().next_fixup())
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_batch_insert_enqueues_split_fixup_without_subsequent_insert() {
+        let store = new_mock_store_arc(2).await;
+        // Use deterministic mode with no background workers so we can observe
+        // queued fixups via `next_fixup()` without racing a worker.
+        let mut opts = IndexOptions::new_deterministic(true, 0);
+        opts.max_partition_size = 2;
+        opts.min_partition_size = 2;
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
+            .await
+            .unwrap();
+
+        // Batch insert disables the per-record "partition count" check, so it must
+        // enqueue split fixups itself. Insert `max_partition_size+1` vectors in one
+        // transaction to ensure we exceed the max without requiring a subsequent
+        // insert operation to observe the oversized partition.
+        store
+            .run_transaction_typed({
+                let index = index.clone();
+                move |txn| {
+                    Box::pin(async move {
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .batch_insert(
                                 &mut ctx,
                                 vec![
                                     (Vector::copy_from_f32(&[1.0, 0.0]), Bytes::from(vec![1])),
                                     (Vector::copy_from_f32(&[2.0, 0.0]), Bytes::from(vec![2])),
+                                    (Vector::copy_from_f32(&[3.0, 0.0]), Bytes::from(vec![3])),
                                 ],
                             )
                             .await?;
@@ -2478,6 +3121,15 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(index.pending_fixup_count(), 1);
+
+        let (close_tx, close_rx) = tokio::sync::watch::channel(());
+        let fp = index.fixups_arc();
+        let process_task = tokio::spawn(async move {
+            fp.process(close_rx).await;
+        });
+        tokio::task::yield_now().await;
+
         let fixup = tokio::time::timeout(Duration::from_secs(1), index.fixups().next_fixup())
             .await
             .unwrap()
@@ -2485,6 +3137,9 @@ mod tests {
         assert_eq!(fixup.typ, FixupType::Split);
         assert_eq!(fixup.partition_key, ROOT_KEY);
         assert_eq!(fixup.parent_partition_key, INVALID_KEY);
+
+        drop(close_tx);
+        process_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2513,12 +3168,7 @@ mod tests {
                     let index = index.clone();
                     move |txn| {
                         Box::pin(async move {
-                            let mut ctx = Context::new(
-                                txn,
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                SearchOptions::default(),
-                            );
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                             index
                                 .insert(
                                     &mut ctx,
@@ -2543,26 +3193,21 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let r0 = index
                             .search_for_insert(&mut ctx, VectorRef::from_f32(&[0.0]))
                             .await?;
                         let r1 = index
                             .search_for_insert(&mut ctx, VectorRef::from_f32(&[3.0]))
                             .await?;
-                        let pk0 = match r0.child_key {
-                            ChildKey::PartitionKey(pk) => pk,
-                            ChildKey::VectorKey(_) => unreachable!("expected partition key result"),
-                        };
-                        let pk1 = match r1.child_key {
-                            ChildKey::PartitionKey(pk) => pk,
-                            ChildKey::VectorKey(_) => unreachable!("expected partition key result"),
-                        };
+                        let pk0 = r0
+                            .child_key
+                            .to_partition_key()
+                            .expect("expected partition key result");
+                        let pk1 = r1
+                            .child_key
+                            .to_partition_key()
+                            .expect("expected partition key result");
                         Ok((pk0, pk1))
                     })
                 }
@@ -2599,12 +3244,7 @@ mod tests {
                 move |txn| {
                     let records = std::mem::take(&mut records);
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index.batch_insert(&mut ctx, records).await?;
                         Ok(())
                     })
@@ -2628,8 +3268,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_batch_insert_does_not_deadlock() {
+        use std::collections::{HashSet, VecDeque};
+
+        async fn collect_tree_keys(store: &KvStore) -> Vec<Bytes> {
+            let mut out: Vec<Bytes> = Vec::new();
+            let mut visited: HashSet<u64> = HashSet::new();
+            let mut queue: VecDeque<u64> = VecDeque::new();
+            queue.push_back(ROOT_KEY);
+
+            while let Some(partition_key) = queue.pop_front() {
+                if !visited.insert(partition_key) {
+                    continue;
+                }
+                let partition = store.try_get_partition(partition_key).await.unwrap();
+                assert_eq!(
+                    partition.metadata().state_details.state,
+                    crate::partition_meta::PartitionState::Ready,
+                    "partition {} not ready: {}",
+                    partition_key,
+                    partition.metadata().state_details
+                );
+
+                if partition.level() == LEAF_LEVEL {
+                    for child in partition.child_keys() {
+                        match child {
+                            ChildKey::VectorKey(key) => out.push(key.clone()),
+                            ChildKey::PartitionKey(child_pk) => panic!(
+                                "leaf partition {} unexpectedly contains child partition {}",
+                                partition_key, child_pk
+                            ),
+                        }
+                    }
+                    continue;
+                }
+
+                for child in partition.child_keys() {
+                    match child {
+                        ChildKey::PartitionKey(pk) => queue.push_back(*pk),
+                        ChildKey::VectorKey(key) => panic!(
+                            "internal partition {} unexpectedly contains vector key {:?}",
+                            partition_key, key
+                        ),
+                    }
+                }
+            }
+
+            out
+        }
+
+        let store = new_mock_store_arc(1).await;
+
+        let mut opts = IndexOptions::new_deterministic(true, 1);
+        opts.max_partition_size = 4;
+        opts.min_partition_size = 2;
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+            .await
+            .unwrap();
+
+        // Seed data so the root can be split into multiple leaf partitions.
+        for i in 0..4u8 {
+            store
+                .run_transaction_typed({
+                    let index = index.clone();
+                    move |txn| {
+                        Box::pin(async move {
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                            index
+                                .insert(
+                                    &mut ctx,
+                                    VectorRef::from_f32(&[i as f32]),
+                                    Bytes::from(vec![i]),
+                                )
+                                .await?;
+                            Ok(())
+                        })
+                    }
+                })
+                .await
+                .unwrap();
+        }
+
+        index.add_split(INVALID_KEY, ROOT_KEY, false).await;
+        index.process_fixups().await;
+
+        // Identify two different leaf partitions.
+        let (pk_a, pk_b) = store
+            .run_transaction_typed({
+                let index = index.clone();
+                move |txn| {
+                    Box::pin(async move {
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        let r0 = index
+                            .search_for_insert(&mut ctx, VectorRef::from_f32(&[0.0]))
+                            .await?;
+                        let r1 = index
+                            .search_for_insert(&mut ctx, VectorRef::from_f32(&[3.0]))
+                            .await?;
+                        let pk0 = r0
+                            .child_key
+                            .to_partition_key()
+                            .expect("expected partition key result");
+                        let pk1 = r1
+                            .child_key
+                            .to_partition_key()
+                            .expect("expected partition key result");
+                        Ok((pk0, pk1))
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert_ne!(
+            pk_a, pk_b,
+            "expected probe vectors to route to different leaf partitions"
+        );
+
+        // Run two concurrent batch inserts that *would* deadlock if batch_insert
+        // acquired partition locks in record order.
+        let barrier = Arc::new(Barrier::new(3));
+        let task_a = tokio::spawn({
+            let store = store.clone();
+            let index = index.clone();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                store
+                    .run_transaction_typed(move |txn| {
+                        Box::pin(async move {
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                            index
+                                .batch_insert(
+                                    &mut ctx,
+                                    vec![
+                                        (Vector::copy_from_f32(&[0.0]), Bytes::from(vec![10])),
+                                        (Vector::copy_from_f32(&[3.0]), Bytes::from(vec![11])),
+                                    ],
+                                )
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .await
+            }
+        });
+        let task_b = tokio::spawn({
+            let store = store.clone();
+            let index = index.clone();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                store
+                    .run_transaction_typed(move |txn| {
+                        Box::pin(async move {
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                            index
+                                .batch_insert(
+                                    &mut ctx,
+                                    vec![
+                                        (Vector::copy_from_f32(&[3.0]), Bytes::from(vec![12])),
+                                        (Vector::copy_from_f32(&[0.0]), Bytes::from(vec![13])),
+                                    ],
+                                )
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .await
+            }
+        });
+
+        barrier.wait().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            task_a.await.unwrap().unwrap();
+            task_b.await.unwrap().unwrap();
+        })
+        .await
+        .expect("concurrent batch_insert should not deadlock");
+
+        let keys = collect_tree_keys(&store).await;
+        let key_set: HashSet<Bytes> = keys.iter().cloned().collect();
+        for key in [
+            Bytes::from(vec![10]),
+            Bytes::from(vec![11]),
+            Bytes::from(vec![12]),
+            Bytes::from(vec![13]),
+        ] {
+            assert!(key_set.contains(&key), "missing inserted key {:?}", key);
+        }
+    }
+
+    #[tokio::test]
     async fn test_insert_blocks_when_root_metadata_locked() {
-        let store = new_mock_store(1).await;
+        let store = new_mock_store_arc(1).await;
         let opts = IndexOptions::new_deterministic(true, 1);
         let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
             .await
@@ -2645,7 +3476,7 @@ mod tests {
                     .run_transaction_typed(move |txn| {
                         Box::pin(async move {
                             // Acquires a pessimistic lock on the root metadata record.
-                            txn.get_partition_metadata(ROOT_KEY, true /* for_update */)
+                            txn.get_partition_state_details(ROOT_KEY, true /* for_update */)
                                 .await?;
                             let _ = lock_acquired_tx.send(());
                             let _ = release_lock_rx.await;
@@ -2668,12 +3499,7 @@ mod tests {
                 store
                     .run_transaction_typed(move |txn| {
                         Box::pin(async move {
-                            let mut ctx = Context::new(
-                                txn,
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                SearchOptions::default(),
-                            );
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                             index
                                 .insert(&mut ctx, VectorRef::from_f32(&[1.0]), Bytes::from(vec![1]))
                                 .await?;
@@ -2705,7 +3531,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_root_split_waits_for_inflight_insert_holding_root_lock() {
-        let store = new_mock_store(1).await;
+        let store = new_mock_store_arc(1).await;
         let mut opts = IndexOptions::new_deterministic(true, 1);
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
@@ -2720,12 +3546,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         for i in 0..4u8 {
                             index
                                 .insert(
@@ -2766,12 +3587,7 @@ mod tests {
                 store
                     .run_transaction_typed(move |txn| {
                         Box::pin(async move {
-                            let mut ctx = Context::new(
-                                txn,
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                SearchOptions::default(),
-                            );
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                             index
                                 .insert(&mut ctx, VectorRef::from_f32(&[0.25f32]), inserted_key)
                                 .await?;
@@ -2865,7 +3681,7 @@ mod tests {
             sync::atomic::{AtomicUsize, Ordering},
         };
 
-        let store = new_mock_store(1).await;
+        let store = new_mock_store_arc(1).await;
         let mut opts = IndexOptions::new_deterministic(false, 1);
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
@@ -2903,12 +3719,7 @@ mod tests {
                     let index = index.clone();
                     move |txn| {
                         Box::pin(async move {
-                            let mut ctx = Context::new(
-                                txn,
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                SearchOptions::default(),
-                            );
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                             index
                                 .insert(
                                     &mut ctx,
@@ -2936,12 +3747,7 @@ mod tests {
                 store
                     .run_transaction_typed(move |txn| {
                         Box::pin(async move {
-                            let mut ctx = Context::new(
-                                txn,
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                SearchOptions::default(),
-                            );
+                            let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                             index
                                 .insert(&mut ctx, VectorRef::from_f32(&[4.0]), Bytes::from(vec![4]))
                                 .await?;
@@ -3049,7 +3855,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let store = new_mock_store(1).await;
+        let store = new_mock_store_arc(1).await;
         let mut opts = IndexOptions::new_deterministic(true, 1);
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
@@ -3077,12 +3883,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         for i in 0..5u8 {
                             index
                                 .insert(
@@ -3109,12 +3910,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .search_for_insert(&mut ctx, VectorRef::from_f32(&[0.0]))
                             .await
@@ -3139,12 +3935,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::new(32),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 16;
                         index
@@ -3198,12 +3989,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         for i in 0..needed {
                             let key = vec![100u8 + (i as u8)];
                             index
@@ -3228,12 +4014,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::default(),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index
                             .search_for_insert(&mut ctx, VectorRef::from_f32(&[target_centroid]))
                             .await
@@ -3278,12 +4059,7 @@ mod tests {
                 let index = index.clone();
                 move |txn| {
                     Box::pin(async move {
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::new(32),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = SearchSet::new();
                         search_set.max_results = 64;
                         index

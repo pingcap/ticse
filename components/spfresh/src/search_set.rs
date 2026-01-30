@@ -61,15 +61,15 @@ impl SearchResult {
     /// breaks ties.
     pub fn compare(&self, other: &SearchResult) -> Ordering {
         // Compare distances.
-        match self.query_distance.partial_cmp(&other.query_distance) {
-            Some(Ordering::Equal) | None => {}
-            Some(ord) => return ord,
+        match self.query_distance.total_cmp(&other.query_distance) {
+            Ordering::Equal => {}
+            ord => return ord,
         }
 
         // Compare error bounds.
-        match self.error_bound.partial_cmp(&other.error_bound) {
-            Some(Ordering::Equal) | None => {}
-            Some(ord) => return ord,
+        match self.error_bound.total_cmp(&other.error_bound) {
+            Ordering::Equal => {}
+            ord => return ord,
         }
 
         // Compare child keys.
@@ -396,9 +396,15 @@ impl SearchSet {
     pub fn pop_best_result(&mut self) -> Option<SearchResult> {
         let (count, dups) = self.find_best_candidates(1, 0);
         if count == 0 {
+            // No unique candidates remain. Drain any duplicates that were
+            // identified so subsequent calls see an empty set.
+            if dups > 0 {
+                self.candidates.drain(..dups);
+            }
             self.dedup_stale = true;
             return None;
         }
+
         let mut drained = self.candidates.drain(..count + dups);
         let popped = drained
             .next()
@@ -454,13 +460,96 @@ impl SearchSet {
     /// duplicate candidates it found. These are moved just beyond the best
     /// candidates.
     fn find_best_candidates(&mut self, max_results: usize, extra_results: usize) -> (usize, usize) {
+        if max_results == 0 || self.candidates.is_empty() {
+            return (0, 0);
+        }
+
         if self.de_duper.is_none() {
             self.de_duper = Some(ChildKeyDeDup::new(max_results + extra_results));
         }
+
+        if extra_results == 0 {
+            return self.find_best_candidates_no_extra(max_results);
+        }
+
+        self.find_best_candidates_full_sort(max_results, extra_results)
+    }
+
+    fn find_best_candidates_no_extra(&mut self, max_results: usize) -> (usize, usize) {
+        let total_candidates = self.candidates.len();
+        let baseline = self
+            .de_duper
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| ChildKeyDeDup::new(max_results));
+
+        let mut scan_len = max_results.min(total_candidates);
+        while scan_len < total_candidates {
+            // Partition candidates so the best `scan_len` are in the prefix.
+            self.candidates
+                .select_nth_unstable_by(scan_len - 1, |a, b| a.compare(b));
+            self.candidates[..scan_len].sort_unstable_by(|a, b| a.compare(b));
+
+            if self.prefix_has_enough_unique(&baseline, max_results, scan_len) {
+                break;
+            }
+
+            scan_len = (scan_len.saturating_mul(2)).min(total_candidates);
+        }
+
+        self.candidates[..scan_len].sort_unstable_by(|a, b| a.compare(b));
+        let de_duper = self
+            .de_duper
+            .as_mut()
+            .expect("de_duper must be initialized before finding best candidates");
+        *de_duper = baseline;
+
+        let mut non_dup_count = 0;
+        let mut total_count = 0;
+        for i in 0..scan_len {
+            if non_dup_count >= max_results {
+                break;
+            }
+            if de_duper.try_add(&self.candidates[i].child_key) {
+                if i != non_dup_count {
+                    self.candidates.swap(i, non_dup_count);
+                }
+                non_dup_count += 1;
+            }
+            total_count += 1;
+        }
+
+        (non_dup_count, total_count - non_dup_count)
+    }
+
+    fn prefix_has_enough_unique(
+        &self,
+        baseline: &ChildKeyDeDup,
+        max_results: usize,
+        scan_len: usize,
+    ) -> bool {
+        let mut probe = baseline.clone();
+        let mut non_dup_count = 0;
+        for candidate in self.candidates[..scan_len].iter() {
+            if probe.try_add(&candidate.child_key) {
+                non_dup_count += 1;
+                if non_dup_count >= max_results {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn find_best_candidates_full_sort(
+        &mut self,
+        max_results: usize,
+        extra_results: usize,
+    ) -> (usize, usize) {
         let de_duper = self.de_duper.as_mut().unwrap();
 
         // Sort all candidates by distance
-        self.candidates.sort_by(|a, b| a.compare(b));
+        self.candidates.sort_unstable_by(|a, b| a.compare(b));
 
         let mut non_dup_count = 0;
         let mut total_count = 0;
@@ -504,7 +593,6 @@ impl SearchSet {
             }
             total_count += 1;
         }
-
         (non_dup_count, total_count - non_dup_count)
     }
 }
@@ -556,6 +644,22 @@ mod tests {
 
         assert_eq!(Ordering::Less, r3.compare(&r4));
         assert_eq!(Ordering::Greater, r4.compare(&r3));
+    }
+
+    #[test]
+    fn test_search_result_compare_is_total_order_for_nan() {
+        // Prefer numeric distances over NaN distances, even if the NaN result has a
+        // smaller key.
+        let nan = create_result(f64::NAN, 0.0, 1, 0);
+        let zero = create_result(0.0, 0.0, 1, 1);
+
+        let mut results = [nan, zero];
+        results.sort();
+
+        assert_eq!(
+            results.last().unwrap().child_key,
+            ChildKey::VectorKey(Bytes::from(vec![1]))
+        );
     }
 
     #[test]
@@ -668,6 +772,31 @@ mod tests {
         assert_eq!(result3.child_key, results[0].child_key);
         assert_eq!(result1.child_key, results[1].child_key);
         assert_eq!(result4.child_key, results[2].child_key);
+    }
+
+    #[test]
+    fn test_pop_results_no_extra_expands_prefix_for_duplicates() {
+        let result1 = create_result(1.0, 0.0, 100, 10);
+        let result2 = create_result(2.0, 0.0, 100, 20);
+        let result3 = create_result(3.0, 0.0, 100, 30);
+
+        let mut search_set = SearchSet {
+            max_results: 2,
+            max_extra_results: 0,
+            ..Default::default()
+        };
+        search_set.add_all(vec![
+            result1.clone(),
+            result1.clone(),
+            result1.clone(),
+            result2.clone(),
+            result3,
+        ]);
+
+        let results = search_set.pop_results();
+        assert_eq!(2, results.len());
+        assert_eq!(result1.child_key, results[0].child_key);
+        assert_eq!(result2.child_key, results[1].child_key);
     }
 
     #[test]
@@ -953,6 +1082,23 @@ mod tests {
         ]);
         let results = search_set.pop_results();
         assert_eq!(3, results.len());
+    }
+
+    #[test]
+    fn test_pop_best_result_drains_remaining_duplicates() {
+        let result = create_result(1.0, 0.0, 100, 10);
+        let mut search_set = SearchSet {
+            max_results: 3,
+            max_extra_results: 0,
+            ..Default::default()
+        };
+
+        // Leave a trailing duplicate that will be filtered by the deduper on
+        // the second pop.
+        search_set.add_all(vec![result.clone(), result]);
+        assert!(search_set.pop_best_result().is_some());
+        assert!(search_set.pop_best_result().is_none());
+        assert_eq!(0, search_set.count());
     }
 
     #[test]

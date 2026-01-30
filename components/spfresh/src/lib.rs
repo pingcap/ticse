@@ -34,8 +34,11 @@ pub mod kv_txn_client;
 /// TiKV-backed implementation of the [`store::Store`] trait.
 pub mod kvstore;
 mod kvtxn;
+// Prometheus metrics for this crate.
+mod metrics;
 /// In-memory representation of a partition (metadata + vectors).
 pub mod partition;
+mod partition_cache;
 /// Persisted partition metadata and split/merge state machine.
 pub mod partition_meta;
 /// Random orthogonal transform (ROT) for storage/search space.
@@ -48,9 +51,14 @@ pub mod searcher;
 pub mod store;
 /// Store-specific error types and conversions.
 pub mod store_error;
+#[cfg(test)]
+/// Shared unit-test helpers reused across `src` test modules.
+pub mod test_util;
 /// Transaction abstraction used by the store and index.
 pub mod txn;
 /// Vector types and distance metric helpers.
 pub mod vector;
 
+pub use encoding::encode_index_key_prefix;
+pub use partition_cache::PartitionCacheConfig;
 pub use vector::{DistanceMetric, Vector, VectorRef};

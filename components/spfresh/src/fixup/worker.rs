@@ -46,7 +46,10 @@
 // can be resumed and the test can validate it handles the interference as
 // expected.
 
-use std::{fmt::Display, sync::Arc};
+use std::{
+    fmt::Display,
+    sync::{Arc, Weak},
+};
 
 use rand::{SeedableRng, rngs::StdRng};
 use slog_global::error;
@@ -70,7 +73,7 @@ pub struct FixupWorker {
     /// `fp` points back to the processor that spawned this worker.
     pub(crate) fp: Arc<FixupProcessor>,
     /// `index` points back to the vector index to which fixups are applied.
-    pub(crate) index: Arc<Index>,
+    pub(crate) index: Weak<Index>,
     pub(crate) rng: StdRng,
 
     /// `single_step`, if true, causes split and merge fixups to abort after
@@ -96,16 +99,16 @@ impl Display for FixupError {
     }
 }
 
+impl std::error::Error for FixupError {}
+
 pub type FixupResult<T> = std::result::Result<T, FixupError>;
 
 /// Maps store-layer errors to fixup control-flow errors.
 pub fn map_store_error(err: store_error::Error) -> FixupError {
     match err {
-        store_error::Error::ConditionFailed => {
-            FixupError::Aborted("partition metadata changed concurrently".to_string())
-        }
-        store_error::Error::PartitionNotFound => {
-            FixupError::Aborted("partition not found".to_string())
+        store_error::Error::ConditionFailed(reason) => FixupError::Aborted(reason.to_string()),
+        store_error::Error::PartitionNotFound(partition_key) => {
+            FixupError::Aborted(format!("partition {partition_key} not found"))
         }
         _ => FixupError::StoreError(err),
     }
@@ -113,19 +116,27 @@ pub fn map_store_error(err: store_error::Error) -> FixupError {
 
 impl FixupWorker {
     /// `new` returns a new worker for the given processor.
-    pub fn new(fp: Arc<FixupProcessor>) -> Self {
-        let index = fp.index.upgrade().expect("index should still be alive");
+    pub fn new(fp: Arc<FixupProcessor>) -> Option<Self> {
+        // Ensure the index is still alive when the worker is created.
+        let _ = fp.index.upgrade()?;
+        let index = fp.index.clone();
         let rng = if fp.seed != 0 {
             StdRng::seed_from_u64(fp.seed)
         } else {
             StdRng::from_entropy()
         };
-        Self {
+        Some(Self {
             index,
             fp,
             rng,
             single_step: false,
-        }
+        })
+    }
+
+    pub(crate) fn upgrade_index(&self) -> FixupResult<Arc<Index>> {
+        self.index.upgrade().ok_or_else(|| {
+            FixupError::Aborted("index has been dropped, aborting fixup".to_string())
+        })
     }
 
     /// `start` continually processes queued fixups until a shutdown signal is
@@ -149,6 +160,18 @@ impl FixupWorker {
 
             self.single_step = next.single_step;
 
+            let key = next.cached_key.clone();
+            let guard = FixupCleanupGuard {
+                fp: self.fp.clone(),
+                key,
+            };
+
+            // Abort promptly if the index has been dropped.
+            if self.index.upgrade().is_none() {
+                guard.finish(next).await;
+                break;
+            }
+
             let result = match next.typ {
                 FixupType::Split => {
                     self.split_partition(next.parent_partition_key, next.partition_key)
@@ -160,22 +183,60 @@ impl FixupWorker {
             if let Err(e) = result {
                 // This is a background task, so just log error and continue.
                 // TODO: Create a backoff mechanism so that bugs don't cause rapid retries.
-                error!("{:?}", e);
+                error!(
+                    "fixup failed";
+                    "fixup_type" => format!("{:?}", next.typ),
+                    "partition_key" => next.partition_key,
+                    "parent_partition_key" => next.parent_partition_key,
+                    "single_step" => next.single_step,
+                    "err" => format!("{:?}", e),
+                );
             }
 
             // Delete already-processed fixup from its pending map, even if the fixup
             // failed, in order to avoid looping over the same fixup.
-            self.fp.remove_fixup(next).await;
+            guard.finish(next).await;
         }
     }
 
     /// gets the partition with the given key.
     pub async fn get_partition(&self, p_key: PartitionKey) -> FixupResult<Option<Partition>> {
-        let res = self.index.store.try_get_partition(p_key).await;
+        let index = self.upgrade_index()?;
+        let res = index.store.try_get_partition(p_key).await;
         match res {
             Ok(partition) => Ok(Some(partition)),
-            Err(store_error::Error::PartitionNotFound) => Ok(None),
+            Err(store_error::Error::PartitionNotFound(_)) => Ok(None),
             Err(e) => Err(FixupError::StoreError(e)),
         }
+    }
+}
+
+struct FixupCleanupGuard {
+    fp: Arc<FixupProcessor>,
+    key: Option<crate::fixup::processor::FixupKey>,
+}
+
+impl FixupCleanupGuard {
+    async fn finish(mut self, fixup: crate::fixup::processor::Fixup) {
+        self.key.take();
+        self.fp.remove_fixup(fixup).await;
+    }
+}
+
+impl Drop for FixupCleanupGuard {
+    // If a worker panics after receiving a fixup from the queue, the fixup is
+    // effectively dropped. We intentionally do *not* requeue it, but we must
+    // still clean up `FixupProcessor` accounting to avoid permanently blocking
+    // `process()` or future enqueues due to deduplication.
+    //
+    // Drop cannot `await`, so we spawn an async cleanup task.
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let fp = self.fp.clone();
+        tokio::spawn(async move {
+            fp.abandon_fixup(key).await;
+        });
     }
 }

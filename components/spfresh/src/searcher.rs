@@ -87,11 +87,11 @@ impl Searcher {
                     Some(
                         match ctx
                             .txn
-                            .get_partition_metadata(ROOT_KEY, false /* for_update */)
+                            .get_partition_centroid(ROOT_KEY, false /* for_update */)
                             .await
                         {
-                            Ok(metadata) => metadata.centroid,
-                            Err(Error::PartitionNotFound) => {
+                            Ok(centroid) => centroid,
+                            Err(Error::PartitionNotFound(_)) => {
                                 Vector::copy_from_f32(ctx.query.transformed().data())
                             }
                             Err(e) => return Err(e),
@@ -308,30 +308,21 @@ impl Searcher {
     }
 }
 
-enum FixupRequest {
-    Split {
-        parent_partition_key: PartitionKey,
-        partition_key: PartitionKey,
-    },
-    Merge {
-        parent_partition_key: PartitionKey,
-        partition_key: PartitionKey,
-    },
-}
-
-/// Updates search stats, prunes candidates, and determines fixups based on the
+/// Updates search stats, prunes candidates, and schedules fixups based on the
 /// searched partitions.
-fn process_search_results(
+async fn process_search_results(
     idx: &Index,
-    ctx: &Context<'_>,
+    temp_to_search: &[PartitionToSearch],
+    for_delete: bool,
+    target_level: Level,
+    allow_fixups: bool,
     global_search_set: &mut SearchSet,
     level_searcher: &mut LevelSearcher,
     parent_results: &[SearchResult],
-) -> Result<(Level, Vec<FixupRequest>)> {
+) -> Result<Level> {
     let mut level = level_searcher.level;
-    let mut fixups = Vec::new();
 
-    for (i, to_search) in ctx.temp_to_search.iter().enumerate() {
+    for (i, to_search) in temp_to_search.iter().enumerate() {
         let partition_key = to_search.key;
         let count = to_search.count;
 
@@ -356,14 +347,13 @@ fn process_search_results(
         // possible to do here for the insert case, because we do not actually search
         // the partition in which to insert; we only search its parent and never get the
         // metadata for the insert partition itself.
-        if ctx.for_delete && ctx.level == level && to_search.state_details.state.can_skip_remove() {
+        if for_delete && target_level == level && to_search.state_details.state.can_skip_remove() {
             level_searcher.search_set.remove_by_parent(partition_key);
         }
 
-        if ctx.options.allow_fixups {
+        if allow_fixups {
             let state = &to_search.state_details;
-            let need_split = count > idx.options.max_partition_size
-                || state.maybe_split_stalled(idx.options.stalled_op_timeout);
+            let need_split = idx.should_enqueue_split_fixup(state, count);
             // let mut need_merge = count < idx.options.min_partition_size
             //     && parent_results.len() > 1
             //     && state.state.allow_merge();
@@ -372,57 +362,23 @@ fn process_search_results(
             // TODO: support merge
             let need_merge = false;
 
+            let parent_partition_key = parent_results[i].parent_partition_key;
             if need_split {
-                fixups.push(FixupRequest::Split {
-                    parent_partition_key: parent_results[i].parent_partition_key,
-                    partition_key,
-                });
-            } else if need_merge {
-                fixups.push(FixupRequest::Merge {
-                    parent_partition_key: parent_results[i].parent_partition_key,
-                    partition_key,
-                });
-            }
-        }
-    }
-
-    level_searcher.level = level;
-    Ok((level, fixups))
-}
-
-/// Applies requested fixups (split/merge) in the background.
-async fn apply_fixups(idx: &Index, fixups: Vec<FixupRequest>) {
-    for fixup in fixups {
-        match fixup {
-            FixupRequest::Split {
-                parent_partition_key,
-                partition_key,
-            } => {
                 idx.add_split(parent_partition_key, partition_key, false)
                     .await;
-            }
-            FixupRequest::Merge {
-                parent_partition_key,
-                partition_key,
-            } => {
+            } else if need_merge {
                 idx.add_merge(parent_partition_key, partition_key, false)
                     .await;
             }
         }
     }
+
+    level_searcher.level = level;
+    Ok(level)
 }
 
 /// Converts leaf search results back into original vector space if requested.
-fn maybe_unrandomize_results(
-    idx: &Index,
-    level: Level,
-    return_original_vectors: bool,
-    search_set: &mut SearchSet,
-) -> Result<()> {
-    if !return_original_vectors || level != LEAF_LEVEL {
-        return Ok(());
-    }
-
+fn unrandomize_results(idx: &Index, search_set: &mut SearchSet) -> Result<()> {
     let mut scratch = Vec::<f32>::new();
     for candidate in search_set.candidates_mut() {
         if let ChildKey::VectorKey(_) = candidate.child_key {
@@ -445,15 +401,6 @@ fn maybe_unrandomize_results(
     Ok(())
 }
 
-/// Optionally schedules fixups discovered during the search.
-fn maybe_apply_fixups(idx: &Index, fixups: Vec<FixupRequest>) -> crate::store::BoxFuture<'_, ()> {
-    if !fixups.is_empty() {
-        Box::pin(apply_fixups(idx, fixups))
-    } else {
-        Box::pin(async move {})
-    }
-}
-
 /// Searches the child partitions of `parent_results` and populates
 /// `level_searcher.search_set`.
 async fn search_child_partitions(
@@ -463,23 +410,15 @@ async fn search_child_partitions(
     level_searcher: &mut LevelSearcher,
     parent_results: &[SearchResult],
 ) -> Result<Level> {
-    if parent_results.is_empty() {
+    let to_search_len = parent_results.len();
+    if to_search_len == 0 {
         return Ok(INVALID_LEVEL);
     }
 
-    ctx.ensure_temp_to_search_len(parent_results.len());
-    for (i, parent_result) in parent_results.iter().enumerate() {
-        let partition_key = match parent_result.child_key {
-            ChildKey::PartitionKey(pk) => pk,
-            ChildKey::VectorKey(_) => {
-                return Err(Error::Other(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "expected partition child key",
-                ))));
-            }
-        };
-
-        ctx.temp_to_search[i] = PartitionToSearch {
+    ctx.ensure_temp_to_search_len(to_search_len);
+    for (to_search, parent_result) in ctx.temp_to_search.iter_mut().zip(parent_results) {
+        let partition_key = parent_result.child_key.to_partition_key()?;
+        *to_search = PartitionToSearch {
             key: partition_key,
             // For inserts, routing only needs centroids. The root may temporarily
             // be a leaf, so explicitly skip its leaf entries here.
@@ -499,17 +438,22 @@ async fn search_child_partitions(
         )
         .await?;
 
-    let (level, fixups) =
-        process_search_results(idx, ctx, global_search_set, level_searcher, parent_results)?;
-    maybe_apply_fixups(idx, fixups).await;
+    let level = process_search_results(
+        idx,
+        &ctx.temp_to_search,
+        ctx.for_delete,
+        ctx.level,
+        ctx.options.allow_fixups,
+        global_search_set,
+        level_searcher,
+        parent_results,
+    )
+    .await?;
     let return_original_vectors = level_searcher.search_set.return_original_vectors
         && level_searcher.search_set.include_vectors;
-    maybe_unrandomize_results(
-        idx,
-        level,
-        return_original_vectors,
-        &mut level_searcher.search_set,
-    )?;
+    if return_original_vectors && level == LEAF_LEVEL {
+        unrandomize_results(idx, &mut level_searcher.search_set)?;
+    }
 
     Ok(level)
 }
@@ -666,7 +610,7 @@ impl LevelSearcher {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::HashSet, sync::Arc, time::Duration};
 
     use bytes::Bytes;
 
@@ -675,21 +619,13 @@ mod tests {
         DistanceMetric, Vector, VectorRef,
         childkey::ChildKey,
         fixup::processor::FixupType,
-        index::{Context, Index, IndexOptions, SearchOptions},
-        kv_client_mock::MockKvTxnClient,
+        index::{Context, Index, IndexOptions},
         kvstore::KvStore,
         partition_meta::{INVALID_KEY, LEAF_LEVEL, PartitionMetadata, SECOND_LEVEL},
         rot::{QueryVector, RandomOrthoTransformer, RotAlgorithm},
         store::Store,
+        test_util::new_mock_store_arc,
     };
-
-    async fn new_mock_store() -> Arc<KvStore> {
-        let mock_client = MockKvTxnClient::new();
-        let store = KvStore::new(Box::new(mock_client), 1, 1, 1, 2)
-            .await
-            .unwrap();
-        Arc::new(store)
-    }
 
     async fn create_leaf_partition(
         store: &Arc<KvStore>,
@@ -772,7 +708,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_returns_batches_and_allows_dups_across_batches() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -812,12 +748,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(1),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -845,6 +777,7 @@ mod tests {
                             .windows(2)
                             .all(|w| w[0].query_distance <= w[1].query_distance)
                     );
+                    assert!(!batch1.iter().any(|r| r.child_key == unique2_key));
 
                     // Batch 2 should allow duplicates across batches.
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
@@ -863,6 +796,24 @@ mod tests {
                     // The shared key should appear again in batch 2.
                     assert!(batch1.iter().any(|r| r.child_key == shared_key));
                     assert!(batch2.iter().any(|r| r.child_key == shared_key));
+                    assert!(batch2.iter().any(|r| r.child_key == unique2_key));
+
+                    // Recall should improve after consuming an additional batch.
+                    let expected_top3: HashSet<ChildKey> =
+                        vec![shared_key.clone(), unique1_key.clone(), unique2_key.clone()]
+                            .into_iter()
+                            .collect();
+                    let batch1_keys: HashSet<ChildKey> =
+                        batch1.iter().map(|r| r.child_key.clone()).collect();
+                    let recall1 = expected_top3.intersection(&batch1_keys).count() as f64 / 3.0;
+                    let mut two_batch_keys = batch1_keys;
+                    two_batch_keys.extend(batch2.iter().map(|r| r.child_key.clone()));
+                    let recall2 = expected_top3.intersection(&two_batch_keys).count() as f64 / 3.0;
+                    assert!(
+                        recall2 > recall1,
+                        "expected recall to improve after 2nd batch"
+                    );
+                    assert_eq!(recall2, 1.0);
 
                     // Done.
                     assert!(!searcher.next(&index, &mut ctx, &mut search_set).await?);
@@ -875,7 +826,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_skips_excluded_partitions() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -907,12 +858,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(1),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -939,7 +886,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_drops_vectors_from_routing_results() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -973,12 +920,8 @@ mod tests {
                 move |txn| {
                     Box::pin(async move {
                         let qv = create_test_query_vector(&[0.0, 0.0]);
-                        let mut ctx = Context::new(
-                            txn,
-                            DistanceMetric::L2Squared,
-                            LEAF_LEVEL,
-                            SearchOptions::new(1),
-                        );
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        ctx.options.base_beam_size = 1;
                         ctx.query = qv;
 
                         let mut search_set = SearchSet::new();
@@ -1010,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_handles_root_adding_level_state() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1050,12 +993,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(2),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -1088,7 +1027,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_insert_root_leaf_returns_root_partition() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1103,12 +1042,7 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        SECOND_LEVEL,
-                        SearchOptions::new(1),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, SECOND_LEVEL);
                     ctx.for_insert = true;
                     ctx.query = qv;
 
@@ -1134,7 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_errors_on_child_level_mismatch() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1173,12 +1107,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(2),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -1198,7 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_handles_root_draining_for_split_state() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1252,12 +1182,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(2),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -1289,7 +1215,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_delete_skips_partitions_that_disallow_remove() {
-        let store = new_mock_store().await;
+        let store = new_mock_store_arc(2).await;
         let index = Index::new(
             store.clone(),
             2,
@@ -1333,12 +1259,8 @@ mod tests {
             .run_transaction_typed(move |txn| {
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(2),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 2;
                     ctx.query = qv;
                     ctx.for_delete = true;
 
@@ -1365,9 +1287,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_searcher_enqueues_split_fixup_for_oversized_partition() {
-        let store = new_mock_store().await;
-        let mut options = IndexOptions::new_deterministic(false, 0);
+        let store = new_mock_store_arc(2).await;
+        // Use deterministic mode with no background workers so we can observe
+        // queued fixups via `next_fixup()` without racing a worker.
+        let mut options = IndexOptions::new_deterministic(true, 0);
         options.max_partition_size = 2;
+        options.min_partition_size = 2;
         let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, options)
             .await
             .unwrap();
@@ -1392,12 +1317,8 @@ mod tests {
                 let index = index_for_txn.clone();
                 Box::pin(async move {
                     let qv = create_test_query_vector(&[0.0, 0.0]);
-                    let mut ctx = Context::new(
-                        txn,
-                        DistanceMetric::L2Squared,
-                        LEAF_LEVEL,
-                        SearchOptions::new(1),
-                    );
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
                     let mut search_set = SearchSet::new();
@@ -1413,12 +1334,27 @@ mod tests {
             .await
             .unwrap();
 
-        let fixup = tokio::time::timeout(Duration::from_millis(50), index.fixups().next_fixup())
+        assert_eq!(index.pending_fixup_count(), 1);
+
+        let (close_tx, close_rx) = tokio::sync::watch::channel(());
+        let fp = index.fixups_arc();
+        let process_task = tokio::spawn(async move {
+            fp.process(close_rx).await;
+        });
+        tokio::task::yield_now().await;
+
+        let fixup = tokio::time::timeout(Duration::from_secs(1), index.fixups().next_fixup())
             .await
             .expect("timed out waiting for fixup")
             .expect("expected split fixup");
         assert_eq!(fixup.typ, FixupType::Split);
         assert_eq!(fixup.partition_key, leaf_pk);
         index.fixups().remove_fixup(fixup).await;
+
+        let _ = close_tx;
+        tokio::time::timeout(Duration::from_secs(1), process_task)
+            .await
+            .expect("process should return after fixup removal")
+            .unwrap();
     }
 }

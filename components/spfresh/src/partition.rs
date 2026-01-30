@@ -105,6 +105,17 @@ impl Partition {
         &self.vectors
     }
 
+    /// Takes ownership of all vectors and child keys in this partition,
+    /// leaving it empty.
+    ///
+    /// The returned vectors and child keys preserve one-to-one ordering.
+    pub fn take_vectors_and_child_keys(&mut self) -> (Vec<Vector>, Vec<ChildKey>) {
+        (
+            std::mem::take(&mut self.vectors),
+            std::mem::take(&mut self.child_keys),
+        )
+    }
+
     /// add the given vector as part of this partition. If a vector with
     /// the same key is already in the partition, update its value if
     /// "overwrite" is true, else no-op. Return true if no duplicate was

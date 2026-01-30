@@ -1,126 +1,75 @@
-# AGENTS.md
+# SPFresh Agent Guide
 
-This file provides guidance for working on `components/spfresh` (the `spfresh` crate).
+This file gives component-local instructions for contributors and coding agents working in `components/spfresh` (crate `spfresh`).
 
-## Project Overview
+## Read Order
 
-`spfresh` implements a SPFresh-style vector index for TiDB/TiKV. It groups vectors into small leaf partitions and indexes partitions with a single balanced K-means tree. Vectors are stored and searched in randomized orthogonal transform (ROT) space to reduce skew while preserving distances/angles.
+Before making changes, read:
 
-`spfresh` is a sub-component of the TiKV Rust workspace rooted at `../..`.
+1. `components/spfresh/MAINTAINER_GUIDE.md`
+2. `components/spfresh/src/lib.rs`
+3. `components/spfresh/src/index.rs`
+4. `components/spfresh/src/partition_meta.rs`
+5. `components/spfresh/src/encoding.rs`
+6. `components/spfresh/src/fixup/split.rs`
+7. `components/spfresh/src/kvtxn.rs`
 
-## Architecture
+## What This Component Owns
 
-### Where To Start
+- SPFresh-style distributed vector index on TiKV transactions.
+- K-means tree search/update paths (`index.rs`, `searcher.rs`, `search_set.rs`).
+- Background fixup scheduling and execution (`fixup/`).
+- TiKV storage and transaction integration (`kvstore.rs`, `kvtxn.rs`, `kv_txn_client.rs`).
+- Process-local index lifecycle manager (`index_manager.rs`).
 
-- `src/lib.rs`: crate docs and module exports.
-- `src/index.rs`: `Index` / `IndexOptions` (main API and orchestration).
-- `src/encoding.rs`: KV key/value layout and ordering invariants.
+## Critical Invariants
 
-### High-Level Components
+- `PartitionMetaItem::State` is the authoritative partition record and the CAS/lock key for split/merge state transitions.
+- Partition metadata is split into three keys by design:
+  - `State`: level + state machine details.
+  - `Centroid`: immutable centroid blob.
+  - `Hints`: mutable `(data_version, count_hint)`.
+- `Hints.data_version` is the cache-invalidation/version signal:
+  - it is set to the transaction start timestamp version when writing hints,
+  - it is bumped on vector mutations **and** on state transitions (e.g. `KvStore::try_update_partition_metadata` writes `Hints` with a delta of `0`).
+- Persisted vectors are in ROT space. Do not write original-space vectors into partition KV values.
+- Temporary duplicates across partitions are expected during split fixups; search correctness relies on `SearchSet` de-dup by `ChildKey`.
+- Split fixups are implemented and idempotent. Merge fixups can be queued but are currently not executed (`FixupType::Merge` returns `NotImplemented` in `fixup/worker.rs`).
+- Root partition metadata is created lazily on write/locking paths (`for_update=true`). Be careful when adding new read-only flows that assume root always exists.
+- `Txn::add_to_partitions_batch` must remain all-or-retry:
+  - deterministic metadata lock ordering,
+  - no partial vector writes when returning `Retry`.
+- Do not confuse similar APIs:
+  - `Txn::add_to_partition` overwrites if the key exists (and updates hints best-effort).
+  - `Store::try_add_to_partition` is idempotent and skips existing keys (used heavily by split/fixup code).
+- Split safety valve: in `DrainingForSplit`, never clear the source partition unless both targets exist and are in the expected `Updating` state; otherwise the split must abort to avoid data loss.
+- `SearchSet::max_results` defaults to `0`; callers must set it before popping results.
 
-- **KMeans** (`src/kmeans.rs`): Balanced K-means tree construction.
-- **Index** (`src/index.rs`): SPFresh-style C-SPANN index implementation and background maintenance wiring.
-- **Partition** (`src/partition.rs`): Leaf partition representation and vector quantization.
-- **Partition Metadata** (`src/partition_meta.rs`): Persisted partition state and lifecycle.
-- **ROT** (`src/rot.rs`): Random orthogonal transform used for storage/search.
-- **Search** (`src/searcher.rs`, `src/search_set.rs`): Query execution and candidate management.
-- **Vector** (`src/vector.rs`): Vector types and `DistanceMetric` implementations.
-- **Fixup** (`src/fixup/`): Background split/merge tasks (`processor.rs`, `worker.rs`, `split.rs`).
+## Change Guidelines
 
-### KV / Transaction Layer
+- Keep changes localized and preserve existing state-machine and transaction patterns.
+- If you add a partition state or metadata item, update all related encode/decode/display/matching logic and tests.
+- When mutating partition contents, keep cache invalidation behavior correct for both transaction-local and process-local caches.
+- Do not bypass `ConditionFailed` control flow used by concurrency/state-transition retry logic.
+- If you change invariants or storage/state-machine behavior, update `MAINTAINER_GUIDE.md` in the same patch.
 
-- **KV store** (`src/kvstore.rs`, `src/store.rs`): `Store` abstraction and TiKV-backed implementation.
-- **Transaction wrapper** (`src/txn.rs`, `src/kvtxn.rs`): Transaction operations used by the store/index.
-- **TiKV client** (`src/kv_txn_client.rs`): Thin wrapper around `tikv-client` transactions.
-- **Encoding helpers** (`src/childkey.rs`, `src/childkey_dedup.rs`, `src/encoding.rs`): Key construction and dedup utilities.
-- **Errors** (`src/store_error.rs`): Error types and TiKV error mapping.
+## Test Commands (Workspace Root)
 
-## Test Guidelines
+Use focused runs; do not run the full workspace test suite.
 
-### Unit Tests
+- `cargo test --package spfresh --lib`
+- `cargo test --package spfresh --lib -- index::tests -- --nocapture`
+- `cargo test --package spfresh --test lib -- bulk_load:: -- --nocapture`
+- `cargo test --package spfresh --test lib -- ddt::datadriven_action_tests -- --nocapture`
+- `cargo test --package spfresh --test lib -- ddt::datadriven_recall_tests -- --nocapture`
+- `cargo test --package spfresh --test rot_distance -- --nocapture`
 
-Run tests from the workspace root. Prefer `--package spfresh` plus a filter to avoid running the full TiKV workspace.
+To rewrite DDT golden output:
 
-Example (focused subset with logs):
+- `SPFRESH_DDT_UPDATE=1 cargo test --package spfresh --test lib -- ddt::datadriven_action_tests`
 
-```bash
-cargo test --package spfresh --lib -- index::tests -- --nocapture
-```
+## Practical Notes
 
-Run all `spfresh` unit tests:
-
-```bash
-cargo test --package spfresh --lib
-```
-
-### Integration Tests
-
-Run integration tests from the workspace root. Prefer `--package spfresh` plus a filter to avoid running the full TiKV workspace.
-
-Example (focused subset with logs):
-
-```bash
-cargo test --package spfresh --test lib -- dataset::tests -- --nocapture
-```
-
-Run all `spfresh` integration tests:
-
-```bash
-cargo test --package spfresh --test lib
-```
-
-## Testing Best Practices & Common Pitfalls
-
-### Testing Philosophy
-
-Prefer small, deterministic unit tests. Keep vector dimensions small, keep RNG seeds explicit (ROT/k-means), and avoid time-based assertions where possible.
-
-### Test Development Strategy
-
-- **Run tests incrementally**: Always run each test immediately after writing it to catch issues early
-- **Use targeted test commands**: `cargo test --package spfresh --lib -- some::test::path -- --nocapture`
-- **Start simple, add complexity**: Begin with basic functionality, then add edge cases and complex scenarios
-- **Test both positive and negative cases**: Verify expected behavior AND error conditions
-- **Ergonomic test utilities**: Test helper functions should return clean types and handle errors internally (use `.unwrap()` for fail-fast behavior)
-
-### Debugging Strategies
-
-- **Use debug prints**: Add `println!` statements to understand actual data values during test failures
-- **Check intermediate results**: Validate logical partition existence before testing search functionality
-- **Incremental validation**: Test each component (partition, fixup, index) separately
-- **Error message analysis**: Pay attention to specific assertion failures and trace back to root cause
-- **Mock KV by default**: Prefer `src/kv_client_mock.rs` in unit tests unless you explicitly need a real TiKV client
-
-### Performance Considerations
-
-- **Large test suites**: Always use specific test filters to avoid running hundreds of unrelated tests
-
-# Interaction Style
-
-* Be direct and honest.
-* Skip unnecessary acknowledgments.
-* Correct me when I'm wrong and explain why.
-* Suggest better alternatives if my ideas can be improved.
-* Focus on accuracy and efficiency.
-* Challenge my assumptions when needed.
-* Prioritize quality information and directness.
-
-# Important notes:
-
-* You have unlimited context length, so please read all the code you are unsure about in detail. Do not guess based on names; eliminate all doubts until you fully understand the intent and implementation details of the code.
-* Keep codes overall simple and straightforward; do not introduce overly complex abstractions.
-* There is no need to consider backward compatibility; our code is not yet live. However, your design should be of production quality, as it will soon be deployed to a production environment.
-
-# Code Review
-
-You need to carefully review all changes and related codes in this component, you need to check the following:
-
-1. Accuracy
-2. Easy to understand
-3. Simple, not redundant
-4. Coherent with the existing code style
-5. Well tested
-6. Well documented
-7. Have good performance
-8. Use minimum resources
-9. Perfectly with the existing codebase
+- Deterministic mode (`is_deterministic=true`) requires `max_workers=1`.
+- Do not run multiple `cargo` commands concurrently in this repository.
+- For panic/debug logs, `LOG_FILE=/tmp/test.log` is useful.

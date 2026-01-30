@@ -71,15 +71,15 @@ pub(super) fn fmt_f64(v: f64, decimals: usize) -> String {
     }
     let scale = 10_f64.powi(decimals as i32);
     let rounded = (v * scale).round() / scale;
-    if (rounded - rounded.round()).abs() < 1e-9 {
-        return format!("{}", rounded.round() as i64);
-    }
     let mut s = format!("{:.*}", decimals, rounded);
     while s.contains('.') && s.ends_with('0') {
         s.pop();
     }
     if s.ends_with('.') {
         s.pop();
+    }
+    if s == "-0" {
+        return "0".to_string();
     }
     s
 }
@@ -146,11 +146,7 @@ pub(super) fn brute_force_topk(
             (dist, format!("vec{}", i).into_bytes())
         })
         .collect();
-    scored.sort_by(|(da, ka), (db, kb)| {
-        da.partial_cmp(db)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| ka.cmp(kb))
-    });
+    scored.sort_by(|(da, ka), (db, kb)| da.total_cmp(db).then_with(|| ka.cmp(kb)));
     scored.truncate(k);
     Ok(scored.into_iter().map(|(_, k)| k).collect())
 }
@@ -176,9 +172,11 @@ mod tests {
         assert_eq!(fmt_f64(1.0, 4), "1");
         assert_eq!(fmt_f64(1.23456, 4), "1.2346");
         assert_eq!(fmt_f64(1.2300, 4), "1.23");
+        assert_eq!(fmt_f64(-0.0, 4), "0");
         assert_eq!(fmt_f64(f64::NAN, 4), "NaN");
         assert_eq!(fmt_f64(f64::INFINITY, 4), "inf");
         assert_eq!(fmt_f64(f64::NEG_INFINITY, 4), "-inf");
+        assert_eq!(fmt_f64(1e19, 4), "10000000000000000000");
 
         assert_eq!(fmt_vec(&[1.0, 2.0], 2), "[1, 2]");
     }

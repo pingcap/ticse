@@ -265,6 +265,11 @@ impl WorkerLimiter {
         let semaphore = self.vector_index_semaphore.clone();
         semaphore.try_acquire_owned()
     }
+
+    pub(crate) async fn acquire_vector_index_permit(&self) -> OwnedSemaphorePermit {
+        let semaphore = self.vector_index_semaphore.clone();
+        semaphore.acquire_owned().await.unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -408,10 +413,7 @@ mod tests {
             let worker_limiter = worker_limiter.clone();
             let vector_index_counter = vector_index_counter.clone();
             let handle = runtime.spawn(async move {
-                let Ok(_permit) = worker_limiter.try_acquire_vector_index_permit() else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    return;
-                };
+                let _permit = worker_limiter.acquire_vector_index_permit().await;
                 {
                     let mut guard = vector_index_counter.lock().unwrap();
                     guard.running += 1;

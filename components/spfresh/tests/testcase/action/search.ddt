@@ -96,16 +96,14 @@ vec6: [4, 9]
 ----
 • 1 [0, 0]
 │
-├───• 3 [4, 9]
-│   │
-│   ├───• vec3 [4, 9]
-│   └───• vec4 [4, 9]
-├───• 4 [4, 9]
+├───• 2 [4, 9]
 │   │
 │   ├───• vec1 [4, 9]
 │   └───• vec2 [4, 9]
-└───• 5 [4, 9]
+└───• 3 [4, 9]
     │
+    ├───• vec3 [4, 9]
+    ├───• vec4 [4, 9]
     ├───• vec5 [4, 9]
     └───• vec6 [4, 9]
 
@@ -118,8 +116,7 @@ search max-results=3
 vec1: 2
 vec2: 2
 vec3: 2
-vec4: 2
-4 leaf vectors, 7 vectors, 3 partitions
+6 leaf vectors, 8 vectors, 3 partitions
 
 # ----------------------------------------------------------------------
 # Search tree with duplicate keys. This can happen when a vector is updated in
@@ -169,18 +166,16 @@ vec6: [500, 500]
 ----
 • 1 [0, 0]
 │
-├───• 2 [50, 50]
+├───• 2 [400, 400]
 │   │
-│   ├───• vec1 [0, 0]
-│   └───• vec2 [100, 100]
-├───• 4 [250, 250]
-│   │
-│   ├───• vec3 [200, 200]
-│   └───• vec4 [300, 300]
-└───• 5 [450, 450]
+│   ├───• vec4 [300, 300]
+│   ├───• vec5 [400, 400]
+│   └───• vec6 [500, 500]
+└───• 3 [100, 100]
     │
-    ├───• vec5 [400, 400]
-    └───• vec6 [500, 500]
+    ├───• vec1 [0, 0]
+    ├───• vec2 [100, 100]
+    └───• vec3 [200, 200]
 
 # Delete all but one vector.
 delete not-found
@@ -192,25 +187,23 @@ vec5
 ----
 • 1 [0, 0]
 │
-├───• 2 [50, 50]
+├───• 2 [400, 400]
 │   │
-│   ├───• vec1 [MISSING]
-│   └───• vec2 [MISSING]
-├───• 4 [250, 250]
-│   │
-│   ├───• vec3 [MISSING]
-│   └───• vec4 [MISSING]
-└───• 5 [450, 450]
+│   ├───• vec4 [MISSING]
+│   ├───• vec5 [MISSING]
+│   └───• vec6 [500, 500]
+└───• 3 [100, 100]
     │
-    ├───• vec5 [MISSING]
-    └───• vec6 [500, 500]
+    ├───• vec1 [MISSING]
+    ├───• vec2 [MISSING]
+    └───• vec3 [MISSING]
 
 # Search for the vector that's farthest from vec6, so it's last in the result set.
 search max-results=1
 [0, 0]
 ----
 vec6: 500000
-6 leaf vectors, 9 vectors, 4 partitions
+6 leaf vectors, 8 vectors, 3 partitions
 
 # ----------------------------------------------------------------------
 # Search using Cosine distance metric.
@@ -258,7 +251,6 @@ search max-results=2 beam-size=1
 ----
 vec5: 0.0028
 vec10: 0.0136
-vec7: 0.0136
 3 leaf vectors, 8 vectors, 3 partitions
 
 # Search for closest vectors with beam-size=2.

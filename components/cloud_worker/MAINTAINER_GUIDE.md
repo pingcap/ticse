@@ -155,7 +155,8 @@ Key categories and why they exist:
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
-  - `worker_limiter` throttles concurrency globally and per keyspace.
+  - `coprocessor_limiter`, `compaction_limiter`, and `write_sst_limiter` throttle concurrency
+    (global + per-keyspace, plus vector-index permits) for their respective subsystems.
 - **Subsystem toggles**
   - `schema_manager.enabled`, `replication_worker.enabled`,
     `worker_scaler.run`, etc.
@@ -193,6 +194,7 @@ Important endpoints (high-level):
 - `/compact`: remote compaction entry point.
 - `/cdc/*`: CDC related requests delegated to replication worker.
 - `/load_data`: load data task management and ingestion.
+- `/vector_load`: vector index bulk ingestion (SPFresh).
 - `/txn_chunk`: transaction chunk creation for file-based transactions.
 - `/api/v1/backups`: list backups for native BR.
 - `/api/v1/restore_keyspace/*`: restore keyspace operations.

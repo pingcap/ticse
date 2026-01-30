@@ -6,8 +6,6 @@
 //! becomes too small, maintaining a minimum percentage of vectors in each
 //! cluster.
 
-use std::cmp::Ordering;
-
 use rand::{Rng, rngs::StdRng};
 
 use crate::{
@@ -172,6 +170,30 @@ impl BalancedKmeans {
         right_centroid: VectorRef<'_>,
         assignments: &mut [bool],
     ) -> usize {
+        Self::assign_partitions_with_metric(
+            self.distance_metric,
+            vectors,
+            left_centroid,
+            right_centroid,
+            assignments,
+        )
+    }
+
+    /// Assigns input vectors to left or right partition based on distance to
+    /// centroids.
+    ///
+    /// This is a non-random, pure assignment step that does not require a
+    /// `BalancedKmeans` instance. It is useful for callers that already have
+    /// centroids and only need balanced assignments.
+    ///
+    /// Returns the number of vectors assigned to the left partition.
+    pub fn assign_partitions_with_metric(
+        distance_metric: DistanceMetric,
+        vectors: &[Vector],
+        left_centroid: VectorRef<'_>,
+        right_centroid: VectorRef<'_>,
+        assignments: &mut [bool],
+    ) -> usize {
         let count = vectors.len();
         assert_eq!(
             assignments.len(),
@@ -184,7 +206,7 @@ impl BalancedKmeans {
         let mut temp_distances = Vec::with_capacity(count);
 
         let is_spherical = matches!(
-            self.distance_metric,
+            distance_metric,
             DistanceMetric::Cosine | DistanceMetric::InnerProduct
         );
 
@@ -225,8 +247,14 @@ impl BalancedKmeans {
                 )
             };
 
-            // Negative delta means closer to left centroid
-            let delta = left_dist - right_dist;
+            // Negative delta means closer to left centroid.
+            //
+            // Distances can become non-finite if inputs contain NaNs/Infs. Clamp
+            // to a neutral delta to keep comparisons and sorting total-order.
+            let mut delta = left_dist - right_dist;
+            if !delta.is_finite() {
+                delta = 0.0;
+            }
             temp_distances.push((delta, i));
 
             if delta < 0.0 {
@@ -247,7 +275,7 @@ impl BalancedKmeans {
         }
 
         // Rebalance by sorting vectors by distance preference
-        temp_distances.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        temp_distances.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         // Clamp partition size to maintain balance constraints
         let effective_left_count = if left_count < min_count {
@@ -494,6 +522,27 @@ mod tests {
         raw.chunks(dims)
             .map(|chunk| chunk.to_vec().into())
             .collect()
+    }
+
+    #[test]
+    fn test_assign_partitions_handles_nan_delta() {
+        let kmeans = BalancedKmeans {
+            max_iterations: 1,
+            rng: StdRng::seed_from_u64(0),
+            distance_metric: DistanceMetric::L2Squared,
+        };
+
+        let vectors = make_vectors(&[f32::NAN, 0.0], 1);
+        let left_centroid = VectorRef::from_f32(&[0.0]);
+        let right_centroid = VectorRef::from_f32(&[1.0]);
+
+        let mut assignments = vec![false; vectors.len()];
+        let left_count =
+            kmeans.assign_partitions(&vectors, left_centroid, right_centroid, &mut assignments);
+        let right_count = assignments.iter().filter(|&&is_right| is_right).count();
+
+        assert_eq!(left_count, 1);
+        assert_eq!(right_count, 1);
     }
 
     /// Generates random vectors for testing.

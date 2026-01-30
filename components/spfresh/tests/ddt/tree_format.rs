@@ -212,6 +212,8 @@ fn parse_state_details(s: &str) -> Result<PartitionStateDetails> {
     details.timestamp = std::time::SystemTime::UNIX_EPOCH;
 
     let (state_str, suffix) = s.split_once(':').unwrap_or((s, ""));
+    let state_str = state_str.trim();
+    let suffix = suffix.trim();
     let state = match state_str {
         "Ready" => PartitionState::Ready,
         "Splitting" => PartitionState::Splitting,
@@ -230,17 +232,19 @@ fn parse_state_details(s: &str) -> Result<PartitionStateDetails> {
     }
 
     if state == PartitionState::Updating {
-        details.source = suffix.parse::<u64>()?;
+        details.source = suffix.trim().parse::<u64>()?;
         return Ok(details);
     }
 
     let mut parts = suffix.split(',');
     if let Some(p1) = parts.next() {
+        let p1 = p1.trim();
         if !p1.is_empty() {
             details.target1 = p1.parse::<u64>()?;
         }
     }
     if let Some(p2) = parts.next() {
+        let p2 = p2.trim();
         if !p2.is_empty() {
             details.target2 = p2.parse::<u64>()?;
         }
@@ -324,6 +328,27 @@ mod tests {
             }
             NodeChild::Partition(_) => panic!("expected leaf vector child"),
         }
+    }
+
+    #[test]
+    fn test_parse_tree_state_details_tolerates_whitespace() {
+        let input = "\
+• 1 [0, 0]
+│
+└───• 2 [1, 1] (Splitting : 3 , 4)
+    │
+    └───• vec0 [1, 2]
+";
+
+        let tree = parse_tree_format(input).unwrap();
+        let child = match &tree.root.children[0] {
+            NodeChild::Partition(p) => p,
+            NodeChild::Vector { .. } => panic!("expected partition child"),
+        };
+        let details = child.state_details.as_ref().unwrap();
+        assert_eq!(details.state, PartitionState::Splitting);
+        assert_eq!(details.target1, 3);
+        assert_eq!(details.target2, 4);
     }
 
     #[test]

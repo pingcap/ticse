@@ -24,6 +24,22 @@ struct LastWrite {
     commit_ts: TsVersion,
 }
 
+#[derive(Debug, Clone)]
+struct VersionedValue {
+    commit_ts: TsVersion,
+    value: Option<Value>,
+}
+
+fn insert_versioned_value(
+    history: &mut BTreeMap<Key, Vec<VersionedValue>>,
+    key: Key,
+    versioned_value: VersionedValue,
+) {
+    let versions = history.entry(key).or_default();
+    let idx = versions.partition_point(|existing| existing.commit_ts <= versioned_value.commit_ts);
+    versions.insert(idx, versioned_value);
+}
+
 /// Process-local lock table for `get_for_update` / `batch_get_for_update`.
 ///
 /// This is a best-effort simulation of TiKV's pessimistic locking: only one
@@ -50,6 +66,25 @@ impl MockLockTable {
     }
 
     async fn lock_key(&self, txn_id: TxnId, key: &Key) -> Result<()> {
+        // Ensure that if the caller stops waiting (e.g. the future is dropped
+        // due to timeout/cancellation), we don't leave a stale wait-for edge
+        // behind. Stale edges can lead to false deadlock cycles and unbounded
+        // `waiting` growth.
+        struct WaitForCleanup<'a> {
+            waiting: &'a Mutex<BTreeMap<TxnId, WaitForInfo>>,
+            txn_id: TxnId,
+        }
+
+        impl Drop for WaitForCleanup<'_> {
+            fn drop(&mut self) {
+                self.waiting.lock().unwrap().remove(&self.txn_id);
+            }
+        }
+
+        let _cleanup = WaitForCleanup {
+            waiting: &self.waiting,
+            txn_id,
+        };
         loop {
             // Avoid missed wakeups by creating the waiter before checking the
             // condition.
@@ -59,11 +94,9 @@ impl MockLockTable {
                 match locked.get(key) {
                     None => {
                         locked.insert(key.clone(), txn_id);
-                        self.waiting.lock().unwrap().remove(&txn_id);
                         return Ok(());
                     }
                     Some(owner) if *owner == txn_id => {
-                        self.waiting.lock().unwrap().remove(&txn_id);
                         return Ok(());
                     }
                     Some(owner) => {
@@ -76,7 +109,6 @@ impl MockLockTable {
                         );
 
                         if find_deadlock_cycle(&waiting, txn_id).is_some() {
-                            waiting.remove(&txn_id);
                             return Err(deadlock_error(txn_id, *owner, key));
                         }
                     }
@@ -134,6 +166,7 @@ fn find_deadlock_cycle(
 #[derive(Debug)]
 pub struct MockKvClientTxn {
     data: Arc<Mutex<BTreeMap<Key, Value>>>,
+    history: Arc<Mutex<BTreeMap<Key, Vec<VersionedValue>>>>,
     clock: Arc<AtomicU64>,
     lock_table: Arc<MockLockTable>,
     last_writes: Arc<Mutex<BTreeMap<Key, LastWrite>>>,
@@ -149,6 +182,7 @@ impl MockKvClientTxn {
     /// Creates a new in-memory transaction over the shared `data` store.
     fn new(
         data: Arc<Mutex<BTreeMap<Key, Value>>>,
+        history: Arc<Mutex<BTreeMap<Key, Vec<VersionedValue>>>>,
         clock: Arc<AtomicU64>,
         lock_table: Arc<MockLockTable>,
         last_writes: Arc<Mutex<BTreeMap<Key, LastWrite>>>,
@@ -158,6 +192,7 @@ impl MockKvClientTxn {
     ) -> Self {
         Self {
             data,
+            history,
             clock,
             lock_table,
             last_writes,
@@ -273,8 +308,246 @@ fn deadlock_error(waiting_txn: TxnId, wait_for_txn: TxnId, key: &Key) -> Error {
     }
 }
 
+fn unsupported_in_snapshot(operation: &str) -> Error {
+    Error::Other(Box::new(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        format!("{operation} is not supported in snapshot transaction"),
+    )))
+}
+
+#[derive(Debug)]
+struct MockKvSnapshotTxn {
+    data: Arc<Mutex<BTreeMap<Key, Value>>>,
+    history: Arc<Mutex<BTreeMap<Key, Vec<VersionedValue>>>>,
+    read_ts: TsVersion,
+}
+
+impl MockKvSnapshotTxn {
+    fn new(
+        data: Arc<Mutex<BTreeMap<Key, Value>>>,
+        history: Arc<Mutex<BTreeMap<Key, Vec<VersionedValue>>>>,
+        read_ts: TsVersion,
+    ) -> Self {
+        Self {
+            data,
+            history,
+            read_ts,
+        }
+    }
+
+    fn value_at_read_ts(
+        key: &Key,
+        read_ts: TsVersion,
+        data: &BTreeMap<Key, Value>,
+        history: &BTreeMap<Key, Vec<VersionedValue>>,
+    ) -> Option<Value> {
+        if let Some(versions) = history.get(key) {
+            return versions
+                .iter()
+                .rev()
+                .find(|version| version.commit_ts <= read_ts)
+                .and_then(|version| version.value.clone());
+        }
+        data.get(key).cloned()
+    }
+
+    fn get_snapshot_value(&self, key: &Key) -> Option<Value> {
+        let data = self.data.lock().unwrap();
+        let history = self.history.lock().unwrap();
+        Self::value_at_read_ts(key, self.read_ts, &data, &history)
+    }
+
+    fn scan_visible_range(&self, range: &tikv_client::BoundRange, limit: usize) -> Vec<KvPair> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let data = self.data.lock().unwrap();
+        let history = self.history.lock().unwrap();
+        let start_bound = range.start_bound();
+        let end_bound = range.end_bound();
+
+        let mut data_iter = data.range((start_bound, end_bound)).peekable();
+        let mut history_iter = history.range((start_bound, end_bound)).peekable();
+        let mut out = Vec::with_capacity(limit);
+
+        while out.len() < limit {
+            let data_key = data_iter.peek().map(|(key, _)| *key);
+            let history_key = history_iter.peek().map(|(key, _)| *key);
+
+            let next_key = match (data_key, history_key) {
+                (Some(k1), Some(k2)) => {
+                    if k1 <= k2 {
+                        k1.clone()
+                    } else {
+                        k2.clone()
+                    }
+                }
+                (Some(k), None) | (None, Some(k)) => k.clone(),
+                (None, None) => break,
+            };
+
+            let data_entry = if data_key == Some(&next_key) {
+                data_iter.next()
+            } else {
+                None
+            };
+            let history_entry = if history_key == Some(&next_key) {
+                history_iter.next()
+            } else {
+                None
+            };
+
+            let maybe_value = if let Some((_, versions)) = history_entry {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|version| version.commit_ts <= self.read_ts)
+                    .and_then(|version| version.value.clone())
+            } else {
+                data_entry.map(|(_, value)| value.clone())
+            };
+
+            if let Some(value) = maybe_value {
+                out.push(KvPair(next_key, value));
+            }
+        }
+
+        out
+    }
+
+    fn scan_visible_range_keys(&self, range: &tikv_client::BoundRange, limit: usize) -> Vec<Key> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let data = self.data.lock().unwrap();
+        let history = self.history.lock().unwrap();
+        let start_bound = range.start_bound();
+        let end_bound = range.end_bound();
+
+        let mut data_iter = data.range((start_bound, end_bound)).peekable();
+        let mut history_iter = history.range((start_bound, end_bound)).peekable();
+        let mut out = Vec::with_capacity(limit);
+
+        while out.len() < limit {
+            let data_key = data_iter.peek().map(|(key, _)| *key);
+            let history_key = history_iter.peek().map(|(key, _)| *key);
+
+            let next_key = match (data_key, history_key) {
+                (Some(k1), Some(k2)) => {
+                    if k1 <= k2 {
+                        k1.clone()
+                    } else {
+                        k2.clone()
+                    }
+                }
+                (Some(k), None) | (None, Some(k)) => k.clone(),
+                (None, None) => break,
+            };
+
+            let data_entry = if data_key == Some(&next_key) {
+                data_iter.next()
+            } else {
+                None
+            };
+            let history_entry = if history_key == Some(&next_key) {
+                history_iter.next()
+            } else {
+                None
+            };
+
+            let is_visible = if let Some((_, versions)) = history_entry {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|version| version.commit_ts <= self.read_ts)
+                    .and_then(|version| version.value.as_ref())
+                    .is_some()
+            } else {
+                data_entry.is_some()
+            };
+
+            if is_visible {
+                out.push(next_key);
+            }
+        }
+
+        out
+    }
+}
+
+#[async_trait]
+impl KvClientTxnTrait for MockKvSnapshotTxn {
+    fn start_timestamp(&self) -> Timestamp {
+        Timestamp::from_version(self.read_ts)
+    }
+
+    async fn get(&mut self, key: Key) -> Result<Option<Value>> {
+        Ok(self.get_snapshot_value(&key))
+    }
+
+    async fn get_for_update(&mut self, _key: Key) -> Result<Option<Value>> {
+        Err(unsupported_in_snapshot("get_for_update"))
+    }
+
+    async fn key_exists(&mut self, key: Key) -> Result<bool> {
+        Ok(self.get_snapshot_value(&key).is_some())
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Key>) -> Result<Vec<KvPair>> {
+        let mut pairs = Vec::new();
+        for key in keys {
+            if let Some(value) = self.get_snapshot_value(&key) {
+                pairs.push(KvPair(key, value));
+            }
+        }
+        Ok(pairs)
+    }
+
+    async fn batch_get_for_update(&mut self, _keys: Vec<Key>) -> Result<Vec<KvPair>> {
+        Err(unsupported_in_snapshot("batch_get_for_update"))
+    }
+
+    async fn scan(&mut self, range: tikv_client::BoundRange, limit: u32) -> Result<Vec<KvPair>> {
+        Ok(self.scan_visible_range(&range, limit as usize))
+    }
+
+    async fn scan_keys(&mut self, range: tikv_client::BoundRange, limit: u32) -> Result<Vec<Key>> {
+        Ok(self.scan_visible_range_keys(&range, limit as usize))
+    }
+
+    async fn put(&mut self, _key: Key, _value: Value) -> Result<()> {
+        Err(unsupported_in_snapshot("put"))
+    }
+
+    async fn insert(&mut self, _key: Key, _value: Value) -> Result<()> {
+        Err(unsupported_in_snapshot("insert"))
+    }
+
+    async fn delete(&mut self, _key: Key) -> Result<()> {
+        Err(unsupported_in_snapshot("delete"))
+    }
+
+    async fn batch_mutate(&mut self, _mutations: Vec<Mutation>) -> Result<()> {
+        Err(unsupported_in_snapshot("batch_mutate"))
+    }
+
+    async fn commit(&mut self) -> Result<Option<Timestamp>> {
+        Ok(None)
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl KvClientTxnTrait for MockKvClientTxn {
+    fn start_timestamp(&self) -> Timestamp {
+        Timestamp::from_version(self.start_ts)
+    }
+
     async fn get(&mut self, key: Key) -> Result<Option<Value>> {
         if let Some(val) = self.puts.get(&key) {
             return Ok(Some(val.clone()));
@@ -405,24 +678,51 @@ impl KvClientTxnTrait for MockKvClientTxn {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         });
 
+        let committed_puts = std::mem::take(&mut self.puts);
+        let committed_deletes = std::mem::take(&mut self.deletes);
+
         {
             let mut data = self.data.lock().unwrap();
-            for (k, v) in std::mem::take(&mut self.puts) {
-                data.insert(k, v);
+            for (k, v) in &committed_puts {
+                data.insert(k.clone(), v.clone());
             }
-            for k in self.deletes.drain(..) {
-                data.remove(&k);
+            for k in &committed_deletes {
+                data.remove(k);
             }
         }
 
         if let Some(commit_ts) = commit_ts {
-            let mut last_writes = self.last_writes.lock().unwrap();
-            for key in mutated_keys {
-                last_writes.insert(
+            {
+                let mut last_writes = self.last_writes.lock().unwrap();
+                for key in mutated_keys {
+                    last_writes.insert(
+                        key,
+                        LastWrite {
+                            start_ts: self.start_ts,
+                            commit_ts,
+                        },
+                    );
+                }
+            }
+
+            let mut history = self.history.lock().unwrap();
+            for (key, value) in committed_puts {
+                insert_versioned_value(
+                    &mut history,
                     key,
-                    LastWrite {
-                        start_ts: self.start_ts,
+                    VersionedValue {
                         commit_ts,
+                        value: Some(value),
+                    },
+                );
+            }
+            for key in committed_deletes {
+                insert_versioned_value(
+                    &mut history,
+                    key,
+                    VersionedValue {
+                        commit_ts,
+                        value: None,
                     },
                 );
             }
@@ -453,6 +753,7 @@ impl Drop for MockKvClientTxn {
 pub struct MockKvTxnClient {
     /// Shared, process-local backing data for all mock transactions.
     pub data: Arc<Mutex<BTreeMap<Key, Value>>>,
+    history: Arc<Mutex<BTreeMap<Key, Vec<VersionedValue>>>>,
     clock: Arc<AtomicU64>,
     lock_table: Arc<MockLockTable>,
     last_writes: Arc<Mutex<BTreeMap<Key, LastWrite>>>,
@@ -465,12 +766,18 @@ impl MockKvTxnClient {
     pub fn new() -> Self {
         Self {
             data: Arc::new(Mutex::new(BTreeMap::new())),
+            history: Arc::new(Mutex::new(BTreeMap::new())),
             clock: Arc::new(AtomicU64::new(1)),
             lock_table: Arc::new(MockLockTable::new()),
             last_writes: Arc::new(Mutex::new(BTreeMap::new())),
             next_txn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             for_update_trace: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Returns the next timestamp value from the mock clock.
+    pub fn current_ts_for_test(&self) -> TsVersion {
+        self.clock.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Clears the recorded `get_for_update` key trace.
@@ -492,6 +799,13 @@ impl Default for MockKvTxnClient {
 
 #[async_trait]
 impl KvTxnClientTrait for MockKvTxnClient {
+    async fn current_timestamp(&self) -> Result<Timestamp> {
+        let start_ts = self
+            .clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Timestamp::from_version(start_ts))
+    }
+
     async fn begin_txn(&self) -> Result<Box<dyn KvClientTxnTrait + Send>> {
         let txn_id = self
             .next_txn_id
@@ -502,6 +816,7 @@ impl KvTxnClientTrait for MockKvTxnClient {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Box::new(MockKvClientTxn::new(
             self.data.clone(),
+            self.history.clone(),
             self.clock.clone(),
             self.lock_table.clone(),
             self.last_writes.clone(),
@@ -511,9 +826,30 @@ impl KvTxnClientTrait for MockKvTxnClient {
         )))
     }
 
+    async fn begin_snapshot(
+        &self,
+        timestamp: Timestamp,
+    ) -> Result<Box<dyn KvClientTxnTrait + Send>> {
+        Ok(Box::new(MockKvSnapshotTxn::new(
+            self.data.clone(),
+            self.history.clone(),
+            timestamp.version(),
+        )))
+    }
+
     async fn unsafe_destroy_range(&self, start_key: Key, end_key: Key) -> Result<()> {
-        let mut data = self.data.lock().unwrap();
-        data.retain(|k, _| k < &start_key || k >= &end_key);
+        {
+            let mut data = self.data.lock().unwrap();
+            data.retain(|k, _| k < &start_key || k >= &end_key);
+        }
+        {
+            let mut history = self.history.lock().unwrap();
+            history.retain(|k, _| k < &start_key || k >= &end_key);
+        }
+        {
+            let mut last_writes = self.last_writes.lock().unwrap();
+            last_writes.retain(|k, _| k < &start_key || k >= &end_key);
+        }
         Ok(())
     }
 }
@@ -550,6 +886,37 @@ mod tests {
             .expect("lock should be acquired after release")
             .unwrap();
         txn2.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lock_key_cancellation_removes_wait_edge() {
+        let lock_table = Arc::new(MockLockTable::new());
+        let key: Key = vec![b'k'].into();
+
+        lock_table.lock_key(1, &key).await.unwrap();
+
+        let lock_table_clone = lock_table.clone();
+        let key_clone = key.clone();
+        let handle = tokio::spawn(async move { lock_table_clone.lock_key(2, &key_clone).await });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if lock_table.waiting.lock().unwrap().contains_key(&2) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lock waiter should register wait-for edge");
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            !lock_table.waiting.lock().unwrap().contains_key(&2),
+            "wait-for edge should be removed when the wait future is cancelled"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -623,5 +990,26 @@ mod tests {
             .filter(|r| matches!(r, Err(Error::TikvError { source, .. }) if tikv_error_has_deadlock(source)))
             .count();
         assert_eq!(deadlocks, 1, "expected exactly one deadlock error");
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_reads_historical_values() {
+        let client = MockKvTxnClient::new();
+        let key: Key = vec![b'k'].into();
+
+        let mut txn = client.begin_txn().await.unwrap();
+        txn.put(key.clone(), b"v1".to_vec()).await.unwrap();
+        let ts_v1 = txn.commit().await.unwrap().expect("commit ts for v1");
+
+        let mut txn = client.begin_txn().await.unwrap();
+        txn.put(key.clone(), b"v2".to_vec()).await.unwrap();
+        txn.commit().await.unwrap();
+
+        let mut snapshot = client.begin_snapshot(ts_v1).await.unwrap();
+        let value = snapshot.get(key.clone()).await.unwrap();
+        assert_eq!(value, Some(b"v1".to_vec()));
+
+        // Snapshot transactions are read-only.
+        assert!(snapshot.put(key, b"v3".to_vec()).await.is_err());
     }
 }

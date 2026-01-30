@@ -15,6 +15,7 @@ bytes = "1.1"
 chrono = "0.4"
 cloud_encryption = { workspace = true }
 cloud_server = { path = "../../components/cloud_server" }
+collections = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = "1.4.0"
 dashmap = "4.0"
@@ -56,12 +57,15 @@ serde_with = "1.4"
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
+spfresh = { path = "../../components/spfresh" }
+spfreshpb = { workspace = true }
 tempfile = "3.0"
 thiserror = "1.0"
 tidb_query_datatype = { workspace = true }
 tikv = { path = "../../", default-features = false }
 tikv-client = { workspace = true }
 tikv_util = { path = "../../components/tikv_util" }
+tipb = { workspace = true }
 tokio = { version = "1.12", features = ["full"] }
 tokio-util = "0.7.8"
 toml = "0.5"

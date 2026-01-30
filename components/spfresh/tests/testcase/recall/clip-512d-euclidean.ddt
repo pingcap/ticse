@@ -17,23 +17,23 @@ recall topk=10 beam-size=2 samples=20
 
 recall topk=10 beam-size=4 samples=20
 ----
-6.50% recall@10
+8.00% recall@10
 
 recall topk=10 beam-size=8 samples=20
 ----
-18.00% recall@10
+21.00% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-25.00% recall@10
+38.00% recall@10
 
 recall topk=10 beam-size=32 samples=20
 ----
-57.00% recall@10
+70.00% recall@10
 
 recall topk=10 beam-size=64 samples=20
 ----
-89.00% recall@10
+96.50% recall@10
 
 recall topk=10 beam-size=128 samples=20
 ----

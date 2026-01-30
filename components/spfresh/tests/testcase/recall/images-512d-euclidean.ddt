@@ -8,27 +8,27 @@ Created index with 1000 vectors with 512 dimensions.
 
 recall topk=10 beam-size=1 samples=20
 ----
-24.50% recall@10
+21.00% recall@10
 
 recall topk=10 beam-size=2 samples=20
 ----
-39.50% recall@10
+31.00% recall@10
 
 recall topk=10 beam-size=4 samples=20
 ----
-56.00% recall@10
+54.00% recall@10
 
 recall topk=10 beam-size=8 samples=20
 ----
-72.50% recall@10
+81.50% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-88.00% recall@10
+94.50% recall@10
 
 recall topk=10 beam-size=32 samples=20
 ----
-96.50% recall@10
+100.00% recall@10
 
 recall topk=10 beam-size=64 samples=20
 ----

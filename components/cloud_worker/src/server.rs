@@ -68,6 +68,8 @@ use crate::{
     native_br::{self, NativeBrManager},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
+    vector_load::{self, VectorLoadManager},
+    vector_search::{self, VectorSearchManager},
     worker_limiter::WorkerLimiter,
     write_sst,
     write_sst::WriteSstManager,
@@ -82,6 +84,8 @@ pub(crate) struct Context {
     pub thread_pool: tokio::runtime::Handle,
     pub dfs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
+    pub vector_load_manager: Arc<VectorLoadManager>,
+    pub vector_search_manager: Arc<VectorSearchManager>,
     pub br_manager: Arc<NativeBrManager>,
     pub rep_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
@@ -182,6 +186,8 @@ where
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
+                        "/vector_load" => handle_vector_load(ctx, req).await,
+                        "/vector_search" => handle_vector_search(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
@@ -432,6 +438,34 @@ async fn handle_load_data(
     spawn_and_await(
         ctx.thread_pool.clone(),
         load_data::handle_load_data(load_data_manager, parts, body),
+    )
+    .await
+}
+
+async fn handle_vector_load(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let manager = ctx.vector_load_manager.clone();
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        vector_load::handle_vector_load(manager, parts, body),
+    )
+    .await
+}
+
+async fn handle_vector_search(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let manager = ctx.vector_search_manager.clone();
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        vector_search::handle_vector_search(manager, parts, body),
     )
     .await
 }

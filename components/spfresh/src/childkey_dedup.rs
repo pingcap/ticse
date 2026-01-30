@@ -10,6 +10,21 @@ use crate::{childkey::ChildKey, partition::KeyBytes, partition_meta::PartitionKe
 /// HashKeyFunc is a function type for hashing KeyBytes with a per-deduper seed.
 type HashKeyFunc = fn(&KeyBytes, u64) -> u64;
 
+#[derive(Clone)]
+enum KeyBytesBucket {
+    Single(KeyBytes),
+    Multiple(Vec<KeyBytes>),
+}
+
+impl KeyBytesBucket {
+    fn len(&self) -> usize {
+        match self {
+            KeyBytesBucket::Single(_) => 1,
+            KeyBytesBucket::Multiple(keys) => keys.len(),
+        }
+    }
+}
+
 /// ChildKeyDeDup provides de-duplication for ChildKey values. It supports both
 /// PartitionKey and KeyBytes child keys efficiently without making unnecessary
 /// allocations.
@@ -22,9 +37,12 @@ pub struct ChildKeyDeDup {
     /// partitionKeys is used for PartitionKey deduplication.
     partition_keys: Option<HashSet<PartitionKey>>,
 
-    /// keyBytesMap maps from a KeyBytes hash to the actual KeyBytes for direct
-    /// lookup and deduplication. Hash collisions are resolved by rehashing.
-    key_bytes_map: Option<HashMap<u64, KeyBytes>>,
+    /// keyBytesMap maps from a KeyBytes hash to a small bucket of KeyBytes.
+    ///
+    /// Hash collisions are rare in practice, but they are possible and should
+    /// never cause panics or unbounded probing. We keep collision buckets small
+    /// and only allocate on the slow path.
+    key_bytes_map: Option<HashMap<u64, KeyBytesBucket>>,
 
     /// seed pseudo-randomizes the hash function used by the de-duplicator.
     seed: u64,
@@ -49,7 +67,10 @@ impl ChildKeyDeDup {
     /// Count returns the number of keys in the de-duplicator.
     pub fn count(&self) -> usize {
         let partition_count = self.partition_keys.as_ref().map_or(0, |m| m.len());
-        let key_bytes_count = self.key_bytes_map.as_ref().map_or(0, |m| m.len());
+        let key_bytes_count = self
+            .key_bytes_map
+            .as_ref()
+            .map_or(0, |m| m.values().map(KeyBytesBucket::len).sum());
         partition_count + key_bytes_count
     }
 
@@ -71,34 +92,31 @@ impl ChildKeyDeDup {
                     self.key_bytes_map = Some(HashMap::with_capacity(self.initial_capacity));
                 }
 
-                // Calculate original hash for the key bytes.
-                let mut hash = (self.hash_key_bytes)(key_bytes, self.seed);
-
-                // Check for the key, possibly having to look at multiple rehashed slots.
-                // We store hash -> key bytes and rehash on collisions to avoid
-                // allocating for duplicates.
-                let mut iterations = 0;
-                while let Some(existing_key) = self.key_bytes_map.as_ref().unwrap().get(&hash) {
-                    if existing_key == key_bytes {
-                        return false;
+                let hash = (self.hash_key_bytes)(key_bytes, self.seed);
+                let map = self.key_bytes_map.as_mut().unwrap();
+                match map.get_mut(&hash) {
+                    None => {
+                        map.insert(hash, KeyBytesBucket::Single(key_bytes.clone()));
+                        true
                     }
-
-                    // Hash collision, rehash to find a new slot.
-                    hash = Self::rehash(hash);
-
-                    iterations += 1;
-                    if iterations >= 100000 {
-                        // We must have hit a cycle, which should never happen.
-                        panic!("rehash function cycled");
-                    }
+                    Some(bucket) => match bucket {
+                        KeyBytesBucket::Single(existing_key) => {
+                            if existing_key == key_bytes {
+                                return false;
+                            }
+                            let existing = existing_key.clone();
+                            *bucket = KeyBytesBucket::Multiple(vec![existing, key_bytes.clone()]);
+                            true
+                        }
+                        KeyBytesBucket::Multiple(existing_keys) => {
+                            if existing_keys.iter().any(|k| k == key_bytes) {
+                                return false;
+                            }
+                            existing_keys.push(key_bytes.clone());
+                            true
+                        }
+                    },
                 }
-
-                // Add the key to the map.
-                self.key_bytes_map
-                    .as_mut()
-                    .unwrap()
-                    .insert(hash, key_bytes.clone());
-                true
             }
         }
     }
@@ -123,18 +141,6 @@ impl ChildKeyDeDup {
         seed.hash(&mut hasher);
         key.hash(&mut hasher);
         hasher.finish()
-    }
-
-    /// rehash creates a new hash from an existing hash to resolve collisions.
-    fn rehash(mut hash: u64) -> u64 {
-        // These constants are large 64-bit primes.
-        hash ^= 0xc3a5c85c97cb3127;
-        hash ^= hash >> 33;
-        hash = hash.wrapping_mul(0xff51afd7ed558ccd);
-        hash ^= hash >> 33;
-        hash = hash.wrapping_mul(0xc4ceb9fe1a85ec53);
-        hash ^= hash >> 33;
-        hash
     }
 
     /// make_seed creates a pseudo-random seed for the hash function.
@@ -232,7 +238,7 @@ mod tests {
         assert!(dd.try_add(&vec_key));
     }
 
-    // Custom hash function for testing that forces collisions
+    // Custom hash function for testing that forces collisions.
     fn collision_hash_func(key: &KeyBytes, seed: u64) -> u64 {
         use std::collections::hash_map::DefaultHasher;
 
@@ -244,8 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn test_child_key_dedup_rehashing() {
-        // This test simulates a scenario with many keys and random collisions.
+    fn test_child_key_dedup_handles_hash_collisions() {
+        // This test simulates a scenario with many keys and heavy hash
+        // collisions. The deduper should remain correct and should not panic.
 
         let mut dd = ChildKeyDeDup::new(100);
         dd.set_hash_func(collision_hash_func);
@@ -263,6 +270,7 @@ mod tests {
             let child_key = ChildKey::VectorKey(key.clone());
             assert!(dd.try_add(&child_key));
         }
+        assert_eq!(NUM_KEYS, dd.count());
 
         // Verify all keys are findable.
         for key in &keys {

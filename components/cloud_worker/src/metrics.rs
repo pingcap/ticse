@@ -164,6 +164,7 @@ lazy_static! {
         "Total count of schema manager sync loop errors",
         &["type"],
     ).unwrap();
+
     pub static ref NATIVE_BR_V1X_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_native_br_v1x_counter",
         "The counter of native br v1x operations",
@@ -176,4 +177,176 @@ lazy_static! {
         "The running tasks of v1x API",
         &["type"]
     ).unwrap();
+
+    pub static ref VECTOR_LOAD_TASK_TOTAL: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_vector_load_task_total",
+        "Number of vector load tasks by state",
+        &["state"],
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_INFLIGHT_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_vector_load_inflight_bytes",
+        "Current inflight bytes for vector load (queued chunk bodies)",
+        &["scope"],
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_BACKPRESSURE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_vector_load_backpressure_total",
+        "Total count of vector load backpressure rejections",
+        &["reason"],
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_CHUNK_RECEIVED_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_vector_load_chunk_received_total",
+        "Total count of received vector load chunks",
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_CHUNK_INGESTED_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_vector_load_chunk_ingested_total",
+        "Total count of ingested vector load chunks",
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_RECORDS_INSERTED_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_vector_load_records_inserted_total",
+        "Total count of inserted vector records",
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_TXN_SECONDS: Histogram = register_histogram!(
+        "tikv_worker_vector_load_txn_seconds",
+        "Bucketed histogram of vector load transaction duration",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_TXN_RECORDS: Histogram = register_histogram!(
+        "tikv_worker_vector_load_txn_records",
+        "Bucketed histogram of vector load transaction records",
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_TXN_RETRIES_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_vector_load_txn_retries_total",
+        "Total count of retried vector load transactions",
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_CHECKPOINT_WRITE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_worker_vector_load_checkpoint_write_total",
+            "Total count of vector load checkpoint writes",
+            &["result"],
+        )
+        .unwrap();
+
+    pub static ref VECTOR_LOAD_CHUNK_PARSE_SECONDS: Histogram = register_histogram!(
+        "tikv_worker_vector_load_chunk_parse_seconds",
+        "Bucketed histogram of vector load chunk parse duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_vector_load_errors_total",
+        "Total count of vector load errors",
+        &["reason"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_REQUESTS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_spfresh_search_requests_total",
+        "Total count of SPFresh /vector_search requests",
+        &["status"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_MICROS: Histogram = register_histogram!(
+        "tikv_worker_spfresh_search_micros",
+        "Bucketed histogram of SPFresh /vector_search end-to-end duration in microseconds",
+        exponential_buckets(1_000.0, 2.0, 20).unwrap() // 1ms ~ 524288ms
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_STAGE_MICROS: HistogramVec = register_histogram_vec!(
+        "tikv_worker_spfresh_search_stage_micros",
+        "Bucketed histogram of SPFresh /vector_search per-stage duration in microseconds",
+        &["stage"],
+        exponential_buckets(50.0, 1.8, 26).unwrap() // 50us ~ 120687ms
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_TOPK: Histogram = register_histogram!(
+        "tikv_worker_spfresh_search_topk",
+        "Bucketed histogram of requested top_k for SPFresh /vector_search",
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_PARTITIONS_SCANNED: Histogram = register_histogram!(
+        "tikv_worker_spfresh_search_partitions_scanned",
+        "Bucketed histogram of scanned partitions per SPFresh /vector_search",
+        exponential_buckets(1.0, 2.0, 20).unwrap() // 1 ~ 524288
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_SEARCH_VECTORS_SCANNED: Histogram = register_histogram!(
+        "tikv_worker_spfresh_search_vectors_scanned",
+        "Bucketed histogram of scanned vectors per SPFresh /vector_search",
+        exponential_buckets(1.0, 2.0, 20).unwrap() // 1 ~ 524288
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_TABLE_LOOKUP_KEYS: Histogram = register_histogram!(
+        "tikv_worker_spfresh_table_lookup_keys",
+        "Bucketed histogram of row keys looked up per SPFresh /vector_search",
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_TABLE_LOOKUP_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_spfresh_table_lookup_bytes_total",
+        "Total bytes returned by table lookups in SPFresh /vector_search",
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_TIKV_CLIENT_RPC_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_spfresh_tikv_client_rpc_total",
+        "Total count of tikv-client calls issued by SPFresh /vector_search, by operation and result.",
+        &["op", "result"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_TIKV_CLIENT_RPC_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_worker_spfresh_tikv_client_rpc_duration_seconds",
+        "Bucketed histogram of tikv-client call duration issued by SPFresh /vector_search, in seconds.",
+        &["op"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_TABLE_LOOKUP_BATCH_GET_CALLS: Histogram = register_histogram!(
+        "tikv_worker_spfresh_table_lookup_batch_get_calls",
+        "Bucketed histogram of Snapshot::batch_get calls per SPFresh /vector_search request.",
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
+    )
+    .unwrap();
+
+    // Incremental fixup wait metrics for vector_load
+    pub static ref VECTOR_LOAD_FIXUP_PENDING_BEFORE: IntGauge = register_int_gauge!(
+        "tikv_worker_vector_load_fixup_pending_before",
+        "Number of pending fixups before the most recent vector_load fixup wait",
+    )
+    .unwrap();
+
+    pub static ref VECTOR_LOAD_FIXUP_PENDING_AFTER: IntGauge = register_int_gauge!(
+        "tikv_worker_vector_load_fixup_pending_after",
+        "Number of pending fixups after the most recent vector_load fixup wait",
+    )
+    .unwrap();
 }

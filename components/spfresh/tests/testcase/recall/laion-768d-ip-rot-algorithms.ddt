@@ -1,0 +1,28 @@
+# ----------------------------------------------------------------------
+# Compare recall across ROT algorithms on LAION data with InnerProduct.
+# Keep all other index/search settings identical.
+# ----------------------------------------------------------------------
+
+new-index dataset=laion-768d-1k.gob train-count=950 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=matrix
+----
+Created index with 950 vectors with 768 dimensions.
+
+recall topk=10 beam-size=4 samples=20
+----
+19.00% recall@10
+
+recall topk=10 beam-size=16 samples=20
+----
+56.50% recall@10
+
+new-index dataset=laion-768d-1k.gob train-count=950 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=givens
+----
+Created index with 950 vectors with 768 dimensions.
+
+recall topk=10 beam-size=4 samples=20
+----
+19.00% recall@10
+
+recall topk=10 beam-size=16 samples=20
+----
+56.50% recall@10
