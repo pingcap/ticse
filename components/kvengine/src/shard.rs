@@ -1074,6 +1074,19 @@ impl Shard {
             // when there are other shards waiting to be compacted.
             let is_columnar =
                 pending_ops.manual_major_compaction == MajorCompactionType::EnableColumnar;
+            if is_columnar {
+                // Manual columnar major compaction can delete columnar L0 files before FTS
+                // indexes them (e.g. during/after region merge when there are explicitly
+                // pending L0 IDs). Once the columnar L0 is gone, the pending list will be
+                // pruned by the columnar compaction apply path and the FTS read path may
+                // incorrectly assume full coverage by index and return stale results.
+                //
+                // Prefer completing FTS incremental indexing first, then run major compaction.
+                if let Some(priority) = self.get_fts_incremental_update_priority(&data) {
+                    *self.compaction_priority.write().unwrap() = Some(priority);
+                    return;
+                }
+            }
             *self.compaction_priority.write().unwrap() = if !is_columnar {
                 Some(CompactionPriority::Major {
                     score: 2.0,
@@ -1345,6 +1358,15 @@ impl Shard {
         if self.opt.build_columnar()
             && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
+            // Columnar major compaction may rewrite/drop columnar L0 files. If FTS still
+            // has pending incremental indexing work (especially after region
+            // merge), compacting columnar first can make some unindexed data
+            // invisible to the FTS read path.
+            //
+            // Prefer completing the FTS incremental update first, then rewrite columnar.
+            if let Some(priority) = self.get_fts_incremental_update_priority(data) {
+                return Some(priority);
+            }
             return Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
@@ -1555,7 +1577,7 @@ impl Shard {
     fn get_fts_incremental_update_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let schema_file = data.schema_file.as_ref()?;
 
-        if data.columnar_table_ids.is_empty() {
+        if data.columnar_table_ids.is_empty() || !self.opt.build_fts_index() {
             return None;
         }
 
@@ -1640,7 +1662,11 @@ impl Shard {
         Some(CompactionPriority::FtsCreateL0 {
             col_file_ids: col_file_ids.into_iter().collect(),
             active_tracked_indexes: new_active_indexes,
-            snap_version: std::cmp::max(max_columnar_l0_version, l0_watermark),
+            // Use the max snap_version of existing columnar L0 files as the version for the
+            // generated FTS L0. This keeps file ordering consistent when we need to "fill a hole"
+            // by indexing explicitly pending L0s whose snap_version can be <= current
+            // `fts_levels.l0_snap_version` (common after region merge).
+            snap_version: max_columnar_l0_version,
         })
     }
 
