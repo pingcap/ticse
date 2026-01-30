@@ -380,10 +380,9 @@ impl<L: LockManager> SchedulerInner<L> {
             };
             let keyspace_write_bytes = counter.fetch_sub(bytes, Ordering::AcqRel);
             debug_assert!(keyspace_write_bytes >= bytes);
-            let keyspace_write_bytes = keyspace_write_bytes.saturating_sub(bytes);
             // Keep entries even when they reach 0 to avoid races with concurrent increments
             // that would otherwise detach counters from the map.
-            keyspace_write_bytes
+            keyspace_write_bytes.saturating_sub(bytes)
         };
 
         (running_write_bytes, keyspace_write_bytes)
