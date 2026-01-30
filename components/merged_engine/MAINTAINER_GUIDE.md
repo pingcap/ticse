@@ -62,6 +62,14 @@
 - `update_wal` compares incoming `(epoch, start_off)` with stored progress.
 - A mismatch is treated as fatal because it implies WAL reordering.
 - The method updates store progress only after all batches are ingested.
+- `update_wal` decodes and buffers all write batches before mutating progress so
+  decode errors (and injected failpoints) do not leave a partially-updated
+  in-memory state.
+
+### Failpoints (test-only)
+- With the `failpoints` feature enabled, `merged_engine::update_wal_err` injects
+  an error after WAL decoding and before applying, to exercise caller retry and
+  atomicity logic.
 
 ### Per-batch processing
 - WAL chunks are decoded into rfengine `WriteBatch` instances.
@@ -190,6 +198,8 @@
 - `update_wal` ingests WAL bytes for a store and epoch.
 - `rotate_wal` advances the store epoch after a full epoch is applied.
 - `sync_merged` applies committed entries and persists the manifest.
+- `collect_store_progresses` collects store progresses into a caller-provided
+  vector to drive WAL fetching without extra allocations.
 - `load_shards` and `load_keyspace_shard_metas` manage shard metadata.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
 

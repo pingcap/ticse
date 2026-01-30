@@ -1475,6 +1475,12 @@ impl io::Write for TempLocalObject {
     }
 }
 
+/// A buffered writer for [`TempLocalObject`].
+///
+/// This is mainly used when streaming data into a temporary local file to
+/// reduce write syscall overhead.
+pub type TempLocalObjectWriter = io::BufWriter<TempLocalObject>;
+
 pub trait ObjectMeta {
     fn key(&self) -> &str;
 }
