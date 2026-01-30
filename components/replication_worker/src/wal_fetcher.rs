@@ -35,7 +35,7 @@ use crate::{
     metrics::*,
     util::send_request_to_store_with_writer,
     wal::{
-        FetchWalError, StoreTargetAndLag, StoreWalProgresses, WalTarget, WalTargetFetcher,
+        FetchWalError, StoreLag, StoreWalProgresses, WalTarget, WalTargetFetcher,
         WalTargetFetcherHandle, WalTargetReceiver, wal_target_channel,
     },
     wal_spool::{create_temp_wal_spool_object, spool_dir_for_store},
@@ -979,7 +979,7 @@ fn near_overwritten_epoch(current_epoch: u32, epoch_rotate_len: usize) -> u32 {
 fn get_decreasing_stores_lag(
     targets: &StoreWalProgresses,
     store_progresses: &HashMap<u64, StoreProgress>,
-) -> Vec<(u64, StoreTargetAndLag)> {
+) -> Vec<(u64, StoreLag)> {
     let mut lags = Vec::with_capacity(targets.len());
     for (&store_id, target) in targets {
         let target_and_lag = if let Some(target) = target {
@@ -993,12 +993,12 @@ fn get_decreasing_stores_lag(
                 });
             let epoch_lag = target.epoch.saturating_sub(current.epoch);
             let offset_lag = target.offset as i64 - current.offset as i64;
-            StoreTargetAndLag {
+            StoreLag {
                 epoch_lag,
                 offset_lag,
             }
         } else {
-            StoreTargetAndLag {
+            StoreLag {
                 epoch_lag: 0,
                 offset_lag: 0,
             }
@@ -1021,7 +1021,7 @@ fn get_decreasing_stores_lag(
 }
 
 fn select_round_robin_stores(
-    targets_and_lags: &[(u64, StoreTargetAndLag)],
+    targets_and_lags: &[(u64, StoreLag)],
     max_count: usize,
     store_progresses: &HashMap<u64, StoreProgress>,
     targets: &StoreWalProgresses,
@@ -1186,7 +1186,7 @@ mod tests {
 
             let targets_and_lags = [(
                 1,
-                StoreTargetAndLag {
+                StoreLag {
                     epoch_lag: 0,
                     offset_lag: 0,
                 },
@@ -1213,21 +1213,21 @@ mod tests {
             let targets_and_lags = vec![
                 (
                     1,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },
                 ),
                 (
                     2,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },
                 ),
                 (
                     3,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },
@@ -1251,21 +1251,21 @@ mod tests {
             let targets_and_lags = vec![
                 (
                     10,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },
                 ),
                 (
                     11,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },
                 ),
                 (
                     12,
-                    StoreTargetAndLag {
+                    StoreLag {
                         epoch_lag: 0,
                         offset_lag: 0,
                     },

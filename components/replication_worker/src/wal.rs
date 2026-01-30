@@ -114,12 +114,12 @@ pub(crate) struct WalTarget {
 }
 
 #[derive(Debug)]
-pub(crate) struct StoreTargetAndLag {
+pub(crate) struct StoreLag {
     pub(crate) epoch_lag: u32,
     pub(crate) offset_lag: i64, // Can be negative.
 }
 
-impl StoreTargetAndLag {
+impl StoreLag {
     pub(crate) fn compare(&self, other: &Self) -> cmp::Ordering {
         self.epoch_lag
             .cmp(&other.epoch_lag)
