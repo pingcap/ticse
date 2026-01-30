@@ -70,6 +70,8 @@ pub(crate) enum ServiceTask {
     },
     Rotate {
         epoch_id: u32,
+        // Whether to cache new WriteBatch in memory for compaction.
+        cache_wb_for_compact: bool,
     },
     Write {
         wb: Arc<Vec<PeerBatch>>,
@@ -193,7 +195,7 @@ impl ServiceWorker {
         while let Ok(task) = self.rx.recv() {
             match task {
                 ServiceTask::Write { wb } => {
-                    self.handle_write(&wb);
+                    self.handle_write(wb);
                 }
                 ServiceTask::Dump {
                     epoch_id,
@@ -209,8 +211,11 @@ impl ServiceWorker {
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
                 }
-                ServiceTask::Rotate { epoch_id } => {
-                    self.handle_rotate(epoch_id);
+                ServiceTask::Rotate {
+                    epoch_id,
+                    cache_wb_for_compact,
+                } => {
+                    self.handle_rotate(epoch_id, cache_wb_for_compact);
                 }
                 ServiceTask::Truncates(truncates) => drop(truncates),
                 ServiceTask::Upload => {
@@ -232,10 +237,10 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    fn handle_write(&mut self, wb: &[PeerBatch]) {
+    fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(wb).unwrap();
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -252,16 +257,11 @@ impl ServiceWorker {
                 self.dfs_worker_handle.as_ref().unwrap().try_send(task);
             }
         }
-        let mut truncated_idxes = vec![];
-        for batch in wb {
-            if batch.truncated_idx > 0 {
-                truncated_idxes.push((batch.peer_id, batch.truncated_idx));
-            }
-        }
+
         let _ = self
             .compact_worker_handle
             .task_sender
-            .send(CompactTask::UpdateTruncatedIndexes { truncated_idxes });
+            .send(CompactTask::Write { wb });
     }
 
     /// `partial_content`:
@@ -377,9 +377,9 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32) {
-        let prev_region_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
-        assert_eq!(prev_region_id, epoch_id); // panic on unexpected to avoid data corruption.
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
+        let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
+        assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
         if let Some(writer) = self.async_wal_writer.as_mut() {
             assert!(
                 writer.epoch_id >= epoch_id,
@@ -396,8 +396,10 @@ impl ServiceWorker {
                 }
             }
         }
-        self.compact_worker_handle
-            .try_send(CompactTask::Rotate { epoch_id });
+        self.compact_worker_handle.try_send(CompactTask::Rotate {
+            epoch_id,
+            cache_wb_for_compact,
+        });
     }
 
     fn handle_close(&mut self, force: bool) {

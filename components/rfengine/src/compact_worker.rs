@@ -95,7 +95,6 @@ pub(crate) struct CompactWorker {
     compacted_epoch: Arc<AtomicU32>,
     epoch_rotate_len: usize,
     delay_compaction_epoches: u32,
-    truncated_indexes: HashMap<u64, u64>, // peer_id -> truncated_index
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
@@ -114,6 +113,17 @@ pub(crate) struct CompactWorker {
 
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Option<Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>>,
+
+    // cache write batches used for compaction, each write belongs to exact 1 epoch.
+    cached_write_batches: VecDeque<CachedWriteBatch>,
+    // the write batch for the current epoch.
+    current_batch: CachedWriteBatch,
+}
+
+#[derive(Default)]
+struct CachedWriteBatch {
+    epoch_id: u32,
+    wb: WriteBatch,
 }
 
 impl CompactWorker {
@@ -150,7 +160,6 @@ impl CompactWorker {
             compacted_epoch,
             epoch_rotate_len,
             delay_compaction_epoches,
-            truncated_indexes: HashMap::new(),
             rlog_cache,
             rlog_compression_type: compress_type,
             rate_limiter,
@@ -160,6 +169,8 @@ impl CompactWorker {
             #[cfg(any(test, feature = "testexport"))]
             force_stop,
             peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
+            cached_write_batches: VecDeque::new(),
+            current_batch: CachedWriteBatch::default(),
         }
     }
 
@@ -167,10 +178,11 @@ impl CompactWorker {
         while let Ok(task) = self.task_rx.recv() {
             try_force_stop!(self);
             match task {
-                CompactTask::UpdateTruncatedIndexes {
-                    truncated_idxes: truncated,
-                } => self.handle_update_truncated_idxes(truncated),
-                CompactTask::Rotate { epoch_id } => self.handle_rotate(epoch_id),
+                CompactTask::Write { wb } => self.handle_write(&wb),
+                CompactTask::Rotate {
+                    epoch_id,
+                    cache_wb_for_compact,
+                } => self.handle_rotate(epoch_id, cache_wb_for_compact),
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
@@ -208,28 +220,47 @@ impl CompactWorker {
         }
     }
 
-    fn handle_update_truncated_idxes(&mut self, truncated_idxes: Vec<(u64, u64)>) {
-        for (peer_id, truncated_idx) in truncated_idxes {
-            let old_truncated_idx = self
-                .truncated_indexes
-                .get(&peer_id)
-                .cloned()
-                .unwrap_or_default();
-            if old_truncated_idx < truncated_idx {
-                self.truncated_indexes.insert(peer_id, truncated_idx);
-            } else {
-                let unsafe_recover_restore = old_truncated_idx == TRUNCATE_ALL_INDEX
-                    && truncated_idx != TRUNCATE_ALL_INDEX
-                    && truncated_idx > 0;
-                if unsafe_recover_restore {
-                    self.truncated_indexes.insert(peer_id, truncated_idx);
+    fn handle_write(&mut self, batch: &[PeerBatch]) {
+        // skip new write batch if the current write batch is not initialized.
+        // This can happen at system start as we don't get full changes of the first
+        // WAL.
+        if self.current_batch.epoch_id == 0 {
+            return;
+        }
+        for b in batch {
+            // try to truncate trunctead_logs in cache write_batches.
+            if b.truncated_idx > 0
+                && b.truncated_idx
+                    > self
+                        .current_batch
+                        .wb
+                        .get_peer(b.peer_id)
+                        .map_or(0, |p| p.truncated_idx)
+            {
+                for wb in &mut self.cached_write_batches {
+                    if let Some(peer_wb) = wb.wb.peers.get_mut(&b.peer_id) {
+                        if peer_wb.truncated_idx >= b.truncated_idx {
+                            break;
+                        }
+                        peer_wb.truncate(b.truncated_idx);
+                    }
                 }
             }
+            self.current_batch.wb.merge_peer(b.clone());
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
         try_force_stop!(self);
+        if self.current_batch.epoch_id != 0 {
+            assert_eq!(self.current_batch.epoch_id, epoch_id);
+            let batch = std::mem::take(&mut self.current_batch);
+            self.cached_write_batches.push_back(batch);
+        }
+        if cache_wb_for_compact {
+            assert!(self.current_batch.wb.is_empty());
+            self.current_batch.epoch_id = epoch_id + 1;
+        }
         let engine_id = self.manifest.get_engine_id();
         let delay_epoches = self.delay_compaction_epoches;
         let compact_epoch = epoch_id.saturating_sub(delay_epoches);
@@ -261,19 +292,36 @@ impl CompactWorker {
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
         let timer = Instant::now_coarse();
-        let mut batch = WriteBatch::default();
-        let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
-        it.iterate_batch(|data, _| {
-            iterate_peer_batch(data, |region_batch| {
-                batch.merge_peer(region_batch);
-            });
-        })?;
+        let batch = if let Some(wb) = self.cached_write_batches.front()
+            && wb.epoch_id <= epoch_id
+        {
+            assert_eq!(wb.epoch_id, epoch_id);
+            let wb = self.cached_write_batches.pop_front().unwrap();
+            // only verify in memory WriteBatch with disk file in test environment.
+            #[cfg(test)]
+            self.check_async_compact_wb(epoch_id, &wb.wb);
+            wb.wb
+        } else {
+            let mut wb = self.load_wal(epoch_id)?;
+            for (_, peer_batch) in &mut wb.peers {
+                // update the truncated_index with the newest truncated index.
+                for wb in self.cached_write_batches.iter().rev() {
+                    if let Some(pb) = wb.wb.get_peer(peer_batch.peer_id) {
+                        if pb.truncated_idx > peer_batch.truncated_idx {
+                            peer_batch.truncate(pb.truncated_idx);
+                        }
+                        break;
+                    }
+                }
+            }
+            wb
+        };
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         change_set.set_delayed_epoches(delayed_epoches);
         let mut generated_files = 0;
         let mut cached_files = 0;
-        for (_, mut peer_batch) in batch.peers {
+        for (_, peer_batch) in batch.peers {
             try_force_stop_err!(self);
             let mut peer_meta_pb = rfenginepb::PeerMeta::default();
             peer_meta_pb.set_peer_id(peer_batch.peer_id);
@@ -296,12 +344,6 @@ impl CompactWorker {
                 state_pb.set_value(v.to_vec());
                 peer_meta_pb.mut_states().push(state_pb);
             }
-            let latest_truncated_idx = self
-                .truncated_indexes
-                .get(&peer_batch.peer_id)
-                .cloned()
-                .unwrap_or(peer_batch.truncated_idx);
-            peer_batch.truncate(latest_truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
                 let files = self.write_raft_log_files(peer_batch, epoch_id)?;
                 for (file, is_cached) in files {
@@ -330,7 +372,6 @@ impl CompactWorker {
         info!(
             "{}: compact wal {}", engine_id, epoch_id;
             "delayed_epoches" => delayed_epoches,
-            "size" => it.offset,
             "generated_files" => generated_files,
             "cached_files" => cached_files,
             "cache_size" => cache_size,
@@ -340,6 +381,61 @@ impl CompactWorker {
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn load_wal(&self, epoch_id: u32) -> Result<WriteBatch> {
+        let mut batch = WriteBatch::default();
+        let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
+        it.iterate_batch(|data, _| {
+            iterate_peer_batch(data, |region_batch| {
+                batch.merge_peer(region_batch);
+            });
+        })?;
+        Ok(batch)
+    }
+
+    #[cfg(test)]
+    fn check_async_compact_wb(&self, epoch_id: u32, wb: &WriteBatch) {
+        let mut wb_disk = self.load_wal(epoch_id).unwrap();
+        assert_eq!(wb.peers.len(), wb_disk.peers.len());
+        for (id, peer_data) in &wb.peers {
+            let Some(peer_disk) = wb_disk.peers.get_mut(id) else {
+                panic!("[epoch {}] peer {} not found in disk", epoch_id, *id);
+            };
+
+            if peer_data.truncated_idx > peer_disk.truncated_idx {
+                peer_disk.truncate(peer_data.truncated_idx);
+            }
+
+            if peer_disk.meta.keyspace_id == 0 {
+                peer_disk.meta.keyspace_id = peer_data.meta.keyspace_id;
+            }
+            if peer_data.meta != peer_disk.meta {
+                panic!(
+                    "[epoch {}] peer {} meta mismatch: mem: {:?}, disk: {:?}",
+                    epoch_id, *id, peer_data.meta, peer_disk.meta
+                );
+            }
+
+            if peer_data.raft_logs.len() != peer_disk.raft_logs.len() {
+                panic!(
+                    "[epoch {}] peer {} raft logs length mismatch: mem: {}, disk: {}",
+                    epoch_id,
+                    *id,
+                    peer_data.raft_logs.len(),
+                    peer_disk.raft_logs.len(),
+                );
+            }
+
+            for (log_mem, log_disk) in peer_data.raft_logs.iter().zip(&peer_disk.raft_logs) {
+                if log_mem != log_disk {
+                    panic!(
+                        "[epoch {}] peer {} raft logs mismatch: mem: {:?}, disk: {:?}",
+                        epoch_id, *id, log_mem, log_disk,
+                    );
+                }
+            }
+        }
     }
 
     // rfenginepb::RaftLogFile format:
@@ -820,8 +916,14 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) 
 }
 
 pub(crate) enum CompactTask {
-    Rotate { epoch_id: u32 },
-    UpdateTruncatedIndexes { truncated_idxes: Vec<(u64, u64)> }, // Vec<(peer_id, truncated_idx)>
+    Rotate {
+        epoch_id: u32,
+        cache_wb_for_compact: bool,
+    },
+    // async write batch used for compaction.
+    Write {
+        wb: Arc<Vec<PeerBatch>>,
+    },
     PrepareSnapshot,
     Close,
 }
