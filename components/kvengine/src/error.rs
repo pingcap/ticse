@@ -7,6 +7,29 @@ use std::{
 
 use crate::{dfs, table};
 
+/// Inject IO error for kvengine::Error (struct variant `Io { err, ctx }`).
+/// Different from engine_traits::inject_io_error which uses
+/// `Error::Io(String)`.
+#[macro_export]
+macro_rules! inject_kvengine_io_error {
+    ($name:expr, $($key:ident => $val:expr),+ $(,)?) => {
+        {
+            let should = engine_traits::error_injection::should_inject($name);
+            fail::fail_point!(
+                $name,
+                should,
+                |_| {
+                    error!("failpoint triggered"; "name" => $name, $(stringify!($key) => $val),+);
+                    return Err($crate::error::Error::Io {
+                        err: std::io::Error::new(std::io::ErrorKind::Other, format!("injected: {}", $name)),
+                        ctx: $name.to_string(),
+                    });
+                }
+            );
+        }
+    };
+}
+
 pub const MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG: &str =
     "fail to merge source region with txn file locks";
 

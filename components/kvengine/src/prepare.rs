@@ -621,8 +621,10 @@ impl EngineCore {
         }
 
         fail_point!("before_rename_tmp_to_sst");
+        crate::inject_kvengine_io_error!("kvengine_file_rename_error", file_id => id);
         let rename_time = Instant::now_coarse();
-        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        std::fs::rename(&tmp_file_name, &file_path).table_ctx(id, "write_local_file.rename")?;
+        crate::inject_kvengine_io_error!("kvengine_sync_dir_error", file_id => id);
         let end_time = Instant::now_coarse();
         let takes_msg = format!(
             "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
@@ -668,6 +670,10 @@ impl EngineCore {
         let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
+        let is_partial_read = end_off.is_some() || start_off > 0;
+        if is_partial_read {
+            crate::inject_kvengine_io_error!("kvengine_local_read_error", file_id => id);
+        }
         if let Some(end_off) = end_off {
             let mut buf = vec![0; (end_off - start_off) as usize];
             f.read_exact_at(&mut buf, start_off).dfs_ctx(id, "read")?;
