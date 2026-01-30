@@ -15,4 +15,10 @@ lazy_static! {
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
         register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
+    pub static ref STORE_INGEST_CONVERT_TASK_STATUS: GaugeVec = register_gauge_vec!(
+        "rfstore_ingest_convert_sst_task_status_counter",
+        "Counter of rfstore ingest convert sst task status",
+        &["status"]
+    )
+    .unwrap();
 }
