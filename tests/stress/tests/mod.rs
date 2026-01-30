@@ -6,4 +6,5 @@ mod blackbox_test;
 mod seed_test;
 mod unit_tests;
 mod validation_test;
+mod workload_trigger_test;
 mod whitebox_test;

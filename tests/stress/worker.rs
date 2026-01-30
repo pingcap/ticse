@@ -1764,3 +1764,29 @@ pub fn worker_main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::scan_end_key;
+    use crate::workload::{make_user_key, parse_user_key_num};
+
+    #[test]
+    fn test_scan_end_key_basic() {
+        let start = make_user_key(10);
+        let end = scan_end_key(&start, 5);
+        assert_eq!(parse_user_key_num(&end), Some(15));
+    }
+
+    #[test]
+    fn test_scan_end_key_saturating() {
+        let start = make_user_key(u64::MAX - 1);
+        let end = scan_end_key(&start, 10);
+        assert_eq!(parse_user_key_num(&end), Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_scan_end_key_invalid_start() {
+        let end = scan_end_key(b"invalid_start_key", 10);
+        assert_eq!(end, vec![0xFFu8; 32]);
+    }
+}
