@@ -45,7 +45,7 @@ core.*
 *.log
 
 .claude/
-.codex/
+.codex/*
 !.codex/skills/
 !.codex/skills/**
 
