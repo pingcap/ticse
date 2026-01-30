@@ -237,6 +237,7 @@ impl RegionProgress {
         }
     }
 
+    // NOTE: this method is NOT reentrant.
     pub fn upsert_entry<F>(&mut self, tag: ShardTag, log_index: u64, term: u32, or_insert: F)
     where
         F: FnOnce() -> RaftLogOpWithCounter,
@@ -456,7 +457,7 @@ impl MergedEngine {
             manifest.store_progresses = store_progresses;
             // Note: If we persist the manifest and restart before sync to the `backup_ts`,
             // the time span of next target will exceed the
-            // `max_wal_target_time_span`. The exceeded duration should be no more
+            // `wal.max_target_time_span`. The exceeded duration should be no more
             // that an interval of backup, i.e. 1 min in prod env, and should not
             // be a problem. So we do not handle this condition for easier.
             manifest.synced_target_ts = TimeStamp::new(backup_meta.backup_ts);
@@ -1192,6 +1193,12 @@ impl MergedEngine {
         self.manifest.store_progresses.get(&store_id).cloned()
     }
 
+    /// Collects all known store progresses into `out`.
+    pub fn collect_store_progresses(&self, out: &mut Vec<StoreProgress>) {
+        out.clear();
+        out.extend(self.manifest.store_progresses.values().cloned());
+    }
+
     pub fn get_or_insert_store_progress(&mut self, store_id: u64) -> StoreProgress {
         *self
             .manifest
@@ -1250,10 +1257,15 @@ impl MergedEngine {
             return Err(Error::StoreProgressNotFound(store_id));
         };
         let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        // Collect all write batches first, to avoid partial update if any error occurs.
+        // RegionProgress::upsert_entry is NOT reentrant.
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
+        fail::fail_point!("merged_engine::update_wal_err", |_| {
+            Err(box_err!("injected error at merged_engine::update_wal_err"))
+        });
         for origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
