@@ -2004,12 +2004,9 @@ impl Shard {
         {
             return false;
         }
-        // `fts_index_ready` indicates whether the index has been tracked by
-        // `fts_levels`. If the index has been tracked, it will be built
-        // subsequently. `fts_index_ready` only needs to confirm whether the table
-        // data has been processed (regardless of whether the index is under
-        // construction or has already been built), which ensures that fts index
-        // reads can proceed smoothly.
+        // We don't check all data being ready because it may never become true when
+        // there are continuous write workload. As a trade off, we currently only check
+        // historical data being built (i.e. has_tracked_index)
         data.fts_levels.has_tracked_index(table_id, index_id)
     }
 
