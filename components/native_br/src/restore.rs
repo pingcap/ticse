@@ -457,6 +457,7 @@ pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minute
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
 pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
+pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -496,6 +497,10 @@ pub struct RestoreConfig {
     /// Coarse split regions when the target region cover more than the factor *
     /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
+    /// Maximum concurrent sending restore snapshot requests.
+    /// The global max concurrency is `restore_snapshot_concurrency_factor *
+    /// store_count`.
+    pub restore_snapshot_concurrency_factor: usize,
 
     /// Whether to use lower memory (by cache remote WAL chunks in local disks).
     pub lower_memory: bool,
@@ -525,6 +530,7 @@ impl Default for RestoreConfig {
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
+            restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,
             cache_for_decompressed_wal_chunks: false,
         }
