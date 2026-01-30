@@ -2,9 +2,11 @@
 
 //! Test Oracle for stress test verification.
 //!
-//! This module provides the expected state tracking for crash consistency testing:
+//! This module provides the expected state tracking for crash consistency
+//! testing:
 //! - RefStore: RocksDB-backed oracle that persists expected key-value state
-//! - PendingTracker: Tracks in-flight operations per thread to avoid false positives
+//! - PendingTracker: Tracks in-flight operations per thread to avoid false
+//!   positives
 
 use std::{
     cell::RefCell,

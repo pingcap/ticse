@@ -553,7 +553,10 @@ pub fn verify_value_detailed(value: &[u8]) -> Result<u32, ValueVerifyError> {
 /// Error details for value verification failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueVerifyError {
-    TooShort { len: usize, min: usize },
+    TooShort {
+        len: usize,
+        min: usize,
+    },
     Mismatch {
         value_base: u32,
         offset: usize,
