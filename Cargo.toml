@@ -42,7 +42,7 @@ testing = []
 debug-trace-txn-tasks = []
 
 # For jepsen testing debug logging
-jepsen-debug = []
+jepsen-debug = ["tikv_util/jepsen-debug"]
 
 [lib]
 name = "tikv"

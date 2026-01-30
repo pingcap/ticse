@@ -193,29 +193,29 @@ macro_rules! impl_display_as_debug {
 ///
 /// slog style: txn_debug!("message"; "key1" => value1, "key2" => ?value2)
 /// standard style: txn_debug!("message: {}, key2: {:?}", value1, value2)
+#[cfg(feature = "jepsen-debug")]
 #[macro_export]
 macro_rules! txn_debug {
     // slog-style: message; key-value pairs
     ($msg:expr; $($args:tt)*) => {
-        #[cfg(feature = "jepsen-debug")]
-        {
-            $crate::info!($msg; $($args)*);
-        }
-        #[cfg(not(feature = "jepsen-debug"))]
-        {
-            $crate::debug!($msg; $($args)*);
-        }
+        $crate::info!($msg; $($args)*);
     };
     // Standard format string style: message with format args
     ($($arg:tt)+) => {
-        #[cfg(feature = "jepsen-debug")]
-        {
-            log::info!($($arg)+);
-        }
-        #[cfg(not(feature = "jepsen-debug"))]
-        {
-            log::debug!($($arg)+);
-        }
+        log::info!($($arg)+);
+    };
+}
+
+#[cfg(not(feature = "jepsen-debug"))]
+#[macro_export]
+macro_rules! txn_debug {
+    // slog-style: message; key-value pairs
+    ($msg:expr; $($args:tt)*) => {
+        $crate::debug!($msg; $($args)*);
+    };
+    // Standard format string style: message with format args
+    ($($arg:tt)+) => {
+        log::debug!($($arg)+);
     };
 }
 
