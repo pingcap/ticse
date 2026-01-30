@@ -930,7 +930,7 @@ impl PdRunner {
 
         store_info
             .kv_engine
-            .notify_memtables_size(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_engine_stats.mem_tables_size);
         if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
             mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
         }
@@ -956,6 +956,7 @@ impl PdRunner {
                 .with_label_values(&["kv", CF_NAMES[cf]])
                 .set(kv_engine_stats.cf_total_sizes[cf] as i64);
         }
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(store_info.kv_engine.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
             .set(kv_engine_stats.mem_tables_size as i64);
