@@ -73,6 +73,7 @@ failpoints = [
     "tikv_util/failpoints",
     "native_br/failpoints",
     "rfengine/failpoints",
+    "merged_engine/failpoints",
 ]
 cloud-aws = ["external_storage_export/cloud-aws"]
 cloud-gcp = ["external_storage_export/cloud-gcp"]
