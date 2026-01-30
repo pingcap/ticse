@@ -295,27 +295,52 @@ If this assumption does not hold for some callers, the expected behavior remains
 
 ### 9) Merge/split edge cases and latency mitigation
 
-#### 9.1 Merge target not loaded: no `AppliedAdmin` on target
+#### 9.1 Commit-merge on an unloaded target (source loaded)
 
-If a merge `commit_merge` occurs on an **unloaded target**, kvengine apply is skipped and `CdcApplyObserver::on_apply_admin` does not fire for the target. As a result, replication_worker may not receive the `AppliedAdmin` message that normally tears down delegates.
+Problem:
 
-Required behaviors:
+- The `commit_merge` admin log is on the **target** region.
+- In lazy mode, if the target shard is **not loaded**, `MergedEngine::sync_region` will skip kvengine apply for the target (`self.kv.get_shard(updated_region).is_none()`), so `CdcApplyObserver::on_apply_admin` will not fire for the target.
+- Without an `AppliedAdmin` message, replication_worker cannot promptly:
+  - send `region_not_found` for the source region subscription, and
+  - overlap loading/prefetching the target shard before TiCDC registers it.
 
-- Active delegates on merged/destroyed regions must be removed.
-- rep-pd must learn updated region topology even for unloaded regions.
+Proposed fix: surface merge info from `MergedEngine::sync_region` when apply is skipped.
 
-Mitigations:
+Implementation sketch:
 
-1. Topology reporting is raft-based (Section 3), so rep-pd remains accurate.
-2. Add a periodic “delegate validity check” based on rfengine metadata (not kvengine):
-   - After each `merged_engine.sync_merged` (or on a timer), for each `region_id` in `region_delegates`:
-     - If `ReplicationWorker::get_region_for_rep(&raft, region_id)` returns `None` => send `region_not_found` and remove the delegate.
-     - Else if the current region epoch version != `delegate.region_ver` => send `epoch_not_match` and remove the delegate.
+1. Extend merged_engine sync results to carry “topology events” discovered during preprocessing.
+   - Add a lightweight struct, for example:
+     - `MergeInfo { source_region_id: u64, target_region_id: u64 }`
+   - Collect these in `SyncRegionsContext` while syncing.
+2. In `components/merged_engine/src/lib.rs`: `MergedEngine::sync_region`
+   - When preprocessing an entry whose admin request has `commit_merge`:
+     - Let `target_region_id = updated_region`.
+     - Let `source_region_id = admin.get_commit_merge().get_source().id`.
+   - If `self.kv.get_shard(target_region_id).is_none()` (target unloaded) **and**
+     `self.kv.get_shard(source_region_id).is_some()` (source loaded), record `MergeInfo`.
+   - This condition matches the problematic scenario: an active/subscribed source region is about to be merged into a target that is not yet materialized in kvengine.
+3. Expose the collected `MergeInfo` back to replication_worker.
+   - The cleanest approach is to change `MergedEngine::sync_merged(...)` to return the list:
+     - `Result<Vec<MergeInfo>>` (or `Result<SyncMergedOutput { merge_infos: Vec<MergeInfo> }>`).
+4. In `components/replication_worker/src/worker.rs`: `ReplicationWorker::maybe_update_merged_engine`
+   - Call `merged_engine.sync_merged(...)` and capture `merge_infos`.
+   - Call `apply_ctx.flush_observer()` (this can enqueue `CdcMsg::Applied{...}` for the **source** region).
+   - Enqueue a follow-up worker message **after** the flush to preserve ordering, e.g.:
+     - `CdcMsg::HandleMergeInfos { merge_infos }`
+   - In the handler of `HandleMergeInfos`, for each `MergeInfo`:
+     - If there is an active delegate for `source_region_id` (i.e., TiCDC is currently subscribed), do the following:
+       - Remove the delegate the same way as `handle_applied_admin` does for `commit_merge`:
+         - send CDC `region_not_found` to all requests on `source_region_id`
+         - drop the delegate (`remove_stale_delegate(...)` / `remove_region(...)`)
+       - Report `target_region_id` to rep-pd immediately (one-shot) using raft metadata (`report_region_to_rep_pd_by_id`) to reduce relocate latency.
+       - Schedule a background shard load for `target_region_id` (prefetch) via `ShardLoadManager`:
+         - deduplicated with normal register-driven loads
+         - best-effort; failures fall back to “load on register”.
 
-Latency improvement (bounded, low complexity):
+Ordering note:
 
-- When `prepare_merge` is observed on a loaded source region (`handle_applied_admin` sees `admin.has_prepare_merge()`), proactively schedule loading the merge target shard.
-  - This overlaps DFS fetching with the time before TiCDC switches to the target region.
+- `apply_ctx.flush_observer()` can enqueue per-region `CdcMsg::Applied` before returning. Enqueuing `HandleMergeInfos` only after the flush ensures those source-region events are handled first (FIFO), and only then the delegate is removed and the `region_not_found` error is sent.
 
 #### 9.2 Split: prefetch new regions (optional)
 
@@ -373,4 +398,4 @@ Add metrics:
     - Verify `kv_get` / `kv_scan` returns correct upstream data without requiring local shard load.
   - **Merge target not loaded test**
     - Subscribe source region, keep target unloaded.
-    - Perform merge and verify delegate validity check forces TiCDC to re-register onto target (and target load overlaps via prepare_merge prefetch if enabled).
+    - Perform merge and verify merge-info handling sends `region_not_found` for the source and prefetches the target shard, so TiCDC re-registers with minimal extra latency.
