@@ -165,6 +165,55 @@ use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 
+/// Inject inconsistencies for validation testing.
+///
+/// Controlled by environment variables, not used in normal runs.
+/// - INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
+/// - INJECT_PHANTOM_WRITE: Delete first key from RefStore (TiKV still has it)
+/// - INJECT_VALUE_MISMATCH: Modify first key's value in RefStore
+fn inject_validation_errors(refstore: &RefStore) -> Result<()> {
+    use crate::workload::USER_KEY_PREFIX;
+
+    // INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
+    if std::env::var("INJECT_DATA_LOSS").is_ok() {
+        let fake_key = format!("{}__injected_data_loss__", USER_KEY_PREFIX);
+        refstore.put_batch(&[(fake_key.clone().into_bytes(), b"injected".to_vec())])?;
+        refstore.sync()?;
+        info!("Injected fake key for data loss testing"; "key" => &fake_key);
+    }
+
+    // INJECT_PHANTOM_WRITE: Delete first key from RefStore (TiKV still has it)
+    // We need at least 2 keys so that phantom write detection runs (checked > 0)
+    if std::env::var("INJECT_PHANTOM_WRITE").is_ok() {
+        let keys: Vec<_> = refstore.iter().take(2).collect();
+        if keys.len() >= 2 {
+            // Delete second key so first key still exists for checked > 0
+            let key = keys[1].0.clone();
+            let key_str = String::from_utf8_lossy(&key).to_string();
+            refstore.delete_batch(&[key])?;
+            refstore.sync()?;
+            info!("Deleted key from RefStore for phantom write testing"; "key" => &key_str);
+        } else {
+            warn!("INJECT_PHANTOM_WRITE: RefStore has < 2 keys, cannot inject";
+                  "key_count" => keys.len());
+        }
+    }
+
+    // INJECT_VALUE_MISMATCH: Modify first key's value in RefStore
+    if std::env::var("INJECT_VALUE_MISMATCH").is_ok() {
+        if let Some((key, _)) = refstore.iter().next() {
+            let key_str = String::from_utf8_lossy(&key).to_string();
+            refstore.put_batch(&[(key.clone(), b"__wrong_value__".to_vec())])?;
+            refstore.sync()?;
+            info!("Modified value in RefStore for mismatch testing"; "key" => &key_str);
+        } else {
+            warn!("INJECT_VALUE_MISMATCH: RefStore is empty, cannot inject");
+        }
+    }
+
+    Ok(())
+}
+
 /// Statistics tracked across stress test iterations.
 struct StressTestStats {
     iteration_count: u32,
@@ -386,6 +435,9 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Load refstore state for verification
         let refstore = RefStore::open(&iter_config.refstore_path)?;
 
+        // Inject validation errors for testing (env var controlled)
+        inject_validation_errors(&refstore)?;
+
         // Run all validations: test oracle + LSM structure + log validation
         let validation_options = ValidationOptions {
             allow_locked_skips: iter_config.fault_mode.is_whitebox(),
@@ -540,6 +592,10 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     cluster.start_for_restart()?;
 
     let refstore = RefStore::open(&config.refstore_path)?;
+
+    // Inject validation errors for testing (env var controlled)
+    inject_validation_errors(&refstore)?;
+
     let validation_options = ValidationOptions {
         allow_locked_skips: false,
     };
@@ -771,6 +827,13 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
     // Enable failpoints for whitebox mode
     if config.fault_mode.is_whitebox() {
         cmd.env("FAIL_POINT", "1");
+    }
+
+    // Pass through validation testing environment variables
+    for var in ["INJECT_DATA_LOSS", "INJECT_PHANTOM_WRITE", "INJECT_VALUE_MISMATCH"] {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
     }
 
     // Test harness arguments
