@@ -2,6 +2,7 @@
 
 mod error;
 pub use error::*;
+pub mod backpressure;
 pub mod checkpoint;
 pub mod dispatcher;
 mod kv;

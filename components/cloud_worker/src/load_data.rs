@@ -13,6 +13,7 @@ use kvengine::{
     table::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::{
+    backpressure::{InflightBytesLimiter, InflightBytesRejectionReason},
     checkpoint,
     checkpoint::{
         CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC, FINISHED_TASK_EXPIRE_SEC,
@@ -245,9 +246,18 @@ pub(crate) async fn handle_load_data(
                     "writer id is missing",
                 ));
             }
-            let put_chunk_res = manager
+            let put_chunk_res = match manager
                 .put_chunk(&task_id, writer_id.unwrap(), chunk_id.unwrap(), body)
-                .await;
+                .await
+            {
+                Ok(res) => res,
+                Err(reason) => {
+                    return Ok(make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("server busy: {}", reason.as_str()),
+                    ));
+                }
+            };
 
             let json = serde_json::to_string(&put_chunk_res).unwrap();
             Ok(Response::builder()
@@ -291,6 +301,7 @@ pub(crate) struct LoadDataManager {
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
     worker_scaler_conf: WorkerScalerConfig,
+    inflight_limiter: InflightBytesLimiter,
 }
 
 impl LoadDataManager {
@@ -304,6 +315,10 @@ impl LoadDataManager {
         worker_scaler_conf: WorkerScalerConfig,
         config: LoadDataConfig,
     ) -> Self {
+        let inflight_limiter = InflightBytesLimiter::new(
+            config.global_max_inflight_bytes,
+            config.task_max_inflight_bytes,
+        );
         let context = LoadDataContext {
             pd,
             dir,
@@ -317,6 +332,7 @@ impl LoadDataManager {
             ctx: context,
             worker_scaler,
             worker_scaler_conf,
+            inflight_limiter,
         }
     }
 
@@ -528,8 +544,11 @@ impl LoadDataManager {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
-    ) -> PutChunkResult {
+    ) -> Result<PutChunkResult, InflightBytesRejectionReason> {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
+        let inflight_guard = self
+            .inflight_limiter
+            .try_reserve(scheduler.inflight_bytes.clone(), chunk_data.len() as u64)?;
         let (cb, fut) = tikv_util::future::paired_future_callback();
         scheduler
             .sender
@@ -537,10 +556,11 @@ impl LoadDataManager {
                 writer_id,
                 chunk_id,
                 chunk_data,
+                inflight_guard,
                 cb,
             })
             .unwrap();
-        fut.await.unwrap()
+        Ok(fut.await.unwrap())
     }
 
     pub(crate) fn delete(&self, task_id: &str) {

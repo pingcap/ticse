@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, atomic::AtomicU64},
 };
 
 use bytes::Bytes;
@@ -12,9 +12,10 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvengine::{dfs, table::ChecksumType};
 use pd_client::PdClient;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{mpsc::Sender, warn};
+use tikv_util::{mpsc::Sender, sys::SysQuota, warn};
 
 use crate::{
+    backpressure::InflightBytesGuard,
     checkpoint::LocalFileCheckpointStorage,
     kv::DuplicateEntry,
     metrics::{LOAD_DATA_CREATING_FILE_COUNTER, LOAD_DATA_TASK_STATE},
@@ -35,6 +36,7 @@ pub enum LoadTaskMsg {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        inflight_guard: InflightBytesGuard,
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     },
     Build {
@@ -96,6 +98,16 @@ pub struct LoadDataConfig {
     pub building_worker_num: usize,
     pub max_in_mem_size: usize,
     pub flush_batch_size: usize,
+    /// Max total inflight bytes (queued chunk bodies) across all load data
+    /// tasks.
+    ///
+    /// This covers both queued `Bytes` and any `Bytes::slice` derived from
+    /// them, until they are flushed and dropped.
+    pub global_max_inflight_bytes: u64,
+
+    /// Max inflight bytes (queued chunk bodies) per task.
+    pub task_max_inflight_bytes: u64,
+
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
@@ -107,11 +119,24 @@ pub struct LoadDataConfig {
 
 impl Default for LoadDataConfig {
     fn default() -> Self {
+        // Bound queued chunk bodies to avoid unbounded memory growth. Keep defaults
+        // conservative and proportional to the worker memory limit.
+        let mem_limit = SysQuota::memory_limit_in_bytes();
+        let ten_pct = if mem_limit == 0 {
+            1024 * 1024 * 1024 // 1GiB fallback
+        } else {
+            mem_limit / 10
+        };
+        let global_max_inflight_bytes = std::cmp::min(1024 * 1024 * 1024, ten_pct); // <= 1GiB
+        let task_max_inflight_bytes = std::cmp::min(256 * 1024 * 1024, global_max_inflight_bytes); // <= 256MiB
+
         Self {
             kvpairs_worker_num: DEFAULT_KVPAIRS_WORKER_NUM,
             building_worker_num: DEFAULT_BUILDING_WORKER_NUM,
             max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
             flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
+            global_max_inflight_bytes,
+            task_max_inflight_bytes,
             block_size: DEFAULT_BLOCK_SIZE,
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
@@ -166,6 +191,7 @@ pub struct LoadTaskScheduler {
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     pub io_runtime: Arc<tokio::runtime::Runtime>,
+    pub inflight_bytes: Arc<AtomicU64>,
 }
 
 impl LoadTaskScheduler {

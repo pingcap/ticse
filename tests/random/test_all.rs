@@ -128,6 +128,8 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             building_worker_num: 2,
             max_in_mem_size: MAX_IN_MEM_SIZE,
             flush_batch_size: FLUSH_BATCH_SIZE,
+            global_max_inflight_bytes: u64::MAX,
+            task_max_inflight_bytes: u64::MAX,
             block_size: tikv_config.rocksdb.writecf.block_size.0 as usize,
             sst_file_size: tikv_config.rocksdb.writecf.target_file_size_base.0 as usize,
             region_size,

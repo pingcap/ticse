@@ -63,6 +63,8 @@ fn test_load_data() {
         building_worker_num: 2,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
+        global_max_inflight_bytes: u64::MAX,
+        task_max_inflight_bytes: u64::MAX,
         block_size: 1024,
         sst_file_size: 4 * 1024,
         region_size: 16 * 1024,

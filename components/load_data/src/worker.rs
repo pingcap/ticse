@@ -47,6 +47,7 @@ use tikv_util::{
 use tokio::runtime;
 
 use crate::{
+    backpressure::InflightBytesGuard,
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
@@ -73,11 +74,56 @@ pub const REPLICA_NUMS: f64 = 3.0;
 pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.0625;
 pub const FILE_COUNTING_STEP: usize = 100;
 
+#[cfg(test)]
+use std::sync::{Barrier, OnceLock};
+
+#[cfg(test)]
+#[derive(Clone)]
+struct FlushMemBufHook {
+    file_path: PathBuf,
+    started: Arc<Barrier>,
+    proceed: Arc<Barrier>,
+}
+
+#[cfg(test)]
+static FLUSH_MEM_BUF_HOOK: OnceLock<Mutex<Option<FlushMemBufHook>>> = OnceLock::new();
+
+#[cfg(test)]
+fn set_flush_mem_buf_hook(hook: FlushMemBufHook) {
+    let mutex = FLUSH_MEM_BUF_HOOK.get_or_init(|| Mutex::new(None));
+    *mutex.lock().unwrap() = Some(hook);
+}
+
+#[cfg(test)]
+fn clear_flush_mem_buf_hook() {
+    if let Some(mutex) = FLUSH_MEM_BUF_HOOK.get() {
+        *mutex.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+fn maybe_wait_flush_mem_buf_hook(file_path: &PathBuf) {
+    let Some(mutex) = FLUSH_MEM_BUF_HOOK.get() else {
+        return;
+    };
+    // Clone the hook to avoid holding the mutex while waiting on barriers.
+    let hook = mutex.lock().unwrap().clone();
+    let Some(hook) = hook else {
+        return;
+    };
+    if &hook.file_path != file_path {
+        return;
+    }
+    hook.started.wait();
+    hook.proceed.wait();
+}
+
 pub enum KvPairsWorkerMsg {
     AddChunk {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        inflight_guard: InflightBytesGuard,
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     },
     Flush {
@@ -109,6 +155,7 @@ pub struct KvPairsWorker {
     flush_file_concurrency: usize,
 
     kv_pairs: Vec<KvPair>,
+    inflight_guards: Vec<InflightBytesGuard>,
     in_mem_size: usize,
     l1_file_idx: usize,
     flush_file_errs: Vec<Error>,
@@ -175,6 +222,7 @@ impl KvPairsWorker {
             l0_data_dir,
             l1_data_dir,
             kv_pairs: vec![],
+            inflight_guards: vec![],
             in_mem_size: 0,
             l0_file_idx,
             l1_file_idx: 0,
@@ -214,9 +262,12 @@ impl KvPairsWorker {
                     writer_id,
                     chunk_id,
                     chunk_data,
+                    inflight_guard,
                     cb,
                 } => {
-                    if let Err(err) = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb) {
+                    if let Err(err) =
+                        self.handle_add_chunk(writer_id, chunk_id, chunk_data, inflight_guard, cb)
+                    {
                         error!(
                             "{} worker-{} failed to handle add chunk, error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
@@ -316,6 +367,7 @@ impl KvPairsWorker {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        inflight_guard: InflightBytesGuard,
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     ) -> Result<()> {
         let handled_chunk_id = self.get_handled_chunk_id(writer_id);
@@ -383,6 +435,11 @@ impl KvPairsWorker {
         result.handled_chunk_id = chunk_id;
         // call `cb` early to avoid waiting for flush
         cb(result);
+
+        // NOTE: `Bytes::slice` shares the same backing allocation with `chunk_data`.
+        // Keep `inflight_guard` alive for as long as any `KvPair` derived from this
+        // chunk may be alive (until it is flushed and dropped).
+        self.inflight_guards.push(inflight_guard);
 
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -662,6 +719,7 @@ impl KvPairsWorker {
                 self.kv_pairs.len()
             );
             self.kv_pairs.clear();
+            self.inflight_guards.clear();
         }
 
         if self.l0_file_metas.len() + self.flush_file_errs.len() < self.l0_file_idx {
@@ -840,6 +898,7 @@ impl KvPairsWorker {
 
     fn flush_mem_buf(&mut self) {
         let kv_pairs = mem::take(&mut self.kv_pairs);
+        let inflight_guards = mem::take(&mut self.inflight_guards);
         let kv_count = kv_pairs.len();
         let tx = self.file_tx.clone();
         let task_ctx = self.task_ctx.clone();
@@ -852,6 +911,12 @@ impl KvPairsWorker {
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
         spawn_anonymous_thread_with!(move || {
+            // Keep inflight-bytes reservations until the flushed `kv_pairs` are dropped,
+            // because `KvPair` holds `Bytes::slice` references to the original request
+            // body.
+            let _inflight_guards = inflight_guards;
+            #[cfg(test)]
+            maybe_wait_flush_mem_buf_hook(&file_path);
             let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
             match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
@@ -2213,6 +2278,125 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_inflight_bytes_guard_held_until_flush_thread_finishes() {
+        use std::sync::{
+            RwLock,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        use tempfile::TempDir;
+
+        use crate::{backpressure::InflightBytesLimiter, checkpoint::LoadDataCheckpointCtx};
+
+        let inflight_limiter = InflightBytesLimiter::new(u64::MAX, u64::MAX);
+        let task_inflight_bytes = Arc::new(AtomicU64::new(0));
+
+        let dir = TempDir::new().unwrap();
+        let task_dir = dir.path().to_owned();
+
+        let task_ctx = TaskContext {
+            task_id: "t1".to_string(),
+            start_ts: 1,
+            commit_ts: 1,
+            // Keep the test minimal: treat the whole key as inner key.
+            inner_key_off: Some(0),
+            outer_key_prefix: vec![],
+            encryption_key: None,
+            keyspace_id: None,
+        };
+        let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
+        let mut store = LocalFileCheckpointStorage::new(checkpoint_ctx, task_dir.clone()).unwrap();
+        store.flush_checkpoint_ctx().unwrap();
+        let checkpoint_store = Arc::new(Mutex::new(store));
+
+        let (task_sender, _task_receiver) = tikv_util::mpsc::unbounded();
+        let scheduler = LoadTaskScheduler {
+            sender: task_sender,
+            states: Arc::new(RwLock::new(crate::task::LoadTaskStates {
+                task_id: task_ctx.task_id.clone(),
+                ..Default::default()
+            })),
+            thread_handle: None,
+            checkpoint_store: checkpoint_store.clone(),
+            io_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            inflight_bytes: task_inflight_bytes.clone(),
+        };
+
+        let (_msg_sender, msg_receiver) = tikv_util::mpsc::unbounded();
+        let mut config = LoadDataConfig::default();
+        // Force a flush after parsing a single chunk.
+        config.max_in_mem_size = 0;
+        config.global_max_inflight_bytes = u64::MAX;
+        config.task_max_inflight_bytes = u64::MAX;
+        let mut worker = KvPairsWorker::new(
+            0,
+            config,
+            task_ctx,
+            task_dir,
+            // flush_file_concurrency
+            1,
+            msg_receiver,
+            scheduler,
+            checkpoint_store,
+        );
+        worker.init_task_dir();
+
+        let mut chunk_data = Vec::new();
+        chunk_data.put_u16_le(1);
+        chunk_data.extend_from_slice(b"k");
+        chunk_data.put_u32_le(1);
+        chunk_data.extend_from_slice(b"v");
+        chunk_data.put_u16_le(1);
+        chunk_data.extend_from_slice(b"r");
+        let chunk_data = Bytes::from(chunk_data);
+        let bytes = chunk_data.len() as u64;
+
+        let inflight_guard = inflight_limiter
+            .try_reserve(task_inflight_bytes.clone(), bytes)
+            .unwrap();
+        assert_eq!(inflight_limiter.global_inflight_bytes(), bytes);
+
+        let file_path = worker.l0_file_path(worker.l0_file_idx);
+        let started = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        set_flush_mem_buf_hook(FlushMemBufHook {
+            file_path,
+            started: started.clone(),
+            proceed: proceed.clone(),
+        });
+
+        worker
+            .handle_add_chunk(0, 1, chunk_data, inflight_guard, Box::new(|_| {}))
+            .unwrap();
+
+        // Ensure the flush thread has started and is blocked before it drops kv_pairs.
+        started.wait();
+        assert_eq!(inflight_limiter.global_inflight_bytes(), bytes);
+        assert_eq!(task_inflight_bytes.load(Ordering::Acquire), bytes);
+
+        // Let the flush thread proceed, then wait until we observe the decrement.
+        proceed.wait();
+        clear_flush_mem_buf_hook();
+
+        worker.recv_flush_files(1).unwrap();
+
+        let start = Instant::now();
+        while start.saturating_elapsed() < Duration::from_secs(5) {
+            if inflight_limiter.global_inflight_bytes() == 0
+                && task_inflight_bytes.load(Ordering::Acquire) == 0
+            {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!(
+            "inflight bytes not released after flush, global={}, task={}",
+            inflight_limiter.global_inflight_bytes(),
+            task_inflight_bytes.load(Ordering::Acquire)
+        );
+    }
 
     #[test]
     fn test_verify_regions_boundary() {

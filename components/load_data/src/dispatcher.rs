@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, atomic::AtomicU64},
     time::Duration,
 };
 
@@ -134,6 +134,7 @@ impl Dispatcher {
             checkpoint_store: checkpoint_store.clone(),
             thread_handle: None,
             io_runtime: Arc::new(raw_io_runtime),
+            inflight_bytes: Arc::new(AtomicU64::new(0)),
         };
 
         let total_mem = SysQuota::memory_limit_in_bytes();
@@ -179,6 +180,7 @@ impl Dispatcher {
                     writer_id,
                     chunk_id,
                     chunk_data,
+                    inflight_guard,
                     cb,
                 } => {
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
@@ -224,6 +226,7 @@ impl Dispatcher {
                             writer_id,
                             chunk_id,
                             chunk_data,
+                            inflight_guard,
                             cb,
                         })
                         .unwrap();

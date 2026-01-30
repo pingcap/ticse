@@ -5,6 +5,7 @@ use std::{collections::HashMap, mem, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
+    backpressure::InflightBytesLimiter,
     checkpoint::LoadDataCheckpointCtx,
     dispatcher::Dispatcher,
     task::{
@@ -77,6 +78,7 @@ where
     FnDup: Fn(usize) -> usize,
 {
     let mut chunk_ids: HashMap<u64, u64> = HashMap::with_capacity(5);
+    let inflight = InflightBytesLimiter::new(u64::MAX, u64::MAX);
     let mut ref_store = RefStore::default();
     let mut rng = rand::thread_rng();
     let mut integers: Vec<usize> = (0..data_count).collect();
@@ -134,12 +136,17 @@ where
         let chunk_id = chunk_ids.entry(writer_id).or_default();
         let (cb, fut) = tikv_util::future::paired_future_callback();
         *chunk_id += 1;
+        let chunk_data = buf.freeze();
+        let inflight_guard = inflight
+            .try_reserve(scheduler.inflight_bytes.clone(), chunk_data.len() as u64)
+            .unwrap();
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
                 writer_id,
                 chunk_id: *chunk_id,
-                chunk_data: buf.freeze(),
+                chunk_data,
+                inflight_guard,
                 cb,
             })
             .unwrap();

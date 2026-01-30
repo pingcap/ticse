@@ -5,7 +5,7 @@ use std::{
     fs,
     fs::OpenOptions,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -35,6 +35,93 @@ pub const CLEANUP_INTERVAL_SEC: u64 = 60; // 1m
 
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
+}
+
+/// Atomically writes `content` to `path` via `tmp_path` (write + flush +
+/// rename).
+///
+/// This provides a best-effort durability boundary for **process restarts**:
+/// - `rename` is atomic on POSIX filesystems.
+/// - `flush` ensures userspace buffers are passed to the OS.
+///
+/// NOTE: This does **not** call `fsync`. If you need power-loss durability,
+/// consider `sync_all`/`sync_data` and measure the impact carefully.
+pub fn write_atomic_file(path: &Path, tmp_path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let _lock = FILE_LOCK.lock();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .open(tmp_path)?;
+    file.write_all(content)?;
+    file.flush()?;
+    fs::rename(tmp_path, path)?;
+    Ok(())
+}
+
+/// A helper for managing per-task checkpoint files under a directory.
+///
+/// This type is intentionally small and generic so that multiple task-based
+/// ingestion APIs can share the same checkpoint file layout logic.
+#[derive(Clone)]
+pub struct CheckpointDir {
+    dir: PathBuf,
+    file_prefix: String,
+    file_suffix: String,
+    tmp_suffix: String,
+}
+
+impl CheckpointDir {
+    pub fn new(
+        dir: PathBuf,
+        file_prefix: impl Into<String>,
+        file_suffix: impl Into<String>,
+        tmp_suffix: impl Into<String>,
+    ) -> Self {
+        Self {
+            dir,
+            file_prefix: file_prefix.into(),
+            file_suffix: file_suffix.into(),
+            tmp_suffix: tmp_suffix.into(),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn file_path(&self, task_id: &str) -> PathBuf {
+        self.dir
+            .join(format!("{}{task_id}{}", self.file_prefix, self.file_suffix))
+    }
+
+    pub fn tmp_file_path(&self, task_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}{task_id}{}{}",
+            self.file_prefix, self.file_suffix, self.tmp_suffix
+        ))
+    }
+
+    pub fn delete_checkpoint_file(&self, task_id: &str) -> std::io::Result<()> {
+        match fs::remove_file(self.file_path(task_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn cleanup_tmp_files(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.starts_with(&self.file_prefix) && file_name.ends_with(&self.tmp_suffix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
@@ -262,21 +349,9 @@ impl LocalFileCheckpointStorage {
     }
 
     fn write_atomic_file(&mut self, content: &[u8]) -> Result<()> {
-        // Get mutex lock.
-        let _lock = FILE_LOCK.lock();
-
         let tmp_file_path = self.file_name.clone() + CHECKPOINT_TMP_FILE_SUFFIX;
         let tmp_file = self.data_path.join(tmp_file_path);
-
-        let mut file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&tmp_file)?;
-        file.write_all(content)?;
-        file.flush()?;
-
-        fs::rename(tmp_file, self.get_file_path())?;
+        write_atomic_file(&self.get_file_path(), &tmp_file, content)?;
         Ok(())
     }
 
@@ -572,12 +647,36 @@ impl LoadDataCleanupWorker {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::RwLock;
+    use std::sync::{RwLock, atomic::AtomicU64};
 
     use tempfile::TempDir;
     use tikv_util::mpsc::Receiver;
 
     use super::*;
+
+    #[test]
+    fn test_write_atomic_file_writes_content() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("cp.json");
+        let tmp_path = dir.path().join("cp.json.tmp");
+
+        write_atomic_file(&path, &tmp_path, b"hello").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_checkpoint_dir_cleanup_tmp_files() {
+        let dir = TempDir::new().unwrap();
+        let checkpoint_dir = CheckpointDir::new(dir.path().to_owned(), "PFX_", ".json", ".tmp");
+        let tmp_path = checkpoint_dir.tmp_file_path("t1");
+        let ok_path = checkpoint_dir.file_path("t1");
+        std::fs::write(&tmp_path, b"tmp").unwrap();
+        std::fs::write(&ok_path, b"ok").unwrap();
+
+        checkpoint_dir.cleanup_tmp_files();
+        assert!(!tmp_path.exists());
+        assert!(ok_path.exists());
+    }
 
     #[test]
     fn test_local_file_store() {
@@ -809,6 +908,7 @@ mod tests {
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             checkpoint_store: Arc::new(Mutex::new(checkpoint_store)),
             io_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            inflight_bytes: Arc::new(AtomicU64::new(0)),
         };
         let mut states = scheduler.states.write().unwrap();
         states.task_id = task_id;
