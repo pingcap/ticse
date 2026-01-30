@@ -3016,6 +3016,7 @@ fn test_fts_index_ready_tracked_index() {
     let keyspace_id = KEYSPACE_ID;
     let table_id = 70;
     let index_id = 3;
+    let missing_index_id = index_id + 1;
     let (engine, apply_tx) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
             opts.set_build_fts_index(true);
@@ -3044,6 +3045,9 @@ fn test_fts_index_ready_tracked_index() {
     let shard_low_id = 101;
     let shard_low = engine.get_shard(shard_low_id).unwrap();
 
+    // Expect false before schema is installed.
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
     let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
@@ -3071,6 +3075,23 @@ fn test_fts_index_ready_tracked_index() {
         keyspace_id,
         table_id,
         Some(index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 0);
+
+    let mut stale_fts_levels = FtsLevels::default();
+    stale_fts_levels.track_index(table_id, missing_index_id);
+    install_shard(&shard_high, stale_fts_levels.clone());
+    install_shard(&shard_low, stale_fts_levels);
+    assert!(!shard_high.fts_index_ready(table_id, missing_index_id));
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(missing_index_id),
         vec![shard_id, shard_low_id],
     );
     assert_eq!(status.total, 2);

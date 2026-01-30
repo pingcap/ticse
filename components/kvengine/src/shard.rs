@@ -1987,6 +1987,32 @@ impl Shard {
         false
     }
 
+    pub fn fts_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        let data = self.get_data();
+        // The fts index may be deleted, but fts_levels have not yet untracked this
+        // change. Therefore, this situation needs to be checked.
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        if !schema
+            .fulltext_indexes
+            .iter()
+            .any(|idx| idx.index_id == index_id)
+        {
+            return false;
+        }
+        // `fts_index_ready` indicates whether the index has been tracked by
+        // `fts_levels`. If the index has been tracked, it will be built
+        // subsequently. `fts_index_ready` only needs to confirm whether the table
+        // data has been processed (regardless of whether the index is under
+        // construction or has already been built), which ensures that fts index
+        // reads can proceed smoothly.
+        data.fts_levels.has_tracked_index(table_id, index_id)
+    }
+
     pub fn has_unconverted_l0s(&self) -> bool {
         self.get_data().has_unconverted_l0s()
     }
