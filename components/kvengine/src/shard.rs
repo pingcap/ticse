@@ -1050,8 +1050,15 @@ impl Shard {
 
     fn refresh_compaction_priority(&self) {
         let data = self.get_data();
-        let pending_ops = self.pending_ops.read().unwrap();
 
+        // unconverted L0 to columnar has the highest priority. In merging state, only
+        // L0 to columnar compaction is allowed.
+        if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
+            *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
+            return;
+        }
+
+        let pending_ops = self.pending_ops.read().unwrap();
         if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
             return;
@@ -1192,6 +1199,40 @@ impl Shard {
         *lock = priority;
     }
 
+    fn check_l0_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if self.opt.ignore_columnar_table_load {
+            return None;
+        }
+
+        // ColumnarMajor compaction must be done before converting L0 to columnar.
+        if !data.col_levels.unconverted_l0s.is_empty() {
+            debug_assert!(!data.columnar_table_ids.is_empty());
+            let Some(schema_file) = data.schema_file.as_ref() else {
+                return Some(CompactionPriority::ColumnarClear);
+            };
+            // Schema is outdated, wait for update or clear columnar if there are too many
+            // unconverted L0.
+            if self.get_outdated_schema_ver() == schema_file.get_version() {
+                if data.has_too_many_unconverted_l0s() {
+                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
+                    return Some(CompactionPriority::ColumnarClear);
+                } else {
+                    // Do nothing, give it a chance to update schema file.
+                    return None;
+                }
+            }
+            fail::fail_point!("kvengine_l0_to_columnar", |_| None);
+            return Some(CompactionPriority::L0ToColumnar);
+        }
+
+        None
+    }
+
     fn get_col_or_vec_idx_compaction_high_priority(
         &self,
         data: &ShardData,
@@ -1247,29 +1288,6 @@ impl Shard {
             if !dropped_indexes.is_empty() {
                 return Some(CompactionPriority::FtsDropIndex { dropped_indexes });
             }
-        }
-
-        // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if !data.col_levels.unconverted_l0s.is_empty() {
-            debug_assert!(!data.columnar_table_ids.is_empty());
-            // Schema is outdated, wait for update or clear columnar if there are too many
-            // unconverted L0.
-            if self.get_outdated_schema_ver() == schema_file.get_version() {
-                if data.has_too_many_unconverted_l0s() {
-                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
-                    warn!(
-                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
-                        self.tag(),
-                        data.col_levels.unconverted_l0s.len()
-                    );
-                    return Some(CompactionPriority::ColumnarClear);
-                } else {
-                    // Do nothing, give it a chance to update schema file.
-                    return None;
-                }
-            }
-            fail::fail_point!("kvengine_l0_to_columnar", |_| None);
-            return Some(CompactionPriority::L0ToColumnar);
         }
 
         None
