@@ -87,6 +87,8 @@ pub struct ColumnarStatusResp {
     pub ready: u64,
     // Vector index ready region count.
     pub vector_index_ready: u64,
+    // FTS index ready region count (tracked index).
+    pub fts_index_ready: u64,
     // Total region count.
     pub total: u64,
 }
@@ -245,12 +247,13 @@ impl super::Engine {
         &self,
         keyspace_id: u32,
         table_id: i64,
-        index_id: Option<i64>, /* used for vector index, to be removed (use
+        index_id: Option<i64>, /* used for vector index and fts index, to be removed (use
                                 * collect_columnar_index_stats instead) */
         shard_ids: Vec<u64>,
     ) -> ColumnarStatusResp {
         let mut ready = 0;
         let mut vector_index_ready = 0;
+        let mut fts_index_ready = 0;
         let mut total = 0;
         let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut table_lower_key = prefix.clone();
@@ -271,6 +274,9 @@ impl super::Engine {
                         if shard.vector_index_ready(table_id, index_id) {
                             vector_index_ready += 1;
                         }
+                        if shard.fts_index_ready(table_id, index_id) {
+                            fts_index_ready += 1;
+                        }
                     }
                     total += 1;
                 }
@@ -279,6 +285,7 @@ impl super::Engine {
         ColumnarStatusResp {
             ready,
             vector_index_ready,
+            fts_index_ready,
             total,
         }
     }
