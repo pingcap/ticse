@@ -87,7 +87,7 @@ pub struct ColumnarStatusResp {
     pub ready: u64,
     // Vector index ready region count.
     pub vector_index_ready: u64,
-    // FTS index ready region count (tracked index available).
+    // FTS index ready region count (tracked index).
     pub fts_index_ready: u64,
     // Total region count.
     pub total: u64,
@@ -274,7 +274,17 @@ impl super::Engine {
                         if shard.vector_index_ready(table_id, index_id) {
                             vector_index_ready += 1;
                         }
-                        if shard.fts_index_ready(table_id, index_id) {
+                        // `fts_index_ready` indicates whether the index has been tracked by
+                        // `fts_levels`. If the index has been tracked, it will be built
+                        // subsequently. `fts_index_ready` only needs to confirm whether the table
+                        // data has been processed (regardless of whether the index is under
+                        // construction or has already been built), which ensures that fts index
+                        // reads can proceed smoothly.
+                        if shard
+                            .get_data()
+                            .fts_levels
+                            .has_tracked_index(table_id, index_id)
+                        {
                             fts_index_ready += 1;
                         }
                     }

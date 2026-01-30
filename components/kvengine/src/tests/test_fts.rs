@@ -3044,9 +3044,6 @@ fn test_fts_index_ready_tracked_index() {
     let shard_low_id = 101;
     let shard_low = engine.get_shard(shard_low_id).unwrap();
 
-    // Expect false when shard has no schema.
-    assert!(!shard_high.fts_index_ready(table_id, index_id));
-
     let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(1, FieldTypeTp::LongLong)
         .column(2, FieldTypeTp::String)
@@ -3059,41 +3056,33 @@ fn test_fts_index_ready_tracked_index() {
         .schema();
     let schema_file = put_schema_file(&engine, id(), &[&schema]);
 
-    // Expect false when columnar table metadata is missing.
-    let mut builder = ShardDataBuilder::new(shard_high.get_data());
-    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
-    builder.set_fts_levels(FtsLevels::default());
-    shard_high.set_data(builder.build());
-    assert!(!shard_high.fts_index_ready(table_id, index_id));
+    let install_shard = |shard: &Arc<crate::Shard>, fts_levels: FtsLevels| {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+        builder.set_columnar_table_ids(vec![table_id]);
+        builder.set_fts_levels(fts_levels);
+        shard.set_data(builder.build());
+    };
 
-    let mut builder = ShardDataBuilder::new(shard_high.get_data());
-    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
-    builder.set_columnar_table_ids(vec![table_id]);
-    builder.set_fts_levels(FtsLevels::default());
-    shard_high.set_data(builder.build());
-    // Expect false when fts_levels has no tracked_indexes.
-    assert!(!shard_high.fts_index_ready(table_id, index_id));
+    install_shard(&shard_high, FtsLevels::default());
+    install_shard(&shard_low, FtsLevels::default());
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 0);
 
     let mut fts_levels = FtsLevels::default();
     fts_levels.track_index(table_id, index_id);
 
-    let mut builder = ShardDataBuilder::new(shard_high.get_data());
-    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
-    builder.set_columnar_table_ids(vec![table_id]);
-    builder.set_fts_levels(fts_levels.clone());
-    shard_high.set_data(builder.build());
-    assert!(shard_high.fts_index_ready(table_id, index_id));
-    assert!(!shard_high.fts_index_ready(table_id, index_id + 1));
-
-    shard_high.opt.set_build_fts_index(false);
-    assert!(!shard_high.fts_index_ready(table_id, index_id));
-
-    shard_high.opt.set_build_fts_index(true);
-    let mut builder = ShardDataBuilder::new(shard_low.get_data());
-    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
-    builder.set_columnar_table_ids(vec![table_id]);
-    builder.set_fts_levels(fts_levels);
-    shard_low.set_data(builder.build());
+    install_shard(&shard_high, fts_levels.clone());
+    install_shard(&shard_low, fts_levels);
 
     let status = engine.collect_columnar_status(
         keyspace_id,
