@@ -5,15 +5,15 @@ use std::{
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use super::{Arena, SkipList};
 use crate::{
-    table::{memtable::skl_ext::SkipListExt, AtomicSnapVersion, DataBound, SnapVersion, TxnFile},
     EXTRA_CF, NUM_CFS, WRITE_CF,
+    table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
 };
 
 #[derive(Clone)]
@@ -205,5 +205,179 @@ impl CfTableCore {
                     txn_files_size + t.txn_files_size() as u64,
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{InnerKey, memtable::WriteBatch};
+
+    /// Test basic operations on an empty CfTable
+    #[test]
+    fn test_empty_cftable() {
+        let table = CfTable::new();
+
+        // Test empty state
+        assert!(table.is_empty());
+        assert_eq!(table.size(), 0);
+        assert_eq!(table.skip_list_size(), 0);
+        assert_eq!(table.get_snap_version().into_inner(), 0);
+        assert!(!table.is_force_switch());
+
+        // Test empty properties
+        assert!(table.get_properties().is_none());
+    }
+
+    /// Test version management
+    #[test]
+    fn test_version_management() {
+        let table = CfTable::new();
+
+        // Set and verify version
+        table.set_snap_version(SnapVersion::from(42));
+        assert_eq!(table.get_snap_version().into_inner(), 42);
+
+        // Create split table and verify version inheritance
+        let split_table = table.new_split();
+        assert_eq!(split_table.get_snap_version().into_inner(), 42);
+
+        // Verify version independence after split
+        split_table.set_snap_version(SnapVersion::from(100));
+        assert_eq!(split_table.get_snap_version().into_inner(), 100);
+        assert_eq!(table.get_snap_version().into_inner(), 42);
+    }
+
+    /// Test force switch functionality
+    #[test]
+    fn test_force_switch() {
+        let table = CfTable::new();
+        assert!(!table.is_force_switch());
+
+        table.set_force_switch();
+        assert!(table.is_force_switch());
+
+        // Test force switch in split table
+        let split_table = table.new_split();
+        assert!(split_table.is_force_switch());
+    }
+
+    /// Test data operations across different CFs
+    #[test]
+    fn test_cf_operations() {
+        let table = CfTable::new();
+
+        // Write data to different CFs
+        let mut kv_size = 0;
+        for cf in 0..NUM_CFS {
+            let tbl = table.get_cf(cf);
+            let mut wb = WriteBatch::new();
+            let key = format!("key_{}", cf);
+            let value = format!("value_{}", cf);
+            kv_size += key.len() + value.len();
+            wb.put(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                0,
+                &[0],
+                1,
+                value.as_bytes(),
+            );
+            tbl.put_batch(&mut wb, None, cf);
+        }
+
+        // Verify data presence
+        assert!(!table.is_empty());
+        assert!(table.size() > 0);
+        assert!(
+            table.skip_list_size() >= kv_size,
+            "{:?}",
+            (table.skip_list_size(), kv_size)
+        );
+
+        // Check data in each CF
+        for cf in 0..NUM_CFS {
+            let tbl = table.get_cf(cf);
+            let mut it = tbl.new_iterator(false);
+            it.rewind();
+            assert!(it.valid());
+            assert_eq!(it.key().deref(), format!("key_{}", cf).as_bytes());
+        }
+    }
+
+    /// Test data bound checking
+    #[test]
+    fn test_data_bound_checking() {
+        let table = CfTable::new();
+
+        // Insert test data
+        let cf = WRITE_CF;
+        let tbl = table.get_cf(cf);
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key_50"), 0, &[0], 1, b"value_50");
+        tbl.put_batch(&mut wb, None, cf);
+
+        // Test bounds
+        let bound = DataBound {
+            lower_bound: InnerKey::from_inner_buf(b"key_00"),
+            upper_bound: InnerKey::from_inner_buf(b"key_99"),
+            upper_inclusive: true,
+        };
+        assert!(table.has_data_in_bound(bound));
+
+        let bound = DataBound {
+            lower_bound: InnerKey::from_inner_buf(b"key_60"),
+            upper_bound: InnerKey::from_inner_buf(b"key_99"),
+            upper_inclusive: true,
+        };
+        assert!(!table.has_data_in_bound(bound));
+    }
+
+    /// Test properties management
+    #[test]
+    fn test_properties() {
+        let table = CfTable::new();
+
+        // Initially no properties
+        assert!(table.get_properties().is_none());
+
+        // Set and get properties
+        let props = kvenginepb::Properties::default();
+        table.set_properties(props.clone());
+
+        // Test properties in split table
+        let split_table = table.new_split();
+        assert!(split_table.get_properties().is_some());
+    }
+
+    /// Test data max timestamp
+    #[test]
+    fn test_data_max_ts() {
+        let table = CfTable::new();
+
+        // Write data with different timestamps to different CFs
+        let write_cf = table.get_cf(WRITE_CF);
+        let mut wb = WriteBatch::new();
+        wb.put(
+            InnerKey::from_inner_buf(b"key1"),
+            0,
+            &[0],
+            100, // timestamp
+            b"value1",
+        );
+        write_cf.put_batch(&mut wb, None, WRITE_CF);
+
+        let extra_cf = table.get_cf(EXTRA_CF);
+        wb.reset();
+        wb.put(
+            InnerKey::from_inner_buf(b"key2"),
+            0,
+            &[0],
+            200, // timestamp
+            b"value2",
+        );
+        extra_cf.put_batch(&mut wb, None, EXTRA_CF);
+
+        // Max timestamp should be 200
+        assert_eq!(table.data_max_ts(), 200);
     }
 }

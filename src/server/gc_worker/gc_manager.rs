@@ -289,7 +289,9 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine> GcMan
             .name(thd_name!("gc-manager"))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
                 self.run();
                 tikv_alloc::remove_thread_memory_accessor();
             })

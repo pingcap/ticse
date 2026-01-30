@@ -7,8 +7,8 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -18,24 +18,25 @@ use log_wrappers::Value as LogValue;
 use schema::schema::StorageClass;
 
 use crate::{
-    dfs,
+    FileMeta, IoContext, dfs,
     dfs::{Dfs, FileType},
     ia::{
         manager::{IaManager, ReadAt},
-        types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
+        types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    metrics::ENGINE_IA_SYNC_READ_COUNTER,
-    new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
+    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
+    new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
+    new_sst_filename, new_vector_index_filename,
     table::{
+        Error, Result,
         blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, InMemFile, MmapData},
+        file::{File, FileMmapGuard, InMemFile, MmapData},
         search, sstable,
         sstable::{Index, SsTable},
+        tiny_meta::{SstTinyMeta, TypedTinyMeta},
         vector_index::VectorIndexFileFooter,
-        Error, Result,
     },
-    FileMeta, IoContext,
 };
 
 #[derive(Clone)]
@@ -68,10 +69,24 @@ impl IaFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
     ) -> Result<Self> {
+        Self::open_with_tiny_meta(id, fm, table_meta_file, mgr, &TypedTinyMeta::default())
+    }
+
+    pub fn open_with_tiny_meta(
+        id: u64,
+        fm: &FileMeta,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+        tiny_meta: &TypedTinyMeta,
+    ) -> Result<Self> {
         match fm.file_type {
-            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
+            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr, tiny_meta.as_sst()),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
+            FileType::FtsPackedFile => Self::open_for_fts_packed(id, fm, table_meta_file, mgr),
+            FileType::FtsDedicatedFile => {
+                Self::open_for_fts_dedicated(id, fm, table_meta_file, mgr)
+            }
             FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
@@ -84,24 +99,30 @@ impl IaFile {
         id: u64,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        tiny_meta_opt: Option<&SstTinyMeta>,
     ) -> Result<Self> {
-        let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
-        let mut footer = sstable::Footer::default();
-        footer.unmarshal(&footer_data);
-        if !footer.is_match() {
-            error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
-            if let Some(path) = table_meta_file.path() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    warn!("{} open for sst: remove interrupted meta file: failed", id; "err" => ?err);
+        let footer = match tiny_meta_opt {
+            Some(tiny_meta) => tiny_meta.footer,
+            None => {
+                let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
+                let mut footer = sstable::Footer::default();
+                footer.unmarshal(&footer_data);
+                if !footer.is_match() {
+                    error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
+                    if let Some(path) = table_meta_file.path() {
+                        if let Err(err) = std::fs::remove_file(path) {
+                            warn!("{} open for sst: remove interrupted meta file: failed", id; "err" => ?err);
+                        }
+                    }
+                    return Err(Error::IaMgr(
+                        format!("{id} open for sst: footer not match",),
+                    ));
                 }
+                footer
             }
-            return Err(Error::IaMgr(
-                format!("{id} open for sst: footer not match",),
-            ));
-        }
+        };
 
         let meta_size = table_meta_file.size();
-        let segment_size = mgr.segment_size();
         let table_meta_off = footer.meta_offset() as u64;
         let mut f = Self {
             id,
@@ -109,45 +130,69 @@ impl IaFile {
             ftype: FileType::Sst,
             table_meta_off,
             segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
+            table_meta_file,
             mgr,
         };
 
-        // Generate segment offsets.
-        {
-            let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
-
-            let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-            sstable::validate_checksum_with_fix(
-                &idx_data,
-                &footer,
-                table_meta_file.as_ref(),
-                None,
-            )?;
-            let idx = sstable::Index::new(idx_data)?;
-            builder.push_from_sstable_idx(&idx);
-            builder.push_boundary(footer.data_len() as u64);
-
-            if footer.old_data_len() > 0 {
-                debug_assert!(footer.old_index_len() > 0);
-                let old_idx_data =
-                    f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
-                sstable::validate_checksum_with_fix(
-                    &old_idx_data,
-                    &footer,
-                    table_meta_file.as_ref(),
-                    None,
-                )?;
-                let old_idx = sstable::Index::new(old_idx_data)?;
-                builder.push_from_sstable_idx(&old_idx);
-                builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+        match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
+            Some(segment_offsets) if segment_offsets.len() >= 2 => {
+                // Require at least two offsets to avoid out-of-bounds in align_to_segment.
+                PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
+                f.segment_offsets = segment_offsets
+                    .iter()
+                    .map(|&offset| u64::from(offset))
+                    .collect();
             }
-
-            f.segment_offsets = builder.finish();
+            Some(segment_offsets) => {
+                warn!(
+                    "{} open for sst: invalid tiny meta segment offsets: {:?}",
+                    id, segment_offsets
+                );
+                debug_assert!(false);
+                f.generate_segment_offsets_for_sst(&footer)?;
+            }
+            None => {
+                f.generate_segment_offsets_for_sst(&footer)?;
+            }
         }
 
         debug!("{} open for sst: {:?}", id, f);
         Ok(f)
+    }
+
+    fn generate_segment_offsets_for_sst(&mut self, footer: &sstable::Footer) -> Result<()> {
+        let segment_size = self.mgr.segment_size();
+        let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
+
+        let idx_data = self.read_table_meta(footer.index_offset as u64, footer.index_len())?;
+        sstable::validate_checksum_with_fix(
+            &idx_data,
+            footer,
+            self.table_meta_file.as_ref(),
+            None,
+        )?;
+        let idx = sstable::Index::new(idx_data)?;
+        builder.push_from_sstable_idx(&idx);
+        builder.push_boundary(footer.data_len() as u64);
+
+        if footer.old_data_len() > 0 {
+            debug_assert!(footer.old_index_len() > 0);
+            let old_idx_data =
+                self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+            sstable::validate_checksum_with_fix(
+                &old_idx_data,
+                footer,
+                self.table_meta_file.as_ref(),
+                None,
+            )?;
+            let old_idx = sstable::Index::new(old_idx_data)?;
+            builder.push_from_sstable_idx(&old_idx);
+            builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+        }
+
+        self.segment_offsets = builder.finish();
+        debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
+        Ok(())
     }
 
     fn open_for_columnar(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
@@ -240,6 +285,92 @@ impl IaFile {
         };
 
         debug!("{} ia open for vector: {:?}", id, f);
+        Ok(f)
+    }
+
+    fn open_for_fts_packed(
+        id: u64,
+        _fm: &FileMeta,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
+        use crate::table::fts::{PackedFile, PackedFileFooter};
+        let footer_size = PackedFileFooter::footer_size();
+        let footer_data = table_meta_file.read_footer(footer_size)?;
+        let footer = PackedFileFooter::unmarshal(&footer_data)
+            .map_err(|e| Error::IaMgr(format!("{id} failed to unmarshal footer: {}", e)))?;
+
+        let table_meta_off = footer.metadata_offset();
+        let meta_size = table_meta_file.size();
+        let total_file_size = table_meta_off + meta_size;
+
+        let mut f = Self {
+            id,
+            size: total_file_size,
+            ftype: FileType::FtsPackedFile,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        // A correct table_meta_off must be set before feed into PackedFile, otherwise
+        // PackedFile cannot read the meta from the offset correctly.
+
+        let segments = PackedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
+            .map_err(|e| {
+                Error::IaMgr(format!(
+                    "{} failed to generate ia segment boundaries: {}",
+                    id, e
+                ))
+            })?;
+        f.segment_offsets = segments;
+
+        debug!("{} ia open for fts packed: {:?}", id, f);
+        Ok(f)
+    }
+
+    fn open_for_fts_dedicated(
+        id: u64,
+        _fm: &FileMeta,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
+        use crate::table::fts::{DedicatedFile, DedicatedFileFooter};
+        let footer_size = DedicatedFileFooter::footer_size();
+        let footer_data = table_meta_file.read_footer(footer_size)?;
+        let footer = DedicatedFileFooter::unmarshal(&footer_data)
+            .map_err(|e| Error::IaMgr(format!("{id} failed to unmarshal footer: {}", e)))?;
+
+        let table_meta_off = footer.metadata_offset();
+        let meta_size = table_meta_file.size();
+        let total_file_size = table_meta_off + meta_size;
+
+        let mut f = Self {
+            id,
+            size: total_file_size,
+            ftype: FileType::FtsDedicatedFile,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        // A correct table_meta_off must be set before feed into DedicatedFile,
+        // otherwise DedicatedFile cannot read the meta from the offset
+        // correctly.
+
+        let segments =
+            DedicatedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
+                .map_err(|e| {
+                    Error::IaMgr(format!(
+                        "{} failed to generate ia segment boundaries: {}",
+                        id, e
+                    ))
+                })?;
+        f.segment_offsets = segments;
+
+        debug!("{} ia open for fts dedicated: {:?}", id, f);
         Ok(f)
     }
 
@@ -381,6 +512,49 @@ impl IaFile {
     pub(crate) fn table_meta_file(&self) -> &Arc<dyn File> {
         &self.table_meta_file
     }
+
+    /// Mmaps part of a remote file.
+    ///
+    /// WARNING: The returned byte slice does not have any alignment guarantees
+    /// because we will actually read by segments. However If your requested
+    /// offset is properly aligned within a segment, then the returned slice
+    /// will be properly aligned.
+    ///
+    /// WARNING: As a IaFile, the returned bytes may either be in-memory or
+    /// on-disk. The returned bytes is always accessible. However it is not
+    /// wise to keep the returned bytes for a long time, because data may
+    /// be moved from memory into disk. If you keep the returned bytes,
+    /// then the memory is always pinned in memory, which may cause
+    /// OOM. Also, the data may be evicted on disk, but the disk space
+    /// will not be released while bytes are still kept.
+    /// For this reason, a `IaMmapSource` is additionally returned, so that
+    /// you can check whether the returned bytes shall be dropped to free
+    /// the underlying resource.
+    pub async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, IaMmapSource)> {
+        let ident = self.align_to_segment(offset, offset + length as u64)?;
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
+
+        // The file here may be in-memory or on-disk. It will be never remote.
+        let segment_file = segment_handle.into_inner();
+        let mmap = segment_file.mmap2()?;
+
+        // This is unexpected, possibly caused by wrong segment offsets.
+        if offset < ident.start_off || offset + length as u64 > ident.end_off {
+            return Err(Error::IaMgr(format!(
+                "{} mmap segment: out of range: offset {}, length {}, ident {}",
+                self.id, offset, length, ident
+            )));
+        }
+
+        let offset_in_segment = (offset - ident.start_off) as usize;
+        let sliced = mmap.slice(offset_in_segment..(offset_in_segment + length));
+        let source = IaMmapSource {
+            ident,
+            mgr: self.mgr.clone(),
+            is_source_in_memory: segment_file.path().is_none(),
+        };
+        Ok((sliced, source))
+    }
 }
 
 #[async_trait]
@@ -465,6 +639,10 @@ impl File for IaFile {
         unimplemented!()
     }
 
+    fn mmap2(&self) -> Result<Bytes> {
+        unimplemented!()
+    }
+
     async fn mmap_async(&self) -> Result<MmapData> {
         let file_size = self.size();
         if file_size == 0 {
@@ -482,6 +660,11 @@ impl File for IaFile {
 
         let file = segment_handle.into_inner();
         Ok(file.mmap()?.to_aligned())
+    }
+
+    async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, FileMmapGuard)> {
+        let (data, guard) = IaFile::mmap_range(self, offset, length).await?;
+        Ok((data, FileMmapGuard::Ia(guard)))
     }
 
     fn get_remote_segments(
@@ -526,6 +709,27 @@ impl File for IaFile {
 
     fn mem_size(&self) -> u64 {
         self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3 + 1
+    }
+}
+
+/// Used to indicate whether the underlying entity of mmapped bytes from IaFile
+/// are not valid any more. When the underlying entity is not valid, the mmapped
+/// bytes is still accessible, but is encouraged to be dropped in order to free
+/// memory or free file handle.
+#[derive(Clone)]
+pub struct IaMmapSource {
+    ident: FileSegmentIdent,
+    mgr: IaManager,
+    is_source_in_memory: bool,
+}
+
+impl IaMmapSource {
+    pub fn is_valid(&self) -> bool {
+        match self.mgr.segment_cached_position(self.ident) {
+            FileSegmentPosition::InMem => self.is_source_in_memory,
+            FileSegmentPosition::InStore => !self.is_source_in_memory,
+            FileSegmentPosition::NotExist => false,
+        }
     }
 }
 
@@ -641,6 +845,16 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
             new_vector_index_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
+        FileType::FtsPackedFile => data_dir.join(format!(
+            "{}.{}",
+            new_fts_packed_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::FtsDedicatedFile => data_dir.join(format!(
+            "{}.{}",
+            new_fts_dedicated_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
         FileType::Blob => data_dir.join(format!(
             "{}.{}",
             new_blob_filename(file_id).display(),
@@ -667,13 +881,10 @@ impl IaFile {
         use crate::table::file::LocalFile;
 
         // mtime is set during prepare.
-        let table_meta_file = LocalFile::open(
-            id,
-            table_meta_file_local_path(id, fm.file_type, data_dir),
-            None,
-            false,
-        )
-        .map_err(|err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)))?;
+        let table_meta_file =
+            LocalFile::open(id, table_meta_file_local_path(id, fm.file_type, data_dir)).map_err(
+                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
+            )?;
         Self::open(id, fm, Arc::new(table_meta_file), mgr)
     }
 

@@ -253,7 +253,9 @@ where
             .thread_name("sst-importer")
             .after_start_wrapper(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
                 set_io_type(IoType::Import);
             })
             .before_stop_wrapper(move || tikv_alloc::remove_thread_memory_accessor())
@@ -265,7 +267,9 @@ where
             .name_prefix("sst-importer")
             .after_start_wrapper(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                tikv_alloc::add_thread_memory_accessor();
+                unsafe {
+                    tikv_alloc::add_thread_memory_accessor();
+                }
                 set_io_type(IoType::Import);
             })
             .before_stop_wrapper(move || tikv_alloc::remove_thread_memory_accessor())

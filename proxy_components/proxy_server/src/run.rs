@@ -9,47 +9,46 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
     u64,
 };
 
-use api_version::{dispatch_api_version, KvFormat};
+use api_version::{KvFormat, dispatch_api_version};
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
-use encryption_export::{data_key_manager_from_config, DataKeyManager};
+use encryption_export::{DataKeyManager, data_key_manager_from_config};
 use engine_rocks::{
-    flush_engine_statistics, from_rocks_compression_type,
+    FlowInfo, RocksEngine, RocksStatistics, flush_engine_statistics, from_rocks_compression_type,
     raw::{Cache, Env},
-    FlowInfo, RocksEngine, RocksStatistics,
 };
-use engine_rocks_helper::sst_recovery::{RecoveryRunner, DEFAULT_CHECK_INTERVAL};
+use engine_rocks_helper::sst_recovery::{DEFAULT_CHECK_INTERVAL, RecoveryRunner};
 use engine_store_ffi::{
-    self,
+    self, TiFlashEngine,
     core::DebugStruct,
     ffi::{
+        RaftStoreProxy, RaftStoreProxyFFI,
         interfaces_ffi::{
             EngineStoreServerHelper, EngineStoreServerStatus, RaftProxyStatus,
             RaftStoreProxyFFIHelper,
         },
         read_index_helper::ReadIndexClient,
-        RaftStoreProxy, RaftStoreProxyFFI,
     },
-    TiFlashEngine,
 };
 use engine_tiflash::PSLogEngine;
 use engine_traits::{
-    CachedTablet, CfOptionsExt, Engines, FlowControlFactorsExt, KvEngine, MiscExt, RaftEngine,
-    SingletonFactory, StatisticsReporter, TabletContext, TabletFactory, TabletRegistry, CF_DEFAULT,
-    CF_LOCK, CF_WRITE,
+    CF_DEFAULT, CF_LOCK, CF_WRITE, CachedTablet, CfOptionsExt, Engines, FlowControlFactorsExt,
+    KvEngine, MiscExt, RaftEngine, SingletonFactory, StatisticsReporter, TabletContext,
+    TabletFactory, TabletRegistry,
 };
 use error_code::ErrorCodeExt;
 use file_system::{
-    get_io_rate_limiter, set_io_rate_limiter, BytesFetcher, File, IoBudgetAdjustor,
-    MetricsManager as IOMetricsManager,
+    BytesFetcher, File, IoBudgetAdjustor, MetricsManager as IOMetricsManager, get_io_rate_limiter,
+    set_io_rate_limiter,
 };
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -57,7 +56,7 @@ use grpcio_health::HealthService;
 use kvengine::{
     dfs::DFSConnOptions,
     table::sstable::BlockCache,
-    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvproto::{
     debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
@@ -65,17 +64,17 @@ use kvproto::{
 use pd_client::{PdClient, RpcClient};
 use raft_log_engine::RaftLogEngine;
 use raftstore::{
-    coprocessor::{config::SplitCheckConfigManager, CoprocessorHost, RegionInfoAccessor},
+    coprocessor::{CoprocessorHost, RegionInfoAccessor, config::SplitCheckConfigManager},
     router::ServerRaftStoreRouter,
     store::{
+        AutoSplitController, CheckLeaderRunner, LocalReader, SnapManager, SnapManagerBuilder,
+        SplitCheckRunner, SplitConfigManager, StoreMetaDelegate,
         config::RaftstoreConfigManager,
         fsm,
         fsm::store::{
-            RaftBatchSystem, RaftRouter, StoreMeta, MULTI_FILES_SNAPSHOT_FEATURE, PENDING_MSG_CAP,
+            MULTI_FILES_SNAPSHOT_FEATURE, PENDING_MSG_CAP, RaftBatchSystem, RaftRouter, StoreMeta,
         },
         memory::MEMTRACE_ROOT as MEMTRACE_RAFTSTORE,
-        AutoSplitController, CheckLeaderRunner, LocalReader, SnapManager, SnapManagerBuilder,
-        SplitCheckRunner, SplitConfigManager, StoreMetaDelegate,
     },
 };
 use resource_control::ResourceGroupManager;
@@ -86,40 +85,38 @@ use tikv::{
     coprocessor::{self, MEMTRACE_ROOT as MEMTRACE_COPROCESSOR},
     coprocessor_v2,
     import::{ImportSstService, SstImporter},
-    read_pool::{build_yatp_read_pool, ReadPool, ReadPoolConfigManager},
+    read_pool::{ReadPool, ReadPoolConfigManager, build_yatp_read_pool},
     server::{
+        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX, KvEngineFactoryBuilder,
+        Node, RaftKv, Server,
         config::{Config as ServerConfig, ServerConfigManager},
         gc_worker::GcWorker,
         raftkv::ReplicaReadLockChecker,
         resolve,
         service::{DebugService, DiagnosticsService},
         ttl::TtlChecker,
-        KvEngineFactoryBuilder, Node, RaftKv, Server, CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID,
-        GRPC_THREAD_PREFIX,
     },
     storage::{
-        self,
+        self, Engine, Storage,
         config_manager::StorageConfigManger,
         txn::flow_controller::{EngineFlowController, FlowController},
-        Engine, Storage,
     },
 };
 use tikv_util::{
-    check_environment_variables,
-    config::{ensure_dir_exist, RaftDataStateMachine, ReadableDuration, VersionTrack},
+    Either, check_environment_variables,
+    config::{RaftDataStateMachine, ReadableDuration, VersionTrack, ensure_dir_exist},
     error,
     math::MovingAvgU32,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{disk, register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
+    sys::{SysQuota, disk, register_memory_usage_high_water, thread::ThreadBuildWrapper},
     thread_group::GroupProperties,
     time::{Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Scheduler, Worker},
-    Either,
 };
 use tokio::runtime::Builder;
 
 use crate::{
-    config::{load_blacklist, ProxyConfig},
+    config::{ProxyConfig, load_blacklist},
     engine::ProxyRocksEngine,
     fatal,
     hacked_lock_mgr::HackedLockManager as LockManager,
@@ -180,6 +177,9 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         &proxy_config.ia,
         proxy_config.vector_index.clone(),
         proxy_config.columnar_file_cache.clone(),
+        proxy_config.fts_cache,
+        proxy_config.fts_delta_cache,
+        proxy_config.block_cache_size,
     );
 
     let proxy_ref = &proxy;
@@ -328,6 +328,9 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         &tikv.proxy_config.ia,
         tikv.proxy_config.vector_index.clone(),
         tikv.proxy_config.columnar_file_cache.clone(),
+        tikv.proxy_config.fts_cache,
+        tikv.proxy_config.fts_delta_cache,
+        tikv.proxy_config.block_cache_size,
     );
 
     let proxy_ref = &proxy;
@@ -1106,7 +1109,9 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
                 .after_start_wrapper(move || {
-                    tikv_alloc::add_thread_memory_accessor();
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
                     tikv_util::thread_group::set_properties(props.clone());
                 })
                 .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)

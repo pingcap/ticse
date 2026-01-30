@@ -229,7 +229,9 @@ impl ResetToVersionManager {
                 .name("reset_to_version".to_string())
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
-                    tikv_alloc::add_thread_memory_accessor();
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
 
                     while worker
                         .process_next_batch(BATCH_SIZE, &mut wb)

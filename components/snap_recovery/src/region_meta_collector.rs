@@ -55,7 +55,9 @@ impl<ER: RaftEngine> RegionMetaCollector<ER> {
                 .name("collector_region_meta".to_string())
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
-                    tikv_alloc::add_thread_memory_accessor();
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
 
                     worker
                         .collect_report()

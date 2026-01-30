@@ -221,6 +221,7 @@ cmake = { git = "https://github.com/rust-lang/cmake-rs" }
 crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "41ed3d948720f26149b2ebeaf58fe8a193134056" }
 
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
+tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
 
 # remove this when https://github.com/rust-lang/backtrace-rs/pull/503 is merged.
 backtrace = { git = 'https://github.com/hehechen/backtrace-rs', branch = "v0.3.61" }
@@ -339,7 +340,7 @@ codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
 coprocessor_plugin_api = { path = "components/coprocessor_plugin_api" }
-crc32c = "=0.6.4"
+crc32c = "0.6.8"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
 engine_panic = { path = "components/engine_panic" }

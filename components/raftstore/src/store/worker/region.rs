@@ -9,15 +9,15 @@ use std::{
     fmt::{self, Display, Formatter},
     str,
     sync::{
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::SyncSender,
-        Arc,
     },
     time::Duration,
     u64,
 };
 
-use engine_traits::{DeleteStrategy, KvEngine, Mutable, Range, WriteBatch, CF_LOCK, CF_RAFT};
+use engine_traits::{CF_LOCK, CF_RAFT, DeleteStrategy, KvEngine, Mutable, Range, WriteBatch};
 use fail::fail_point;
 use file_system::{IoType, WithIoType};
 use kvproto::raft_serverpb::{PeerState, RaftApplyState, RegionLocalState};
@@ -41,14 +41,13 @@ use super::metrics::*;
 use crate::{
     coprocessor::{ColumnFamilyType, CoprocessorHost},
     store::{
-        self, check_abort,
+        self, ApplyOptions, CasualMessage, Config, SnapEntry, SnapKey, SnapManager, check_abort,
         peer_storage::{
             JOB_STATUS_CANCELLED, JOB_STATUS_CANCELLING, JOB_STATUS_FAILED, JOB_STATUS_FINISHED,
             JOB_STATUS_PENDING, JOB_STATUS_RUNNING,
         },
-        snap::{plain_file_used, Error, Result, SNAPSHOT_CFS},
+        snap::{Error, Result, SNAPSHOT_CFS, plain_file_used},
         transport::CasualRouter,
-        ApplyOptions, CasualMessage, Config, SnapEntry, SnapKey, SnapManager,
     },
 };
 
@@ -834,7 +833,9 @@ where
                     router: self.router.clone(),
                 };
                 self.pool.spawn(async move {
-                    tikv_alloc::add_thread_memory_accessor();
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    }
                     ctx.handle_gen(
                         region_id,
                         last_applied_term,
@@ -905,7 +906,7 @@ where
 pub(crate) mod tests {
     use std::{
         io,
-        sync::{atomic::AtomicUsize, mpsc, Arc},
+        sync::{Arc, atomic::AtomicUsize, mpsc},
         thread,
         time::Duration,
     };
@@ -915,8 +916,8 @@ pub(crate) mod tests {
         kv::{KvTestEngine, KvTestSnapshot},
     };
     use engine_traits::{
-        CompactExt, FlowControlFactorsExt, KvEngine, MiscExt, Mutable, Peekable,
-        RaftEngineReadOnly, SyncMutable, WriteBatch, WriteBatchExt, CF_DEFAULT, CF_WRITE,
+        CF_DEFAULT, CF_WRITE, CompactExt, FlowControlFactorsExt, KvEngine, MiscExt, Mutable,
+        Peekable, RaftEngineReadOnly, SyncMutable, WriteBatch, WriteBatchExt,
     };
     use keys::data_key;
     use kvproto::raft_serverpb::{PeerState, RaftApplyState, RaftSnapshotData, RegionLocalState};
@@ -935,8 +936,8 @@ pub(crate) mod tests {
             ObserverContext,
         },
         store::{
-            peer_storage::JOB_STATUS_PENDING, snap::tests::get_test_db_for_regions,
-            worker::RegionRunner, CasualMessage, SnapKey, SnapManager,
+            CasualMessage, SnapKey, SnapManager, peer_storage::JOB_STATUS_PENDING,
+            snap::tests::get_test_db_for_regions, worker::RegionRunner,
         },
     };
 

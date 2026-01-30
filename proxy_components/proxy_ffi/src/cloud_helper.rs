@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
+use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
@@ -15,22 +15,23 @@ use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use keys::next_key;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    CloudColumnarReaders, GLOBAL_SHARD_END_KEY, IdVer, Shard, SnapAccess, TableCtx, UserMeta,
+    context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            filter::TableScanCtx, ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache,
+            ColumnarFileCache, ColumnarFileCacheConfig, ColumnarMetaCache, filter::TableScanCtx,
         },
         file::{FdCache, File},
+        fts::{FtsCache, FtsCacheConfig, FtsDeltaCache, FtsDeltaCacheConfig},
         is_deleted,
         schema_file::SchemaFile,
-        sstable::BlockCache,
+        sstable::{BlockCache, BlockCacheType},
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    CloudColumnarReaders, IdVer, Shard, SnapAccess, TableCtx, UserMeta, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -40,16 +41,17 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::Message;
 use quick_cache::{
-    sync::{Cache, DefaultLifecycle},
     DefaultHashBuilder,
+    sync::{Cache, DefaultLifecycle},
 };
 use security::SecurityManager;
 use thiserror::Error;
 use tikv_util::{
     codec::{
-        bytes::{encode_bytes, BytesEncoder},
+        bytes::{BytesEncoder, encode_bytes},
         number::NumberEncoder,
     },
+    config::AbsoluteOrPercentSize,
     error, info,
     memory::MemoryLimiter,
     sys::SysQuota,
@@ -59,9 +61,9 @@ use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
 
 use crate::{
+    RaftStoreProxyEngineTrait,
     interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
     metrics::{COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER},
-    RaftStoreProxyEngineTrait,
 };
 
 const CF_WRITE_IDX: usize = 0;
@@ -184,6 +186,9 @@ pub struct CloudHelper {
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
     columnar_file_cache: ColumnarFileCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
+    block_cache: BlockCache,
     snapshot_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
@@ -202,6 +207,9 @@ impl CloudHelper {
         ia: &IaConfig,
         vector_index_config: VectorIndexConfig,
         columnar_file_cache_config: ColumnarFileCacheConfig,
+        fts_cache_config: FtsCacheConfig,
+        fts_delta_cache_config: FtsDeltaCacheConfig,
+        block_cache_size: AbsoluteOrPercentSize,
     ) -> Self {
         let thread_count = std::cmp::max(4, (SysQuota::cpu_cores_quota() * 7.0 / 8.0) as usize);
         let runtime = Arc::new(
@@ -222,6 +230,13 @@ impl CloudHelper {
             ColumnarFileCache::new(columnar_file_cache_config.cache_size, cache_cap);
         // Use the same cache capacity for meta file cache.
         let meta_file_cache = new_meta_file_cache(cache_cap);
+        let fts_cache = FtsCache::new(fts_cache_config, runtime.handle().clone());
+        let fts_delta_cache = FtsDeltaCache::new(fts_delta_cache_config.cache_cap.as_memory_size());
+        let block_cache = BlockCache::new(
+            BlockCacheType::Quick,
+            block_cache_size.as_memory_size(),
+            64 * 1024,
+        );
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
 
         // Create a long-lived HTTP client for connection reuse
@@ -237,6 +252,9 @@ impl CloudHelper {
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
             columnar_file_cache,
+            fts_cache,
+            fts_delta_cache,
+            block_cache,
             snapshot_cache,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
@@ -286,6 +304,8 @@ impl CloudHelper {
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
                 columnar_file_cache: None,
+                fts_cache: FtsCache::disabled(),
+                fts_delta_cache: FtsDeltaCache::disabled(),
                 meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
@@ -400,6 +420,7 @@ impl CloudHelper {
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReaders, Error> {
         let dfs = self.dfs.clone();
@@ -422,7 +443,11 @@ impl CloudHelper {
         let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let columnar_file_cache = self.columnar_file_cache.clone();
+        let fts_cache = self.fts_cache.clone();
+        let fts_delta_cache = self.fts_delta_cache.clone();
+        let block_cache = self.block_cache.clone();
         let tables_clone = tables.clone();
+        let fts_query_info_clone = fts_query_info.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -435,10 +460,14 @@ impl CloudHelper {
                 meta_file_cache,
                 schema_files,
                 txn_mgr,
+                block_cache,
+                fts_cache,
+                fts_delta_cache,
                 shard_id,
                 shard_ver,
                 &tables_clone,
                 &master_key_clone.unwrap(),
+                fts_query_info_clone,
             )
             .await;
             tx.send(snap).unwrap();
@@ -449,17 +478,24 @@ impl CloudHelper {
                     "begin to make columnar reader, elapsed: {:?}",
                     start.saturating_elapsed_secs()
                 );
+                let ann_query_info_opt = (ann_query_info.get_query_type()
+                    != tipb::AnnQueryType::InvalidQueryType)
+                    .then_some(ann_query_info);
+                let fts_query_info_opt = (fts_query_info.get_query_type()
+                    != tipb::FtsQueryType::FtsQueryTypeInvalid)
+                    .then_some(fts_query_info);
                 let reader = CloudColumnarReaders::new(
                     self.runtime.handle().clone(),
                     snap,
                     tables,
                     columns.to_vec(),
                     scan_ctx,
-                    ann_query_info,
+                    ann_query_info_opt,
+                    fts_query_info_opt,
                     self.ia_ctx.clone(),
                     start_ts,
                     self.read_concurrency,
-                );
+                )?;
                 let elapsed = start.saturating_elapsed_secs();
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "cost" => elapsed);
                 COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
@@ -507,10 +543,14 @@ async fn request_snapshot_from_leader(
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
+    block_cache: BlockCache,
+    fts_cache: FtsCache,
+    fts_delta_cache: FtsDeltaCache,
     shard_id: u64,
     shard_ver: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
+    fts_query_info: tipb::FtsQueryInfo,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
     let mut leader_changed = true;
@@ -631,17 +671,26 @@ async fn request_snapshot_from_leader(
                     cs.get_snapshot(),
                 );
 
+                let prepare_type =
+                    if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
+                        PrepareType::ColumnarOnly
+                    } else {
+                        PrepareType::All
+                    };
+
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
-                    block_cache: BlockCache::None,
+                    block_cache,
                     vector_index_cache: Some(vector_index_cache),
                     columnar_file_cache: Some(columnar_file_cache),
+                    fts_cache,
+                    fts_delta_cache,
                     meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    prepare_type: PrepareType::ColumnarOnly,
+                    prepare_type,
                     read_columnar: true,
                     columnar_meta_cache: ColumnarMetaCache::default(),
                 };

@@ -6,16 +6,15 @@ use bytes::Bytes;
 use txn_types::{Lock, TimeStamp};
 
 use crate::{
-    dfs,
+    EXTRA_CF, LOCK_CF, WriteBatch, dfs,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table,
     table::{
+        BIT_DELETE, ChecksumType, SnapVersion,
         file::InMemFile,
         sstable::{BlockCache, SsTable},
-        ChecksumType, SnapVersion, BIT_DELETE,
     },
-    tests::{new_table, new_test_engine_opt, TestEngine, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX},
-    WriteBatch, EXTRA_CF, LOCK_CF,
+    tests::{DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, new_table, new_test_engine_opt},
 };
 
 #[test]
@@ -143,7 +142,7 @@ fn new_lock_cf_table(
             let value = lock.to_bytes();
             table::Value::new_with_meta_version(0, version, 0, &value)
         };
-        builder.add(key.as_ref(), &val, None);
+        builder.add(key.as_ref(), &val, None).unwrap();
     }
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);

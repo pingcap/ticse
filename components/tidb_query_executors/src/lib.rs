@@ -11,7 +11,6 @@
 #![allow(incomplete_features)]
 #![feature(proc_macro_hygiene)]
 #![feature(specialization)]
-#![feature(const_mut_refs)]
 
 #[macro_use(box_try, warn)]
 extern crate tikv_util;

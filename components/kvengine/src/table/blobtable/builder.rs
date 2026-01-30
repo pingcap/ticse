@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
-    sstable::{key_diff_idx, PROP_KEY_ENCRYPTION_VER},
-    ChecksumType, InnerKey, Value, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Value, ZSTD_COMPRESSION,
+    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx},
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -233,11 +233,10 @@ impl BlobTableBuilder {
         inner_key: InnerKey<'_>,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
-        need_encrypt: bool,
     ) -> BlobRef {
         let key = inner_key.deref();
-        assert!(blob.len() <= ValueLength::max_value() as usize);
-        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::max_value() as usize);
+        assert!(blob.len() <= ValueLength::MAX as usize);
+        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::MAX as usize);
         if self.smallest_key.is_empty() || self.smallest_key.as_slice() > key {
             self.smallest_key.clear();
             self.smallest_key.extend_from_slice(key);
@@ -281,11 +280,7 @@ impl BlobTableBuilder {
             }
         };
         if let Some(encryption_key) = &self.encryption_key {
-            if need_encrypt {
-                encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
-            } else {
-                self.buf.extend_from_slice(compressed_blob);
-            }
+            encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
         } else {
             self.buf.extend_from_slice(compressed_blob);
         }
@@ -307,7 +302,7 @@ impl BlobTableBuilder {
     }
 
     pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> BlobRef {
-        self.add_blob(key, value.get_value(), None, true)
+        self.add_blob(key, value.get_value(), None)
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
@@ -468,7 +463,7 @@ impl BlobTableBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{blobtable::blobtable::BlobTable, Value};
+    use crate::table::{Value, blobtable::blobtable::BlobTable};
 
     #[test]
     fn test_blob_index() {

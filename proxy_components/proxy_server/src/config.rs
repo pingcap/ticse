@@ -7,13 +7,17 @@ use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use itertools::Itertools;
 use kvengine::{
     ia::util::IaConfig,
-    table::{columnar::ColumnarFileCacheConfig, vector_index::VectorIndexConfig},
+    table::{
+        columnar::ColumnarFileCacheConfig,
+        fts::{FtsCacheConfig, FtsDeltaCacheConfig},
+        vector_index::VectorIndexConfig,
+    },
 };
 use online_config::OnlineConfig;
 use raftstore::store::util::Blacklist;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::with_prefix;
-use tikv::config::{TikvConfig, LAST_CONFIG_FILE};
+use tikv::config::{LAST_CONFIG_FILE, TikvConfig};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     crit,
@@ -277,6 +281,15 @@ pub struct ProxyConfig {
     pub columnar_file_cache: ColumnarFileCacheConfig,
 
     #[online_config(skip)]
+    pub fts_cache: FtsCacheConfig,
+
+    #[online_config(skip)]
+    pub fts_delta_cache: FtsDeltaCacheConfig,
+
+    #[online_config(skip)]
+    pub block_cache_size: AbsoluteOrPercentSize,
+
+    #[online_config(skip)]
     pub blacklist_file: String,
 
     #[online_config(skip)]
@@ -326,6 +339,9 @@ impl Default for ProxyConfig {
             engine_store: EngineStoreConfig::default(),
             vector_index: VectorIndexConfig::default(),
             columnar_file_cache: ColumnarFileCacheConfig::default(),
+            fts_cache: FtsCacheConfig::default(),
+            fts_delta_cache: FtsDeltaCacheConfig::default(),
+            block_cache_size: AbsoluteOrPercentSize::Abs(ReadableSize(0)),
             blacklist_file: "".to_owned(),
             ia,
             init_only: false,
