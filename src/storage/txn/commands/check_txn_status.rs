@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use concurrency_manager::{ConcurrencyManager, InvalidMaxTsUpdate};
 use txn_types::{Key, ReqType, TimeStamp};
 
 use crate::storage::{
@@ -83,19 +84,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
     /// accurate.
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        let mut new_max_ts = self.lock_ts;
-        if !self.current_ts.is_max() && self.current_ts > new_max_ts {
-            new_max_ts = self.current_ts;
-        }
-        if !self.caller_start_ts.is_max() && self.caller_start_ts > new_max_ts {
-            new_max_ts = self.caller_start_ts;
-        }
-        context.concurrency_manager.update_max_ts(new_max_ts, || {
-            format!(
-                "check_txn_status-{}-{}-{}",
-                self.lock_ts, self.current_ts, self.caller_start_ts
-            )
-        })?;
+        update_max_ts_from_check_txn_status(
+            &context.concurrency_manager,
+            self.lock_ts,
+            self.current_ts,
+            self.caller_start_ts,
+        )?;
 
         let mut txn = MvccTxn::new(self.lock_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
@@ -166,6 +160,28 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             known_txn_status: write_result_known_txn_status,
         })
     }
+}
+
+pub(crate) fn update_max_ts_from_check_txn_status(
+    concurrency_manager: &ConcurrencyManager,
+    lock_ts: TimeStamp,
+    current_ts: TimeStamp,
+    caller_start_ts: TimeStamp,
+) -> std::result::Result<(), InvalidMaxTsUpdate> {
+    let mut new_max_ts = lock_ts;
+    if !current_ts.is_max() && current_ts > new_max_ts {
+        new_max_ts = current_ts;
+    }
+    if !caller_start_ts.is_max() && caller_start_ts > new_max_ts {
+        new_max_ts = caller_start_ts;
+    }
+    concurrency_manager.update_max_ts(new_max_ts, || {
+        format!(
+            "check_txn_status-{}-{}-{}",
+            lock_ts, current_ts, caller_start_ts
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
