@@ -5,7 +5,7 @@ use std::{
     error::Error,
 };
 
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     ia::util::IaConfig,
@@ -126,6 +126,8 @@ pub struct Config {
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+    /// The maximum size of a fetch request for recovery.
+    pub recover_fetch_max_size: ReadableSize,
 }
 
 impl Default for Config {
@@ -162,6 +164,7 @@ impl Default for Config {
             build_columnar: false,
             read_columnar: false,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
+            recover_fetch_max_size: ReadableSize::mb(32),
         }
     }
 }

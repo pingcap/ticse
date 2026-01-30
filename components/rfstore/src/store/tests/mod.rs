@@ -55,7 +55,10 @@ fn new_test_engines() -> (Engines, TempDir) {
     });
 
     let dfs = Arc::new(kvengine::dfs::InMemFs::new());
-    let recoverer = crate::store::RecoverHandler::new(rf_engine.clone());
+    let recoverer = crate::store::RecoverHandler::new(
+        rf_engine.clone(),
+        32 * 1024 * 1024, // 32MB
+    );
     let mut meta_iter = recoverer.clone();
     let pd_client = Arc::new(TestPdClient::new(1, false));
     let id_allocator = Arc::new(PdIdAllocator::new(pd_client.clone()));

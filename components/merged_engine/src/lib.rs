@@ -226,7 +226,10 @@ impl MergedEngine {
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         let store_limiter = Arc::new(StoreLimiter::dummy());
-        let mut recover_handler = RecoverHandler::new(raft.clone());
+        let mut recover_handler = RecoverHandler::new(
+            raft.clone(),
+            ctx.config.mem_table_size.0 as usize, // use mem table size as max fetch size
+        );
         recover_handler.set_merged_engine(true);
         let mut meta_iter = EmptyMetaIterator {};
         let kv = Self::init_kv_engine(

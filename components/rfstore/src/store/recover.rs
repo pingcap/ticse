@@ -120,6 +120,7 @@ pub struct RecoverHandler {
     contained_region_ids: Option<HashSet<u64>>,
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
+    max_fetch_size: usize,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -164,7 +165,7 @@ impl BlackList {
 }
 
 impl RecoverHandler {
-    pub fn new(rf_engine: rfengine::RfEngine) -> Self {
+    pub fn new(rf_engine: rfengine::RfEngine, max_fetch_size: usize) -> Self {
         let store_id = match load_store_ident(&rf_engine) {
             Some(ident) => ident.store_id,
             None => 0,
@@ -178,6 +179,7 @@ impl RecoverHandler {
             contained_region_ids: None,
             files_in_blacklist: vec![],
             merged_engine: false,
+            max_fetch_size,
         }
     }
 
@@ -267,8 +269,6 @@ impl RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
-        const DEFAULT_RECOVER_FETCH_MAX_SIZE_MB: usize = 32;
-
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -281,9 +281,7 @@ impl RecoverHandler {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&mb| mb > 0)
-            .unwrap_or(DEFAULT_RECOVER_FETCH_MAX_SIZE_MB)
-            * 1024
-            * 1024;
+            .unwrap_or(self.max_fetch_size);
 
         info!(
             "{} recover from applied {} to index {}",
@@ -456,67 +454,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
     ) -> kvengine::Result<()> {
         let mut ctx = ApplyContext::new(engine.clone(), None, None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_replay_in_chunks_splits_large_range() {
-        let low_idx = 1;
-        let high_idx = 101;
-        let bytes_per_entry = 1024;
-        let max_fetch_size = 4 * 1024;
-        let expected_fetches = 25;
-
-        let mut fetch_calls = 0;
-        let mut progress_calls = 0;
-        let mut expected_next = low_idx;
-
-        let (outcome, stats) = replay_in_chunks(
-            low_idx,
-            high_idx,
-            max_fetch_size,
-            |low, high, max_size, buf| {
-                fetch_calls += 1;
-                assert!(high > low);
-                let max_entries = (max_size / bytes_per_entry).max(1) as u64;
-                let remaining = high - low;
-                let n = remaining.min(max_entries);
-
-                for i in 0..n {
-                    let mut e = eraftpb::Entry::default();
-                    e.index = low + i;
-                    e.term = 1;
-                    e.entry_type = eraftpb::EntryType::EntryNormal;
-                    e.data = vec![0; bytes_per_entry].into();
-                    buf.push(e);
-                }
-                Ok(())
-            },
-            |entries| {
-                assert!(!entries.is_empty());
-                assert_eq!(entries.first().unwrap().get_index(), expected_next);
-                expected_next = entries.last().unwrap().get_index() + 1;
-                Ok(ApplyOutcome::Continue)
-            },
-            |_next_idx, _target_idx, _stats| {
-                progress_calls += 1;
-            },
-        )
-        .unwrap();
-
-        assert_eq!(outcome, ReplayOutcome::Completed);
-        assert_eq!(fetch_calls, expected_fetches);
-        assert_eq!(progress_calls, expected_fetches);
-        assert_eq!(expected_next, high_idx);
-        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
-        assert_eq!(
-            stats.bytes,
-            (high_idx - low_idx) as u64 * bytes_per_entry as u64
-        );
     }
 }
 
@@ -763,4 +700,65 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_replay_in_chunks_splits_large_range() {
+        let low_idx = 1;
+        let high_idx = 101;
+        let bytes_per_entry = 1024;
+        let max_fetch_size = 4 * 1024;
+        let expected_fetches = 25;
+
+        let mut fetch_calls = 0;
+        let mut progress_calls = 0;
+        let mut expected_next = low_idx;
+
+        let (outcome, stats) = replay_in_chunks(
+            low_idx,
+            high_idx,
+            max_fetch_size,
+            |low, high, max_size, buf| {
+                fetch_calls += 1;
+                assert!(high > low);
+                let max_entries = (max_size / bytes_per_entry).max(1) as u64;
+                let remaining = high - low;
+                let n = remaining.min(max_entries);
+
+                for i in 0..n {
+                    let mut e = eraftpb::Entry::default();
+                    e.index = low + i;
+                    e.term = 1;
+                    e.entry_type = eraftpb::EntryType::EntryNormal;
+                    e.data = vec![0; bytes_per_entry].into();
+                    buf.push(e);
+                }
+                Ok(())
+            },
+            |entries| {
+                assert!(!entries.is_empty());
+                assert_eq!(entries.first().unwrap().get_index(), expected_next);
+                expected_next = entries.last().unwrap().get_index() + 1;
+                Ok(ApplyOutcome::Continue)
+            },
+            |_next_idx, _target_idx, _stats| {
+                progress_calls += 1;
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        assert_eq!(fetch_calls, expected_fetches);
+        assert_eq!(progress_calls, expected_fetches);
+        assert_eq!(expected_next, high_idx);
+        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
+        assert_eq!(
+            stats.bytes,
+            (high_idx - low_idx) as u64 * bytes_per_entry as u64
+        );
+    }
 }

@@ -1258,7 +1258,10 @@ impl BackupCluster {
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
         let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let recoverer = rfstore::store::RecoverHandler::new(
+            rf_engine.clone(),
+            conf.kvengine.recover_fetch_max_size.0 as usize,
+        );
         self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
     }
 

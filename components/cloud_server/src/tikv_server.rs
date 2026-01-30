@@ -1462,7 +1462,10 @@ impl TikvServer {
             .map(|(id, _)| id)
             .collect();
         let rf_engine = Self::init_raft_engine(conf).unwrap();
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let recoverer = rfstore::store::RecoverHandler::new(
+            rf_engine.clone(),
+            conf.kvengine.recover_fetch_max_size.0 as usize,
+        );
         let mut meta_iter = recoverer.clone();
         if let Some(mut black_list) = load_black_list(conf) {
             black_list.add_regions(black_list_regions);
