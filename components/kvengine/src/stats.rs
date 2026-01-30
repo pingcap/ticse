@@ -87,7 +87,7 @@ pub struct ColumnarStatusResp {
     pub ready: u64,
     // Vector index ready region count.
     pub vector_index_ready: u64,
-    // FTS index ready region count.
+    // FTS index ready region count (tracked index available).
     pub fts_index_ready: u64,
     // Total region count.
     pub total: u64,

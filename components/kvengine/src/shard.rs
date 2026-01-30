@@ -1987,8 +1987,9 @@ impl Shard {
         false
     }
 
-    /// Returns true if the FTS index fully covers all columnar L0 files for the
-    /// table in this shard.
+    /// Returns true if the FTS index is tracked for the table in this shard.
+    /// This indicates the index is available, while incremental maintenance
+    /// may still be catching up.
     pub fn fts_index_ready(&self, table_id: i64, index_id: i64) -> bool {
         if !self.opt.build_fts_index() {
             return false;
@@ -2012,25 +2013,7 @@ impl Shard {
         {
             return false;
         }
-        if !data.fts_levels.has_tracked_index(table_id, index_id) {
-            return false;
-        }
-        // The FTS index file is obtained by converting the columnar L0 file.
-        // For columnar L1/L2, the FTS index file conversion has already been completed,
-        // so no additional processing is required.
-        for col_file in &data.col_levels.levels[0].files {
-            if !col_file.has_table(table_id) {
-                continue;
-            }
-            let snap_version = col_file.get_snap_version().unwrap_or_default();
-            if !data
-                .fts_levels
-                .is_columnar_l0_tracked(col_file.id(), snap_version)
-            {
-                return false;
-            }
-        }
-        true
+        data.fts_levels.has_tracked_index(table_id, index_id)
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
