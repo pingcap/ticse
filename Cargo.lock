@@ -7559,6 +7559,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "security",
  "semver 0.10.0",
  "serde",
