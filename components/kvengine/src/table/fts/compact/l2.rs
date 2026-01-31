@@ -5,7 +5,7 @@ use std::{convert::TryFrom, io::Cursor};
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 
-use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
+use super::merge_utils::{SafeTsPrunePolicy, compute_merge_mapping, merge_tantivy_indexes};
 use crate::table::fts::{
     FtsBuildOptions, IntPk,
     dedicated_file::{
@@ -46,7 +46,13 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     for file in files {
         mapping_iters.push(file.pk_iter()?);
     }
-    let merge_mapping = compute_merge_mapping(mapping_iters, lp_n_docs, safe_ts).await?;
+    let merge_mapping = compute_merge_mapping(
+        mapping_iters,
+        lp_n_docs,
+        safe_ts,
+        SafeTsPrunePolicy::DropDeleteBelowSafeTs,
+    )
+    .await?;
     if merge_mapping.doc_mapping.is_empty() {
         return Ok(None);
     }
