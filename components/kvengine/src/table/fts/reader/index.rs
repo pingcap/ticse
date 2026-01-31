@@ -395,19 +395,13 @@ enum Source {
     L2(EDedicatedFile),
 }
 
-/// Checks if there is a newer version for `(pk, ver)` in any *newer* file.
+/// Checks if there is a newer version for `(pk, ver)` in any other file.
 ///
-/// Newer files are defined as:
-/// - For L0 file: any L0 file with strictly greater snap_version.
-/// - For L1 file: all L0 files.
-/// - For L2 file: all L0 files and any L2 file with strictly greater file_id.
-///
-/// The trick is that `sources` are sorted by (level, !seq), so we can
-/// easily find which files are newer than the current one by just looking
-/// at all files < src_idx for all levels. This is even true for L2 files,
-/// because when something is found in L2 we suppose there will be no such LP in
-/// L1, so checking all files < src_idx will correctly cover all L0 files and
-/// all L2 files with greater file_id.
+/// We intentionally check **all** sources (not just those that are "newer" by
+/// file id / snap version ordering). In-place compactions like
+/// `trim_over_bound`/`destroy_range`/`truncate_ts` can rewrite a file and
+/// allocate a new file id **without** producing newer MVCC versions, which
+/// breaks the assumption that "larger id => newer data".
 #[inline]
 async fn has_newer_versions<Pk: PkType>(
     sources: &[SearchSource<Pk>],
@@ -417,6 +411,11 @@ async fn has_newer_versions<Pk: PkType>(
     read_ts: u64,
 ) -> Result<bool> {
     for i in 0..src_idx {
+        if sources[i].lp.has_newer_version(pk, ver, read_ts).await? {
+            return Ok(true);
+        }
+    }
+    for i in (src_idx + 1)..sources.len() {
         if sources[i].lp.has_newer_version(pk, ver, read_ts).await? {
             return Ok(true);
         }
@@ -568,6 +567,45 @@ mod tests {
         let stale_reader = FtsIndexReader::<IntPk>::new(levels, TABLE_ID, 45, None, None, query);
         let stale_hits = stale_reader.search(&[]).await.unwrap();
         assert_hits(&stale_hits, &[(1, 30), (2, 40), (3, 35)]);
+    }
+
+    #[tokio::test]
+    async fn l2_visibility_does_not_assume_file_id_implies_newer_versions() {
+        // Regression test: in-place compactions (e.g. trim_over_bound) can rewrite a
+        // file and allocate a newer file_id while keeping old MVCC versions.
+        // Visibility checks must not rely on file_id ordering to decide which
+        // file can shadow another.
+        //
+        // Setup:
+        // - file_id 200 has an old visible version (v10)
+        // - file_id 100 has a newer delete marker (v20, deleted)
+        //
+        // At read_ts=30 the row should be deleted, even though the delete marker lives
+        // in a smaller file_id.
+        let l2_newer_delete = new_ded(100)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 20, true, "kappa");
+            })
+            .finish_as_file();
+        let l2_older_row = new_ded(200)
+            .lp(TABLE_ID, INDEX_ID, |d| {
+                d(1, 10, false, "kappa");
+            })
+            .finish_as_file();
+
+        let mut levels = build_levels();
+        levels.insert_l2_file(l2_newer_delete);
+        levels.insert_l2_file(l2_older_row);
+
+        let query = make_unscored_query(&PlainFtsQueryInfo {
+            query: "kappa".into(),
+            index_id: INDEX_ID,
+            ..Default::default()
+        });
+        let reader =
+            FtsIndexReader::<IntPk>::new(Arc::new(levels), TABLE_ID, 30, None, None, query);
+        let hits = reader.search(&[]).await.unwrap();
+        assert!(hits.is_empty(), "deleted row must not be returned");
     }
 
     #[tokio::test]
