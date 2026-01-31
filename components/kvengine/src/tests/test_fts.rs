@@ -1981,14 +1981,8 @@ fn test_fts_merge_keeps_source_unindexed_columnar_l0_pending() {
     tbl_idx.set_index_id(index_id);
     snap.mut_fts_indexes().push(tbl_idx);
 
-    let mut col_create = source_col_file.to_columnar_create(0);
-    col_create.set_snap_version(
-        source_col_file
-            .get_snap_version()
-            .expect("test columnar L0 must have snap_version")
-            .into_inner(),
-    );
-    snap.mut_columnar_creates().push(col_create);
+    snap.mut_columnar_creates()
+        .push(source_col_file.to_columnar_create(0));
 
     let prepared_cs = engine
         .prepare_change_set(

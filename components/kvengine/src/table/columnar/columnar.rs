@@ -871,6 +871,8 @@ impl ColumnarFile {
         columnar_create.set_biggest(self.get_biggest().to_vec());
         columnar_create.set_meta_offset(self.get_meta_offset());
         columnar_create
+            .set_snap_version(self.get_snap_version().map(|v| v.into_inner()).unwrap_or(0));
+        columnar_create
     }
 }
 
