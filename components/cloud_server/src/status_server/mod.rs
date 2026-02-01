@@ -1,6 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod encryption_meta;
+mod encryption_meta_sync;
 mod profile;
 
 use std::{
@@ -146,6 +147,21 @@ struct SyncRegionByIdRequest {
 
 use encryption_meta::{parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode};
 pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestRequest {
+    pub keyspace_id: u32,
+    pub region_id: u64,
+    pub current_file_id: u64,
+    pub next_file_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestResponse {
+    pub file_id: u64,
+    pub data_key_id: u32,
+    pub synced: bool,
+}
 
 pub struct StatusServer {
     thread_pool: Runtime,
@@ -2567,6 +2583,9 @@ impl StatusServer {
                             },
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
                                 Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
+                                Self::sync_latest_encryption_meta(req, ctx.kvengine.clone(), ctx.router.clone()).await
                             },
                             _ => {
                                 is_unknown_path = true;

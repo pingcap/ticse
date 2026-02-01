@@ -4,6 +4,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BytesMut};
+use cloud_encryption::current_data_key_from_encryption_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -290,6 +291,26 @@ impl Engine {
 
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
+                }
+                ENCRYPTION_META_KEY => {
+                    if v.is_empty() {
+                        shard.set_encryption_key(None);
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
+                    } else if let Ok(key) = current_data_key_from_encryption_meta_bytes(
+                        self.encryption_key_manager.clone(),
+                        v.chunk(),
+                    ) {
+                        shard.set_encryption_key(Some(key.clone()));
+                        self.encryption_key_manager
+                            .register_current_key_for_shard(shard.id, key);
+                    } else {
+                        info!(
+                            "{} kvengine::write: failed to update encryption key from encryption meta",
+                            shard.tag()
+                        );
+                    }
+                    shard.properties.set(k.as_str(), v.chunk());
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());

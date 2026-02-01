@@ -1025,3 +1025,165 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
         err_str
     );
 }
+
+#[test]
+fn test_preprocess_change_set_updates_encryption_key_before_apply() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let keyspace_id = 1u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let meta1 = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let meta2_generated = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            keyspace_id,
+            11,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+
+    // Simulate rotation: meta2 is newer (file_id=11) and contains both old and new
+    // data keys.
+    let mut meta2 = meta2_generated.clone();
+    for (data_key_id, data_key) in meta1.get_data_keys().iter() {
+        meta2.mut_data_keys().insert(*data_key_id, data_key.clone());
+    }
+    meta2.mut_history().push(meta1.get_current().clone());
+
+    let meta1_bytes = meta1.write_to_bytes().unwrap();
+    let meta2_bytes = meta2.write_to_bytes().unwrap();
+
+    let encryption_key_manager = raft_ctx.global.engines.kv.get_encryption_key_manager();
+    let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        encryption_key_manager,
+        &meta1_bytes,
+    )
+    .unwrap();
+    fsm.peer.encryption_key = Some(key1.clone());
+
+    // Before preprocess, key manager only knows meta1, so switching to meta2's
+    // header should fail.
+    let header2 = (1u32 << 24) | meta2.get_current().get_data_key_id();
+    assert!(key1.switch_if_header_mismatch(header2).is_err());
+
+    // Preprocess a ChangeSet that updates ENCRYPTION_META_KEY to meta2.
+    let region_id = fsm.peer.region().get_id();
+    let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
+    let mut cs = kvengine::new_change_set(region_id, ver);
+    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
+    cs.set_property_value(meta2_bytes.to_vec());
+
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        preprocess_ref
+            .preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+            .unwrap();
+    }
+
+    assert_eq!(
+        fsm.peer.encryption_key.as_ref().unwrap().get_key_id(),
+        meta2.get_current().get_data_key_id()
+    );
+    assert!(key1.switch_if_header_mismatch(header2).is_ok());
+}
+
+#[test]
+fn test_preprocess_change_set_rejects_empty_encryption_meta() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    assert!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .get_property(kvengine::ENCRYPTION_META_KEY)
+            .is_none()
+    );
+
+    let keyspace_id = 1u32;
+    let mut cfg = cloud_encryption::KeyspaceEncryptionConfig::default();
+    cfg.enabled = true;
+    cfg.cmek_id = Some("k".to_string());
+    cfg.vendor = Some("test".to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let meta1 = rt
+        .block_on(crate::store::worker::build_encryption_meta(
+            keyspace_id,
+            10,
+            &cfg,
+            &rt,
+        ))
+        .unwrap();
+    let meta1_bytes = meta1.write_to_bytes().unwrap();
+
+    let encryption_key_manager = raft_ctx.global.engines.kv.get_encryption_key_manager();
+    let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        encryption_key_manager,
+        &meta1_bytes,
+    )
+    .unwrap();
+    fsm.peer.encryption_key = Some(key1.clone());
+
+    let region_id = fsm.peer.region().get_id();
+    let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
+    let mut cs = kvengine::new_change_set(region_id, ver);
+    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
+    cs.set_property_value(vec![]);
+
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(
+            preprocess_ref
+                .preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+                .is_err()
+        );
+    }
+
+    assert_eq!(
+        fsm.peer.encryption_key.as_ref().unwrap().get_key_id(),
+        key1.get_key_id()
+    );
+    assert!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .get_property(kvengine::ENCRYPTION_META_KEY)
+            .is_none()
+    );
+}
