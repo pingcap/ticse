@@ -13,12 +13,13 @@ use tipb::{Executor, KeyRange, TableScan};
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FilePrepareType, IdVer, PrepareOpts,
+    apply::ChangeSet,
     compaction::CompactionPriority,
     context::IaCtx,
     dfs,
     dfs::FileType,
     read::{CloudColumnarReader, SnapAccess},
-    shard::ShardDataBuilder,
+    shard::{MajorCompactionType, ShardDataBuilder},
     table::{
         SnapVersion,
         columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
