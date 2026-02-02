@@ -20,6 +20,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
     EvalType, FieldTypeAccessor,
 };
+use tikv_util::error;
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
@@ -163,6 +164,7 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
     }
 }
 
+#[derive(Debug)]
 struct TableScanExecutorImpl {
     /// Note: Although called `EvalContext`, it is some kind of execution
     /// context instead.
@@ -438,8 +440,18 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                     // NULL is allowed, use NULL
                     datum::DATUM_DATA_NULL
                 } else {
+                    // In case of value is too large, truncate to 10k bytes for logging.
+                    let logging_value = value.get(0..10000).unwrap_or(value);
+                    error!("Missing data for NOT NULL column";
+                        "column_index" => i,
+                        "table_scan_executor" => ?self,
+                        "id_handle" => ?table::decode_int_handle(key).ok(),
+                        "common_handle" => ?table::decode_common_handle(key).ok(),
+                        "key" => log_wrappers::Value::key(key),
+                        "value" => log_wrappers::Value::value(logging_value),
+                    );
                     return Err(other_err!(
-                        "Data is corrupted, missing data for NOT NULL column (offset = {})",
+                        "Missing data for NOT NULL column (offset = {})",
                         i
                     ));
                 };
