@@ -251,13 +251,7 @@ pub fn backup_cluster_with_ts(
     };
 
     let alloc_id = pd_client.alloc_id()?;
-    let gc_status = pd_client.get_keyspace_gc_safepoint_v2_cache();
-
-    let safe_ts = gc_status
-        .iter()
-        .map(|item| *item.value())
-        .max()
-        .unwrap_or(backup_ts);
+    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
     if safe_ts > backup_ts {
         return Err(Error::TsError(safe_ts, backup_ts));
     }
