@@ -536,6 +536,28 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
         args.push(format!("failpoint_only={}", fp_only));
     }
 
+    // GC config - required for GC-related failpoint tests
+    args.push(format!("gc_interval={}", config.gc_interval.as_secs()));
+    args.push(format!(
+        "dfs_gc_interval={}",
+        config.dfs_gc_interval.as_secs()
+    ));
+    if let Some(lifetime) = config.dfs_gc_lifetime {
+        args.push(format!("dfs_gc_lifetime={}", lifetime.as_secs()));
+    }
+    args.push(format!(
+        "dfs_gc_start_time_safe_interval={}",
+        config.dfs_gc_start_time_safe_interval.as_secs()
+    ));
+    args.push(format!(
+        "local_file_gc_interval={}",
+        config.local_file_gc_interval.as_secs()
+    ));
+    args.push(format!(
+        "local_file_gc_timeout={}",
+        config.local_file_gc_timeout.as_secs()
+    ));
+
     args
 }
 
