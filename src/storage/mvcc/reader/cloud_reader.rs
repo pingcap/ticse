@@ -465,7 +465,7 @@ impl CloudReader {
     // scans locks from both storage and optionally in-memory pessimistic locks
     pub fn scan_locks<F>(
         &mut self,
-        in_memory_ctx: Option<InMemoryLockContext>,
+        in_memory_lock_ctx: Option<InMemoryLockContext>,
         start: Option<&Key>,
         end: Option<&Key>,
         filter: F,
@@ -474,19 +474,14 @@ impl CloudReader {
     where
         F: Fn(&Lock) -> bool,
     {
-        let (memory_locks, memory_has_remain) = match in_memory_ctx {
+        let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
             Some(ctx) => {
                 let locks = ctx.txn_ext.pessimistic_locks.read();
                 ctx.check_term_version_status(&locks)?;
 
-                let (result, has_remain) = locks.scan_locks(start, end, |_key, _lock| true, limit);
-
-                let filtered: Vec<_> = result
-                    .into_iter()
-                    .filter(|(_, lock)| filter(lock))
-                    .collect();
-
-                (filtered, has_remain)
+                // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
+                // The filter is adapted to work with PessimisticLock by converting to Lock.
+                locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
             }
             None => (Vec::new(), false),
         };

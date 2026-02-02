@@ -570,10 +570,12 @@ pub(crate) struct Peer {
     /// The peers who want to rollback merge.
     pub want_rollback_merge_peers: HashSet<u64>,
 
-    /// Fence for in-memory pessimistic locks during region merge.
-    /// When non-zero, we are waiting for all in-flight writes to be applied
-    /// before proposing PrepareMerge. This ensures that locks marked as
-    /// "deleted" are actually deleted before we propose the lock snapshot.
+    /// The apply index fence for in-memory pessimistic locks during region
+    /// merge. When non-zero, PrepareMerge is pending and waiting for
+    /// `applied_index` to reach this value. This ensures that all in-flight
+    /// writes are applied and locks marked as "deleted" are actually
+    /// removed before we take the lock snapshot for merge. While this fence
+    /// is active, no new write commands should be proposed.
     pub prepare_merge_fence: u64,
     /// Pending PrepareMerge request waiting for the fence condition to be met.
     pub pending_prepare_merge: Option<RaftCmdRequest>,
@@ -3921,12 +3923,11 @@ impl Peer {
         // When prepare_merge_fence is active, reject non-PrepareMerge proposals.
         // This ensures no new writes happen while we're waiting for in-flight
         // writes to complete before proposing locks for merge.
-        if self.prepare_merge_fence > 0 {
-            if !(req.has_admin_request()
+        if self.prepare_merge_fence > 0
+            && !(req.has_admin_request()
                 && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge)
-            {
-                return Err(Error::ProposalInMergingMode(self.region_id));
-            }
+        {
+            return Err(Error::ProposalInMergingMode(self.region_id));
         }
 
         if self.has_applied_to_current_term() {

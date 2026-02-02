@@ -5,8 +5,7 @@ use std::{sync::mpsc::channel, thread, time::Duration};
 use kvproto::kvrpcpb::{self, Op};
 use test_cloud_server::cluster::ServerCluster;
 use test_pd_client::PdClientExt;
-use tikv_util::{defer, info};
-use tikv_util::config::ReadableDuration;
+use tikv_util::{config::ReadableDuration, defer, info};
 use txn_types::{Key, PessimisticLock};
 
 use super::*;

@@ -594,7 +594,7 @@ mod tests {
             assert_eq!(i, tp as u8);
         }
 
-        // Test invalid types will panic.
+        // Test invalid type will panic.
         for &i in &ignored {
             let result = std::panic::catch_unwind(|| {
                 let _: CustomRaftLogType = i.into();

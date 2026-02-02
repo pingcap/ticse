@@ -159,7 +159,8 @@ impl Default for PeerPessimisticLocks {
 impl PeerPessimisticLocks {
     /// Inserts pessimistic locks using default memory limits.
     ///
-    /// Returns whether the operation succeeds.
+    /// This is a convenience wrapper for tests only. Production code should use
+    /// `insert_with_limits` with actual memory limits from configuration.
     pub fn insert<P: PessimisticLockPair>(&mut self, pairs: Vec<P>) -> Result<(), Vec<P>> {
         self.insert_with_limits(
             pairs,
@@ -168,7 +169,7 @@ impl PeerPessimisticLocks {
         )
     }
 
-    /// Inserts pessimistic locks into the map.
+    /// Inserts pessimistic locks into the map with custom memory limits.
     ///
     /// Returns whether the operation succeeds.
     pub fn insert_with_limits<P: PessimisticLockPair>(
@@ -237,7 +238,7 @@ impl PeerPessimisticLocks {
         self.map.get_mut(key)
     }
 
-    /// Scans pessimistic locks in the given key range.
+    /// Scans in-memory pessimistic locks in the given key range.
     ///
     /// Returns locks that satisfy the filter function. The `limit` parameter
     /// specifies the maximum number of locks to return (0 means unlimited).
@@ -298,32 +299,27 @@ impl PeerPessimisticLocks {
         // Locks that are marked deleted still need to be moved to the new regions,
         // and the deleted mark should also be cleared.
         // Refer to the comment in `PeerPessimisticLocks` for details.
+        // There is no drain_filter for BTreeMap, so extra clone is needed.
+        let mut removed_locks = Vec::new();
         let (start_key, end_key) = (derived.get_start_key(), derived.get_end_key());
-
-        // Collect keys to remove (keys not in the derived region)
-        let keys_to_remove: Vec<Key> = self
-            .map
-            .keys()
-            .filter(|key| {
-                let key = &**key.as_encoded();
-                key < start_key || (!end_key.is_empty() && key >= end_key)
-            })
-            .cloned()
-            .collect();
-
-        for key in keys_to_remove {
-            if let Some((lock, _)) = self.map.remove(&key) {
-                let idx = match regions
-                    .binary_search_by_key(&&**key.as_encoded(), |region| region.get_start_key())
-                {
-                    Ok(idx) => idx,
-                    Err(idx) => idx - 1,
-                };
-                let size = key.len() + lock.memory_size();
-                self.memory_size -= size;
-                res[idx].map.insert(key, (lock, false));
-                res[idx].memory_size += size;
+        self.map.retain(|key, value| {
+            let key_ref = key.as_encoded().as_slice();
+            if key_ref < start_key || (!end_key.is_empty() && key_ref >= end_key) {
+                removed_locks.push((key.clone(), value.clone()));
+                false
+            } else {
+                true
             }
+        });
+
+        for (key, (lock, _)) in removed_locks {
+            let idx = regions
+                .binary_search_by_key(&&**key.as_encoded(), |region| region.get_start_key())
+                .unwrap_or_else(|idx| idx.saturating_sub(1));
+            let size = key.len() + lock.memory_size();
+            self.memory_size -= size;
+            res[idx].map.insert(key, (lock, false));
+            res[idx].memory_size += size;
         }
         res
     }
