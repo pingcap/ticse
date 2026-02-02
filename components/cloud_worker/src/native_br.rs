@@ -2439,8 +2439,6 @@ pub mod v1x {
         keyspaces: &HashMap<u32, KeyspaceMeta>,
     ) -> Result<BackupDetails> {
         let backup_meta_bytes = dfs
-    ) -> Result<BackupDetails> {
-        let backup_meta_bytes = dfs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
         let mut backup_meta = ClusterBackupMeta::default();
