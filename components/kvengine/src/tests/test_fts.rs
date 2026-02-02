@@ -1,6 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{
+    convert::TryInto,
+    sync::{Arc, atomic::Ordering},
+};
 
 use bytes::Bytes;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
@@ -13,12 +16,13 @@ use tipb::{Executor, KeyRange, TableScan};
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FilePrepareType, IdVer, PrepareOpts,
+    apply::ChangeSet,
     compaction::CompactionPriority,
     context::IaCtx,
     dfs,
     dfs::FileType,
     read::{CloudColumnarReader, SnapAccess},
-    shard::ShardDataBuilder,
+    shard::{MajorCompactionType, ShardDataBuilder},
     table::{
         SnapVersion,
         columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
@@ -35,8 +39,9 @@ use crate::{
         schema_file::{Schema, SchemaFile, build_schema_file},
     },
     tests::{
-        DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
-        new_test_engine_opt_with_custom_options, prepare_table_region, try_wait,
+        ApplyTask, DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix,
+        new_test_engine_opt, new_test_engine_opt_with_custom_options, prepare_table_region,
+        try_wait,
     },
 };
 
@@ -1851,6 +1856,103 @@ fn test_fts_split_merge() {
 }
 
 #[test]
+fn test_columnar_l0_compaction_skips_fts_pending_columnar_l0() {
+    ::test_util::init_log_for_test();
+
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 61;
+    let index_id = 1;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    // Two columnar L0 files; one is explicitly pending for FTS.
+    let pending_col_id = id();
+    let pending_col = put_columnar(
+        &engine,
+        new_columnar(pending_col_id, 7).table::<IntPk>(&schema, |row| {
+            row(1, 7, false, |datum| {
+                datum(10);
+                datum("bluetooth pending");
+            });
+        }),
+    );
+
+    let tracked_col_id = id();
+    let tracked_col = put_columnar(
+        &engine,
+        new_columnar(tracked_col_id, 5).table::<IntPk>(&schema, |row| {
+            row(1, 5, false, |datum| {
+                datum(20);
+                datum("bluetooth tracked");
+            });
+        }),
+    );
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, pending_col);
+    col_levels.add_file(0, tracked_col);
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    // Make pending_col_id "covered by watermark" but explicitly pending.
+    fts_levels.l0_snap_version = SnapVersion::from(10);
+    fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(pending_col_id));
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(col_levels);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let cs = block_on(async { engine.trigger_columnar_l0_compaction(&shard).await })
+        .expect("should trigger columnar L0 compaction")
+        .expect("columnar L0 compaction should succeed");
+
+    let deletes = cs
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_deletes()
+        .iter()
+        .map(|d| d.get_id())
+        .collect::<Vec<_>>();
+    assert!(
+        !deletes.contains(&pending_col_id),
+        "pending columnar L0 must not be compacted away: pending_col_id={}, deletes={:?}",
+        pending_col_id,
+        deletes
+    );
+
+    let (tx, rx) = tikv_util::mpsc::bounded(1);
+    apply_tx.send(ApplyTask::new_cs(cs, tx)).unwrap();
+    rx.recv().unwrap().unwrap();
+
+    let data = shard.get_data();
+    assert!(
+        data.col_levels.levels[0]
+            .files
+            .iter()
+            .any(|f| f.id() == pending_col_id),
+        "pending columnar L0 must remain at level 0 after compaction"
+    );
+}
+
+#[test]
 fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     ::test_util::init_log_for_test();
 
@@ -3115,6 +3217,194 @@ fn test_fts_index_ready_tracked_index() {
     assert_eq!(status.ready, 2);
     assert_eq!(status.vector_index_ready, 0);
     assert_eq!(status.fts_index_ready, 2);
+}
+
+#[test]
+fn test_fts_update_does_not_decrease_l0_snap_version() {
+    ::test_util::init_log_for_test();
+    let table_id = 60;
+    let index_id = 1;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let mut levels = FtsLevels::default();
+    levels.track_index(table_id, index_id);
+    levels.l0_snap_version = 200.into();
+
+    let base_data = shard.get_data();
+    let mut builder = ShardDataBuilder::new(base_data);
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(levels);
+    shard.set_data(builder.build());
+
+    let current_seq = crate::shard::load_u64(&shard.meta_seq);
+    let mut cs_pb = kvenginepb::ChangeSet::default();
+    cs_pb.set_shard_id(shard_id);
+    cs_pb.set_shard_ver(shard.ver);
+    cs_pb.set_sequence(current_seq + 10);
+    cs_pb.mut_fts_update().set_set_snap_version(100);
+    let cs = ChangeSet::new(cs_pb);
+    engine.apply_change_set(&cs).unwrap();
+
+    assert_eq!(shard.get_data().fts_levels.l0_snap_version, 200.into());
+}
+
+#[test]
+fn test_fts_incremental_update_priority_uses_columnar_l0_max_version() {
+    ::test_util::init_log_for_test();
+    let table_id = 70;
+    let index_id = 1;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let col_file_id = id();
+    let col_file = put_columnar(
+        &engine,
+        new_columnar(col_file_id, 100).table::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+                datum("pending doc");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, col_file);
+    col_levels.sort();
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    // Make the columnar L0 look "covered" by watermark, but explicitly pending
+    // (hole after merge).
+    fts_levels.l0_snap_version = 200.into();
+    fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(col_file_id));
+
+    let base_data = shard.get_data();
+    let mut builder = ShardDataBuilder::new(base_data);
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(col_levels);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+
+    let priority = shard.test_get_fts_incremental_update_priority().unwrap();
+    match priority {
+        CompactionPriority::FtsCreateL0 { snap_version, .. } => {
+            assert_eq!(snap_version, 100.into());
+        }
+        other => panic!("unexpected priority: {:?}", other),
+    }
+}
+
+#[test]
+fn test_manual_columnar_major_compaction_is_deferred_by_fts_pending_l0() {
+    ::test_util::init_log_for_test();
+    let table_id = 80;
+    let index_id = 1;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let col_file_id = id();
+    let col_file = put_columnar(
+        &engine,
+        new_columnar(col_file_id, 100).table::<IntPk>(&schema, |row| {
+            row(1, 10, false, |datum| {
+                datum(10);
+                datum("pending doc");
+            });
+        }),
+    );
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, col_file);
+    col_levels.sort();
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+    fts_levels.l0_snap_version = 200.into();
+    fts_levels.mut_pending_columnar_l0_ids(|ids| ids.push(col_file_id));
+
+    let base_data = shard.get_data();
+    let mut builder = ShardDataBuilder::new(base_data);
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(col_levels);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+
+    shard.pending_ops.write().unwrap().manual_major_compaction =
+        MajorCompactionType::EnableColumnar;
+    shard.refresh_states();
+    let priority = shard.compaction_priority.read().unwrap().clone();
+    assert!(
+        matches!(priority, Some(CompactionPriority::FtsCreateL0 { .. })),
+        "unexpected priority: {:?}",
+        priority
+    );
+
+    {
+        let data = shard.get_data();
+        let mut new_levels = (*data.fts_levels).clone();
+        new_levels.mut_pending_columnar_l0_ids(|ids| ids.clear());
+        let mut builder = ShardDataBuilder::new(data);
+        builder.set_fts_levels(new_levels);
+        shard.set_data(builder.build());
+    }
+
+    shard.refresh_states();
+    let priority = shard.compaction_priority.read().unwrap().clone();
+    assert!(
+        matches!(
+            priority,
+            Some(CompactionPriority::ColumnarMajor {
+                is_manual: true,
+                ..
+            })
+        ),
+        "unexpected priority after clearing pending: {:?}",
+        priority
+    );
 }
 
 fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
