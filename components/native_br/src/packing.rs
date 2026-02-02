@@ -929,13 +929,8 @@ pub mod offline_pd {
     use async_trait::async_trait;
     use bstr::ByteSlice;
     use dashmap::DashMap;
-<<<<<<< HEAD
-    use futures::{FutureExt, future};
-    use pd_client::{PdClient, PdFuture};
-=======
     use futures::{future, FutureExt};
     use pd_client::{pd_control::KeyspaceMeta, PdClient, PdFuture};
->>>>>>> 709d6ab96 (native_br: Use offline PD for loading keyspace metadata in backup queries (#3459))
     use security::GetSecurityManager;
     use tikv_util::box_err;
     use txn_types::TimeStamp;

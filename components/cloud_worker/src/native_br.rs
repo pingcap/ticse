@@ -1530,7 +1530,7 @@ pub mod v1x {
             PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
             ReportUnpackStepTrait, UnpackRun, UnpackStep,
         },
-        restore_keyspace::{self, load_norm_backup_meta, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use pd_client::pd_control::PdControl;
     use serde::{
@@ -2620,13 +2620,8 @@ pub mod v1x {
         }
 
         let backup = backups.into_iter().next().unwrap();
-<<<<<<< HEAD
         let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
-        let keyspaces = load_keyspaces(&ctx.br).await?;
-        let details = fetch_backup_details(s3.as_ref(), &backup_name, &keyspaces).await?;
-=======
-        let details = fetch_backup_details(&s3, backup.name()).await?;
->>>>>>> 709d6ab96 (native_br: Use offline PD for loading keyspace metadata in backup queries (#3459))
+        let details = fetch_backup_details(s3.as_ref(), &backup_name).await?;
         let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
         if details.safe_ts > target_ts.into_inner() {
             return Err(Error::noted_not_found("backup", format_args!(
@@ -2687,14 +2682,7 @@ pub mod v1x {
                         name: name.clone(),
                         last_modify_time: v.last_modified,
                         details: if load_details {
-<<<<<<< HEAD
-                            Some(
-                                fetch_backup_details(br_ctx.dfs.as_ref(), &v.key, keyspaces)
-                                    .await?,
-                            )
-=======
-                            Some(fetch_backup_details(&br_ctx.s3fs, &name).await?)
->>>>>>> 709d6ab96 (native_br: Use offline PD for loading keyspace metadata in backup queries (#3459))
+                            Some(fetch_backup_details(br_ctx.dfs.as_ref(), &v.key).await?)
                         } else {
                             None
                         },
@@ -2725,21 +2713,12 @@ pub mod v1x {
         })
     }
 
-<<<<<<< HEAD
-    async fn fetch_backup_details(
-        dfs: &dyn Dfs,
-        key: &str,
-        keyspaces: &HashMap<u32, KeyspaceMeta>,
-    ) -> Result<BackupDetails> {
+    async fn fetch_backup_details(dfs: &dyn Dfs, key: &str) -> Result<BackupDetails> {
         let backup_meta_bytes = dfs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
         let mut backup_meta = ClusterBackupMeta::default();
         box_try!(backup_meta.merge_from_bytes(&backup_meta_bytes));
-=======
-    async fn fetch_backup_details(s3fs: &Arc<S3Fs>, backup_name: &str) -> Result<BackupDetails> {
-        let (backup_meta, _) = load_norm_backup_meta(s3fs, backup_name).await?;
->>>>>>> 709d6ab96 (native_br: Use offline PD for loading keyspace metadata in backup queries (#3459))
 
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
         let keyspaces = offline_pd.get_all_keyspaces()?;
