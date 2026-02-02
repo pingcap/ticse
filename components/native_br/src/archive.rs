@@ -1588,7 +1588,8 @@ impl ArchiveReader {
 
     pub async fn read_meta_file_async(&self) -> Result<ClusterBackupMeta> {
         if let Some(archive_addr) = self.get_meta_archive_addr() {
-            return get_archived_object(self.dfs.as_ref(), archive_addr).await
+            return get_archived_object(self.dfs.as_ref(), archive_addr)
+                .await
                 .and_then(|data| {
                     let mut cluster_backup_meta = ClusterBackupMeta::new();
                     cluster_backup_meta.merge_from_bytes(&data).map_err(|e| {

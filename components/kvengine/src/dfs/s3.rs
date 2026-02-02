@@ -36,8 +36,9 @@ use tokio::runtime::Runtime;
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
-    MetricsFileType, Options, ReservableWriter, fingerprint64,
+    MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
+    fingerprint64,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;

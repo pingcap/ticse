@@ -10,7 +10,7 @@ use std::{
 };
 
 use chrono::Utc;
-use futures::{stream::FuturesUnordered, TryStreamExt};
+use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
@@ -929,8 +929,8 @@ pub mod offline_pd {
     use async_trait::async_trait;
     use bstr::ByteSlice;
     use dashmap::DashMap;
-    use futures::{future, FutureExt};
-    use pd_client::{pd_control::KeyspaceMeta, PdClient, PdFuture};
+    use futures::{FutureExt, future};
+    use pd_client::{PdClient, PdFuture, pd_control::KeyspaceMeta};
     use security::GetSecurityManager;
     use tikv_util::box_err;
     use txn_types::TimeStamp;
