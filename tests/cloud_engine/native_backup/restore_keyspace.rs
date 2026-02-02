@@ -2043,6 +2043,10 @@ fn test_restore_packed_backup(
     )
     .unwrap();
     let (mut packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
+    // flush all shards
+    for node in cluster.get_nodes() {
+        cluster.get_rfengine(node).upload_wal_chunk();
+    }
     cluster.stop();
 
     let new_files = ctx.overlay_fs().modified_files();
@@ -2122,6 +2126,7 @@ fn test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
+    cluster.stop();
     dfs.oss.shutdown()
 }
 
