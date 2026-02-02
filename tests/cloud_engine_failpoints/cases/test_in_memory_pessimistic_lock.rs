@@ -6,6 +6,7 @@ use kvproto::kvrpcpb::{self, Op};
 use test_cloud_server::cluster::ServerCluster;
 use test_pd_client::PdClientExt;
 use tikv_util::{defer, info};
+use tikv_util::config::ReadableDuration;
 use txn_types::{Key, PessimisticLock};
 
 use super::*;
@@ -143,6 +144,161 @@ fn test_merge_with_concurrent_pessimistic_locking() {
     fail::remove("txn_before_process_write");
     let resp = lock_handle.join().unwrap();
     assert!(resp.has_region_error(), "{:?}", resp);
+}
+
+#[test]
+fn test_merge_pessimistic_locks_with_concurrent_prewrite() {
+    test_util::init_log_for_test();
+
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+        // Adjust these raft tick & lease related configs to default to avoid unexpected
+        // leader transferring during the test while not making the test execution
+        // too long.
+        cfg.raft_store.merge_check_tick_interval = ReadableDuration::millis(100);
+    });
+    cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
+
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Create two adjacent regions.
+    let left_key = i_to_key(10);
+    let right_key = i_to_key(30);
+    client.put_kv([10, 30], i_to_key, i_to_val);
+    client.split(&i_to_key(20));
+    cluster.wait_keys_split(&left_key, &right_key);
+
+    client.clear_region_cache();
+    let node_ids = cluster.get_nodes();
+    let store_ids = node_ids
+        .iter()
+        .map(|&n| cluster.get_store_id(n))
+        .collect::<Vec<_>>();
+    let left = client.get_region_by_key(&left_key);
+    let right = client.get_region_by_key(&right_key);
+
+    cluster.transfer_leader(
+        left.id,
+        left.peers
+            .iter()
+            .find(|p| p.store_id == store_ids[0])
+            .cloned()
+            .unwrap(),
+    );
+    cluster.transfer_leader(
+        right.id,
+        right
+            .peers
+            .iter()
+            .find(|p| p.store_id == store_ids[1])
+            .cloned()
+            .unwrap(),
+    );
+
+    let txn_ext = cluster.get_txn_ext(left.id).unwrap();
+    let lock = PessimisticLock {
+        primary: i_to_key(0).into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: 20.into(),
+        min_commit_ts: 30.into(),
+        last_change_ts: 15.into(),
+        versions_to_last_change: 3,
+    };
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![
+            (Key::from_raw(&i_to_key(0)), lock.clone()),
+            (Key::from_raw(&i_to_key(1)), lock),
+        ])
+        .unwrap();
+
+    client.clear_region_cache();
+
+    let mut mutation = kvrpcpb::Mutation::default();
+    mutation.set_op(Op::Put);
+    mutation.set_key(i_to_key(0));
+    mutation.set_value(b"v".to_vec());
+    let mut req = kvrpcpb::PrewriteRequest::default();
+    let ctx = client.new_rpc_ctx(left.id, &i_to_key(0)).unwrap();
+    let store_id = ctx.get_peer().get_store_id();
+    req.set_context(ctx);
+    req.set_mutations(vec![mutation].into());
+    req.set_pessimistic_actions(vec![
+        kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
+    ]);
+    req.set_start_version(10);
+    req.set_for_update_ts(40);
+    req.set_primary_lock(i_to_key(0));
+
+    // First, pause apply and prewrite. But before that, we have to wait for
+    // applying initial_flush. Otherwise, merging will be blocked unexpectedly.
+    {
+        let mut all_initial_flusehd = false;
+        'retry: for _ in 0..20 {
+            for &region_id in &[left.id, right.id] {
+                for &node_id in &node_ids {
+                    if !cluster
+                        .get_kvengine(node_id)
+                        .get_shard(region_id)
+                        .unwrap()
+                        .get_initial_flushed()
+                    {
+                        thread::sleep(Duration::from_millis(100));
+                        continue 'retry;
+                    }
+                }
+            }
+            all_initial_flusehd = true;
+            break;
+        }
+        if !all_initial_flusehd {
+            panic!("failed to wait for initial flushed");
+        }
+    }
+    let on_handle_apply_fp = "rfstore_on_handle_apply";
+    fail::cfg(on_handle_apply_fp, "pause").unwrap();
+    let req2 = req.clone();
+    let raw_client = client.get_kv_client(store_id);
+    let resp = thread::spawn(move || raw_client.kv_prewrite(&req2).unwrap());
+    thread::sleep(Duration::from_millis(300));
+
+    // Then, start merging. PrepareMerge should wait until prewrite is done.
+    client.pd_client.merge_region(left.id, right.id);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !resp.is_finished(),
+        "unexpected resp: {:?}",
+        resp.join().unwrap()
+    );
+    assert!(txn_ext.pessimistic_locks.read().is_writable());
+
+    // But a later prewrite request should fail because we have already banned all
+    // later proposals.
+    req.mut_mutations()[0].set_key(i_to_key(1));
+    let raw_client = client.get_kv_client(store_id);
+    let resp2 = thread::spawn(move || raw_client.kv_prewrite(&req).unwrap());
+    thread::sleep(Duration::from_millis(200));
+
+    fail::remove(on_handle_apply_fp);
+    let resp = resp.join().unwrap();
+    assert!(
+        !resp.has_region_error(),
+        "unexpected region error: {:?}",
+        resp
+    );
+
+    let resp2 = resp2.join().unwrap();
+    assert!(
+        resp2.has_region_error(),
+        "region error expected but not preset, resp: {:?}",
+        resp2
+    );
 }
 
 /// Concurrent pessimistic locking during region split.

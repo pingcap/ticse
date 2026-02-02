@@ -3231,9 +3231,9 @@ impl Peer {
 
         match res {
             Err(e) => {
-                self.post_propose_fail(req_admin_cmd_type);
                 cmd_resp::bind_error(&mut err_resp, e);
                 cb.invoke_with_response(err_resp);
+                self.post_propose_fail(req_admin_cmd_type);
                 false
             }
             Ok(Either::Right(idx)) => {
@@ -3922,12 +3922,9 @@ impl Peer {
         // This ensures no new writes happen while we're waiting for in-flight
         // writes to complete before proposing locks for merge.
         if self.prepare_merge_fence > 0 {
-            let is_prepare_merge = req.has_admin_request()
-                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
-            let is_rollback_merge = req.has_admin_request()
-                && req.get_admin_request().get_cmd_type() == AdminCmdType::RollbackMerge;
-            // Allow PrepareMerge (to retry) and RollbackMerge (to cancel)
-            if !is_prepare_merge && !is_rollback_merge {
+            if !(req.has_admin_request()
+                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge)
+            {
                 return Err(Error::ProposalInMergingMode(self.region_id));
             }
         }
@@ -3959,13 +3956,15 @@ impl Peer {
         let ctx = match self.pre_propose(raft_ctx, &mut req) {
             Ok(ctx) => ctx,
             Err(e) => {
-                warn!(
-                    "skip proposal";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer.get_id(),
-                    "err" => ?e,
-                    "error_code" => %e.error_code(),
-                );
+                if !matches!(e, Error::PendingPrepareMerge(_)) {
+                    warn!(
+                        "skip proposal";
+                        "tag" => self.tag(),
+                        "peer_id" => self.peer.get_id(),
+                        "err" => ?e,
+                        "error_code" => %e.error_code(),
+                    );
+                }
                 return Err(e);
             }
         };
@@ -4436,12 +4435,6 @@ impl Peer {
                     .last_cmd_index(AdminCmdType::PrepareMerge)
                     .is_some();
             if !is_merging {
-                // Clear merge fence on proposal failure - this is critical to avoid
-                // liveness issues. The fence was set in anticipation of the merge but
-                // now it failed, so we must clear it.
-                self.prepare_merge_fence = 0;
-                self.pending_prepare_merge = None;
-
                 let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
                 if pessimistic_locks.status == LocksStatus::MergingRegion {
                     pessimistic_locks.status = LocksStatus::Normal;

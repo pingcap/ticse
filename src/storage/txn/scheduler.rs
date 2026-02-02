@@ -1289,6 +1289,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
                 _ => {}
             }
+            let cid = task.cid;
 
             fail_point!("scheduler_process");
             if task.cmd.readonly() {
@@ -1300,10 +1301,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let elapsed = timer.saturating_elapsed();
             slow_log!(
                 elapsed,
-                "[region {}] scheduler handle command: {}, ts: {}",
+                "[region {}] scheduler handle command: {}, ts: {}, cid: {}",
                 region_id,
                 tag,
-                ts
+                ts,
+                cid
             );
         }
         .in_resource_metering_tag(resource_tag)
@@ -1389,10 +1391,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             res
         };
 
-        if write_result.is_ok() {
+        if let Ok(write_result) = write_result.as_ref() {
             // TODO: write bytes can be a bit inaccurate due to error requests or in-memory
             // pessimistic locks.
             sample.add_write_bytes(write_bytes);
+            info!("scheduler got write result"; "cid" => cid, "tag" => ?tag, "tracker" => ?tracker, "modifies" => ?write_result.to_be_write.modifies);
+        } else {
+            info!("scheduler got write error"; "cid" => cid, "tag" => ?tag, "tracker" => ?tracker, "err" => ?write_result.as_ref().err().unwrap());
         }
         let read_bytes = statistics.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
             + statistics.cf_statistics(CF_LOCK).flow_stats.read_bytes
