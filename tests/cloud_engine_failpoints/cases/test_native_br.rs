@@ -575,7 +575,6 @@ fn test_native_br_service_x() {
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();

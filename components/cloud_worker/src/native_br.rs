@@ -1578,7 +1578,7 @@ pub mod v1x {
                     StatusCode::CONFLICT,
                     format!("resource already existed: {}", msg),
                 ),
-                Error::ReachConcurrencyLimit(limit) => Self::error_response(
+                Error::ReachConcurrencyLimit { limit, .. } => Self::error_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("concurrent running task reaches limit: {}", limit),
                 ),
@@ -1890,6 +1890,9 @@ pub mod v1x {
                         &br_cx.runtime,
                         None,
                         reporter,
+                        br_cx.object_cache.clone(),
+                        br_cx.limiter.clone(),
+                        br_cx.rfengine_cache.clone(),
                     )
                 })
                 .await
