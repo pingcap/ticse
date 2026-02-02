@@ -2067,6 +2067,7 @@ fn test_restore_packed_backup(
         None,
         Arc::new(DummyStepReporter::default()),
         None,
+        None,
     )
     .unwrap();
 
