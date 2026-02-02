@@ -2828,12 +2828,17 @@ impl Engine {
             .min_by_key(|v| v.snap_version())
             .map(|v| v.snap_version())
             .unwrap_or(SnapVersion::zero());
+        let fts_snap_version = data.fts_levels.l0_snap_version;
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
                     if vec_index_version > SnapVersion::zero() && vec_index_version < version {
+                        continue;
+                    }
+                    // Keep the columnar file if has not converted to FTS index.
+                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
                         continue;
                     }
                     snap_version = snap_version.max(version);
