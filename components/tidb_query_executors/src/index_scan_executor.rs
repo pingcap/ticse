@@ -109,7 +109,13 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
 
         if handle_column_cnt + pid_column_cnt + physical_table_id_column_cnt > columns_info.len() {
             return Err(other_err!(
-                "The number of handle columns exceeds the length of `columns_info`"
+                "The number of handle columns exceeds the length of `columns_info`, \
+                handle_column_cnt: {}, pid_column_cnt: {}, physical_table_id_column_cnt: {}, \
+                columns_info: {}",
+                handle_column_cnt,
+                pid_column_cnt,
+                physical_table_id_column_cnt,
+                columns_info.len(),
             ));
         }
 
@@ -659,7 +665,11 @@ expected at least {} bytes after first flag, got {}",
         }
         let tail_len = value[0] as usize;
         if tail_len >= value.len() {
-            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
+            return Err(other_err!(
+                "Fail to get index version, tail_len {} >= value length {}",
+                tail_len,
+                value.len()
+            ));
         }
         if (tail_len == 0 || tail_len == 1) && value[1] == INDEX_VALUE_VERSION_FLAG {
             return Ok(value[2] as i64);
@@ -730,7 +740,11 @@ expected at least {} bytes after first flag, got {}",
     ) -> Result<(DecodeHandleOp<'a>, DecodePartitionIdOp<'a>, RestoreData<'a>)> {
         let tail_len = index_value[0] as usize;
         if tail_len >= index_value.len() {
-            return Err(other_err!("`tail_len`: {} is corrupted", tail_len));
+            return Err(other_err!(
+                "Fail to build operations, tail_len {} >= value length {}",
+                tail_len,
+                index_value.len()
+            ));
         }
 
         let (remaining, tail) = if self.index_version == 1 {
@@ -800,7 +814,8 @@ expected at least {} bytes after first flag, got {}",
 
         if !remaining.is_empty() {
             return Err(other_err!(
-                "Unexpected corrupted extra bytes: {}",
+                "Unexpected extra {} bytes: {}",
+                remaining.len(),
                 log_wrappers::Value(remaining)
             ));
         }
@@ -947,7 +962,11 @@ expected at least {} bytes after first flag, got {}",
             })? as usize;
             let handle_end_offset = 3 + handle_len;
             if handle_end_offset > value.len() {
-                return Err(other_err!("`handle_len` is corrupted: {}", handle_len));
+                return Err(other_err!(
+                    "Fail to split_common_handle, `handle_len` {} > value length {}",
+                    handle_len,
+                    value.len()
+                ));
             }
             Ok(value[3..].split_at(handle_len))
         } else {
