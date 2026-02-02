@@ -4,6 +4,7 @@ use std::{cmp, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
+use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 pub use raftstore::store::Config as RaftStoreConfig;
 use regex::Regex;
