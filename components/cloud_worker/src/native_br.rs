@@ -1873,6 +1873,7 @@ pub mod v1x {
                         None,
                         reporter,
                         object_cache,
+                        br_cx.limiter.clone(),
                     )
                 })
                 .await
@@ -2597,9 +2598,11 @@ pub mod v1x {
         });
 
         let sec = pdc.get_security_mgr();
+        let client = sec.http_client(hyper::Client::builder())?;
         let mut store_requests = vec![];
         for store in stores {
-            let sec = &sec;
+            let sec = sec.clone();
+            let client = client.clone();
             store_requests.push(async move {
                 let req = {
                     let uri = sec
@@ -2610,7 +2613,7 @@ pub mod v1x {
                 let (status_code, _) = send_request_to_store(
                     req,
                     &store,
-                    sec,
+                    &client,
                     std::time::Duration::from_secs(600),
                 )
                 .await?;
