@@ -64,7 +64,10 @@ use crate::storage::{
     },
     metrics,
     mvcc::{Lock as MvccLock, ReleasedLock, SnapshotReader},
-    txn::{ProcessResult, Result, commands::txn_file::TxnFileCommand, latch},
+    txn::{
+        ProcessResult, Result, commands::txn_file::TxnFileCommand, latch,
+        txn_status_cache::TxnStatusCache,
+    },
     types::{
         MvccInfo, PessimisticLockParameters, PessimisticLockResults, PrewriteResult,
         SecondaryLocksStatus, StorageCallbackType, TxnStatus,
@@ -429,6 +432,12 @@ pub struct WriteResult {
     pub released_locks: ReleasedLocks,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
+    /// The txn status that can be inferred by the successful writing. This will
+    /// be used to update the cache.
+    ///
+    /// Currently only commit_ts of committed transactions will be collected.
+    /// Rolled-back transactions may also be collected in the future.
+    pub known_txn_status: Vec<(TimeStamp, TimeStamp)>,
 }
 
 pub struct WriteResultLockInfo {
@@ -514,21 +523,23 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     let mut writes = vec![];
     let mut values = vec![];
     let lock = reader.load_lock(key)?;
-    loop {
-        let opt = reader.seek_write(key, ts).await?;
-        match opt {
-            Some((commit_ts, write)) => {
-                writes.push((commit_ts, write));
-                if commit_ts.is_zero() {
-                    break;
-                }
-                ts = commit_ts.prev();
-            }
-            None => break,
-        };
-    }
     if let Some(reader) = reader.cloud_reader.as_mut() {
+        writes = reader.scan_write_for_key(key, ts)?;
         writes.extend(reader.get_extras(key));
+    } else {
+        loop {
+            let opt = reader.seek_write(key, ts).await?;
+            match opt {
+                Some((commit_ts, write)) => {
+                    writes.push((commit_ts, write));
+                    if commit_ts.is_zero() {
+                        break;
+                    }
+                    ts = commit_ts.prev();
+                }
+                None => break,
+            };
+        }
     }
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
@@ -587,6 +598,7 @@ pub struct WriteContext<'a, L: LockManager> {
     pub extra_op: ExtraOp,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
+    pub txn_status_cache: &'a TxnStatusCache,
 }
 
 pub struct ReaderWithStats<'a, S: Snapshot> {
@@ -855,6 +867,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
         let ret = cmd.cmd.process_write(snap, context)?;
         let res = match ret.pr {
@@ -994,6 +1007,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
 
         let ret = cmd.cmd.process_write(snap, context)?;
@@ -1018,6 +1032,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
 
         let ret = cmd.cmd.process_write(snap, context)?;

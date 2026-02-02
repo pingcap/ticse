@@ -53,6 +53,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
+        scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
@@ -150,6 +151,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
+                scan_limiter,
             },
             None,
         )?;
@@ -1101,6 +1103,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1158,6 +1161,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1218,6 +1222,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1263,6 +1268,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1315,6 +1321,7 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1392,6 +1399,7 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1449,6 +1457,7 @@ mod tests {
                 false,
                 true,
                 false,
+                None,
             )
             .unwrap();
 
@@ -1559,6 +1568,7 @@ mod tests {
             false,
             true,
             true,
+            None,
         )
         .unwrap();
 
@@ -1604,6 +1614,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )
         .unwrap();
 
@@ -1700,6 +1711,7 @@ mod tests {
             false,
             false,
             true,
+            None,
         )
         .unwrap();
 
@@ -1802,6 +1814,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )
         .unwrap();
 
@@ -1896,6 +1909,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         )
         .unwrap();
 
@@ -1989,6 +2003,7 @@ mod tests {
             false,
             true,
             true,
+            None,
         )
         .unwrap();
 
@@ -2122,6 +2137,7 @@ mod tests {
             false,
             true,
             true,
+            None,
         )
         .unwrap();
 
@@ -3830,6 +3846,7 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .unwrap();
 

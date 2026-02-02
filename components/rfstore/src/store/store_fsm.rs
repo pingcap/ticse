@@ -20,7 +20,6 @@ use fail::fail_point;
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
-    pdpb::SyncRegionResponse,
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
@@ -845,21 +844,6 @@ impl<'a> StoreMsgHandler<'a> {
             } => {
                 self.on_get_region_by_id(region_id, callback);
             }
-            StoreMsg::SyncRegion {
-                start,
-                end,
-                limit,
-                reverse,
-                callback,
-            } => {
-                self.on_sync_region(start, end, limit, reverse, callback);
-            }
-            StoreMsg::SyncRegionById {
-                region_id,
-                callback,
-            } => {
-                self.on_sync_region_by_id(region_id, callback);
-            }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
                 apply_region = self.on_apply_result(region_id, peer_id);
@@ -1387,7 +1371,7 @@ impl<'a> StoreMsgHandler<'a> {
             let task = PdTask::ReportBatchSplit {
                 regions: regions.to_vec(),
             };
-            if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
                 error!(
                     "failed to notify pd";
                     "tag" => tag,
@@ -1697,12 +1681,11 @@ impl<'a> StoreMsgHandler<'a> {
             region_id,
             keyspace_id,
         };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
             error!(
-                "failed to notify pd";
-                "tag" => peer_fsm.peer.tag(),
-                "peer_id" => peer_fsm.peer_id(),
-                "err" => %e,
+                "{}: failed to schedule destroy peer task {:?}",
+                peer_fsm.peer.tag(),
+                e
             );
         }
         if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
@@ -1755,42 +1738,6 @@ impl<'a> StoreMsgHandler<'a> {
     ) {
         let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
         callback(region_opt);
-    }
-
-    fn on_sync_region(
-        &mut self,
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        self.ctx
-            .global
-            .pd_scheduler
-            .schedule(PdTask::SyncRegion {
-                start,
-                end,
-                limit,
-                reverse,
-                callback,
-            })
-            .unwrap();
-    }
-
-    fn on_sync_region_by_id(
-        &mut self,
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        self.ctx
-            .global
-            .pd_scheduler
-            .schedule(PdTask::SyncRegionById {
-                region_id,
-                callback,
-            })
-            .unwrap();
     }
 
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {

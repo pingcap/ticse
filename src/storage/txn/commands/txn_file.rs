@@ -3,6 +3,7 @@
 use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
 
 use api_version::ApiV2;
+use concurrency_manager::ConcurrencyManager;
 use kvengine::{
     Iterator, LOCK_CF, SnapAccess, UserMeta, WRITE_CF,
     table::{
@@ -32,6 +33,7 @@ use crate::storage::{
             CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks, ResolveLock,
             ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback, TxnHeartBeat,
             WriteCommand, WriteContext, WriteResult,
+            check_txn_status::update_max_ts_from_check_txn_status,
         },
     },
     types,
@@ -355,6 +357,7 @@ impl TxnFileCommand {
     async fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
+        concurrency_manager: &ConcurrencyManager,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         self.txn_file.validate()?;
 
@@ -402,6 +405,8 @@ impl TxnFileCommand {
             }
             if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
                 self.check_constraint(snap_access).await?;
+                let start_ts = self.lock_prefix.as_ref().unwrap().ts;
+                concurrency_manager.update_max_ts(start_ts, || format!("prewrite-{}", start_ts))?;
             }
             self.modified = true;
         }
@@ -689,9 +694,17 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         primary_key: Key,
+        lock_ts: TimeStamp,
         current_ts: TimeStamp,
         caller_start_ts: TimeStamp,
+        concurrency_manager: &ConcurrencyManager,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
+        update_max_ts_from_check_txn_status(
+            concurrency_manager,
+            lock_ts,
+            current_ts,
+            caller_start_ts,
+        )?;
         let mut reader = CloudReader::new(snap_access.clone(), true);
         if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
             if lock.ts == self.txn_file_ref.start_ts.into() {
@@ -969,7 +982,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             MvccTxn::new(self.ts(), context.concurrency_manager)
         };
         let pr = match *cmd {
-            Command::Prewrite(_) => self.process_prewrite(snap).await?,
+            Command::Prewrite(_) => {
+                self.process_prewrite(snap, &txn.concurrency_manager)
+                    .await?
+            }
             Command::Commit(commit) => {
                 let pr = self
                     .process_commit(snap, commit.commit_ts, Some(commit.keys), &mut txn)
@@ -986,8 +1002,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                 self.process_check_txn_status(
                     snap,
                     check_txn_status.primary_key,
+                    check_txn_status.lock_ts,
                     check_txn_status.current_ts,
                     check_txn_status.caller_start_ts,
+                    &txn.concurrency_manager,
                 )
                 .await?
             }
@@ -1024,6 +1042,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            // TODO: fix this
+            known_txn_status: vec![],
         };
         Ok(result)
     }

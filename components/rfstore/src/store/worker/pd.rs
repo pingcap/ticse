@@ -19,7 +19,7 @@ use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use kvengine::{
-    CF_NAMES, GLOBAL_SHARD_END_KEY,
+    CF_NAMES, Shard,
     context::IaCtx,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
@@ -28,7 +28,6 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::{Peers, SyncRegionResponse},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -41,10 +40,12 @@ use prometheus::local::LocalHistogram;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
+use schema::schema::StorageClass;
 use tikv_util::{
+    GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, error, info,
-    store::{QueryStats, find_peer},
+    store::QueryStats,
     sys::disk::get_disks_stats,
     time::UnixSecs,
     timer::GLOBAL_TIMER_HANDLE,
@@ -146,17 +147,6 @@ pub enum PdTask {
         txn_ext: Arc<TxnExt>,
     },
     UpdateSafeTs,
-    SyncRegion {
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
-    SyncRegionById {
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
     RoleChanged {
         region_id: u64,
         keyspace_id: Option<u32>,
@@ -361,17 +351,6 @@ impl Display for PdTask {
                 region_id
             ),
             PdTask::UpdateSafeTs => write!(f, "update safe ts"),
-            PdTask::SyncRegion { start, end, .. } => {
-                write!(
-                    f,
-                    "sync region, range: [{}, {})",
-                    log_wrappers::Value(start),
-                    log_wrappers::Value(end)
-                )
-            }
-            PdTask::SyncRegionById { region_id, .. } => {
-                write!(f, "sync region by id: {}", region_id)
-            }
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,
@@ -392,7 +371,6 @@ impl Display for PdTask {
 
 pub struct PdRunner {
     store_id: u64,
-    cluster_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
@@ -462,10 +440,8 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
-        let cluster_id = pd_client.get_cluster_id().unwrap();
         PdRunner {
             store_id,
-            cluster_id,
             pd_client,
             router,
             is_hb_receiver_scheduled: false,
@@ -681,15 +657,17 @@ impl PdRunner {
             None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
+        let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
             PdRunner::set_storage_size_metric(
                 region.id,
                 keyspace_id,
                 Some(region_stat.approximate_kv_size),
                 columnar_kv_size,
+                shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None);
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, shard);
         }
 
         let changed = self
@@ -742,61 +720,91 @@ impl PdRunner {
         keyspace_id: Option<u32>,
         kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
+        shard: Option<Arc<Shard>>,
     ) {
+        let Some(keyspace_id) = keyspace_id else {
+            return;
+        };
+
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
-        match keyspace_id {
-            None => {}
-            Some(keyspace_id) => {
-                let keyspace_id_string = keyspace_id.to_string();
-                let keyspace_id_str = keyspace_id_string.as_str();
-                match kv_size {
-                    None => {
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "used",
-                            region_id_str,
-                            keyspace_id_str,
-                        ]);
-                    }
-                    Some(size) => {
-                        debug!(
-                            "update STORE_SIZE_GAUGE_VEC";
-                            "region_id_str" => region_id_str,
-                            "keyspace_id_str" => keyspace_id_str,
-                            "kv_size"=>size,
-                        );
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_id_str])
-                            .set(size as i64);
-                    }
+        let keyspace_id_string = keyspace_id.to_string();
+        let keyspace_id_str = keyspace_id_string.as_str();
+
+        match kv_size {
+            None => {
+                for storage_class in ["standard", "ia"] {
+                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        "used",
+                        region_id_str,
+                        keyspace_id_str,
+                        storage_class,
+                    ]);
+                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        "tiflash_used",
+                        region_id_str,
+                        keyspace_id_str,
+                        storage_class,
+                    ]);
                 }
+            }
+            Some(size) => {
+                debug!(
+                    "update STORE_SIZE_GAUGE_VEC";
+                    "region_id_str" => region_id_str,
+                    "keyspace_id_str" => keyspace_id_str,
+                    "kv_size"=> size,
+                    "columnar_kv_size" => columnar_kv_size,
+                );
+                let storage_class = shard
+                    .as_ref()
+                    .map(|shard| match shard.get_storage_class_spec().default_tier {
+                        StorageClass::Ia => "ia",
+                        _ => "standard",
+                    })
+                    .unwrap_or("standard");
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["used", region_id_str, keyspace_id_str, storage_class])
+                    .set(size as i64);
+
+                let other_storage_class = if storage_class == "ia" {
+                    "standard"
+                } else {
+                    "ia"
+                };
+                let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                    "used",
+                    region_id_str,
+                    keyspace_id_str,
+                    other_storage_class,
+                ]);
+
                 match columnar_kv_size {
-                    None => {
-                        if STORE_SIZE_GAUGE_VEC
-                            .get_metric_with_label_values(&[
+                    Some(size) => {
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
                                 keyspace_id_str,
+                                storage_class,
                             ])
-                            .is_ok()
-                        {
+                            .set(size as i64);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "tiflash_used",
+                            region_id_str,
+                            keyspace_id_str,
+                            other_storage_class,
+                        ]);
+                    }
+                    None => {
+                        for storage_class in ["standard", "ia"] {
                             let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
                                 keyspace_id_str,
+                                storage_class,
                             ]);
                         }
-                    }
-                    Some(size) => {
-                        debug!(
-                            "update STORE_SIZE_GAUGE_VEC";
-                            "region_id_str" => region_id_str,
-                            "keyspace_id_str" => keyspace_id_str,
-                            "columnar_kv_size"=> size,
-                        );
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
-                            .set(size as i64);
                     }
                 }
             }
@@ -905,13 +913,13 @@ impl PdRunner {
         self.store_stat.region_keys_read.flush();
 
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["capacity", "", ""])
+            .with_label_values(&["capacity", "", "", ""])
             .set(capacity as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["available", "", ""])
+            .with_label_values(&["available", "", "", ""])
             .set(available as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["all_used", "", ""])
+            .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
 
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
@@ -923,7 +931,7 @@ impl PdRunner {
 
         store_info
             .kv_engine
-            .notify_memtables_size(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_engine_stats.mem_tables_size);
         if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
             mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
         }
@@ -949,6 +957,7 @@ impl PdRunner {
                 .with_label_values(&["kv", CF_NAMES[cf]])
                 .set(kv_engine_stats.cf_total_sizes[cf] as i64);
         }
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(store_info.kv_engine.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
             .set(kv_engine_stats.mem_tables_size as i64);
@@ -986,6 +995,14 @@ impl PdRunner {
                 Ok(_resp) => {
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
+                    if GLOBAL_SERVER_READINESS
+                        .connected_to_pd
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // Log when the server readiness condition changes.
+                        info!("ServerReadiness: connected to PD");
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
@@ -1240,7 +1257,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None);
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None);
     }
 
     #[allow(unused)]
@@ -1269,7 +1286,11 @@ impl PdRunner {
             while txn_ext.max_ts_sync_status.load(Ordering::SeqCst) == initial_status {
                 match pd_client.get_tso().await {
                     Ok(ts) => {
-                        concurrency_manager.update_max_ts(ts);
+                        if let Err(e) =
+                            concurrency_manager.update_max_ts(ts, "pd_runner_update_max_ts")
+                        {
+                            error!("failed to update max timestamp for region {}: {:?}", tag, e);
+                        }
                         // Set the least significant bit to 1 to mark it as synced.
                         success = txn_ext
                             .max_ts_sync_status
@@ -1399,92 +1420,13 @@ impl PdRunner {
             .or_insert_with(|| ReportBucket::new(buckets));
     }
 
-    fn handle_sync_region(
-        &self,
-        start: Vec<u8>,
-        mut end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        if end.is_empty() {
-            end.extend_from_slice(GLOBAL_SHARD_END_KEY);
-        }
-        let regions = self.region_map.scan_regions(start, end, limit, reverse);
-        let resp = self.make_sync_region_resp(regions);
-        callback(resp);
-    }
-
-    fn handle_sync_region_by_id(
-        &self,
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    ) {
-        let region = self.region_map.regions.get(&region_id);
-        let resp = self.make_sync_region_resp(region.into_iter().collect());
-        callback(resp);
-    }
-
-    fn make_sync_region_resp(&self, regions: Vec<&Region>) -> SyncRegionResponse {
-        let mut resp_regions = Vec::with_capacity(regions.len());
-        let mut resp_stats = Vec::with_capacity(regions.len());
-        let mut resp_leaders = Vec::with_capacity(regions.len());
-        let mut resp_buckets = Vec::with_capacity(regions.len());
-        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
-        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
-        for region in regions {
-            resp_regions.push(region.clone());
-            // The stats is used along with region, we need to push a default one if not
-            // found.
-            let mut region_stat = pdpb::RegionStat::new();
-            let mut down_peers = pdpb::PeersStats::new();
-            let mut pending_peers = Peers::new();
-            if let Some(stats) = self.region_peers.get(&region.id) {
-                region_stat.set_bytes_read(stats.read_bytes);
-                region_stat.set_keys_read(stats.read_keys);
-                region_stat.set_bytes_written(stats.last_region_report_written_bytes);
-                region_stat.set_keys_written(stats.last_region_report_written_keys);
-                down_peers.peers = stats.down_peers.clone().into();
-                pending_peers.peers = stats.pending_peers.clone().into();
-            }
-            resp_stats.push(region_stat);
-            resp_down_peers.push(down_peers);
-            resp_pending_peers.push(pending_peers);
-            let leader_peer = find_peer(region, self.store_id)
-                .cloned()
-                .unwrap_or_default();
-            resp_leaders.push(leader_peer);
-            if !self.region_buckets.is_empty() {
-                // If there is any bucket, then all regions must push a bucket even if it's not
-                // reported yet.
-                let mut bucket = metapb::Buckets::new();
-                if let Some(report_bucket) = self.region_buckets.get(&region.id) {
-                    bucket.set_region_id(region.id);
-                    bucket.set_version(report_bucket.current_stat.meta.version);
-                    bucket.set_keys(report_bucket.current_stat.meta.keys.clone().into());
-                    bucket.set_stats(report_bucket.current_stat.stats.clone());
-                }
-                resp_buckets.push(bucket);
-            }
-        }
-        let mut resp = SyncRegionResponse::new();
-        resp.mut_header().set_cluster_id(self.cluster_id);
-        resp.set_regions(resp_regions.into());
-        resp.set_region_leaders(resp_leaders.into());
-        resp.set_region_stats(resp_stats.into());
-        resp.set_buckets(resp_buckets.into());
-        resp.set_down_peers(resp_down_peers.into());
-        resp.set_pending_peers(resp_pending_peers.into());
-        resp
-    }
-
     fn handle_role_changed(&mut self, region_id: u64, keyspace_id: Option<u32>, role: StateRole) {
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None)
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
     }
 }
@@ -1637,21 +1579,6 @@ impl Runnable for PdRunner {
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
             PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
-            PdTask::SyncRegion {
-                start,
-                end,
-                limit,
-                reverse,
-                callback,
-            } => {
-                self.handle_sync_region(start, end, limit, reverse, callback);
-            }
-            PdTask::SyncRegionById {
-                region_id,
-                callback,
-            } => {
-                self.handle_sync_region_by_id(region_id, callback);
-            }
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,

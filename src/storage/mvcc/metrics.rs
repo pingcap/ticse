@@ -1,5 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
+use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
 
@@ -60,6 +61,13 @@ make_static_metric! {
     pub struct MvccCommitRejectByBackupTsCounterVec: IntCounter {
         "type" => CommitCommandKind,
     }
+
+    pub struct MvccPrewriteRequestAfterCommitCounterVec: IntCounter {
+        "type" => {
+            non_retry_req,
+            retry_req,
+        },
+    }
 }
 
 lazy_static! {
@@ -118,6 +126,15 @@ lazy_static! {
             MvccCommitRejectByBackupTsCounterVec,
             "tikv_storage_mvcc_commit_reject_by_backup_ts",
             "Counter of commit commands rejected by backup_ts",
+            &["type"]
+        )
+        .unwrap()
+    };
+    pub static ref MVCC_PREWRITE_REQUEST_AFTER_COMMIT_COUNTER_VEC: MvccPrewriteRequestAfterCommitCounterVec = {
+        register_static_int_counter_vec!(
+            MvccPrewriteRequestAfterCommitCounterVec,
+            "tikv_storage_mvcc_prewrite_request_after_commit_counter",
+            "Counter of prewrite requests of already-committed transactions that are determined by checking TxnStatusCache",
             &["type"]
         )
         .unwrap()

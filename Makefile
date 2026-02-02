@@ -35,9 +35,15 @@ SHELL := bash
 ENABLE_FEATURES ?=
 
 # For CSE, disable unused features
-ROCKSDB_SYS_PORTABLE=0
 NO_DEFAULT_TEST_ENGINES=1
 NO_CLOUD=1
+
+# RocksDB build options (can be overridden by the caller).
+#
+# `ROCKSDB_SYS_PORTABLE=1` avoids `-march=native` and produces binaries that
+# can run across different CPU models of the same architecture (e.g. x86_64
+# machines without AVX2).
+ROCKSDB_SYS_PORTABLE ?= 1
 
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
@@ -271,7 +277,8 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
 	# dwz ${CARGO_TARGET_DIR}/release/tikv-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-server
-	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/cse-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-worker
 endif
 
 # Distributable bins with SSE4.2 optimizations

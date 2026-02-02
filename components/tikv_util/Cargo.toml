@@ -48,7 +48,6 @@ prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2"
 rand = "0.8"
-rusoto_core = "0.46.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slog = { version = "2.3", features = [
@@ -64,7 +63,7 @@ sysinfo = "0.26"
 thiserror = "1.0"
 tikv_alloc = { workspace = true }
 time = "0.1"
-tokio = { version = "1.5", features = ["rt-multi-thread"] }
+tokio = { version = "1.5", features = ["rt-multi-thread", "time"] }
 tokio-executor = "0.1"
 tokio-timer = { workspace = true }
 tracker = { workspace = true }
@@ -82,6 +81,7 @@ panic_hook = { workspace = true }
 protobuf = "2"
 regex = "1.5"
 tempfile = "3.0"
+tokio = { version = "1.5", features = ["macros"] }
 toml = "0.5"
 utime = "0.2"
 

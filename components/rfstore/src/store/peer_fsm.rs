@@ -17,7 +17,7 @@ use fail::fail_point;
 use kvengine::{
     CheckMergeResult, DEL_PREFIXES_KEY, IdVer, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY,
+    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
     table::{DataBound, InnerKey, schema_file::SchemaFile},
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
@@ -60,6 +60,7 @@ use crate::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
+        metrics::STORE_INGEST_CONVERT_TASK_STATUS,
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
@@ -1204,6 +1205,9 @@ impl<'a> PeerMsgHandler<'a> {
         let kv = self.ctx.global.engines.kv.clone();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
         spawn_anonymous_thread_with!(move || {
+            STORE_INGEST_CONVERT_TASK_STATUS
+                .with_label_values(&["running"])
+                .inc();
             tikv_util::set_current_region(shard_meta.id);
             match convert_sst(kv, importer, &msg, shard_meta) {
                 Ok(cs) => {
@@ -1219,6 +1223,9 @@ impl<'a> PeerMsgHandler<'a> {
                     cb.invoke_with_response(new_error(e));
                 }
             }
+            STORE_INGEST_CONVERT_TASK_STATUS
+                .with_label_values(&["running"])
+                .dec();
         });
     }
 
@@ -1416,7 +1423,13 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: Callback::None,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            error!(
+                "failed to schedule ask batch split";
+                "tag" => self.peer.tag(),
+                "err" => ?e,
+            );
+        }
     }
 
     // TODO: support async (or split by block keys ?)
@@ -1492,7 +1505,20 @@ impl<'a> PeerMsgHandler<'a> {
             right_derive: true,
             callback: cb,
         };
-        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
+            error!(
+                "failed to schedule ask batch split";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "err" => ?e,
+            );
+            let err = e.to_string();
+            if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                let schedule_err: Box<dyn std::error::Error + Send + Sync> =
+                    box_err!("failed to schedule ask batch split: {}", err);
+                callback.invoke_with_response(message_error(schedule_err));
+            }
+        }
     }
 
     pub(crate) fn validate_split_region(
@@ -1859,7 +1885,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(change_set, Callback::None);
     }
 
-    pub(crate) fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
         if !self.peer.is_leader() {
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
@@ -1894,7 +1920,31 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        // Note: overlap is checked in preprocess stage.
+        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        let ingest_files = cs.mut_ingest_files();
+        // Adjust the ingest level to make sure there is no overlap with existing files.
+        for table_create in ingest_files.mut_table_creates().iter_mut() {
+            debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
+            let table_bound = DataBound::new(
+                InnerKey::from_inner_buf(table_create.get_smallest()),
+                InnerKey::from_inner_buf(table_create.get_biggest()),
+                true,
+            );
+            let ingest_level = shard_meta.get_ingest_level(table_bound);
+            if ingest_level == 0 {
+                // Level 0 has a different format, so we can't ingest to level 0.
+                // TODO: maybe compact level 0 files to a bottom level.
+                let mut resp = RaftCmdResponse::default();
+                resp.mut_header().mut_error().set_message(format!(
+                    "ingest files {} overlap with existing files, can't ingest to level 0",
+                    table_create.get_id()
+                ));
+                callback.invoke_with_response(resp);
+                return;
+            } else {
+                table_create.set_level(ingest_level);
+            }
+        }
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();

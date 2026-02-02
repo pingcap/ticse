@@ -32,9 +32,11 @@ use hyper::{
 use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
+    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag, WRITE_CF,
+    WRITE_CF_BOTTOM_LEVEL,
     dfs::FileType,
     table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
+    util::new_table_create_pb,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -73,7 +75,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    Either,
+    Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
@@ -163,6 +165,20 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct SstMeta {
+    pub id: u64,
+    pub smallest: Vec<u8>,
+    pub biggest: Vec<u8>,
+    pub meta_offset: u32,
+    pub commit_ts: u64,
+    pub size: usize,
+    pub uncompressed_size: usize,
+    pub keys: usize,
 }
 
 impl StatusServer {
@@ -1017,11 +1033,10 @@ impl StatusServer {
         Ok(cs)
     }
 
-    async fn ingest_files(
-        req: Request<Body>,
+    async fn handle_ingest_request(
+        cs: kvenginepb::ChangeSet,
         ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
-        let cs = Self::get_change_set_request(req).await?;
         let tag = tag_from_cs(&ctx.kvengine, &cs);
         info!("[{}] receive ingest_files request: {:?}", tag, cs);
 
@@ -1080,6 +1095,123 @@ impl StatusServer {
         } else {
             Ok(make_response(StatusCode::OK, ""))
         }
+    }
+
+    async fn ingest_files(
+        req: Request<Body>,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let cs = Self::get_change_set_request(req).await?;
+        Self::handle_ingest_request(cs, ctx).await
+    }
+
+    async fn ingest_s3(req: Request<Body>, ctx: &StatusContext) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        let cluster_id = params.get("cluster_id").and_then(|v| v.parse::<u64>().ok());
+
+        let region_id = params.get("region_id").and_then(|v| v.parse::<u64>().ok());
+        let epoch_version = params
+            .get("epoch_version")
+            .and_then(|v| v.parse::<u64>().ok());
+
+        if cluster_id.is_none() || region_id.is_none() || epoch_version.is_none() {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message("missing required parameter".to_string());
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+
+        // TODO: check cluster id
+        // if cluster_id.unwrap() != store_ident.cluster_id {
+        //     let mut err = kvproto::errorpb::Error::default();
+        //     err.set_message(format!(
+        //         "cluster id mismatch, expect {}, got {}",
+        //         self.store_ident.cluster_id,
+        //         cluster_id.unwrap()
+        //     ));
+        //     let mut buf = Vec::new();
+        //     err.encode(&mut buf).unwrap();
+        //     return Ok(Response::builder()
+        //         .status(StatusCode::BAD_REQUEST)
+        //         .body(Body::from(buf))
+        //         .unwrap());
+        // }
+
+        let body = match hyper::body::to_bytes(req.into_body()).await {
+            Ok(body) => body,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to read request body: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+
+        // Assuming SstMeta is a struct that can be deserialized from JSON.
+        let sst_meta: SstMeta = match serde_json::from_slice(&body) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to deserialize SstMeta from body: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+        // Check s3 file exist
+        let file_exists = match ctx
+            .kvengine
+            .core
+            .fs
+            .exists(sst_meta.id, kvengine::dfs::Options::default())
+            .await
+        {
+            Ok(exists) => exists,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to check s3 file existence: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+        if !file_exists {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message(format!("file id {} not found in s3", sst_meta.id));
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+
+        // Construct ChangeSet
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(region_id.unwrap());
+        cs.set_shard_ver(epoch_version.unwrap());
+        let ingest_files = cs.mut_ingest_files();
+        ingest_files.set_max_ts(sst_meta.commit_ts);
+
+        // Don't set INGEST_ID_KEY property to indicate that it's from load data.
+        let table_create = new_table_create_pb(
+            sst_meta.id,
+            WRITE_CF_BOTTOM_LEVEL, // TODO: get ingest level instead of
+            WRITE_CF as i32,
+            sst_meta.smallest.clone(),
+            sst_meta.biggest.clone(),
+            sst_meta.meta_offset,
+        );
+        ingest_files.mut_table_creates().push(table_create);
+
+        Self::handle_ingest_request(cs, ctx).await
     }
 
     async fn dump_rfengine_stats(
@@ -1860,6 +1992,15 @@ impl StatusServer {
         }
         let read_res = spawn_res.unwrap();
         if let Err(read_err) = read_res {
+            if check_exists_only
+                && matches!(
+                    &read_err,
+                    kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                return Ok(make_response(StatusCode::NOT_FOUND, ""));
+            }
+
             error!("Failed to read file: {:?}", read_err);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1969,7 +2110,12 @@ impl StatusServer {
 
         let (wait_backup_ts_ok, wait_backup_ts_dur) =
             if let Some(backup_ts) = backup_config.backup_ts {
-                ctx.concurrency_manager.update_max_ts(backup_ts.into());
+                if let Err(e) = ctx
+                    .concurrency_manager
+                    .update_max_ts(backup_ts.into(), "status_server_backup")
+                {
+                    warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
+                }
 
                 ctx.concurrency_manager.replace_backup_ts(backup_ts.into());
                 let start_time = Instant::now_coarse();
@@ -2653,6 +2799,26 @@ impl StatusServer {
         Ok(resp)
     }
 
+    fn handle_ready_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        let verbose = req
+            .uri()
+            .query()
+            .is_some_and(|query| query.contains("verbose"));
+
+        let status_code = if GLOBAL_SERVER_READINESS.is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+
+        let body = if verbose {
+            GLOBAL_SERVER_READINESS.to_json()
+        } else {
+            "".to_string()
+        };
+        Ok(make_response(status_code, body))
+    }
+
     fn start_serve<I, C>(&mut self, builder: HyperBuilder<I>)
     where
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
@@ -2718,6 +2884,9 @@ impl StatusServer {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
+                            (Method::GET, "/ready") => {
+                                Self::handle_ready_request(req)
+                            }
                             (Method::GET, "/debug/pprof/heap_list") => {
                                 Ok(make_response(
                                     StatusCode::GONE,
@@ -2807,6 +2976,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 Self::ingest_files(req, &ctx).await
+                            }
+                            (Method::POST, path) if path.starts_with("/ingest_s3") => {
+                                Self::ingest_s3(req, &ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await

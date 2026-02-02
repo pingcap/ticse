@@ -752,7 +752,10 @@ Why:
 
 - Shards track `unconverted_l0s` for row files not yet converted.
 - Conversion is triggered as a compaction priority when schema is ready.
-- Columnar conversion uses the schema version as a guard.
+- Columnar conversion validates row data against schema and will fail with
+  `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
+  to interpret the row correctly (for example, row contains `NULL` for a column
+  marked `NOT NULL` in the local schema).
 
 Why:
 
@@ -863,6 +866,9 @@ Invariants:
 
 - Watermark separates historical build from incremental maintenance;
 - Pending ids prevent incorrect coverage assumptions after merge.
+- Columnar L0 compaction must not compact away columnar L0 files that are not
+  tracked by FTS yet (newer than watermark or explicitly pending), because the
+  incremental indexer and read fallback rely on those L0 files.
 
 ## 21. TxnFile And Lock Handling
 

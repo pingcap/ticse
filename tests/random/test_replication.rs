@@ -10,7 +10,7 @@ use kvengine::table::tiny_meta::MetaPackConfig;
 use log_wrappers::Value as LogValue;
 use native_br::{backup, backup_worker};
 use pd_client::{PdClient, RpcClient};
-use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig};
+use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig, WalConfig};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
@@ -166,19 +166,25 @@ fn test_random_replication() {
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
-    rep_config.update_stores_wal_size_limit =
-        (rfengine_wal_target_size * NODES_COUNT as u64).into();
     rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
-    rep_config.tolerate_store_err = true;
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
         *[(0, 60), (20, 60), (60, 120)].choose(&mut rng).unwrap();
-    rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
-    rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.wal = WalConfig {
+        tolerate_store_err: true,
+        tikv_rfengine_wal_size: rfengine_wal_target_size,
+        update_stores_wal_size_limit: (rfengine_wal_target_size * NODES_COUNT as u64).into(),
+        max_fetch_concurrency: *[NODES_COUNT / 2, NODES_COUNT, NODES_COUNT * 2]
+            .choose(&mut rng)
+            .unwrap(),
+        min_target_time_span: ReadableDuration::secs(min_wal_target_time_span),
+        max_target_time_span: ReadableDuration::secs(max_wal_target_time_span),
+        ..Default::default()
+    };
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
     rep_config.safepoint = SafepointConfig {
         gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),
@@ -337,11 +343,20 @@ fn test_random_replication() {
     }
 
     let commit_lock_not_found_fp = "txn::commit_process_write_lock_not_found";
-    tikv_util::defer!(fail::remove(commit_lock_not_found_fp));
-    let fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
-    if fp_pct > 0 {
-        fail::cfg(commit_lock_not_found_fp, &format!("{fp_pct}%return")).unwrap();
+    let merged_engine_update_wal_err_fp = "merged_engine::update_wal_err";
+    tikv_util::defer!({
+        fail::remove(commit_lock_not_found_fp);
+        fail::remove(merged_engine_update_wal_err_fp);
+    });
+    let resolve_locks_fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
+    if resolve_locks_fp_pct > 0 {
+        fail::cfg(
+            commit_lock_not_found_fp,
+            &format!("{resolve_locks_fp_pct}%return"),
+        )
+        .unwrap();
     }
+    fail::cfg(merged_engine_update_wal_err_fp, "1%return").unwrap();
 
     if !async_handles.is_empty() {
         // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS

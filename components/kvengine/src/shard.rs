@@ -1050,8 +1050,15 @@ impl Shard {
 
     fn refresh_compaction_priority(&self) {
         let data = self.get_data();
-        let pending_ops = self.pending_ops.read().unwrap();
 
+        // unconverted L0 to columnar has the highest priority. In merging state, only
+        // L0 to columnar compaction is allowed.
+        if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
+            *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
+            return;
+        }
+
+        let pending_ops = self.pending_ops.read().unwrap();
         if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
             return;
@@ -1067,6 +1074,19 @@ impl Shard {
             // when there are other shards waiting to be compacted.
             let is_columnar =
                 pending_ops.manual_major_compaction == MajorCompactionType::EnableColumnar;
+            if is_columnar {
+                // Manual columnar major compaction can delete columnar L0 files before FTS
+                // indexes them (e.g. during/after region merge when there are explicitly
+                // pending L0 IDs). Once the columnar L0 is gone, the pending list will be
+                // pruned by the columnar compaction apply path and the FTS read path may
+                // incorrectly assume full coverage by index and return stale results.
+                //
+                // Prefer completing FTS incremental indexing first, then run major compaction.
+                if let Some(priority) = self.get_fts_incremental_update_priority(&data) {
+                    *self.compaction_priority.write().unwrap() = Some(priority);
+                    return;
+                }
+            }
             *self.compaction_priority.write().unwrap() = if !is_columnar {
                 Some(CompactionPriority::Major {
                     score: 2.0,
@@ -1192,6 +1212,40 @@ impl Shard {
         *lock = priority;
     }
 
+    fn check_l0_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if self.opt.ignore_columnar_table_load {
+            return None;
+        }
+
+        // ColumnarMajor compaction must be done before converting L0 to columnar.
+        if !data.col_levels.unconverted_l0s.is_empty() {
+            debug_assert!(!data.columnar_table_ids.is_empty());
+            let Some(schema_file) = data.schema_file.as_ref() else {
+                return Some(CompactionPriority::ColumnarClear);
+            };
+            // Schema is outdated, wait for update or clear columnar if there are too many
+            // unconverted L0.
+            if self.get_outdated_schema_ver() == schema_file.get_version() {
+                if data.has_too_many_unconverted_l0s() {
+                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
+                    return Some(CompactionPriority::ColumnarClear);
+                } else {
+                    // Do nothing, give it a chance to update schema file.
+                    return None;
+                }
+            }
+            fail::fail_point!("kvengine_l0_to_columnar", |_| None);
+            return Some(CompactionPriority::L0ToColumnar);
+        }
+
+        None
+    }
+
     fn get_col_or_vec_idx_compaction_high_priority(
         &self,
         data: &ShardData,
@@ -1249,29 +1303,6 @@ impl Shard {
             }
         }
 
-        // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if !data.col_levels.unconverted_l0s.is_empty() {
-            debug_assert!(!data.columnar_table_ids.is_empty());
-            // Schema is outdated, wait for update or clear columnar if there are too many
-            // unconverted L0.
-            if self.get_outdated_schema_ver() == schema_file.get_version() {
-                if data.has_too_many_unconverted_l0s() {
-                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
-                    warn!(
-                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
-                        self.tag(),
-                        data.col_levels.unconverted_l0s.len()
-                    );
-                    return Some(CompactionPriority::ColumnarClear);
-                } else {
-                    // Do nothing, give it a chance to update schema file.
-                    return None;
-                }
-            }
-            fail::fail_point!("kvengine_l0_to_columnar", |_| None);
-            return Some(CompactionPriority::L0ToColumnar);
-        }
-
         None
     }
 
@@ -1327,6 +1358,15 @@ impl Shard {
         if self.opt.build_columnar()
             && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
+            // Columnar major compaction may rewrite/drop columnar L0 files. If FTS still
+            // has pending incremental indexing work (especially after region
+            // merge), compacting columnar first can make some unindexed data
+            // invisible to the FTS read path.
+            //
+            // Prefer completing the FTS incremental update first, then rewrite columnar.
+            if let Some(priority) = self.get_fts_incremental_update_priority(data) {
+                return Some(priority);
+            }
             return Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
@@ -1537,7 +1577,7 @@ impl Shard {
     fn get_fts_incremental_update_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         let schema_file = data.schema_file.as_ref()?;
 
-        if data.columnar_table_ids.is_empty() {
+        if data.columnar_table_ids.is_empty() || !self.opt.build_fts_index() {
             return None;
         }
 
@@ -1622,7 +1662,11 @@ impl Shard {
         Some(CompactionPriority::FtsCreateL0 {
             col_file_ids: col_file_ids.into_iter().collect(),
             active_tracked_indexes: new_active_indexes,
-            snap_version: std::cmp::max(max_columnar_l0_version, l0_watermark),
+            // Use the max snap_version of existing columnar L0 files as the version for the
+            // generated FTS L0. This keeps file ordering consistent when we need to "fill a hole"
+            // by indexing explicitly pending L0s whose snap_version can be <= current
+            // `fts_levels.l0_snap_version` (common after region merge).
+            snap_version: max_columnar_l0_version,
         })
     }
 
@@ -1985,6 +2029,29 @@ impl Shard {
             return true;
         }
         false
+    }
+
+    pub fn fts_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        let data = self.get_data();
+        // The fts index may be deleted, but fts_levels have not yet untracked this
+        // change. Therefore, this situation needs to be checked.
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        if !schema
+            .fulltext_indexes
+            .iter()
+            .any(|idx| idx.index_id == index_id)
+        {
+            return false;
+        }
+        // We don't check all data being ready because it may never become true when
+        // there are continuous write workload. As a trade off, we currently only check
+        // historical data being built (i.e. has_tracked_index)
+        data.fts_levels.has_tracked_index(table_id, index_id)
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
@@ -2867,8 +2934,12 @@ impl ShardDataCore {
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
         let l0_table_size = self.get_l0_total_size();
-        self.limiter
-            .update_usage(tag, mem_table_size, l0_table_size);
+        self.limiter.update_usage(
+            tag,
+            mem_table_size,
+            l0_table_size,
+            tikv_util::sys::memory_usage_reaches_throttling_level,
+        );
     }
 
     pub fn get_unconverted_l0s(&self) -> Vec<u64> {
@@ -3721,7 +3792,7 @@ impl ShardRange {
         InnerKey::from_outer_end_key(&self.outer_end)
     }
 
-    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+    pub fn keyspace_prefix(&self) -> &[u8] {
         &self.outer_start[..self.keyspace_prefix_len()]
     }
 

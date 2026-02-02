@@ -4,12 +4,13 @@
 
 use std::{convert::TryInto, sync::Arc};
 
+use concurrency_manager::ConcurrencyManager;
 use engine_traits::CF_DEFAULT;
 use file_system::{IoPriority, IoType, get_io_rate_limiter};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use strum::IntoEnumIterator;
 use tikv_kv::Engine;
-use tikv_util::config::ReadableSize;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::{
     server::CONFIG_ROCKSDB_GAUGE,
@@ -20,6 +21,7 @@ pub struct StorageConfigManger<E: Engine, L: LockManager> {
     shared_block_cache: bool,
     flow_controller: Arc<FlowController>,
     _scheduler: TxnScheduler<E, L>,
+    concurrency_manager: ConcurrencyManager,
 }
 
 unsafe impl<E: Engine, L: LockManager> Send for StorageConfigManger<E, L> {}
@@ -30,11 +32,13 @@ impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
         shared_block_cache: bool,
         flow_controller: Arc<FlowController>,
         scheduler: TxnScheduler<E, L>,
+        concurrency_manager: ConcurrencyManager,
     ) -> Self {
         StorageConfigManger {
             shared_block_cache,
             flow_controller,
             _scheduler: scheduler,
+            concurrency_manager,
         }
     }
 }
@@ -78,6 +82,19 @@ impl<EK: Engine, L: LockManager> ConfigManager for StorageConfigManger<EK, L> {
                 }
             }
         }
+        if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
+            if let Some(v) = max_ts.remove("action_on_invalid_update") {
+                let str_v: String = v.into();
+                let action: concurrency_manager::ActionOnInvalidMaxTs = str_v.try_into()?;
+                self.concurrency_manager
+                    .set_action_on_invalid_max_ts_update(action);
+            }
+            if let Some(v) = max_ts.remove("max_drift") {
+                let dur_v: ReadableDuration = v.into();
+                self.concurrency_manager.set_max_ts_drift_allowance(dur_v.0);
+            }
+        }
+
         Ok(())
     }
 }

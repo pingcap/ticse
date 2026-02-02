@@ -47,7 +47,7 @@ lazy_static! {
     pub static ref STORE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_store_size_bytes",
         "Size of storage.",
-        &["type", "region_id", "keyspace_id"]
+        &["type", "region_id", "keyspace_id", "storage_class"]
     )
     .unwrap();
     pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
@@ -66,6 +66,11 @@ lazy_static! {
         "kv_engine_mem_size_bytes",
         "Sizes of memory used by engine",
         &["db", "type"]
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_MEM_QUOTA_GAUGE: Gauge = register_gauge!(
+        "kv_engine_mem_size_quota_bytes",
+        "Quota of memory usage of memtables in KvEngine"
     )
     .unwrap();
     pub static ref STORE_ENGINE_FLOW_VEC: IntCounterVec = register_int_counter_vec!(
