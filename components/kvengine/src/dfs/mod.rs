@@ -377,6 +377,25 @@ impl Display for FileType {
     }
 }
 
+/// Returns the file type suffix from a key string based on its extension.
+/// Returns "unknown" if the key doesn't match any known file type.
+pub fn get_file_type_from_key(key: &str) -> &'static str {
+    for file_type in [
+        FileType::Sst,
+        FileType::Blob,
+        FileType::TxnChunk,
+        FileType::Schema,
+        FileType::Columnar,
+        FileType::VectorIndex,
+    ] {
+        let suffix = file_type.suffix();
+        if key.ends_with(&format!(".{}", suffix)) {
+            return suffix;
+        }
+    }
+    "unknown"
+}
+
 impl TryFrom<&str> for FileType {
     type Error = String;
 

@@ -661,6 +661,7 @@ pub enum ReadPoolError {
 }
 
 mod metrics {
+    use lazy_static::lazy_static;
     use prometheus::*;
 
     lazy_static! {
