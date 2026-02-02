@@ -3010,6 +3010,113 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     }
 }
 
+#[test]
+fn test_fts_index_ready_tracked_index() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 70;
+    let index_id = 3;
+    let missing_index_id = index_id + 1;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_fts_index(true);
+        });
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard_ver = engine.get_shard(shard_id).unwrap().ver;
+    let split_key = [keyspace_prefix(keyspace_id), encode_row_key(table_id, 50)].concat();
+    let mut splitter = Splitter::new(
+        vec![split_key],
+        IdVer::new(shard_id, shard_ver),
+        100,
+        apply_tx,
+    );
+    let handle = std::thread::spawn(move || {
+        splitter.run();
+    });
+    let ok = try_wait(|| engine.shards.len() == 6, 5);
+    assert!(
+        ok,
+        "fts index ready split failed: expected 6 shards, got {}",
+        engine.shards.len()
+    );
+    handle.join().unwrap();
+    let shard_high = engine.get_shard(shard_id).unwrap();
+    let shard_low_id = 101;
+    let shard_low = engine.get_shard(shard_low_id).unwrap();
+
+    // Expect false before schema is installed.
+    assert!(!shard_high.fts_index_ready(table_id, index_id));
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let install_shard = |shard: &Arc<crate::Shard>, fts_levels: FtsLevels| {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+        builder.set_columnar_table_ids(vec![table_id]);
+        builder.set_fts_levels(fts_levels);
+        shard.set_data(builder.build());
+    };
+
+    install_shard(&shard_high, FtsLevels::default());
+    install_shard(&shard_low, FtsLevels::default());
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 0);
+
+    let mut stale_fts_levels = FtsLevels::default();
+    stale_fts_levels.track_index(table_id, missing_index_id);
+    install_shard(&shard_high, stale_fts_levels.clone());
+    install_shard(&shard_low, stale_fts_levels);
+    assert!(!shard_high.fts_index_ready(table_id, missing_index_id));
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(missing_index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 0);
+
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
+
+    install_shard(&shard_high, fts_levels.clone());
+    install_shard(&shard_low, fts_levels);
+
+    let status = engine.collect_columnar_status(
+        keyspace_id,
+        table_id,
+        Some(index_id),
+        vec![shard_id, shard_low_id],
+    );
+    assert_eq!(status.total, 2);
+    assert_eq!(status.ready, 2);
+    assert_eq!(status.vector_index_ready, 0);
+    assert_eq!(status.fts_index_ready, 2);
+}
+
 fn collect_packed_handles(file: &PackedFile, table_id: i64) -> Vec<i64> {
     block_on(async {
         let mut iter = file.lp_iter().unwrap();
