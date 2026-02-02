@@ -850,10 +850,7 @@ mod tests {
                 assert!(!keys.is_empty(), "ingest keys should not be empty");
                 assert_eq!(keys.len(), values.len(), "keys/values length mismatch");
                 for window in keys.windows(2) {
-                    assert!(
-                        window[0] < window[1],
-                        "ingest keys must be strictly sorted"
-                    );
+                    assert!(window[0] < window[1], "ingest keys must be strictly sorted");
                 }
             }
             _ => panic!("expected ingest op"),

@@ -232,8 +232,8 @@ impl PendingTracker {
 
     /// Mark a key as pending (append only, no sync).
     ///
-    /// Appends [u16-LE length][u32-LE crc32][key bytes] to the pending file buffer.
-    /// Call flush() to sync all pending keys to disk.
+    /// Appends [u16-LE length][u32-LE crc32][key bytes] to the pending file
+    /// buffer. Call flush() to sync all pending keys to disk.
     pub fn set(&self, key: &[u8]) {
         let mut file = self.file.borrow_mut();
         let len = key.len() as u16;
@@ -356,9 +356,11 @@ pub fn clear_pending_dir(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::fs::OpenOptions;
+
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn test_pending_partial_record_truncate_allows_new_records() {
@@ -395,8 +397,14 @@ mod tests {
         pending.flush();
 
         let keys_after = load_pending_keys(pending_dir);
-        assert!(keys_after.contains(&key1), "expected key1 present after repair");
-        assert!(keys_after.contains(&key3), "expected key3 visible after repair");
+        assert!(
+            keys_after.contains(&key1),
+            "expected key1 present after repair"
+        );
+        assert!(
+            keys_after.contains(&key3),
+            "expected key3 visible after repair"
+        );
     }
 
     #[test]
@@ -417,10 +425,7 @@ mod tests {
         pending0.clear();
 
         let keys = load_pending_keys(pending_dir);
-        assert!(
-            !keys.contains(&key0),
-            "expected thread0 key cleared"
-        );
+        assert!(!keys.contains(&key0), "expected thread0 key cleared");
         assert!(keys.contains(&key1), "expected thread1 key preserved");
     }
 }
