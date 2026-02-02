@@ -751,15 +751,11 @@ pub(crate) struct BrContext {
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
-<<<<<<< HEAD
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
     rfengine_cache: Option<RfEngineCache>,
-=======
-
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
 }
 
 impl BrContext {
@@ -1294,15 +1290,11 @@ impl NativeBrManager {
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
-<<<<<<< HEAD
             restore_concurrency,
             object_cache,
             limiter,
             rfengine_cache,
-=======
-
             v1x_tasks: Default::default(),
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1522,24 +1514,11 @@ pub mod v1x {
         sync::Arc,
     };
 
-<<<<<<< HEAD
-    use futures::{TryStreamExt, stream::FuturesUnordered};
-    use http::StatusCode;
-    use hyper::{Body, Request, Response};
-    use kvengine::dfs::Dfs;
-    use native_br::backup::IncrementalBackupFile;
-    use pd_client::pd_control::KeyspaceMeta;
-    use protobuf::Message;
-    use rfenginepb::ClusterBackupMeta;
-    use serde::{
-        Deserialize, Deserializer,
-        de::{IntoDeserializer, value::MapDeserializer},
-=======
     use chrono::{DateTime, NaiveDateTime, Utc};
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
-    use kvengine::dfs::{DFSConfig, S3Fs};
+    use kvengine::dfs::{DFSConfig, Dfs};
     use native_br::{
         backup::IncrementalBackupFile,
         packing::{
@@ -1554,7 +1533,6 @@ pub mod v1x {
     use serde::{
         de::{value::MapDeserializer, IntoDeserializer},
         Deserialize, Deserializer, Serialize,
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
@@ -1859,7 +1837,7 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let s3fs = br_cx.s3fs.clone();
+            let dfs = br_cx.dfs.clone();
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
@@ -1867,7 +1845,7 @@ pub mod v1x {
                     .point_in_time
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
-                let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
+                let mig_env = MigratePackEnv::load_exotic(dfs.clone(), &req.exotic_backup).await?;
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -1906,7 +1884,7 @@ pub mod v1x {
                         target_keyspace.id,
                         &target,
                         Some(working_path),
-                        s3fs,
+                        dfs,
                         restore_cfg,
                         pd_cli,
                         &br_cx.runtime,
@@ -2459,13 +2437,10 @@ pub mod v1x {
         dfs: &dyn Dfs,
         key: &str,
         keyspaces: &HashMap<u32, KeyspaceMeta>,
-<<<<<<< HEAD
     ) -> Result<BackupDetails> {
         let backup_meta_bytes = dfs
-=======
-    ) -> HttpResult<BackupDetails> {
-        let backup_meta_bytes = s3fs
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
+    ) -> Result<BackupDetails> {
+        let backup_meta_bytes = dfs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
         let mut backup_meta = ClusterBackupMeta::default();
@@ -2599,9 +2574,17 @@ pub mod test_utils {
             ))
         }
 
-<<<<<<< HEAD
         pub async fn restore_keyspace_to_backup(
-=======
+            &self,
+            restore_id: u64,
+            keyspace: String,
+            source_keyspace: Option<String>,
+            backup: &BackupItem,
+        ) -> HttpResult<RestoreProgressResponse> {
+            self.restore_keyspace(restore_id, keyspace, source_keyspace, backup)
+                .await
+        }
+
         pub async fn pack_backup(
             &self,
             id: u64,
@@ -2654,7 +2637,6 @@ pub mod test_utils {
         }
 
         pub async fn restore_keyspace(
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
             &self,
             restore_id: u64,
             keyspace: String,

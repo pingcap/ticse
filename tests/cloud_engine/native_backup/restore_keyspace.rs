@@ -26,18 +26,13 @@ use native_br::{
     archive,
     backup::{self, BackupType},
     common::now,
-<<<<<<< HEAD
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     },
-    packing::{MigratePackEnv, PackContext, PackEnv, UnpackRun, offline_pd::OfflinePd},
-=======
-    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     packing::{
         offline_pd::OfflinePd, MigratePackEnv, NoopReporter, PackContext, PackEnv, UnpackRun,
     },
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
     restore::RestoreConfig,
     restore_keyspace,
     rfengine_cache::RfEngineCache,

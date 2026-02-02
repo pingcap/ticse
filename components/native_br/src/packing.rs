@@ -8,12 +8,7 @@ use std::{
 };
 
 use chrono::Utc;
-<<<<<<< HEAD
-use futures::{TryStreamExt, executor::block_on, stream::FuturesUnordered};
-use itertools::Itertools;
-=======
 use futures::{stream::FuturesUnordered, TryStreamExt};
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
@@ -155,11 +150,7 @@ impl PackContext {
         let hnd = dfs.get_runtime().handle();
 
         let (backup_meta, archive_reader) =
-<<<<<<< HEAD
             load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
-=======
-            hnd.block_on(load_norm_backup_meta(&dfs, &config.backup_name))?;
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
         let (pd_client, keyspace_meta) = if config.offline {
             let pd_client = hnd.block_on(OfflinePd::new(
                 backup_meta.cluster_id,
@@ -390,15 +381,11 @@ pub struct MigratePackEnv {
 }
 
 impl MigratePackEnv {
-<<<<<<< HEAD
-    pub async fn load_exotic(dfs: Arc<dyn Dfs>, exotic_path: &str) -> Result<Self> {
-=======
     pub fn get_packed_backup(&self) -> &PackedBackup {
         &self.packed
     }
 
-    pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
+    pub async fn load_exotic(dfs: Arc<dyn Dfs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
         let tmp = packed_backup_prefixed(

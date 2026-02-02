@@ -138,7 +138,6 @@ lazy_static! {
         "Current used memory reported by worker memory limiter",
     ).unwrap();
 
-<<<<<<< HEAD
     pub static ref SCHEMA_MANAGER_SYNC_LOOP_COUNT: IntCounter = register_int_counter!(
         "tikv_worker_schema_manager_sync_loop_count",
         "Total count of schema manager sync loop",
@@ -149,12 +148,10 @@ lazy_static! {
         "Total count of schema manager sync loop errors",
         &["type"],
     ).unwrap();
-=======
     pub static ref NATIVE_BR_V1X_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_native_br_v1x_counter",
         "The counter of native br v1x operations",
         &["type", "result"]
     )
     .unwrap();
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
 }

@@ -12,13 +12,9 @@ use std::{
 use bytes::Bytes;
 use chrono::Utc;
 use cloud_worker::native_br::{
-<<<<<<< HEAD
-    BackupItem, RestoreState, test_utils::NativeBrSvcClient, v1x::Backup,
-=======
+    BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
     v1x::{Backup, PackedBackupView, TaskState},
-    BackupItem, RestoreState,
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
 };
 use collections::HashMap;
 use fail::cfg_callback;

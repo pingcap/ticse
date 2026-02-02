@@ -1,14 +1,10 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
-<<<<<<< HEAD
-use native_br::packing::{MigratePackEnv, UnpackRun};
-=======
 use kvengine::dfs::Dfs;
 use native_br::packing::{MigratePackEnv, NoopReporter, UnpackRun};
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
 use tikv_util::info;
 
 use crate::common::CommonConfig;
@@ -71,13 +67,8 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
     let load_exotic_backup = async {
         info!("Loading exotic packed backup from: {}", args.exotic_path);
 
-<<<<<<< HEAD
         let migrate_env = MigratePackEnv::load_exotic(dfs.clone(), &args.exotic_path).await?;
-        let mut unpack_run = UnpackRun::new(migrate_env, pd_client);
-=======
-        let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path).await?;
         let mut unpack_run = UnpackRun::new(migrate_env, pd_client, Arc::new(NoopReporter));
->>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
         let result = unpack_run.execute().await?;
         Ok::<String, native_br::error::Error>(result)
     };
