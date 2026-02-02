@@ -1523,7 +1523,7 @@ pub mod v1x {
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
     use native_br::{
-        backup::IncrementalBackupFile,
+        backup::{IncrementalBackupFile, backup_file_full_path},
         common::get_all_incremental_backups,
         packing::{
             offline_pd::OfflinePd, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
@@ -1533,13 +1533,15 @@ pub mod v1x {
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use pd_client::pd_control::PdControl;
+    use protobuf::Message;
+    use rfenginepb::ClusterBackupMeta;
     use serde::{
         de::{value::MapDeserializer, IntoDeserializer},
         Deserialize, Deserializer, Serialize,
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{defer, info, warn, HandyRwLock};
+    use tikv_util::{box_try, defer, info, warn, HandyRwLock};
     use tokio::task::spawn_blocking;
 
     use crate::{
