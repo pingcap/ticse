@@ -235,7 +235,7 @@ impl PackContext {
             cluster_meta: backup_meta.clone(),
             path: env.work_path,
             pd_client: env.pd_client.clone(),
-            dfs: Arc::clone(&env.dfs),
+            dfs: env.dfs.clone(),
             restore_conf: env.restore_conf,
             object_cache: None,
             rfengine_cache: None,
