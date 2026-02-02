@@ -113,7 +113,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 handle_column_cnt,
                 pid_column_cnt,
                 physical_table_id_column_cnt,
-                columns_info.len(),
+                columns_info.len()
             ));
         }
 
