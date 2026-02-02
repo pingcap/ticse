@@ -2633,15 +2633,9 @@ pub mod v1x {
             .unwrap();
         let s3 = ctx.br.overriden_storage(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
-<<<<<<< HEAD
             s3.as_ref(),
-            &point_in_time.date_naive(),
-            Some(&point_in_time.time()),
-=======
-            &s3,
             &next_second.date_naive(),
             Some(&next_second.time()),
->>>>>>> e4cc506c2 (native_br: make backup API v1x test more stable (#3920))
             1,
         )
         .await?;
