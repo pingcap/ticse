@@ -34,9 +34,9 @@ use tikv_util::{box_join_err, errors::BoxError, sys::thread::ThreadBuildWrapper,
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
+    self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
-    MetricsFileType, Options, ReservableWriter,
+    MetricsFileType, Options, ReservableWriter, fingerprint64,
     config::{Config, ConnOptions},
 };
 
@@ -355,6 +355,12 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("vec/{:02x}/{:016x}.vec", idx, file_id)
             }
+            FileType::FtsPackedFile => {
+                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
+            }
         }
     }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
@@ -377,6 +383,12 @@ impl S3FsCore {
             }
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+            FileType::FtsPackedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
             }
         }
     }

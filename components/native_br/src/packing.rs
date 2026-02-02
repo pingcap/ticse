@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    any::Any,
     collections::BTreeMap,
     fmt::Display,
     path::{Path, PathBuf},
@@ -386,6 +387,26 @@ impl MigratePackEnv {
         &self.packed
     }
 
+    pub fn bucket(&self) -> String {
+        let any = self.dfs.as_ref() as &dyn Any;
+        if let Some(s3fs) = any.downcast_ref::<S3Fs>() {
+            return s3fs.get_bucket();
+        }
+        self.packed.content_bucket.clone()
+    }
+
+    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let full_key = self.dfs.file_key(file_id, file_type);
+        let prefix = self.dfs.get_prefix();
+        let prefix = prefix.trim_matches('/');
+        let full_key = full_key.trim_matches('/');
+        full_key
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(full_key)
+            .to_string()
+    }
+
     pub fn get_file_copy_source(&self, file: &FileRef) -> String {
         format!(
             "{}/{}",
@@ -557,7 +578,7 @@ impl CopyPackedRun {
         self.reporter.report_step(CopyStep::SaveMeta);
         let files_copied = new_files.len();
         let new_meta_path = self.prefixed(&self.new_name);
-        let new_content_bucket = self.menv.dfs.get_bucket();
+        let new_content_bucket = self.menv.bucket();
         self.menv
             .save_patched_meta_to(&new_meta_path, move |meta| {
                 meta.content_file_refs = new_files.into();
@@ -565,7 +586,7 @@ impl CopyPackedRun {
             })
             .await?;
         let copied = CopiedPackedBackup {
-            new_exotic_path: format!("{}/{}", self.menv.dfs.get_bucket(), new_meta_path),
+            new_exotic_path: format!("{}/{}", self.menv.bucket(), new_meta_path),
             files_copied,
         };
         Ok(copied)
@@ -588,7 +609,7 @@ impl CopyPackedRun {
             }
 
             let source_key = self.menv.get_file_copy_source(file);
-            let file_key = self.menv.dfs.rel_file_key(
+            let file_key = self.menv.rel_file_key(
                 file.file_id,
                 FileType::from_u8(file.file_type as u8).unwrap_or(FileType::Sst),
             );

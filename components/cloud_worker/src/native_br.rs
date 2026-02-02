@@ -1518,7 +1518,7 @@ pub mod v1x {
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
-    use kvengine::dfs::{DFSConfig, Dfs};
+    use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
     use native_br::{
         backup::{backup_file_full_path, IncrementalBackupFile},
         common::get_all_incremental_backups,
@@ -1570,7 +1570,7 @@ pub mod v1x {
             Error::RestoreKeyspaceTaskConflict(_) => "RestoreKeyspaceTaskConflict",
             Error::Existed(_) => "Existed",
             Error::InvalidStateTrans { .. } => "InvalidStateTrans",
-            Error::ReachConcurrencyLimit(_) => "ReachConcurrencyLimit",
+            Error::ReachConcurrencyLimit { .. } => "ReachConcurrencyLimit",
             _ => "InternalErr",
         }
     }
@@ -1915,7 +1915,7 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let s3fs = br.overriden_storage(&req.s3_override);
+            let dfs = br.overriden_storage(&req.s3_override);
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -1923,7 +1923,7 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
-                let mig_env = MigratePackEnv::load_exotic(s3fs, &req.exotic_backup).await?;
+                let mig_env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 // To drop the s3fs with its internal runtime...
@@ -2227,13 +2227,13 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-        fn overriden_storage(&self, s3_override: &S3Override) -> Arc<S3Fs> {
+        fn overriden_storage(&self, s3_override: &S3Override) -> Arc<dyn Dfs> {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
                 Arc::new(S3Fs::new_from_config(cfg))
             } else {
-                self.context.s3fs.clone()
+                self.context.dfs.clone()
             }
         }
 
@@ -2388,7 +2388,7 @@ pub mod v1x {
                 HttpError::error_response(
                     "PathNotFound",
                     StatusCode::NOT_FOUND,
-                    &json!({"path": ctx.raw_req.uri().path()}),
+                    json!({"path": ctx.raw_req.uri().path()}),
                 )
                 .0,
                 "path_not_found",
@@ -2399,7 +2399,7 @@ pub mod v1x {
                 HttpError::error_response(
                     "MethodNotAllowed",
                     StatusCode::METHOD_NOT_ALLOWED,
-                    &json!({"path": ctx.raw_req.uri().path(), "method": method.to_string()}),
+                    json!({"path": ctx.raw_req.uri().path(), "method": method.to_string()}),
                 )
                 .0,
                 "method_not_allowed",
@@ -2574,7 +2574,7 @@ pub mod v1x {
 
         let s3 = ctx.br.overriden_storage(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
-            &s3,
+            s3.as_ref(),
             &point_in_time.date_naive(),
             Some(&point_in_time.time()),
             1,
@@ -2595,7 +2595,7 @@ pub mod v1x {
         let backup = backups.into_iter().next().unwrap();
         let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
         let keyspaces = load_keyspaces(&ctx.br).await?;
-        let details = fetch_backup_details(&s3, &backup_name, &keyspaces).await?;
+        let details = fetch_backup_details(s3.as_ref(), &backup_name, &keyspaces).await?;
         let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
         if details.safe_ts > target_ts.into_inner() {
             return Err(Error::noted_not_found("backup", format_args!(
