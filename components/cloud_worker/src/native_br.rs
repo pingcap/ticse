@@ -19,7 +19,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
-use kvengine::dfs::Dfs;
+use kvengine::dfs::{Dfs, S3Fs};
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -747,6 +747,7 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
+    pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -1282,9 +1283,11 @@ impl NativeBrManager {
         } else {
             None
         };
+        let s3fs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let mut context = BrContext {
             pd_client,
             dfs,
+            s3fs,
             data_dir,
             runtime,
             restore_tasks: Default::default(),
@@ -1941,7 +1944,7 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let dfs = br.overriden_storage(&req.s3_override);
+            let s3fs = br.overriden_storage(&req.s3_override);
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -1949,12 +1952,9 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
-<<<<<<< HEAD
+                let s3fs_arc = Arc::clone(&*s3fs);
+                let dfs: Arc<dyn Dfs> = s3fs_arc;
                 let mig_env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
-=======
-                let mig_env =
-                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
->>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
@@ -2256,21 +2256,13 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-<<<<<<< HEAD
-        fn overriden_storage(&self, s3_override: &S3Override) -> Arc<dyn Dfs> {
-=======
         fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
->>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
                 Arc::new(S3Fs::new_from_config(cfg)).into()
             } else {
-<<<<<<< HEAD
-                self.context.dfs.clone()
-=======
                 self.context.s3fs.clone().into()
->>>>>>> c7d11c765 (native_br: fixed panic during fetching backup (#3426))
             }
         }
 
