@@ -232,6 +232,7 @@ members = [
     "components/cloud/aws",
     "components/cloud/azure",
     "components/cloud/gcp",
+    "components/cloud/tencentcloud",
     "components/cloud_encryption",
     "components/cloud_server",
     "components/cloud_worker",
@@ -302,6 +303,7 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
+tencentcloud = { path = "components/cloud/tencentcloud" }
 backup = { path = "components/backup", default-features = false }
 case_macros = { path = "components/case_macros" }
 check_table = { path = "components/check_table" }
