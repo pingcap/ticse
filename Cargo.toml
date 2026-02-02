@@ -1,6 +1,6 @@
 [package]
 name = "tikv"
-version = "7.5.0"
+version = "8.5.0"
 authors = ["The TiKV Authors"]
 description = "A distributed transactional key-value database powered by Rust and Raft"
 license = "Apache-2.0"
@@ -111,6 +111,7 @@ num_cpus = "1"
 online_config = { workspace = true }
 openssl = "0.10"
 overload_protector = { workspace = true }
+papaya = "0.2.3"
 parking_lot = "0.12"
 paste = "1.0"
 pd_client = { workspace = true }
