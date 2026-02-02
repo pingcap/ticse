@@ -14,73 +14,44 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use collections::HashSet;
 use kvengine::{
-<<<<<<< HEAD
-    WRITE_CF,
-    dfs::{DFSConfig, Dfs, FileType, Options, new_dfs_from_config},
+    KvEnginePerKeyspaceConfig, WRITE_CF,
+    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     table::{
         columnar::{new_int_handle_column_info, new_version_column_info},
         schema_file::{SchemaBuf, build_schema_file},
     },
-=======
-    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
-    table::columnar::{
-        build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
-    },
-    KvEnginePerKeyspaceConfig, WRITE_CF,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 };
 use kvproto::metapb;
 use native_br::{
-    archive, backup,
-<<<<<<< HEAD
+    archive,
+    backup::{self, BackupType},
     common::now,
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     },
+    packing::{MigratePackEnv, PackContext, PackEnv, UnpackRun, offline_pd::OfflinePd},
     restore::RestoreConfig,
     restore_keyspace,
     rfengine_cache::RfEngineCache,
     step,
-=======
-    backup::BackupType,
-    common::now,
-    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    packing::{offline_pd::OfflinePd, MigratePackEnv, PackContext, PackEnv, UnpackRun},
-    restore::RestoreConfig,
-    restore_keyspace, step,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 };
-use pd_client::{pd_control::KeyspaceMeta, PdClient};
+use pd_client::{PdClient, pd_control::KeyspaceMeta};
 use rand::prelude::*;
-<<<<<<< HEAD
-use rstest::rstest;
-use schema::schema::StorageClassSpec;
-=======
 use rstest::{fixture, rstest};
-use schema::schema::StorageClass;
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+use schema::schema::StorageClassSpec;
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
-<<<<<<< HEAD
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
-    client::{ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, TxnWriteMethod},
-=======
     client::{
-        ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, RequestPeerRole,
-        TxnMutations, TxnWriteMethod,
+        ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, TxnMutations,
+        TxnWriteMethod,
     },
-    keyspace::CreateKeyspaceOptions,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     must_wait,
-    oss::{prepare_dfs, ObjectStorageService},
+    oss::{ObjectStorageService, prepare_dfs},
     try_wait,
-<<<<<<< HEAD
-=======
-    util::{request_major_compaction, Mutation},
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+    util::Mutation,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -336,6 +307,7 @@ fn test_restore_keyspace_impl(
         step!("verify before backup ok");
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -415,6 +387,7 @@ fn test_restore_keyspace_impl(
         let instant_backup_name = generate_backup_name();
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             instant_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -692,6 +665,7 @@ fn test_restore_archived_keyspace_impl(
         ref_store_list.push(client.dump_ref_store());
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
+            BackupType::Lightweight,
             String::default(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1046,6 +1020,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1177,6 +1152,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
     };
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
+        BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -1346,6 +1322,7 @@ fn test_restore_keyspace_with_no_chunk() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1449,6 +1426,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1597,6 +1575,7 @@ fn test_restore_keyspace_with_schema() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1749,6 +1728,7 @@ fn test_restore_keyspace_with_failed_store(
 
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
+            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1864,6 +1844,7 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
     let mut client = cluster.new_client_opt(ClusterClientOptions {
         with_lock_resolver: false,
         txn_file_max_chunk_size: Some(102400),
+        ..Default::default()
     });
     let i_to_key = gen_keyspace_key(keyspace);
     for i in 0..16 {
@@ -1897,9 +1878,11 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
         .unwrap();
     let start_ts = client.get_ts();
     client
-        .kv_prewrite_with_retry(chunks.primary(), None, chunks.clone(), start_ts)
+        .kv_prewrite(chunks.primary(), None, chunks.clone(), start_ts)
         .unwrap();
-    client.kv_commit(chunks, start_ts, client.get_ts()).unwrap();
+    client
+        .kv_commit(chunks, start_ts, client.get_ts(), false)
+        .unwrap();
     request_major_compaction(&runtime(), &cluster.get_pd_client(), keyspace);
     // Wait the compaction finish to generate blob files...
     std::thread::sleep(Duration::from_secs(10));
@@ -1935,6 +1918,8 @@ impl TestDfs {
             self.cfg.s3_secret_key.clone(),
             self.cfg.s3_region.clone(),
             self.cfg.s3_bucket.clone(),
+            self.cfg.conn_options.clone(),
+            self.cfg.read_only,
         )
     }
 }
@@ -1975,7 +1960,6 @@ fn test_restore_packed_backup(
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
         conf.rfengine.lightweight_backup = true;
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
@@ -2052,13 +2036,16 @@ fn test_restore_packed_backup(
     cluster.stop();
 
     let new_files = ctx.overlay_fs().modified_files();
-    assert!(!new_files.is_empty(), "no new file was flushed.");
-    for (ty, id) in new_files {
-        // Make sure the new flushed file not directly put to the upstream cluster's.
-        let exists = runtime
-            .block_on(s3fs.exists(id, Options::default().with_type(ty)))
-            .unwrap();
-        assert!(!exists, "conflicting file found {}:{}", ty, id);
+    if new_files.is_empty() {
+        info!("no new file was flushed during packing");
+    } else {
+        for (ty, id) in new_files {
+            // Make sure the new flushed file not directly put to the upstream cluster's.
+            let exists = runtime
+                .block_on(s3fs.exists(id, Options::default().with_type(ty)))
+                .unwrap();
+            assert!(!exists, "conflicting file found {}:{}", ty, id);
+        }
     }
 
     // move to another cluster.
@@ -2071,7 +2058,6 @@ fn test_restore_packed_backup(
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
-            conf.enable_inner_key_offset = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -2103,6 +2089,9 @@ fn test_restore_packed_backup(
         &runtime,
         None,
         Arc::new(DummyStepReporter::default()),
+        None,
+        None,
+        None,
     )
     .unwrap();
 

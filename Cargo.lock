@@ -10481,12 +10481,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7619e19bc266e0f9c5e6686659d394bc57973859340060a69221e57dbc0c40"
 dependencies = [
  "deranged",
-<<<<<<< HEAD
  "itoa",
  "js-sys",
  "libc 0.2.174",
-=======
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
  "num-conv",
  "num_threads",
  "powerfmt",

@@ -37,26 +37,6 @@ use region::{RegionCommand, execute_region_command};
 use slog::Drain;
 
 use crate::{
-<<<<<<< HEAD
-=======
-    archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
-    backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
-    check_table::{execute_check_table, CheckTableArgs},
-    dfsgc::{execute_dfsgc, DfsGcArgs},
-    http::HttpArgs,
-    mvcc::{execute_mvcc, MvccArgs},
-    pack_backup::{execute_pack_backup, PackBackupArgs},
-    recovery::{execute_recovery, RecoveryArgs},
-    resolve_lock::{execute_resolve_lock, ResolveLockArgs},
-    restore::{execute_restore_command, RestoreCommand},
-    sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
-    stats::{execute_stats, StatsArgs},
-    test::{execute_test, TestArgs},
-    txn_file::{execute_show_txn_chunk, ShowTxnChunkArgs},
-    txn_log::{execute_show_txn_log, ShowTxnLogArgs},
-    unpack_backup::{execute_unpack_backup, UnpackBackupArgs},
-    unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     Commands::*,
     archive::{ArchiveArgs, ShowArchiveArgs, execute_archive, execute_show_archive},
     backup::{BackupArgs, ShowBackupArgs, execute_backup, execute_show_backup},
@@ -67,6 +47,7 @@ use crate::{
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     mvcc::{MvccArgs, execute_mvcc},
+    pack_backup::{PackBackupArgs, execute_pack_backup},
     recovery::{RecoveryArgs, execute_recovery},
     resolve_lock::{ResolveLockArgs, execute_resolve_lock},
     restore::{RestoreCommand, execute_restore_command},
@@ -76,6 +57,7 @@ use crate::{
     test::{TestArgs, execute_test},
     txn_file::{ShowTxnChunkArgs, execute_show_txn_chunk},
     txn_log::{ShowTxnLogArgs, execute_show_txn_log},
+    unpack_backup::{UnpackBackupArgs, execute_unpack_backup},
     unsafe_recover::{UnsafeRecoverArgs, execute_unsafe_recover},
 };
 

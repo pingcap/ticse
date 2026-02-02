@@ -338,17 +338,12 @@ impl S3FsCore {
         self.prefix.clone()
     }
 
-<<<<<<< HEAD
-    fn is_on_aws(&self) -> bool {
-        self.provider == CloudProvider::Aws
-=======
     pub fn get_bucket(&self) -> String {
         self.bucket.clone()
     }
 
     pub fn is_on_aws(&self) -> bool {
         self.hostname.contains(AWS_DOMAIN_STRING)
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     }
 
     fn is_on_aliyun(&self) -> bool {
@@ -1111,21 +1106,6 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
-<<<<<<< HEAD
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-
-        let mut retry_cnt = 0;
-        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(target_key));
-        let start_time_with_retry = Instant::now_coarse();
-        let full_source_key = format!("/{}/{}", self.bucket, source_key);
-        loop {
-            let start_time = Instant::now_coarse();
-            let mut req = self.new_request("PUT", target_key);
-            // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
-            req.add_header("x-amz-copy-source", &full_source_key);
-=======
         let full_source_key = format!("{}/{}", self.bucket, source_key);
         self.raw_copy_object(
             &full_source_key,
@@ -1149,14 +1129,17 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
-        let start_time_with_retry = Instant::now();
-        let file_type = self.get_file_type_from_key(target_key);
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+
+        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(target_key));
+        let start_time_with_retry = Instant::now_coarse();
         let mut retry_cnt = 0;
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
             req.add_header("x-amz-copy-source", source_key);
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
             req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
                 req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());

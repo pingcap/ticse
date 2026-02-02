@@ -27,20 +27,15 @@ use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
     ShardMeta, ShardRange, ShardStats, ShardTag,
-    dfs::{self, Dfs, FileType},
+    dfs::{self, Dfs, FileType, S3Fs},
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
-<<<<<<< HEAD
-use pb::VectorIndex;
+use pb::{PackedBackup, VectorIndex};
 use pd_client::{PdClient, pd_control::PdControl};
-=======
-use pb::PackedBackup;
-use pd_client::{pd_control::PdControl, PdClient};
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 use protobuf::Message;
 use raft::eraftpb;
 use rfengine::{RfEngine, convert_to_decompressed_wal_chunk};
@@ -59,16 +54,12 @@ use tikv_util::{
     sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
+use txn_types::TimeStamp;
 
 use crate::{
     archive::{
-<<<<<<< HEAD
         ArchiveReader, StoreMeta, get_cluster_backup_file_and_meta,
-        get_incremental_backup_with_name, get_not_found_files,
-=======
-        get_cluster_backup_file_and_meta, get_incremental_backup_with_name, get_not_found_files,
-        get_packed_backup_meta, ArchiveReader, StoreMeta,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+        get_incremental_backup_with_name, get_not_found_files, get_packed_backup_meta,
     },
     common::{
         RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
@@ -82,14 +73,11 @@ use crate::{
     },
     limiter::{SnapshotSize, ThroughputLimiter},
     lock::LockResolver,
-<<<<<<< HEAD
     metrics::{
         NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
         NATIVE_BR_RESTORED_KV_SIZE,
     },
-=======
     packing::RestorePackEnv,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     restore::RestoreConfig,
     rfengine_cache::RfEngineCache,
     step,
@@ -116,6 +104,7 @@ pub struct RestoredKeyspace {
     pub ts: u64,
     pub restore_bytes: u64,
     pub tolerated_err: usize,
+    pub resolved_ts: TimeStamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -226,10 +215,10 @@ pub fn restore_keyspace_with_cfg(
 }
 
 pub fn load_norm_backup_meta(
-    s3fs: &Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     backup_name: &str,
 ) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
-    match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()) {
+    match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
         Ok((_, backup_meta)) => Ok((backup_meta, None)),
         Err(dfs::Error::NoSuchKey(err)) => {
             warn!(
@@ -238,9 +227,9 @@ pub fn load_norm_backup_meta(
                 err
             );
             let backup_file =
-                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+                get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
             let backup_date = backup_file.created_at().date_naive();
-            let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date)?;
+            let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
             let backup_meta = archive_reader
                 .read_meta_file()
                 .map_err(|_| MetaNotFound(backup_file.id()))?;
@@ -296,45 +285,28 @@ pub fn restore_keyspace(
         ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-<<<<<<< HEAD
-    let (cluster_backup, archive_reader) =
-        match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
-            Ok((_, backup_meta)) => (backup_meta, None),
-            Err(dfs::Error::NoSuchKey(err)) => {
-                warn!(
-                    "The cluster backup meta {} is not found: {:?}, try the archive reader",
-                    backup_name.to_owned(),
-                    err
-                );
-                let backup_file =
-                    get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
-                let backup_date = backup_file.created_at().date_naive();
-                let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
-                let backup_meta = archive_reader
-                    .read_meta_file()
-                    .map_err(|_| MetaNotFound(backup_file.id()))?;
-                (backup_meta, Some(archive_reader))
-            }
-            Err(err) => {
-                error!("get cluster backup meta {} failed: {:?}", backup_name, err);
-                return Err(Error::DfsError(err));
-            }
-=======
     if config.restore_packed_backup {
-        let packed = get_packed_backup_meta(&s3fs, backup_name.to_owned())?;
+        let s3fs = (dfs.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<S3Fs>()
+            .map(|fs| Arc::new(fs.clone()))
+            .ok_or_else(|| {
+                Error::Other(box_err!(
+                    "packed backup restore requires S3Fs dfs implementation"
+                ))
+            })?;
+        let packed = get_packed_backup_meta(s3fs.as_ref(), backup_name.to_owned())?;
         let mut env = RestorePackEnv {
-            dfs: s3fs.clone(),
-            pd_client,
+            dfs: s3fs,
+            pd_client: pd_client.clone(),
             target_keyspace: target_keyspace_id,
-            reporter: reporter.as_ref() as &dyn ReportRestoreStepTrait,
+            reporter: reporter.clone(),
             restore_config: config.clone(),
             data_dir: &working_path,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
         };
         let restored = env.execute(packed)?;
         return Ok(restored);
     }
-    let (cluster_backup, archive_reader) = load_norm_backup_meta(&s3fs, backup_name)?;
+    let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), backup_name)?;
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {
@@ -401,6 +373,7 @@ pub fn restore_keyspace(
         cluster.get_shard_meta_getter(),
     );
     let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
+    let resolved_ts = resolved_locks.resolved_ts;
     cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
     step!(
         "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?}",
@@ -415,8 +388,8 @@ pub fn restore_keyspace(
     let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
-    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, &*reporter)?;
-    res.resolved_ts = resolved_ts.unwrap_or(truncate_ts).into();
+    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter)?;
+    res.resolved_ts = resolved_ts.unwrap_or_else(|| TimeStamp::from(truncate_ts));
     Ok(res)
 }
 
@@ -426,7 +399,8 @@ pub fn prepare_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
-    reporter: &dyn ReportRestoreStepTrait,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
     reporter.report_step(RestoreStep::TruncateTs);
@@ -505,12 +479,8 @@ pub fn prepare_and_restore_cluster(
         let ret = restore_snapshots(
             &keyspace_tag,
             runtime,
-<<<<<<< HEAD
-            pd_client.clone(),
-            &reporter,
-=======
             cluster.pd_client.clone(),
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+            &reporter,
             snapshots,
             &mut success_ranges,
             &config,
@@ -536,11 +506,7 @@ pub fn prepare_and_restore_cluster(
 
     reporter.report_step(RestoreStep::RetainSstFiles);
     let files = cluster.get_all_shard_files(None, None);
-<<<<<<< HEAD
-    match retain_sst_files(files, dfs.clone()) {
-=======
-    match retain_sst_files(files, &cluster.dfs) {
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+    match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
                 "Keyspace {} fail to retain restored sst files in s3, {:?}",
@@ -559,10 +525,7 @@ pub fn prepare_and_restore_cluster(
         ts: cluster.truncate_ts,
         restore_bytes,
         tolerated_err: cluster.tolerated_err(),
-<<<<<<< HEAD
-=======
         resolved_ts: TimeStamp::zero(),
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     };
     Ok(restore_ret)
 }
@@ -675,8 +638,10 @@ pub struct BackupClusterOptions {
     pub cluster_meta: ClusterBackupMeta,
     pub path: PathBuf,
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub restore_conf: RestoreConfig,
+    pub object_cache: Option<ObjectCache>,
+    pub rfengine_cache: Option<RfEngineCache>,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
     pub truncate_ts: u64,
@@ -810,6 +775,8 @@ impl BackupCluster {
             pd_client,
             dfs,
             restore_conf,
+            object_cache,
+            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -828,6 +795,8 @@ impl BackupCluster {
             pd_client,
             dfs,
             restore_conf,
+            object_cache,
+            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -966,14 +935,11 @@ impl BackupCluster {
                     dfs,
                     archiving,
                     archive_store_meta,
-<<<<<<< HEAD
                     &restore_conf_cp,
                     object_cache,
                     rfengine_cache,
                     truncate_ts,
-=======
                     offline_packing,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -1033,7 +999,7 @@ impl BackupCluster {
         packed_backup: &PackedBackup,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
+        dfs: Arc<dyn Dfs>,
         restore_conf: RestoreConfig,
         target_keyspace_id: u32,
         truncate_ts: u64,
@@ -1066,6 +1032,7 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1118,6 +1085,7 @@ impl BackupCluster {
                 _: &kvengine::Engine,
                 _: &Arc<kvengine::Shard>,
                 _: &ShardMeta,
+                _: bool,
             ) -> kvengine::Result<()> {
                 Ok(())
             }
@@ -1154,12 +1122,9 @@ impl BackupCluster {
         dfs: Arc<dyn Dfs>,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
-<<<<<<< HEAD
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
-=======
         offline_packing: bool,
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
@@ -1186,9 +1151,8 @@ impl BackupCluster {
 
         let rf_engine = TikvServer::init_raft_engine(conf, None)?;
 
-        // When archiving, the dfs should have complete wal chunks.
-<<<<<<< HEAD
-        let complete_wal_chunks = archiving;
+        // When archiving or offline packing, the dfs should have complete wal chunks.
+        let complete_wal_chunks = archiving || offline_packing;
         let cache_dir = if restore_conf.lower_memory {
             let dir = Path::new(&conf.storage.data_dir).join("cache");
             box_try!(fs::create_dir_all(&dir));
@@ -1205,9 +1169,6 @@ impl BackupCluster {
         } else {
             object_cache_no_hook
         };
-=======
-        let complete_wal_chunks = archiving || offline_packing;
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
         let ctx = ReplayWalLogsContext {
             pd_client,
             dfs,
@@ -1235,11 +1196,11 @@ impl BackupCluster {
         dfs: Arc<dyn Dfs>,
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
-<<<<<<< HEAD
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
         rfengine_cache: Option<RfEngineCache>,
         truncate_ts: u64,
+        offline_packing: bool,
     ) -> Result<RfEngine> {
         if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
@@ -1252,26 +1213,6 @@ impl BackupCluster {
                 );
                 return Ok(cached_engine);
             }
-=======
-        offline_packing: bool,
-    ) -> Result<RfEngine> {
-        if cluster_backup.is_lightweight {
-            Self::setup_raft_engine_for_lightweight(
-                tag,
-                store_id,
-                keyspace_id,
-                cluster_backup,
-                conf,
-                pd_client,
-                dfs,
-                fetch_wal_timeout,
-                archiving,
-                archive_store_meta,
-                offline_packing,
-            )
-        } else {
-            Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
         }
         if !cluster_backup.is_lightweight {
             return Err(Error::BackupError(
@@ -1290,6 +1231,7 @@ impl BackupCluster {
             archive_store_meta,
             restore_conf,
             object_cache,
+            offline_packing,
         )
     }
 
@@ -1331,16 +1273,12 @@ impl BackupCluster {
             // TODO: enable flow control to avoid OOM during recovery.
             let store_limiter = Arc::new(StoreLimiter::dummy());
 
-<<<<<<< HEAD
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::default());
-=======
-            let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
             let dfs = if let Some(odfs) = self.override_dfs.as_ref() {
                 odfs.clone()
             } else {
                 self.dfs.clone()
             };
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,

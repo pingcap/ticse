@@ -12887,13 +12887,13 @@ impl ::protobuf::Message for PackedBackup {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -13019,7 +13019,7 @@ impl ::protobuf::Clear for PackedBackup {
 
 impl ::protobuf::PbPrint for PackedBackup {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.shards, "shards", buf);
@@ -13044,7 +13044,7 @@ impl ::protobuf::PbPrint for PackedBackup {
 impl ::std::fmt::Debug for PackedBackup {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.shards, "shards", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
@@ -13063,7 +13063,7 @@ impl ::std::fmt::Debug for PackedBackup {
 }
 
 impl ::protobuf::reflect::ProtobufValue for PackedBackup {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -13225,13 +13225,13 @@ impl ::protobuf::Message for FileRef {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -13297,7 +13297,7 @@ impl ::protobuf::Clear for FileRef {
 
 impl ::protobuf::PbPrint for FileRef {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.file_type, "file_type", buf);
@@ -13312,7 +13312,7 @@ impl ::protobuf::PbPrint for FileRef {
 impl ::std::fmt::Debug for FileRef {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.file_type, "file_type", &mut s);
         ::protobuf::PbPrint::fmt(&self.file_id, "file_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.file_abs_path, "file_abs_path", &mut s);
@@ -13321,7 +13321,7 @@ impl ::std::fmt::Debug for FileRef {
 }
 
 impl ::protobuf::reflect::ProtobufValue for FileRef {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -13348,7 +13348,6 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     2\x14.enginepb.SchemaMetaB\0\x12;\n\x13columnar_compaction\x18\x18\x20\
     \x01(\x0b2\x1c.enginepb.ColumnarCompactionB\0\x12:\n\x13update_vector_in\
     dex\x18\x19\x20\x01(\x0b2\x1b.enginepb.UpdateVectorIndexB\0\x12\x18\n\
-<<<<<<< HEAD
     \x0eclear_columnar\x18\x1a\x20\x01(\x08B\0\x12+\n\rsnapshot_diff\x18\x1b\
     \x20\x01(\x0b2\x12.enginepb.SnapshotB\0\x12F\n#clear_columnar_with_resto\
     re_version\x18\x1c\x20\x01(\x0b2\x17.enginepb.ClearColumnarB\0\x12)\n\nf\
@@ -13479,117 +13478,19 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x08\x20\x03(\x04B\0\x12\x13\n\tclear_all\x18\t\x20\x01(\x08B\0\x12*\n\
     \x20pending_columnar_l0_remove_files\x18\n\x20\x03(\x04B\0:\0\",\n\rClea\
     rColumnar\x12\x19\n\x0frestore_version\x18\x01\x20\x01(\x04B\0:\0\"%\n\
-    \x0eMetaPackHeader\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0:\0B\0b\x06\
-    proto3\
-=======
-    \x0eclear_columnar\x18\x1a\x20\x01(\x08B\0:\0\"\xcd\x01\n\nCompaction\
-    \x12\x0c\n\x02cf\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\
-    \x01(\rB\0\x12-\n\x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.Tab\
-    leCreateB\0\x12\x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbot\
-    tomDeletes\x18\x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01\
-    (\x08B\0\x12*\n\nblobTables\x18\x07\x20\x03(\x0b2\x14.enginepb.BlobCreat\
-    eB\0:\0\"\xc4\x01\n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\
-    \x01(\x0b2\x15.enginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\
-    \x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\
-    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0\x12!\n\
-    \x17update_inner_key_offset\x18\x05\x20\x01(\x08B\0:\0\"f\n\nSchemaMeta\
-    \x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\
-    \x02\x20\x01(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x03B\0\x12\
-    \x19\n\x0frestore_version\x18\x04\x20\x01(\x04B\0:\0\"\xd0\x01\n\x12Colu\
-    mnarCompaction\x120\n\x0fcolumnar_change\x18\x01\x20\x01(\x0b2\x15.engin\
-    epb.TableChangeB\0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\
-    \x11\n\x07row_l0s\x18\x03\x20\x03(\x04B\0\x12\x16\n\x0ctarget_level\x18\
-    \x04\x20\x01(\rB\0\x12\x1c\n\x12columnar_table_ids\x18\x05\x20\x03(\x03B\
-    \0\x12%\n\x1bcolumnar_table_ids_to_clear\x18\x06\x20\x03(\x03B\0:\0\"\
-    \x8e\x01\n\x11UpdateVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\
-    \x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_i\
-    d\x18\x03\x20\x01(\x03B\0\x12*\n\x05added\x18\x04\x20\x03(\x0b2\x19.engi\
-    nepb.VectorIndexFileB\0\x12\x11\n\x07removed\x18\x05\x20\x03(\x04B\0:\0\
-    \"\xab\x01\n\x05Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.engin\
-    epb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.Pr\
-    opertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06ma\
-    x_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12\
-    .enginepb.L0CreateB\0:\0\"\x90\x04\n\x08Snapshot\x12\x15\n\x0bouter_star\
-    t\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\
-    \x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
-    '\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0c\
-    tableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\
-    \x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\
-    \x20\x01(\x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.\
-    BlobCreateB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner\
-    _key_off\x18\x0b\x20\x01(\rB\0\x123\n\x0fcolumnarCreates\x18\x0c\x20\x03\
-    (\x0b2\x18.enginepb.ColumnarCreateB\0\x12+\n\x0bschema_meta\x18\r\x20\
-    \x01(\x0b2\x14.enginepb.SchemaMetaB\0\x12\x19\n\x0funconverted_l0s\x18\
-    \x0f\x20\x03(\x04B\0\x12/\n\x0evector_indexes\x18\x10\x20\x03(\x0b2\x15.\
-    enginepb.VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\x11\x20\x03(\
-    \x03B\0:\0\"Q\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\
-    \x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\
-    \x20\x01(\x0cB\0\x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"C\n\nBlobCr\
-    eate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\
-    \x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"z\
-    \n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05l\
-    evel\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\
-    \x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\
-    \x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x07\x20\x01(\rB\0:\0\"<\n\
-    \x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05lev\
-    el\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"o\n\
-    \x0eColumnarCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05\
-    level\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\x0cB\
-    \0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\
-    \x18\x05\x20\x01(\rB\0:\0\"1\n\x0eColumnarDelete\x12\x0c\n\x02ID\x18\x01\
-    \x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0:\0\"D\n\x05Spl\
-    it\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\
-    \x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bIngestFiles\
-    \x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\
-    \x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\
-    \n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\
-    \x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x10\
-    \n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\n\x07sh\
-    ardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\
-    \x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\xef\x01\n\x0bTableChan\
-    ge\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDelete\
-    B\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreat\
-    eB\0\x12\x16\n\x0cfile_ids_map\x18\x03\x20\x03(\x04B\0\x123\n\x0fcolumna\
-    rDeletes\x18\x04\x20\x03(\x0b2\x18.enginepb.ColumnarDeleteB\0\x123\n\x0f\
-    columnarCreates\x18\x05\x20\x03(\x0b2\x18.enginepb.ColumnarCreateB\0:\0\
-    \">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\x14.eng\
-    inepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\x12\x12\n\x08start_ts\x18\
-    \x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\0\x12\
-    \x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\x04\
-    \x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\
-    \x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11inner_lower_b\
-    ound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\x18\x08\x20\
-    \x01(\x0cB\0:\0\"\xc8\x01\n\x06Schema\x12\x12\n\x08table_id\x18\x01\x20\
-    \x01(\x03B\0\x12\x11\n\x07columns\x18\x02\x20\x03(\x0cB\0\x12\x14\n\npk_\
-    col_ids\x18\x03\x20\x03(\x03B\0\x122\n\x0evector_indexes\x18\x04\x20\x03\
-    (\x0b2\x18.enginepb.VectorIndexDefB\0\x12\x0e\n\x04keys\x18\x05\x20\x03(\
-    \tB\0\x12\x10\n\x06values\x18\x06\x20\x03(\x0cB\0\x12)\n\npartitions\x18\
-    \x07\x20\x03(\x0b2\x13.enginepb.PartitionB\0:\0\"=\n\tPartition\x12\x0c\
-    \n\x02id\x18\x01\x20\x01(\x03B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\
-    \x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"u\n\x0bVectorIndex\x12\
-    \x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\
-    \x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\x12*\n\x05f\
-    iles\x18\x04\x20\x03(\x0b2\x19.enginepb.VectorIndexFileB\0:\0\"`\n\x0fVe\
-    ctorIndexFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x16\n\x0csnap_\
-    version\x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x03\x20\x01(\
-    \x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0:\0\"z\n\x0eVectorIn\
-    dexDef\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\
-    \x18\x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\x03\x20\x01(\tB\0\x12\
-    \x13\n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\x0bspec_values\x18\x05\
-    \x20\x03(\x0cB\0:\0\"\xe3\x02\n\x0cPackedBackup\x12%\n\x06shards\x18\x01\
-    \x20\x03(\x0b2\x13.enginepb.ChangeSetB\0\x12\x14\n\ncluster_id\x18\x02\
-    \x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x11\n\
-    \x07safe_ts\x18\x04\x20\x01(\x04B\0\x12\x15\n\x0bkeyspace_id\x18\x05\x20\
-    \x01(\rB\0\x12\x15\n\x0bresolved_ts\x18\x08\x20\x01(\x04B\0\x12\x15\n\
-    \x0bengine_size\x18\t\x20\x01(\x04B\0\x12\x18\n\x0econtent_bucket\x18\
-    \x07\x20\x01(\tB\0\x12\x17\n\rkeyspace_name\x18\x0b\x20\x01(\tB\0\x12\
-    \x17\n\rkeyspace_size\x18\n\x20\x01(\x04B\0\x12.\n\x11content_file_refs\
-    \x18\x06\x20\x03(\x0b2\x11.enginepb.FileRefB\0\x12\x12\n\x08unpacked\x18\
-    \x0c\x20\x01(\x08B\0\x12\x17\n\runpacked_from\x18\r\x20\x01(\tB\0:\0\"L\
-    \n\x07FileRef\x12\x13\n\tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07fi\
-    le_id\x18\x02\x20\x01(\x04B\0\x12\x17\n\rfile_abs_path\x18\x03\x20\x01(\
-    \tB\0:\0B\0b\x06proto3\
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
+    \x0eMetaPackHeader\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0:\0\"\xe3\
+    \x02\n\x0cPackedBackup\x12%\n\x06shards\x18\x01\x20\x03(\x0b2\x13.engine\
+    pb.ChangeSetB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\
+    \tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01\
+    (\x04B\0\x12\x15\n\x0bkeyspace_id\x18\x05\x20\x01(\rB\0\x12\x15\n\x0bres\
+    olved_ts\x18\x08\x20\x01(\x04B\0\x12\x15\n\x0bengine_size\x18\t\x20\x01(\
+    \x04B\0\x12\x18\n\x0econtent_bucket\x18\x07\x20\x01(\tB\0\x12\x17\n\rkey\
+    space_name\x18\x0b\x20\x01(\tB\0\x12\x17\n\rkeyspace_size\x18\n\x20\x01(\
+    \x04B\0\x12.\n\x11content_file_refs\x18\x06\x20\x03(\x0b2\x11.enginepb.F\
+    ileRefB\0\x12\x12\n\x08unpacked\x18\x0c\x20\x01(\x08B\0\x12\x17\n\runpac\
+    ked_from\x18\r\x20\x01(\tB\0:\0\"L\n\x07FileRef\x12\x13\n\tfile_type\x18\
+    \x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\x17\
+    \n\rfile_abs_path\x18\x03\x20\x01(\tB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

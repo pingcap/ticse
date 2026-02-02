@@ -3,7 +3,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
-use kvengine::dfs::Dfs;
+use kvengine::dfs::{Dfs, S3Fs};
 use native_br::packing::{MigratePackEnv, UnpackRun};
 use tikv_util::info;
 
@@ -58,7 +58,10 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
     }
 
     let ctx = config.create_context();
-    let s3fs = Arc::new(ctx.s3fs);
+    let s3fs = (ctx.dfs.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<S3Fs>()
+        .map(|fs| Arc::new(fs.clone()))
+        .expect("unpack backup requires S3Fs dfs implementation");
     let pd_client = ctx.pd_client;
 
     // Use the S3FS runtime to execute the async operations

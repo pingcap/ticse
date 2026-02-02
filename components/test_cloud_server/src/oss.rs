@@ -493,19 +493,7 @@ impl ObjectStorageService {
             .ok_or(anyhow!("x-amz-copy-source is missing"))?
             .to_str()
             .unwrap();
-<<<<<<< HEAD
-        let target = parts.uri.path();
-        if copy_source != target {
-            return Err(anyhow!(
-                "support copy from same source only, source {}, target {}",
-                copy_source,
-                target
-            ));
-        }
-
-=======
         let target = parts.uri.path().strip_prefix('/').unwrap();
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
 

@@ -118,6 +118,7 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
+                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -158,6 +159,7 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
+                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -275,6 +277,7 @@ fn test_restore_on_disk_full() {
     let backup_ts = client.get_ts().into_inner();
     backup::backup_cluster_with_ts(
         backup_config,
+        backup::BackupType::Lightweight,
         backup_name.clone(),
         pd_client.as_ref(),
         backup_ts,
@@ -593,11 +596,7 @@ fn test_backup_pessimistic_lock() {
     let pk = i_to_key(DATA_LEN);
     let sk = i_to_key(0);
 
-<<<<<<< HEAD
     let region = client.pd_client().get_region(&enc(&pk)).unwrap();
-=======
-    let region = client.pd_client.get_region(&enc(&pk)).unwrap();
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     assert_eq!(region.peers.len(), 1, "{:?}", region);
     cluster.evict_peer(region.peers[0].id);
     let region = client.pd_client().get_region(&enc(&sk)).unwrap();
@@ -645,6 +644,7 @@ fn test_backup_pessimistic_lock() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
+                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -828,6 +828,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
+                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1006,6 +1007,7 @@ fn test_check_backup_ts_with_async_commit() {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
+                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,

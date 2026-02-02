@@ -73,8 +73,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
-<<<<<<< HEAD
-=======
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
     Full,
@@ -82,7 +80,6 @@ pub enum BackupType {
     Lightweight,
 }
 
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
@@ -103,9 +100,7 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
         .to_string()
 }
 
-<<<<<<< HEAD
-=======
-/// Generate full path `<prefix>/ppacked_backup<name>`.
+/// Generate full path `<prefix>/packed_backup/<name>`.
 pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     let rel_name = name.trim_matches('/');
 
@@ -188,8 +183,6 @@ pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
     let pd_client = create_pd_client(&config.security, &config.pd);
     backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
 }
-
->>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -200,7 +193,7 @@ pub fn execute_lightweight_backup(
 
     // Once lightweight backup.
     if interval.is_zero() {
-        return backup_cluster(config, name, &pd_client, None).map(|_| ());
+        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
     }
 
     // Cron lightweight backup.
@@ -214,6 +207,7 @@ pub fn execute_lightweight_backup(
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
+            BackupType::Lightweight,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -263,12 +257,20 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
 // return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let backup_ts = get_backup_ts(pd_client)?;
-    let ret = backup_cluster_with_ts(config, name, pd_client, backup_ts, last_backup_meta)?;
+    let ret = backup_cluster_with_ts(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+    )?;
     // Incremental backup keeps running in production env, so we only update service
     // safepoint when backup succeed. Therefore the first backup cannot be used as
     // we don't set safepoint before backup for logical simplicity.
@@ -278,6 +280,7 @@ pub fn backup_cluster(
 
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -297,15 +300,22 @@ pub fn backup_cluster_with_ts(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = last_backup_meta.or_else(|| {
-        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
-            Ok(latest) => Some(latest),
-            Err(err) => {
-                warn!("get latest backup meta failed"; "err" => ?err);
-                None
+    let last_backup_meta = if matches!(
+        backup_type,
+        BackupType::Incremental | BackupType::Lightweight
+    ) {
+        last_backup_meta.or_else(|| {
+            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+                Ok(latest) => Some(latest),
+                Err(err) => {
+                    warn!("get latest backup meta failed"; "err" => ?err);
+                    None
+                }
             }
-        }
-    });
+        })
+    } else {
+        None
+    };
     if let Some(mut last_backup_meta) = last_backup_meta {
         // Incremental backup of keyspace meta.
         cluster_backup_meta.set_meta_revision(last_backup_meta.meta_revision);

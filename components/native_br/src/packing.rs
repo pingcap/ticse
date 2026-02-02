@@ -8,17 +8,17 @@ use std::{
 };
 
 use chrono::Utc;
-use futures::{executor::block_on, stream::FuturesUnordered, TryStreamExt};
+use futures::{TryStreamExt, executor::block_on, stream::FuturesUnordered};
 use itertools::Itertools;
 use kvengine::{
+    IdAllocator, TXN_FILE_REF,
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
     util::TxnFileRefPropertyHelper,
-    IdAllocator, TXN_FILE_REF,
 };
 use kvenginepb::{ChangeSet, FileRef, PackedBackup};
 use pd_client::{
-    pd_control::{KeyspaceMeta, PdControl},
     PdClient,
+    pd_control::{KeyspaceMeta, PdControl},
 };
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
@@ -27,10 +27,12 @@ use security::SecurityConfig;
 use tempdir::TempDir;
 use tikv_util::{box_err, box_try, info};
 use tokio::runtime::RuntimeFlavor;
+use txn_types::TimeStamp;
 use uuid::Uuid;
 
 use self::offline_pd::OfflinePd;
 use crate::{
+    Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
     common::create_pd_client,
@@ -38,10 +40,9 @@ use crate::{
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
-        self, load_norm_backup_meta, BackupCluster, BackupClusterOptions, ReportRestoreStepTrait,
-        RestoredKeyspace,
+        self, BackupCluster, BackupClusterOptions, ReportRestoreStepTrait, RestoredKeyspace,
+        load_norm_backup_meta,
     },
-    Result,
 };
 
 const WORKING_PATH_PREFIX: &str = "pack";
@@ -147,7 +148,8 @@ impl PackContext {
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
         let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
 
-        let (backup_meta, archive_reader) = load_norm_backup_meta(&dfs, &config.backup_name)?;
+        let (backup_meta, archive_reader) =
+            load_norm_backup_meta(dfs.clone(), &config.backup_name)?;
         let (pd_client, keyspace_meta) = if config.offline {
             let pd_client = dfs.get_runtime().block_on(OfflinePd::new(
                 backup_meta.cluster_id,
@@ -231,6 +233,8 @@ impl PackContext {
             pd_client: env.pd_client.clone(),
             dfs: env.dfs.clone(),
             restore_conf: env.restore_conf,
+            object_cache: None,
+            rfengine_cache: None,
             keyspace_id: keyspace_meta.id,
             target_keyspace_id: keyspace_meta.id,
             truncate_ts: backup_meta.backup_ts,
@@ -260,6 +264,7 @@ impl PackContext {
         let lock_resolver = LockResolver::new(
             self.cluster.tag(),
             self.cluster.get_kvengine(),
+            self.cluster_backup.backup_ts,
             1024,
             self.cluster.get_shard_meta_getter(),
         );
@@ -296,7 +301,7 @@ impl PackContext {
         packed.set_resolved_ts(
             resolved_locks
                 .resolved_ts
-                .map(|v| v.0)
+                .map(TimeStamp::into_inner)
                 .unwrap_or(self.cluster_backup.backup_ts),
         );
         for ver in vers {
@@ -318,8 +323,8 @@ impl PackContext {
                 file_ref.file_abs_path = self
                     .dfs
                     .base_fs()
-                    .file_key(v.meta.schema.schema_file_id, FileType::Schema);
-                file_ref.file_id = v.meta.schema.schema_file_id;
+                    .file_key(v.meta.schema.file_id(), FileType::Schema);
+                file_ref.file_id = v.meta.schema.file_id();
                 file_ref.file_type = FileType::Schema as _;
                 file_ref
             });
@@ -406,12 +411,12 @@ pub struct RestorePackEnv<'a> {
     pub dfs: Arc<S3Fs>,
     pub pd_client: Arc<dyn PdClient>,
     pub target_keyspace: u32,
-    pub reporter: &'a dyn ReportRestoreStepTrait,
+    pub reporter: Arc<dyn ReportRestoreStepTrait>,
     pub restore_config: RestoreConfig,
     pub data_dir: &'a Path,
 }
 
-impl<'a> RestorePackEnv<'a> {
+impl RestorePackEnv<'_> {
     pub fn execute(&mut self, packed: PackedBackup) -> Result<RestoredKeyspace> {
         if !packed.unpacked {
             return Err(Error::Incompatible(
@@ -434,7 +439,8 @@ impl<'a> RestorePackEnv<'a> {
             &mut cluster,
             RestoreConfig::default(),
             self.dfs.get_runtime(),
-            self.reporter,
+            self.reporter.clone(),
+            None,
         )
     }
 }
@@ -669,7 +675,7 @@ pub mod offline_pd {
     use async_trait::async_trait;
     use bstr::ByteSlice;
     use dashmap::DashMap;
-    use futures::{future, FutureExt};
+    use futures::{FutureExt, future};
     use pd_client::{PdClient, PdFuture};
     use security::GetSecurityManager;
     use tikv_util::box_err;
