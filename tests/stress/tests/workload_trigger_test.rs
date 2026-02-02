@@ -20,11 +20,7 @@ fn parse_total_ops(report: &str) -> Option<u64> {
     for line in report.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("- total_ops:") {
-            let num = rest
-                .trim()
-                .split_whitespace()
-                .next()
-                .unwrap_or("0");
+            let num = rest.trim().split_whitespace().next().unwrap_or("0");
             if let Ok(val) = num.parse::<u64>() {
                 return Some(val);
             }
@@ -95,7 +91,9 @@ fn parse_errors_by_op(report: &str) -> BTreeMap<String, u64> {
 
 fn run_stress(args: &str, test_name: &str) -> StressRunResult {
     let tempdir = TempDir::new().expect("create temp dir");
-    let data_dir = tempdir.path().join(format!("stress_workload_{}", test_name));
+    let data_dir = tempdir
+        .path()
+        .join(format!("stress_workload_{}", test_name));
     let refstore_path = data_dir.join("refstore");
     let pending_dir = data_dir.join("pending");
 

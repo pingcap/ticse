@@ -553,7 +553,10 @@ pub fn verify_value_detailed(value: &[u8]) -> Result<u32, ValueVerifyError> {
 /// Error details for value verification failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueVerifyError {
-    TooShort { len: usize, min: usize },
+    TooShort {
+        len: usize,
+        min: usize,
+    },
     Mismatch {
         value_base: u32,
         offset: usize,
@@ -847,10 +850,7 @@ mod tests {
                 assert!(!keys.is_empty(), "ingest keys should not be empty");
                 assert_eq!(keys.len(), values.len(), "keys/values length mismatch");
                 for window in keys.windows(2) {
-                    assert!(
-                        window[0] < window[1],
-                        "ingest keys must be strictly sorted"
-                    );
+                    assert!(window[0] < window[1], "ingest keys must be strictly sorted");
                 }
             }
             _ => panic!("expected ingest op"),

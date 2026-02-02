@@ -830,7 +830,11 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
     }
 
     // Pass through validation testing environment variables
-    for var in ["INJECT_DATA_LOSS", "INJECT_PHANTOM_WRITE", "INJECT_VALUE_MISMATCH"] {
+    for var in [
+        "INJECT_DATA_LOSS",
+        "INJECT_PHANTOM_WRITE",
+        "INJECT_VALUE_MISMATCH",
+    ] {
         if let Ok(val) = std::env::var(var) {
             cmd.env(var, val);
         }

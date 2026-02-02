@@ -13,7 +13,7 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -255,9 +255,29 @@ fn push_mismatch(
     });
 }
 
+trait PhantomScanClient {
+    fn scan_forward(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+}
+
+impl PhantomScanClient for StressCluster {
+    fn scan_forward(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        StressCluster::scan(self, start_key, end_key, limit, false)
+    }
+}
+
 /// Verify TiKV has no phantom writes (keys that RefStore doesn't know about).
-fn verify_no_phantom_writes(
-    cluster: &StressCluster,
+fn verify_no_phantom_writes<C: PhantomScanClient>(
+    cluster: &C,
     refstore: &RefStore,
     pending_keys: &HashSet<Vec<u8>>,
     mismatches: &mut Vec<KeyMismatch>,
@@ -268,22 +288,11 @@ fn verify_no_phantom_writes(
     end_key.push(0xFF);
 
     const SCAN_BATCH: usize = 500;
-    const TIME_BUDGET: Duration = Duration::from_secs(10);
-    let scan_start = Instant::now();
     let mut checked = 0;
     let mut cursor = start_key;
 
     loop {
-        if scan_start.elapsed() > TIME_BUDGET {
-            info!(
-                "Phantom write scan time budget reached";
-                "checked" => checked,
-                "elapsed_ms" => scan_start.elapsed().as_millis() as u64
-            );
-            break;
-        }
-
-        let batch = match cluster.scan(&cursor, &end_key, SCAN_BATCH, false) {
+        let batch = match cluster.scan_forward(&cursor, &end_key, SCAN_BATCH) {
             Ok(b) => b,
             Err(e) => {
                 warn!(
@@ -821,7 +830,49 @@ pub fn validate_all(
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, time::Duration};
+
+    use tempfile::tempdir;
+
     use super::*;
+
+    struct FakeScanClient {
+        data: Vec<(Vec<u8>, Vec<u8>)>,
+        delay: Duration,
+    }
+
+    impl FakeScanClient {
+        fn new(data: Vec<(Vec<u8>, Vec<u8>)>, delay: Duration) -> Self {
+            Self { data, delay }
+        }
+    }
+
+    impl PhantomScanClient for FakeScanClient {
+        fn scan_forward(
+            &self,
+            start_key: &[u8],
+            end_key: &[u8],
+            limit: usize,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            if self.delay != Duration::from_secs(0) {
+                std::thread::sleep(self.delay);
+            }
+            let mut out = Vec::with_capacity(limit.min(1024));
+            for (key, value) in &self.data {
+                if key.as_slice() < start_key {
+                    continue;
+                }
+                if key.as_slice() >= end_key {
+                    break;
+                }
+                out.push((key.clone(), value.clone()));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        }
+    }
 
     #[test]
     fn test_cf_constants() {
@@ -862,5 +913,30 @@ mod tests {
         assert_eq!(result.warnings_found, 1);
         assert_eq!(result.allowlisted, 5);
         assert!(result.unexpected_errors.is_empty());
+    }
+
+    #[test]
+    fn test_phantom_scan_is_full() {
+        let temp_dir = tempdir().expect("tempdir");
+        let refstore = RefStore::open(temp_dir.path()).expect("refstore open");
+
+        let total_keys = 1200;
+        let mut data = Vec::with_capacity(total_keys);
+        for i in 0..total_keys {
+            let key = crate::workload::make_user_key(i as u64);
+            let value = format!("value_{:016}", i).into_bytes();
+            data.push((key, value));
+        }
+        refstore.put_batch(&data).expect("refstore put");
+        refstore.sync().expect("refstore sync");
+        let client = FakeScanClient::new(data, Duration::from_millis(2));
+        let pending_keys = HashSet::new();
+        let mut mismatches = Vec::new();
+
+        let checked = verify_no_phantom_writes(&client, &refstore, &pending_keys, &mut mismatches)
+            .expect("phantom scan");
+
+        assert_eq!(checked, total_keys);
+        assert!(mismatches.is_empty());
     }
 }
