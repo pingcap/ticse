@@ -20,7 +20,7 @@ use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
-use collections::{HashMap, HashMapExt, HashSet};
+use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
@@ -784,7 +784,7 @@ impl StatusServer {
             let all_active_lite = engine.get_all_active_shard_stats_lite();
             res = serde_json::to_string(&all_active_lite);
         } else if path.starts_with("/kvengine/files_with_type") {
-            let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
+            let files_with_type = Self::dump_kvengine_files_with_type(req, &engine);
             res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
             // NOTE: Must be the last for /kvengine/files... paths.
@@ -836,8 +836,8 @@ impl StatusServer {
             return HashMap::default();
         };
         let filter_types: HashSet<&str> = filter_str.split(',').collect();
-        let mut files_with_type: HashMap<String, HashSet<u64>> =
-            HashMap::with_capacity(filter_types.len());
+        let mut files_with_type: HashMap<String, HashSet<u64>> = HashMap::default();
+        files_with_type.reserve(filter_types.len());
         engine.get_all_shard_id_vers().iter().for_each(|id_ver| {
             let Some(shard) = engine.get_shard(id_ver.id) else {
                 return;

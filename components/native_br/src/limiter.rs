@@ -6,7 +6,7 @@ use kvengine::{get_shard_property, STORAGE_CLASS_KEY};
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole};
 use pd_client::PdClient;
-use schema::schema::StorageClassSpec;
+use schema::schema::StorageClass;
 use tikv_util::{
     box_try,
     config::{ReadableDuration, ReadableSize},
@@ -111,10 +111,10 @@ impl ThroughputLimiter {
 
         let snap = cs.get_restore_shard();
 
-        let sc_spec = StorageClassSpec::unmarshal(
+        let storage_class = StorageClass::unmarshal(
             get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
         );
-        if sc_spec.must_be_ia() {
+        if storage_class == StorageClass::Ia {
             let estimated_size = Self::estimate_snapshot_data_size_for_ia(snap);
             return SnapshotSize {
                 estimated_size,

@@ -301,9 +301,10 @@ pub fn restore_keyspace(
             pd_client: pd_client.clone(),
             pd_control,
             target_keyspace: target_keyspace_id,
-            reporter: reporter.as_ref() as &dyn ReportRestoreStepTrait,
+            reporter: reporter.clone(),
             restore_config: config.clone(),
             data_dir: &working_path,
+            limiter: limiter.clone(),
         };
         let restored = env.execute(packed)?;
         return Ok(restored);
@@ -405,7 +406,7 @@ pub fn restore_keyspace(
     let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
-    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, &*reporter)?;
+    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, &reporter, &limiter)?;
     res.resolved_ts = resolved_ts.unwrap_or(truncate_ts).into();
     Ok(res)
 }
@@ -416,7 +417,8 @@ pub fn prepare_and_restore_cluster(
     cluster: &mut BackupCluster,
     config: RestoreConfig,
     runtime: &Runtime,
-    reporter: &dyn ReportRestoreStepTrait,
+    reporter: &Arc<dyn ReportRestoreStepTrait>,
+    limiter: &Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
     reporter.report_step(RestoreStep::TruncateTs);
@@ -510,13 +512,13 @@ pub fn prepare_and_restore_cluster(
             &keyspace_tag,
             runtime,
             cluster.pd_client.clone(),
-            &reporter,
+            reporter,
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
             config.restore_snapshot_concurrency_factor,
             &mut bo,
-            &limiter,
+            limiter,
         )?;
         reporter.report_step(RestoreStep::RestoreSnapshotsFinished);
         restore_bytes += ret.restore_bytes;
