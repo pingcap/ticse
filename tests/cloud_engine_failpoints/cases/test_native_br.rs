@@ -14,12 +14,8 @@ use chrono::Utc;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-<<<<<<< HEAD
     v1x::{Backup, PackedBackupView, TaskState},
-=======
     v1x::{Backup, PackedBackupView, S3Override, TaskState},
-    BackupItem, RestoreState,
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
 };
 use collections::HashMap;
 use fail::cfg_callback;

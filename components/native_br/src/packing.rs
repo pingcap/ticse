@@ -386,9 +386,6 @@ impl MigratePackEnv {
         &self.packed
     }
 
-<<<<<<< HEAD
-    pub async fn load_exotic(dfs: Arc<dyn Dfs>, exotic_path: &str) -> Result<Self> {
-=======
     pub fn get_file_copy_source(&self, file: &FileRef) -> String {
         format!(
             "{}/{}",
@@ -420,8 +417,7 @@ impl MigratePackEnv {
         self.save_patched_meta_to(&key, patch).await
     }
 
-    pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
+    pub async fn load_exotic(dfs: Arc<dyn Dfs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
         let tmp = packed_backup_prefixed(
@@ -431,22 +427,16 @@ impl MigratePackEnv {
 
         // Don't reconfigurate the client but directly call `copy-object` to verify the
         // origin meta is accessible from this context.
-<<<<<<< HEAD
         dfs.raw_copy_object(exotic_path, &tmp, None, None).await?;
         let packed_bytes = dfs
-            .get_object(tmp, format!("temp({uuid})"), Default::default())
-=======
-        s3fs.raw_copy_object(exotic_path, &tmp, None, None).await?;
-        let packed_bytes = s3fs
             .get_object(tmp.clone(), format!("temp({uuid})"), Default::default())
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
             .await?;
         let mut packed = PackedBackup::new();
         box_try!(packed.merge_from_bytes(&packed_bytes));
 
         // NOTE: actually, the tmp object won't be deleted but just tagged.
         // Perhaps a lifecycle rule at the whole `tmp` prefix is fine enough...
-        if let Err(err) = s3fs.delete_object(tmp, format!("temp({uuid})")).await {
+        if let Err(err) = dfs.delete_object(tmp, format!("temp({uuid})")).await {
             warn!("failed to delete tempfile during loading exotic packed backup."; "err" => ?err);
         }
         Ok(Self {

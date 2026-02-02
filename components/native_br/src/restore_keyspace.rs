@@ -49,11 +49,7 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-<<<<<<< HEAD
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
-=======
     backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
     merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
     sys::thread::StdThreadBuildWrapper, time::Instant,
 };
@@ -77,14 +73,10 @@ use crate::{
     },
     limiter::{SnapshotSize, ThroughputLimiter},
     lock::LockResolver,
-<<<<<<< HEAD
     metrics::{
-        NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
+        self, NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
         NATIVE_BR_RESTORED_KV_SIZE,
     },
-=======
-    metrics,
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
     packing::RestorePackEnv,
     restore::RestoreConfig,
     rfengine_cache::RfEngineCache,
@@ -234,18 +226,12 @@ pub fn load_norm_backup_meta(
                 backup_name.to_owned(),
                 err
             );
-<<<<<<< HEAD
-            let backup_file =
-                get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
-=======
             let Some(backup_file) =
-                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned())
+                get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned())
             else {
                 // The key cannot be parsed as an periodical backup. Skip it.
                 return Err(Error::DfsError(dfs::Error::NoSuchKey(err)));
             };
-
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
             let backup_date = backup_file.created_at().date_naive();
             let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
             let backup_meta = archive_reader

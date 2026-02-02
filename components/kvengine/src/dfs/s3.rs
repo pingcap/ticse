@@ -328,11 +328,9 @@ impl S3FsCore {
             runtime: Some(runtime),
             provider,
             virtual_host,
-<<<<<<< HEAD
             opts: options,
             read_only,
             verifier: OperationVerifier::new(1000),
-=======
         }
     }
 
@@ -359,7 +357,6 @@ impl S3FsCore {
             }
         }
     }
-
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         match file_type {
@@ -381,7 +378,6 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
             }
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
         }
     }
 

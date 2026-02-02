@@ -36927,13 +36927,9 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
-<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 267,
-=======
           "id": 268,
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
           "interval": null,
           "legend": {
             "show": false

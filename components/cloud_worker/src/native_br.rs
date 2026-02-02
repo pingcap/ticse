@@ -1602,9 +1602,6 @@ pub mod v1x {
                     StatusCode::CONFLICT,
                     format!("resource already existed: {}", msg),
                 ),
-<<<<<<< HEAD
-                Error::ReachConcurrencyLimit { limit, .. } => Self::error_response(
-=======
                 Error::InvalidStateTrans { resource, from, to } => Self::error_response(
                     ic,
                     StatusCode::CONFLICT,
@@ -1614,9 +1611,8 @@ pub mod v1x {
                         "to": to,
                     }),
                 ),
-                Error::ReachConcurrencyLimit(limit) => Self::error_response(
+                Error::ReachConcurrencyLimit { limit, .. } => Self::error_response(
                     ic,
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("concurrent running task reaches limit: {}", limit),
                 ),
@@ -2704,11 +2700,7 @@ pub mod v1x {
         key: &str,
         keyspaces: &HashMap<u32, KeyspaceMeta>,
     ) -> Result<BackupDetails> {
-<<<<<<< HEAD
         let backup_meta_bytes = dfs
-=======
-        let backup_meta_bytes = s3fs
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
         let mut backup_meta = ClusterBackupMeta::default();

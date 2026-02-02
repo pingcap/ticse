@@ -2047,17 +2047,6 @@ fn test_restore_packed_backup(
 
     let new_files = ctx.overlay_fs().modified_files();
     if new_files.is_empty() {
-<<<<<<< HEAD
-        info!("no new file was flushed during packing");
-    } else {
-        for (ty, id) in new_files {
-            // Make sure the new flushed file not directly put to the upstream cluster's.
-            let exists = runtime
-                .block_on(s3fs.exists(id, Options::default().with_type(ty)))
-                .unwrap();
-            assert!(!exists, "conflicting file found {}:{}", ty, id);
-        }
-=======
         warn!("no new file was flushed by this `pack` call. Maybe background flush triggered?");
     }
     for (ty, id) in new_files {
@@ -2066,7 +2055,6 @@ fn test_restore_packed_backup(
             .block_on(s3fs.exists(id, Options::default().with_type(ty)))
             .unwrap();
         assert!(!exists, "conflicting file found {}:{}", ty, id);
->>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
     }
 
     if copy_to_elsewhere {
