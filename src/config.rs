@@ -29,6 +29,7 @@ use engine_rocks::{
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
+use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;

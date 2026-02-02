@@ -75,7 +75,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    Either,
+    Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
@@ -87,7 +87,6 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
-    GLOBAL_SERVER_READINESS,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -2804,7 +2803,7 @@ impl StatusServer {
         let verbose = req
             .uri()
             .query()
-            .map_or(false, |query| query.contains("verbose"));
+            .is_some_and(|query| query.contains("verbose"));
 
         let status_code = if GLOBAL_SERVER_READINESS.is_ready() {
             StatusCode::OK

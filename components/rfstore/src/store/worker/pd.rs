@@ -42,6 +42,7 @@ use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind
 use resource_control::TransferLeaderLimiter;
 use schema::schema::StorageClass;
 use tikv_util::{
+    GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, error, info,
     store::QueryStats,
@@ -51,7 +52,6 @@ use tikv_util::{
     topn::TopN,
     warn,
     worker::{Runnable, Scheduler},
-    GLOBAL_SERVER_READINESS,
 };
 use txn_types::Key;
 use yatp::Remote;
