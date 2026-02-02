@@ -32,6 +32,7 @@ use crate::dfs::{
     STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
     StorageClass,
     config::{AzureConfig, Config, ConnOptions},
+    get_file_type_from_key,
 };
 
 #[cfg(test)]
@@ -338,7 +339,7 @@ impl AzureFsCore {
         F: Fn() -> std::io::Result<W> + 'static,
     {
         let start_time = Instant::now_coarse();
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let range = self.get_range(&key, opts).await?;
         let blob_client = self.blob_client(&key);
         let builder = if let Some(range) = range {
@@ -423,7 +424,7 @@ impl AzureFsCore {
             return Err(Error::ReadOnly);
         }
         let start_time = Instant::now_coarse();
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let data_len = data.len();
         let data_mb = data_len as u32 / (1024 * 1024);
         let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
@@ -540,24 +541,6 @@ impl AzureFsCore {
             StorageClass::Standard | StorageClass::IntelligentTiering | StorageClass::Default => {
                 Some(AccessTier::Hot)
             }
-        }
-    }
-
-    fn get_file_type_from_key(&self, key: &str) -> &'static str {
-        if key.ends_with(".sst") {
-            "sst"
-        } else if key.ends_with(".blob") {
-            "blob"
-        } else if key.ends_with(".txn") {
-            "txn"
-        } else if key.ends_with(".schema") {
-            "schema"
-        } else if key.ends_with(".col") {
-            "col"
-        } else if key.ends_with(".vec") {
-            "vec"
-        } else {
-            "unknown"
         }
     }
 }
