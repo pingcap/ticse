@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Stress test framework for kvengine crash recovery testing.
+//! Stress test framework for kvengine crash recovery testing (stress-test).
+//!
+//! This is the main stress test that exercises kvengine with crash injection.
+//! For tests of this framework itself, see `tests/stress/tests/` (test-stress).
 //!
 //! This test framework exercises the kvengine with random workloads and
 //! real SIGKILL crash injection to verify data durability and crash recovery.
