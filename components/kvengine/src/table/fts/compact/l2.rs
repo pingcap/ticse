@@ -50,7 +50,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
         mapping_iters,
         lp_n_docs,
         safe_ts,
-        SafeTsPrunePolicy::DropDeleteBelowSafeTs,
+        SafeTsPrunePolicy::KeepDeleteBelowSafeTs,
     )
     .await?;
     if merge_mapping.doc_mapping.is_empty() {

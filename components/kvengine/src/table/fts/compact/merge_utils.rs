@@ -97,9 +97,9 @@ where
     }
 
     // safe_ts cleaning rule:
-    // For the first version < safe_ts, it should be kept if not deleted.
-    // For the remaining versions < safe_ts, they should be pruned.
-    // If the first version < safe_ts is deleted, all should be pruned.
+    // - For the first version < safe_ts: keep it unless it's a tombstone that the
+    //   prune policy allows dropping.
+    // - For remaining versions < safe_ts: always prune them.
     enum TailState {
         NeedLowerVersion,
         PruneRemaining,
