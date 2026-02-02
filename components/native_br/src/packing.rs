@@ -371,30 +371,30 @@ impl PackContext {
 }
 
 pub struct MigratePackEnv {
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     packed: PackedBackup,
     exotic_path: String,
 }
 
 impl MigratePackEnv {
-    pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
+    pub async fn load_exotic(dfs: Arc<dyn Dfs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
         let tmp = packed_backup_prefixed(
-            &s3fs.get_prefix(),
+            &dfs.get_prefix(),
             &format!("unpack_tmp/{}/{}.meta", now.format("%Y%m%d"), uuid),
         );
 
         // Don't reconfigurate the client but directly call `copy-object` to verify the
         // origin meta is accessible from this context.
-        s3fs.raw_copy_object(exotic_path, &tmp, None, None).await?;
-        let packed_bytes = s3fs
+        dfs.raw_copy_object(exotic_path, &tmp, None, None).await?;
+        let packed_bytes = dfs
             .get_object(tmp, format!("temp({uuid})"), Default::default())
             .await?;
         let mut packed = PackedBackup::new();
         box_try!(packed.merge_from_bytes(&packed_bytes));
         Ok(Self {
-            dfs: s3fs,
+            dfs,
             packed,
             exotic_path: exotic_path.to_owned(),
         })
@@ -408,7 +408,7 @@ pub struct UnpackRun {
 }
 
 pub struct RestorePackEnv<'a> {
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub pd_client: Arc<dyn PdClient>,
     pub target_keyspace: u32,
     pub reporter: Arc<dyn ReportRestoreStepTrait>,

@@ -1129,6 +1129,17 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
+    }
+
+    async fn raw_copy_object_impl(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -1559,6 +1570,17 @@ impl Dfs for S3Fs {
 
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
         ObjectStorage::put_objects(self, objects)
+    }
+
+    async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> crate::dfs::Result<()> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
     }
 
     fn get_runtime(&self) -> &Runtime {

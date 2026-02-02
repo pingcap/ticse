@@ -27,7 +27,7 @@ use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
     ShardMeta, ShardRange, ShardStats, ShardTag,
-    dfs::{self, Dfs, FileType, S3Fs},
+    dfs::{self, Dfs, FileType},
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
@@ -286,17 +286,9 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
-        let s3fs = (dfs.as_ref() as &dyn std::any::Any)
-            .downcast_ref::<S3Fs>()
-            .map(|fs| Arc::new(fs.clone()))
-            .ok_or_else(|| {
-                Error::Other(box_err!(
-                    "packed backup restore requires S3Fs dfs implementation"
-                ))
-            })?;
-        let packed = get_packed_backup_meta(s3fs.as_ref(), backup_name.to_owned())?;
+        let packed = get_packed_backup_meta(dfs.as_ref(), backup_name.to_owned())?;
         let mut env = RestorePackEnv {
-            dfs: s3fs,
+            dfs: dfs.clone(),
             pd_client: pd_client.clone(),
             target_keyspace: target_keyspace_id,
             reporter: reporter.clone(),

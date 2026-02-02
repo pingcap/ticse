@@ -1,9 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use clap::Args;
-use kvengine::dfs::{Dfs, S3Fs};
 use native_br::packing::{MigratePackEnv, UnpackRun};
 use tikv_util::info;
 
@@ -58,19 +57,16 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
     }
 
     let ctx = config.create_context();
-    let s3fs = (ctx.dfs.as_ref() as &dyn std::any::Any)
-        .downcast_ref::<S3Fs>()
-        .map(|fs| Arc::new(fs.clone()))
-        .expect("unpack backup requires S3Fs dfs implementation");
+    let dfs = ctx.dfs.clone();
     let pd_client = ctx.pd_client;
 
-    // Use the S3FS runtime to execute the async operations
-    let handle = s3fs.get_runtime().handle().clone();
+    // Use the DFS runtime to execute the async operations
+    let handle = dfs.get_runtime().handle().clone();
 
     let load_exotic_backup = async {
         info!("Loading exotic packed backup from: {}", args.exotic_path);
 
-        let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path).await?;
+        let migrate_env = MigratePackEnv::load_exotic(dfs.clone(), &args.exotic_path).await?;
         let mut unpack_run = UnpackRun::new(migrate_env, pd_client);
         let result = unpack_run.execute().await?;
         Ok::<String, native_br::error::Error>(result)
