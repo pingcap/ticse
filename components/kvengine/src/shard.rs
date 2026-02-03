@@ -1717,6 +1717,7 @@ impl Shard {
                     id: f.id(),
                     pk_total: f.props().get_pk_total(),
                     size: f.file().size(),
+                    snap_version: f.props().get_snap_version(),
                 })
                 .collect();
 

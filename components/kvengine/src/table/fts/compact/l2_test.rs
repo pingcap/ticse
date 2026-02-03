@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 
-use super::merge_fts_l2_files;
+use super::{FtsDedSnapVersionAllocator, merge_fts_l2_files};
 use crate::table::{
     file::{File, FileMmapGuard, InMemFile, MmapData},
     fts::{
@@ -17,6 +17,18 @@ use crate::table::{
     },
     table,
 };
+
+#[derive(Default)]
+struct TestSnapVersionAllocator {
+    next: u64,
+}
+
+impl FtsDedSnapVersionAllocator for TestSnapVersionAllocator {
+    async fn alloc_snap_version(&mut self) -> Result<u64> {
+        self.next += 1;
+        Ok(self.next)
+    }
+}
 
 #[tokio::test]
 async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
@@ -36,9 +48,15 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
 
     let files = vec![file1, file2];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
-        .await?
-        .expect("should produce merged file");
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &files,
+        0,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+    )
+    .await?
+    .expect("should produce merged file");
     assert_eq!(output.summary.props.get_table_id(), 100);
     assert_eq!(output.summary.props.get_pk_total(), 4);
     assert_eq!(output.summary.props.get_lp_key(), lp_key(100, 0));
@@ -153,9 +171,15 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     )?;
     let files = vec![file_slow, file_fast];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
-        .await?
-        .expect("should produce merged file");
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &files,
+        0,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+    )
+    .await?
+    .expect("should produce merged file");
 
     let merged = DedicatedFile::from_buffer(output.data.as_ref())?;
     let merged_int = merged.as_int().unwrap();

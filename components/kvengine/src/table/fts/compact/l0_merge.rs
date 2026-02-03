@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Result, bail};
 use bytes::Bytes;
 
-use super::merge_utils::{MergeMapping, compute_merge_mapping, merge_tantivy_indexes};
+use super::{
+    FtsDedSnapVersionAllocator,
+    merge_utils::{MergeMapping, compute_merge_mapping, merge_tantivy_indexes},
+};
 use crate::table::{
     SnapVersion,
     fts::{
@@ -52,6 +55,7 @@ pub async fn merge_fts_l0_l1(
     safe_ts: u64, // For removing tombstones
     existing_l2_lp_keys: &HashSet<Vec<u8>>,
     tracked_indexes: &HashSet<(i64, i64)>,
+    snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
 ) -> Result<MergeOutputs> {
     if source_files.is_empty() {
         return Ok(MergeOutputs::default());
@@ -205,8 +209,9 @@ pub async fn merge_fts_l0_l1(
                 }
             }
             LpTargetLevel::L2 => {
+                let snap_version = snap_version_allocator.alloc_snap_version().await?;
                 let (data, summary) =
-                    write_lp_to_dedicated(&lps_to_merge, &merge_mapping, ded_opt)?;
+                    write_lp_to_dedicated(&lps_to_merge, &merge_mapping, ded_opt, snap_version)?;
                 outputs.l2_files.push(L2FileOutput {
                     lp_key: this_lp_key.as_ref().to_vec(),
                     data,
@@ -355,11 +360,12 @@ fn write_lp_to_dedicated(
     lps: &[EPackedFileLp],
     merge_mapping: &MergeMapping,
     opt: DedicatedFileBuilderOptions,
+    snap_version: u64,
 ) -> Result<(Bytes, DedicatedFileBuildSummary)> {
     if lps[0].props().get_is_int_handle() {
-        return inner::<IntPk>(lps, merge_mapping, opt);
+        return inner::<IntPk>(lps, merge_mapping, opt, snap_version);
     } else {
-        return inner::<CommonPk>(lps, merge_mapping, opt);
+        return inner::<CommonPk>(lps, merge_mapping, opt, snap_version);
     }
 
     #[inline]
@@ -367,6 +373,7 @@ fn write_lp_to_dedicated(
         lps: &[EPackedFileLp],
         merge_mapping: &MergeMapping,
         opt: DedicatedFileBuilderOptions,
+        snap_version: u64,
     ) -> Result<(Bytes, DedicatedFileBuildSummary)> {
         let first_lp = &lps[0];
         let lp_key = first_lp.lp_key();
@@ -380,6 +387,7 @@ fn write_lp_to_dedicated(
             table_id,
             index_id,
             lp_key.as_ref(),
+            snap_version,
         )?;
         for mapping in &merge_mapping.doc_mapping {
             let lp = lps[mapping.segment_ord as usize].as_pk::<Pk>()?;
