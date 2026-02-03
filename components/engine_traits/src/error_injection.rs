@@ -232,6 +232,37 @@ macro_rules! inject_s3_error {
     };
 }
 
+/// Variant for S3 that injects into a result variable (goes through retry
+/// logic). Use inside retry loops after dispatch() to test retry behavior.
+///
+/// This macro checks if the result is Ok, the failpoint is enabled, and
+/// injection should occur, then converts the Ok result to an HttpDispatch error
+/// that will go through retry.
+#[macro_export]
+macro_rules! inject_s3_dispatch_error {
+    ($name:expr, $result:ident) => {
+        if $result.is_ok() && engine_traits::error_injection::should_inject($name) {
+            // Use fail::eval to check if failpoint is enabled. If enabled, inject error.
+            let _ = fail::eval($name, |_| {
+                error!("failpoint triggered"; "name" => $name);
+                $result = Err(rusoto_core::RusotoError::HttpDispatch(
+                    rusoto_core::request::HttpDispatchError::new(format!("injected: {}", $name)),
+                ));
+            });
+        }
+    };
+    ($name:expr, $result:ident, $($key:ident => $val:expr),+ $(,)?) => {
+        if $result.is_ok() && engine_traits::error_injection::should_inject($name) {
+            let _ = fail::eval($name, |_| {
+                error!("failpoint triggered"; "name" => $name, $(stringify!($key) => $val),+);
+                $result = Err(rusoto_core::RusotoError::HttpDispatch(
+                    rusoto_core::request::HttpDispatchError::new(format!("injected: {}", $name)),
+                ));
+            });
+        }
+    };
+}
+
 /// Variant that returns early without error (for void functions like remove).
 #[macro_export]
 macro_rules! inject_io_error_return {
