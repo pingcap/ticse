@@ -2886,9 +2886,13 @@ impl Peer {
             self.maybe_update_apply_unpersisted_log_state(applied_index);
         }
 
-        // If a merge fence was set and the apply index has caught up, retry the pending
-        // PrepareMerge immediately instead of waiting for an external retry.
-        if self.prepare_merge_fence > 0 && applied_index >= self.prepare_merge_fence {
+        // If a merge fence is satisfied, retry the pending PrepareMerge.
+        // Keep the fence until the retry is attempted in Store FSM to prevent write
+        // proposals from slipping in between "fence met" and "retry".
+        if self.is_leader()
+            && self.prepare_merge_fence > 0
+            && applied_index >= self.prepare_merge_fence
+        {
             if let Some(req) = self.pending_prepare_merge.take() {
                 // Restore lock status before retrying PrepareMerge.
                 {
@@ -2903,13 +2907,26 @@ impl Peer {
                     "fence" => self.prepare_merge_fence,
                     "applied_index" => applied_index,
                 );
-                self.prepare_merge_fence = 0;
-                let mut resp = RaftCmdResponse::default();
-                cmd_resp::bind_term(&mut resp, self.term());
-                // Internal retry; no callback.
-                self.propose(ctx, TraceContext::default(), Callback::None, req, resp);
-            } else {
-                self.prepare_merge_fence = 0;
+                // Route through Store FSM to run merge prechecks that require StoreMeta.
+                // Use direct send to detect a disconnected Store FSM; otherwise the
+                // merge fence could block the region indefinitely.
+                let msg = StoreMsg::PrepareMerge {
+                    region_id: self.region_id,
+                    req,
+                    callback: Callback::None,
+                };
+                if let Err(err) = ctx.global.router.store_sender.send(msg) {
+                    // Store FSM is gone; treat this internal retry as failed and unblock.
+                    error!(
+                        "failed to route PrepareMerge retry to Store FSM, clearing merge fence";
+                        "region_id" => self.region_id,
+                        "fence" => self.prepare_merge_fence,
+                        "applied_index" => applied_index,
+                        "err" => ?err,
+                    );
+                    self.prepare_merge_fence = 0;
+                    self.pending_prepare_merge = None;
+                }
             }
         }
     }

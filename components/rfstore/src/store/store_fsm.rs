@@ -2453,6 +2453,15 @@ impl<'a> StoreMsgHandler<'a> {
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
+        // If the fence is satisfied, clear it after we attempt PrepareMerge.
+        // Even if prechecks fail, don't leave the region stuck rejecting proposals.
+        let applied_index = peer_fsm.peer.get_store().applied_index();
+        if peer_fsm.peer.prepare_merge_fence > 0
+            && applied_index >= peer_fsm.peer.prepare_merge_fence
+        {
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+        }
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
