@@ -332,6 +332,85 @@ impl Engine {
         self.join_workers();
     }
 
+    /// Best-effort flush for graceful shutdown.
+    ///
+    /// It triggers flush for pending immutable memtables (memtables whose
+    /// version is non-zero) and waits until those memtables are flushed.
+    ///
+    /// It does not force a memtable switch, because memtable switching must be
+    /// deterministic across raft peers.
+    pub fn flush_pending_memtables_on_shutdown(&self, timeout: Duration) {
+        let timer = tikv_util::time::Instant::now_coarse();
+        let mut last_log = tikv_util::time::Instant::now_coarse();
+        let mut last_remaining_shards = 0;
+
+        loop {
+            let mut remaining_shards = 0;
+            let mut remaining_mem_tables = 0;
+            let mut remaining_mem_bytes = 0;
+
+            for id_ver in self.get_all_shard_id_vers() {
+                let Some(shard) = self.get_shard(id_ver.id) else {
+                    continue;
+                };
+                if !shard.is_active() {
+                    continue;
+                }
+
+                let stats = shard.get_stats();
+                if stats.mem_table_count > 1 {
+                    remaining_shards += 1;
+                    remaining_mem_tables += stats.mem_table_count - 1;
+                    remaining_mem_bytes += stats.mem_table_size;
+
+                    if let Err(err) = self.trigger_flush(&shard) {
+                        warn!(
+                            "{} flush_pending_memtables_on_shutdown: trigger_flush failed",
+                            shard.tag();
+                            "err" => ?err,
+                        );
+                    }
+                }
+            }
+
+            if remaining_shards == 0 {
+                info!(
+                    "kvengine flush_pending_memtables_on_shutdown finished";
+                    "elapsed" => ?timer.saturating_elapsed(),
+                );
+                return;
+            }
+
+            if timeout.is_zero() || timer.saturating_elapsed() >= timeout {
+                warn!(
+                    "kvengine flush_pending_memtables_on_shutdown timeout";
+                    "elapsed" => ?timer.saturating_elapsed(),
+                    "timeout" => ?timeout,
+                    "remaining_shards" => remaining_shards,
+                    "remaining_mem_tables" => remaining_mem_tables,
+                    "remaining_mem_bytes" => remaining_mem_bytes,
+                );
+                return;
+            }
+
+            if last_log.saturating_elapsed() >= Duration::from_secs(5)
+                || remaining_shards != last_remaining_shards
+            {
+                last_log = tikv_util::time::Instant::now_coarse();
+                last_remaining_shards = remaining_shards;
+                info!(
+                    "kvengine flush_pending_memtables_on_shutdown progress";
+                    "elapsed" => ?timer.saturating_elapsed(),
+                    "remaining_shards" => remaining_shards,
+                    "remaining_mem_tables" => remaining_mem_tables,
+                    "remaining_mem_bytes" => remaining_mem_bytes,
+                );
+            }
+
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Updates the memtables usages in bytes.
     pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());

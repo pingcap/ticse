@@ -194,4 +194,11 @@ lazy_static! {
         "Counter for how many times manual major compaction proposal failed for ingest"
     )
     .unwrap();
+
+    pub static ref STORE_RECOVER_DROPPED_PEERS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "rfstore_recover_dropped_peers_total",
+        "Number of peers dropped during startup recovery",
+        &["reason"]
+    )
+    .unwrap();
 }

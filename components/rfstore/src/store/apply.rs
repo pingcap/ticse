@@ -2097,6 +2097,8 @@ impl Applier {
             return;
         }
 
+        fail_point!("on_handle_apply_1003", self.peer.id == 1003, |_| {});
+
         match msg {
             ApplyMsg::Apply { start, apply } => {
                 let apply_wait = start.saturating_elapsed();

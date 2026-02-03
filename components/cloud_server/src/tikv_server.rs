@@ -1255,6 +1255,19 @@ impl TikvServer {
             .stop()
             .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
 
+        if !force {
+            let timeout = self.config.kvengine.flush_on_shutdown_timeout.map(|t| t.0);
+            if let Some(timeout) = timeout {
+                info!(
+                    "flush pending kvengine memtables before shutdown";
+                    "timeout" => ?timeout,
+                );
+                self.raw_engines
+                    .kv
+                    .flush_pending_memtables_on_shutdown(timeout);
+            }
+        }
+
         servers.node.stop();
         self.region_info_accessor.stop();
 
@@ -1462,7 +1475,11 @@ impl TikvServer {
             .map(|(id, _)| id)
             .collect();
         let rf_engine = Self::init_raft_engine(conf).unwrap();
-        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let recoverer = rfstore::store::RecoverHandler::new(
+            rf_engine.clone(),
+            conf.kvengine.recover_fetch_max_size.0 as usize,
+            conf.kvengine.recover_skip_replay_threshold,
+        );
         let mut meta_iter = recoverer.clone();
         if let Some(mut black_list) = load_black_list(conf) {
             black_list.add_regions(black_list_regions);

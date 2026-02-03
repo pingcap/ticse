@@ -120,6 +120,8 @@ pub struct RecoverHandler {
     contained_region_ids: Option<HashSet<u64>>,
     files_in_blacklist: Vec<u64>,
     merged_engine: bool,
+    max_fetch_size: usize,
+    recover_skip_replay_threshold: Option<u64>,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -164,7 +166,11 @@ impl BlackList {
 }
 
 impl RecoverHandler {
-    pub fn new(rf_engine: rfengine::RfEngine) -> Self {
+    pub fn new(
+        rf_engine: rfengine::RfEngine,
+        max_fetch_size: usize,
+        recover_skip_replay_threshold: Option<u64>,
+    ) -> Self {
         let store_id = match load_store_ident(&rf_engine) {
             Some(ident) => ident.store_id,
             None => 0,
@@ -178,6 +184,8 @@ impl RecoverHandler {
             contained_region_ids: None,
             files_in_blacklist: vec![],
             merged_engine: false,
+            max_fetch_size,
+            recover_skip_replay_threshold,
         }
     }
 
@@ -267,8 +275,6 @@ impl RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
-        const DEFAULT_RECOVER_FETCH_MAX_SIZE_MB: usize = 32;
-
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -277,18 +283,31 @@ impl RecoverHandler {
         let low_idx = applied_index + 1;
         let high_idx = preprocessed_index + 1;
 
-        let max_fetch_size = std::env::var("RFSTORE_RECOVER_FETCH_MAX_SIZE_MB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&mb| mb > 0)
-            .unwrap_or(DEFAULT_RECOVER_FETCH_MAX_SIZE_MB)
-            * 1024
-            * 1024;
+        let max_fetch_size = if self.max_fetch_size > 0 {
+            self.max_fetch_size
+        } else {
+            32 * 1024 * 1024 // 32MB is a reasonable default max fetch size
+        };
+
+        let gap = preprocessed_index.saturating_sub(applied_index);
+        if let Some(threshold) = self.recover_skip_replay_threshold
+            && gap > threshold
+        {
+            warn!(
+                "{} skip kvengine recovery replay due to large gap",
+                tag;
+                "applied" => applied_index,
+                "preprocessed" => preprocessed_index,
+                "gap" => gap,
+                "threshold" => threshold,
+            );
+            return Ok(());
+        }
 
         info!(
             "{} recover from applied {} to index {}",
             tag, applied_index, preprocessed_index;
-            "total" => preprocessed_index.saturating_sub(applied_index),
+            "total" => gap,
             "fetch_max_size" => max_fetch_size,
         );
 
@@ -459,67 +478,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_replay_in_chunks_splits_large_range() {
-        let low_idx = 1;
-        let high_idx = 101;
-        let bytes_per_entry = 1024;
-        let max_fetch_size = 4 * 1024;
-        let expected_fetches = 25;
-
-        let mut fetch_calls = 0;
-        let mut progress_calls = 0;
-        let mut expected_next = low_idx;
-
-        let (outcome, stats) = replay_in_chunks(
-            low_idx,
-            high_idx,
-            max_fetch_size,
-            |low, high, max_size, buf| {
-                fetch_calls += 1;
-                assert!(high > low);
-                let max_entries = (max_size / bytes_per_entry).max(1) as u64;
-                let remaining = high - low;
-                let n = remaining.min(max_entries);
-
-                for i in 0..n {
-                    let mut e = eraftpb::Entry::default();
-                    e.index = low + i;
-                    e.term = 1;
-                    e.entry_type = eraftpb::EntryType::EntryNormal;
-                    e.data = vec![0; bytes_per_entry].into();
-                    buf.push(e);
-                }
-                Ok(())
-            },
-            |entries| {
-                assert!(!entries.is_empty());
-                assert_eq!(entries.first().unwrap().get_index(), expected_next);
-                expected_next = entries.last().unwrap().get_index() + 1;
-                Ok(ApplyOutcome::Continue)
-            },
-            |_next_idx, _target_idx, _stats| {
-                progress_calls += 1;
-            },
-        )
-        .unwrap();
-
-        assert_eq!(outcome, ReplayOutcome::Completed);
-        assert_eq!(fetch_calls, expected_fetches);
-        assert_eq!(progress_calls, expected_fetches);
-        assert_eq!(expected_next, high_idx);
-        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
-        assert_eq!(
-            stats.bytes,
-            (high_idx - low_idx) as u64 * bytes_per_entry as u64
-        );
-    }
-}
-
 fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
@@ -576,6 +534,8 @@ impl kvengine::MetaIterator for RecoverHandler {
         let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
 
+        let mut dropped_regions = Vec::new();
+
         let mut peers_to_destroy = vec![];
         let mut region_ids_to_destroy = HashSet::default();
         let mut destroy_peer = |region_local_state, region_id, peer_id, shard_ver, parent_id| {
@@ -597,6 +557,58 @@ impl kvengine::MetaIterator for RecoverHandler {
                     return Err(kvengine::Error::ErrOpen(e.to_string()));
                 }
                 assert_eq!(region_id, cs.shard_id);
+
+                if let Some(threshold) = self.recover_skip_replay_threshold {
+                    let raft_state_key = raft_state_key(cs.shard_ver);
+                    let raft_state_val = self.rf_engine.get_state(peer_id, raft_state_key.chunk());
+                    if let Some(raft_state_val) = raft_state_val {
+                        let mut raft_state = RaftState::default();
+                        raft_state.unmarshal(raft_state_val.as_ref());
+                        let preprocessed_index = raft_state.last_preprocessed_index;
+                        if let Some(snap) = kvenginepb::get_any_snap_from_changeset(&cs) {
+                            let persisted = snap.data_sequence;
+                            let gap = preprocessed_index.saturating_sub(persisted);
+                            if gap > threshold {
+                                let region_local_state = load_region_state(
+                                    &self.rf_engine,
+                                    peer_id,
+                                    cs.shard_ver,
+                                )
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "{}:{}:{} failed to get region state, state key {:?}",
+                                        store_id,
+                                        region_id,
+                                        cs.shard_ver,
+                                        region_state_key(cs.shard_ver),
+                                    );
+                                });
+                                warn!(
+                                    "region {} dropped on huge kvengine recovery gap",
+                                    region_id;
+                                    "peer_id" => peer_id,
+                                    "persisted" => persisted,
+                                    "preprocessed" => preprocessed_index,
+                                    "gap" => gap,
+                                    "threshold" => threshold,
+                                );
+                                crate::store::metrics::STORE_RECOVER_DROPPED_PEERS_TOTAL
+                                    .with_label_values(&["huge_gap"])
+                                    .inc();
+                                dropped_regions.push(region_id);
+                                let parent_id = cs.has_parent().then(|| cs.get_parent().shard_id);
+                                destroy_peer(
+                                    region_local_state,
+                                    region_id,
+                                    peer_id,
+                                    cs.shard_ver,
+                                    parent_id,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
@@ -731,6 +743,23 @@ impl kvengine::MetaIterator for RecoverHandler {
         if !wb.is_empty() {
             self.rf_engine.write(wb).unwrap();
         }
+
+        if !dropped_regions.is_empty() {
+            // Avoid producing an extremely large log line when many regions are dropped.
+            const MAX_LOGGED: usize = 128;
+            let mut logged = dropped_regions.clone();
+            let truncated = logged.len() > MAX_LOGGED;
+            if truncated {
+                logged.truncate(MAX_LOGGED);
+            }
+            warn!(
+                "store {} dropped peers on huge recovery gap",
+                store_id;
+                "count" => dropped_regions.len(),
+                "regions" => ?logged,
+                "truncated" => truncated,
+            );
+        }
         Ok(())
     }
 
@@ -763,4 +792,246 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::MetaIterator;
+    use kvproto::{
+        metapb,
+        raft_serverpb::{PeerState, RegionLocalState, StoreIdent},
+    };
+    use protobuf::Message;
+    use rfengine::RfEngineConfig;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn test_replay_in_chunks_splits_large_range() {
+        let low_idx = 1;
+        let high_idx = 101;
+        let bytes_per_entry = 1024;
+        let max_fetch_size = 4 * 1024;
+        let expected_fetches = 25;
+
+        let mut fetch_calls = 0;
+        let mut progress_calls = 0;
+        let mut expected_next = low_idx;
+
+        let (outcome, stats) = replay_in_chunks(
+            low_idx,
+            high_idx,
+            max_fetch_size,
+            |low, high, max_size, buf| {
+                fetch_calls += 1;
+                assert!(high > low);
+                let max_entries = (max_size / bytes_per_entry).max(1) as u64;
+                let remaining = high - low;
+                let n = remaining.min(max_entries);
+
+                for i in 0..n {
+                    let mut e = eraftpb::Entry::default();
+                    e.index = low + i;
+                    e.term = 1;
+                    e.entry_type = eraftpb::EntryType::EntryNormal;
+                    e.data = vec![0; bytes_per_entry].into();
+                    buf.push(e);
+                }
+                Ok(())
+            },
+            |entries| {
+                assert!(!entries.is_empty());
+                assert_eq!(entries.first().unwrap().get_index(), expected_next);
+                expected_next = entries.last().unwrap().get_index() + 1;
+                Ok(ApplyOutcome::Continue)
+            },
+            |_next_idx, _target_idx, _stats| {
+                progress_calls += 1;
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        assert_eq!(fetch_calls, expected_fetches);
+        assert_eq!(progress_calls, expected_fetches);
+        assert_eq!(expected_next, high_idx);
+        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
+        assert_eq!(
+            stats.bytes,
+            (high_idx - low_idx) as u64 * bytes_per_entry as u64
+        );
+    }
+
+    #[test]
+    fn test_meta_iter_drop_peer_on_huge_gap() {
+        let tmp_dir = TempDir::new().unwrap();
+        let data_dir = tmp_dir.path();
+
+        let mut rfengine_cfg = RfEngineConfig::default();
+        rfengine_cfg.wal_sync_dir = format!("{}/wal", data_dir.display());
+        rfengine_cfg.wal_secondary_dir = format!("{}/wal2", data_dir.display());
+
+        let rf_engine = rfengine::RfEngine::open(
+            data_dir.join("rfengine").as_path(),
+            &rfengine_cfg,
+            Some(data_dir),
+            None,
+        )
+        .unwrap();
+
+        // Ensure RecoverHandler uses store_id=1 so it won't destroy the peer
+        // for "store not found in region peers".
+        let mut ident = StoreIdent::default();
+        ident.set_store_id(1);
+        rfengine::save_store_ident(&rf_engine, &ident);
+
+        let region_id = 1;
+        let peer_id = 1;
+        let shard_ver = 1;
+
+        // Prepare persisted kvengine metadata (data_sequence is the persisted index).
+        let mut cs = kvengine::meta::new_change_set(region_id, shard_ver);
+        let snap = cs.mut_snapshot();
+        snap.set_outer_end(kvengine::meta::GLOBAL_SHARD_END_KEY.to_vec());
+        snap.set_data_sequence(10);
+
+        // Prepare region local state.
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.mut_region_epoch().set_version(shard_ver);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(peer_id);
+        peer.set_store_id(1);
+        region.mut_peers().push(peer);
+        let mut region_local_state = RegionLocalState::default();
+        region_local_state.set_region(region);
+        region_local_state.set_state(PeerState::Normal);
+
+        // Prepare raft state with a very large preprocessed index.
+        let mut raft_state = crate::store::RaftState::default();
+        raft_state.set_last_preprocessed_index(1_000_000);
+
+        let cs_bytes = cs.write_to_bytes().unwrap();
+        let region_state_key = rfengine::region_state_key(shard_ver);
+        let raft_state_key = rfengine::raft_state_key(shard_ver);
+        let region_state_bytes = region_local_state.write_to_bytes().unwrap();
+        let raft_state_bytes = raft_state.marshal();
+
+        let mut wb = rfengine::WriteBatch::new();
+        wb.set_state(peer_id, region_id, rfengine::KV_ENGINE_META_KEY, &cs_bytes);
+        wb.set_state(
+            peer_id,
+            region_id,
+            region_state_key.chunk(),
+            &region_state_bytes,
+        );
+        wb.set_state(
+            peer_id,
+            region_id,
+            raft_state_key.chunk(),
+            raft_state_bytes.chunk(),
+        );
+        rf_engine.write(wb).unwrap();
+
+        let mut recoverer = RecoverHandler::new(rf_engine.clone(), 32 * 1024 * 1024, Some(100));
+
+        let mut yielded = Vec::new();
+        recoverer.iterate(|cs| yielded.push(cs)).unwrap();
+
+        // Dropped peers should not be yielded to kvengine meta iterator.
+        assert!(yielded.is_empty());
+
+        // Peer should be tombstoned and kvengine meta cleared.
+        let state = rf_engine.load_region_state(peer_id, shard_ver).unwrap();
+        assert_eq!(state.get_state(), PeerState::Tombstone);
+        assert!(
+            rf_engine
+                .get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_recover_skip_replay_on_huge_gap() {
+        let tmp_dir = TempDir::new().unwrap();
+        let data_dir = tmp_dir.path();
+
+        let mut rfengine_cfg = RfEngineConfig::default();
+        rfengine_cfg.wal_sync_dir = format!("{}/wal", data_dir.display());
+        rfengine_cfg.wal_secondary_dir = format!("{}/wal2", data_dir.display());
+
+        let rf_engine = rfengine::RfEngine::open(
+            data_dir.join("rfengine").as_path(),
+            &rfengine_cfg,
+            Some(data_dir),
+            None,
+        )
+        .unwrap();
+
+        let mut ident = StoreIdent::default();
+        ident.set_store_id(1);
+        rfengine::save_store_ident(&rf_engine, &ident);
+
+        let region_id = 1;
+        let peer_id = 1;
+        let shard_ver = 1;
+
+        // Region local state with this store as a member.
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.mut_region_epoch().set_version(shard_ver);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(peer_id);
+        peer.set_store_id(1);
+        region.mut_peers().push(peer);
+        let mut region_local_state = RegionLocalState::default();
+        region_local_state.set_region(region);
+        region_local_state.set_state(PeerState::Normal);
+
+        // Raft state indicates a very large preprocessed index.
+        let mut raft_state = crate::store::RaftState::default();
+        raft_state.set_last_preprocessed_index(1_000_000);
+        let region_state_key = rfengine::region_state_key(shard_ver);
+        let raft_state_key = rfengine::raft_state_key(shard_ver);
+
+        let region_state_bytes = region_local_state.write_to_bytes().unwrap();
+        let raft_state_bytes = raft_state.marshal();
+
+        // Persist required rfengine states. Note we intentionally do NOT write
+        // any raft log entries, so if recovery does not skip replay it will
+        // fail when trying to fetch entries.
+        let mut wb = rfengine::WriteBatch::new();
+        wb.set_state(
+            peer_id,
+            region_id,
+            region_state_key.chunk(),
+            &region_state_bytes,
+        );
+        wb.set_state(
+            peer_id,
+            region_id,
+            raft_state_key.chunk(),
+            raft_state_bytes.chunk(),
+        );
+        rf_engine.write(wb).unwrap();
+
+        let recoverer = RecoverHandler::new(rf_engine, 32 * 1024 * 1024, Some(100));
+
+        // Create a minimal kvengine shard to pass applied state.
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let shard = test_engine.get_shard(region_id).unwrap();
+        shard.set_property(crate::store::TERM_KEY, &1u64.to_le_bytes());
+
+        let mut initial = kvengine::meta::new_change_set(region_id, shard_ver);
+        let snap = initial.mut_snapshot();
+        snap.set_outer_end(kvengine::meta::GLOBAL_SHARD_END_KEY.to_vec());
+        snap.set_data_sequence(0);
+        let meta = kvengine::meta::ShardMeta::new(test_engine.get_engine_id(), &initial);
+
+        let mut ctx = ApplyContext::new(test_engine.clone(), None, None);
+        recoverer
+            .recover_with_apply_ctx(&mut ctx, &shard, &meta)
+            .unwrap();
+    }
 }

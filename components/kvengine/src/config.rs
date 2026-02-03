@@ -5,7 +5,7 @@ use std::{
     error::Error,
 };
 
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     ia::util::IaConfig,
@@ -126,6 +126,29 @@ pub struct Config {
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+    /// If set, kvengine tries to flush pending immutable memtables during a
+    /// graceful shutdown and waits for up to the specified duration.
+    ///
+    /// This is a best-effort optimization intended for planned restarts to
+    /// reduce the amount of raft logs that must be replayed on the next start.
+    ///
+    /// If set to `None`, the feature is disabled.
+    pub flush_on_shutdown_timeout: Option<ReadableDuration>,
+
+    /// If set, the local peer is marked tombstone during startup and removed
+    /// from this store when the replay gap exceeds this threshold.
+    ///
+    /// The gap is calculated as `preprocessed_index - applied_index`.
+    ///
+    /// This is an aggressive escape hatch: it avoids blocking startup on
+    /// synchronous replay by dropping the peer and relying on PD to schedule a
+    /// new peer later (initialized via snapshot from the leader).
+    ///
+    /// If set to `None`, the behavior is disabled.
+    pub recover_skip_replay_threshold: Option<u64>,
+
+    /// The maximum size of a fetch request for recovery.
+    pub recover_fetch_max_size: ReadableSize,
 }
 
 impl Default for Config {
@@ -162,6 +185,9 @@ impl Default for Config {
             build_columnar: false,
             read_columnar: false,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
+            flush_on_shutdown_timeout: None,
+            recover_skip_replay_threshold: None,
+            recover_fetch_max_size: ReadableSize::mb(32),
         }
     }
 }
@@ -181,6 +207,11 @@ impl Config {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
         }
+
+        if self.recover_skip_replay_threshold == Some(0) {
+            return Err("kvengine.recover-skip-replay-threshold must be > 0 when set".into());
+        }
+
         Ok(())
     }
 

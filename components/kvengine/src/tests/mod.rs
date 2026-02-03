@@ -226,6 +226,46 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+#[test]
+fn test_flush_pending_memtables_on_shutdown_drains() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    let min_blob_size = engine.opts.blob_table_build_options.min_blob_size;
+
+    // Create enough switched memtables so that there is an immutable memtable
+    // backlog when shutdown flush begins.
+    let mut i = 0;
+    while engine.get_shard_stat(1).mem_table_count <= 1 && i < 2000 {
+        let key = i_to_key(i as i32, min_blob_size);
+        let big_val = vec![b'x'; 8 * 1024];
+        let mut wb = WriteBatch::new(1);
+        for cf in 0..3 {
+            let version = if cf == 1 { 0 } else { 1 };
+            wb.put(cf, key.as_bytes(), &big_val, 0, &[], version);
+        }
+        // Force switch so we keep accumulating immutable memtables.
+        wb.set_switch_mem_table();
+        write_data(wb, &applier_tx);
+        i += 1;
+    }
+
+    let stats_before = engine.get_shard_stat(1);
+    assert!(
+        stats_before.mem_table_count > 1,
+        "expected pending immutable memtables, got {:?}",
+        stats_before
+    );
+
+    engine.flush_pending_memtables_on_shutdown(Duration::from_secs(10));
+
+    let stats_after = engine.get_shard_stat(1);
+    assert_eq!(
+        stats_after.mem_table_count, 1,
+        "expected all immutable memtables flushed, got {:?}",
+        stats_after
+    );
+}
+
 // This test case construct a LSM tree and trigger a particular compaction to
 // verify deleted entry will not reappear after the compaction.
 // In the LSM true, L3 contains data, L2 contains tombstone, L1 contains data.

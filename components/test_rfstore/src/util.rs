@@ -66,7 +66,11 @@ pub fn create_test_engine(
     )
     .unwrap();
 
-    let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+    let recoverer = rfstore::store::RecoverHandler::new(
+        rf_engine.clone(),
+        cfg.kvengine.recover_fetch_max_size.0 as usize,
+        cfg.kvengine.recover_skip_replay_threshold,
+    );
     let mut meta_iter = recoverer.clone();
     // TODO: This feature is risky when multiple stores are shut down improperly
     // if let Some(region_ids) = get_store_regions(pd.clone(), conf,
