@@ -33,7 +33,7 @@ use crate::{
     Error, ReplicationWorkerConfig, Result, WalConfig,
     error::{error_is_force_advance_eligible, error_label},
     metrics::*,
-    util::send_request_to_store_with_writer,
+    util::{WriterWritePolicy, send_request_to_store_with_writer},
     wal::{
         FetchWalError, StoreLag, StoreWalProgresses, WalTarget, WalTargetFetcher,
         WalTargetFetcherHandle, WalTargetReceiver, wal_target_channel,
@@ -375,6 +375,7 @@ impl WalFetcherIo for RealWalFetcherIo {
             req,
             self.inner.http_client.as_ref(),
             FETCH_WAL_TIMEOUT,
+            WriterWritePolicy::Blocking,
             || {
                 let obj = create_temp_wal_spool_object(&cache_dir, store_id, epoch_id, start_off)?;
                 Ok(TempLocalObjectWriter::new(obj))
