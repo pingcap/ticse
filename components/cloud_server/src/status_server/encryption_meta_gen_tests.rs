@@ -11,10 +11,10 @@ use protobuf::Message;
 use security::GetSecurityManager;
 use txn_types::TimeStamp;
 
-use super::{
-    DeriveResult, EncryptionMetaGenMode, EncryptionMetaGenRequest, EncryptionMetaGenResponse,
-    StatusServer,
+use super::encryption_meta::{
+    self, parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode,
 };
+use super::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
 
 struct TestPdClient {
     next_tso: AtomicU64,
@@ -63,9 +63,8 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
     let pd_client = Arc::new(TestPdClient::new(1000));
     let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
 
-    let err = match block_on(StatusServer::derive_rotate_data_key(
+    let err = match block_on(encryption_meta::derive_rotate_data_key(
         None,
-        1,
         None,
         &encryption_key_manager,
         &pd_client_dyn,
@@ -80,20 +79,13 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
 
 #[test]
 fn test_rotate_data_key_keyspace_mismatch_does_not_allocate_tso() {
-    let encryption_key_manager = EncryptionKeyManager::new();
     let pd_client = Arc::new(TestPdClient::new(1000));
-    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
 
     let mut meta = kvenginepb::EncryptionMeta::default();
     meta.keyspace_id = 1;
 
-    let err = match block_on(StatusServer::derive_rotate_data_key(
-        Some(meta_bytes(&meta)),
-        2,
-        None,
-        &encryption_key_manager,
-        &pd_client_dyn,
-    )) {
+    // keyspace_id validation now happens in parse_and_validate_meta
+    let err = match parse_and_validate_meta(Some(meta_bytes(&meta)), 2) {
         Ok(_) => panic!("expected bad_request error"),
         Err(err) => err,
     };
@@ -115,9 +107,8 @@ fn test_rotate_data_key_skip_does_not_allocate_tso() {
     meta.mut_current()
         .set_created_at(tikv_util::time::UnixSecs::now().into_inner());
 
-    let res = match block_on(StatusServer::derive_rotate_data_key(
-        Some(meta_bytes(&meta)),
-        1,
+    let res = match block_on(encryption_meta::derive_rotate_data_key(
+        Some(meta),
         Some(u64::MAX),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -159,9 +150,8 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
     let old_data_key_id = base_meta.get_current().get_data_key_id();
     let old_file_id = base_meta.get_current().get_file_id();
 
-    let res = match block_on(StatusServer::derive_rotate_data_key(
-        Some(meta_bytes(&base_meta)),
-        keyspace_id,
+    let res = match block_on(encryption_meta::derive_rotate_data_key(
+        Some(base_meta),
         Some(0),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -201,8 +191,11 @@ fn test_enable_cmek_conflict_does_not_allocate_tso() {
     let pd_client = Arc::new(TestPdClient::new(2000));
     let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
 
-    let err = match block_on(StatusServer::derive_enable_cmek(
-        Some(Bytes::from_static(b"existing")),
+    // Create a dummy existing meta to trigger conflict
+    let existing_meta = kvenginepb::EncryptionMeta::default();
+
+    let err = match block_on(encryption_meta::derive_enable_cmek(
+        Some(existing_meta),
         1,
         "cmek".to_string(),
         "test".to_string(),
@@ -226,7 +219,7 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
     let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
 
     let keyspace_id = 7;
-    let res = match block_on(StatusServer::derive_enable_cmek(
+    let res = match block_on(encryption_meta::derive_enable_cmek(
         None,
         keyspace_id,
         "test-cmek-key".to_string(),

@@ -1,5 +1,6 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod encryption_meta;
 mod profile;
 
 use std::{
@@ -143,89 +144,8 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EncryptionMetaGenRequest {
-    pub keyspace_id: u32,
-    pub region_id: u64,
-    #[serde(flatten)]
-    pub mode: EncryptionMetaGenMode,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum EncryptionMetaGenMode {
-    RotateDataKey {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_data_key_age: Option<u64>,
-    },
-    EnableCmek {
-        cmek_id: String,
-        vendor: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        region: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        endpoint: Option<String>,
-    },
-}
-
-impl Default for EncryptionMetaGenMode {
-    fn default() -> Self {
-        EncryptionMetaGenMode::RotateDataKey {
-            max_data_key_age: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EncryptionMetaGenResponse {
-    pub file_id: u64,
-    pub data_key_id: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rotated: Option<bool>,
-}
-
-enum DeriveResult {
-    /// New meta needs to be uploaded to S3.
-    NewMeta {
-        meta: kvenginepb::EncryptionMeta,
-        file_id: u64,
-        data_key_id: u32,
-        rotated: Option<bool>,
-    },
-    /// Rotation skipped due to max_data_key_age check.
-    Skipped { file_id: u64, data_key_id: u32 },
-}
-
-/// Error during meta derivation, with HTTP status code.
-struct DeriveError {
-    status: StatusCode,
-    message: String,
-}
-
-impl DeriveError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, message)
-    }
-
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    fn conflict(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, message)
-    }
-
-    fn internal(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-    }
-}
+pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
+use encryption_meta::{parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode};
 
 pub struct StatusServer {
     thread_pool: Runtime,
@@ -1782,12 +1702,20 @@ impl StatusServer {
         }
 
         let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
+
+        let existing_meta = match parse_and_validate_meta(existing_meta_bytes, request.keyspace_id)
+        {
+            Ok(meta) => meta,
+            Err(e) => {
+                return Ok(make_response(e.status, e.message));
+            }
+        };
+
         let encryption_key_manager = engine.get_encryption_key_manager();
         let result = match request.mode {
             EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
-                Self::derive_rotate_data_key(
-                    existing_meta_bytes,
-                    request.keyspace_id,
+                encryption_meta::derive_rotate_data_key(
+                    existing_meta,
                     max_data_key_age,
                     encryption_key_manager.as_ref(),
                     &pd_client,
@@ -1800,8 +1728,8 @@ impl StatusServer {
                 region,
                 endpoint,
             } => {
-                Self::derive_enable_cmek(
-                    existing_meta_bytes,
+                encryption_meta::derive_enable_cmek(
+                    existing_meta,
                     request.keyspace_id,
                     cmek_id,
                     vendor,
@@ -1867,135 +1795,6 @@ impl StatusServer {
                     .unwrap())
             }
         }
-    }
-
-    async fn derive_rotate_data_key(
-        existing_meta_bytes: Option<bytes::Bytes>,
-        keyspace_id: u32,
-        max_data_key_age: Option<u64>,
-        encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
-        pd_client: &Arc<dyn PdClient>,
-    ) -> std::result::Result<DeriveResult, DeriveError> {
-        let encryption_meta_bytes = existing_meta_bytes
-            .ok_or_else(|| DeriveError::not_found("encryption meta not found in shard"))?;
-
-        let mut meta = kvenginepb::EncryptionMeta::default();
-        meta.merge_from_bytes(&encryption_meta_bytes).map_err(|e| {
-            DeriveError::internal(format!("failed to parse encryption meta: {}", e))
-        })?;
-
-        // Validate keyspace_id consistency between request and existing meta
-        if meta.keyspace_id != keyspace_id {
-            return Err(DeriveError::bad_request(format!(
-                "keyspace_id mismatch: request={}, meta={}",
-                keyspace_id, meta.keyspace_id
-            )));
-        }
-
-        // Check max_data_key_age: skip rotation if current key is not old enough
-        if let Some(max_age) = max_data_key_age {
-            let current_created_at = meta.get_current().get_created_at();
-            let now = tikv_util::time::UnixSecs::now().into_inner();
-            let age = now.saturating_sub(current_created_at);
-            if age < max_age {
-                return Ok(DeriveResult::Skipped {
-                    file_id: meta.get_current().get_file_id(),
-                    data_key_id: meta.get_current().get_data_key_id(),
-                });
-            }
-        }
-
-        let master_key = encryption_key_manager
-            .get_or_decrypt_master_key(&meta)
-            .map_err(|e| DeriveError::internal(format!("failed to decrypt master key: {}", e)))?;
-
-        // Generate new data key with unique ID check
-        let new_data_key = loop {
-            let key = master_key.generate_encryption_key();
-            if !meta.get_data_keys().contains_key(&key.get_key_id()) {
-                break key;
-            }
-        };
-
-        let mut data_key = kvenginepb::DataKey::new();
-        data_key.set_ciphertext(new_data_key.export());
-        meta.mut_data_keys()
-            .insert(new_data_key.get_key_id(), data_key);
-
-        let old_epoch = meta.get_current().clone();
-        meta.mut_history().push(old_epoch);
-
-        let file_id = pd_client
-            .batch_get_tso(1)
-            .await
-            .map_err(|e| DeriveError::internal(format!("failed to get tso: {}", e)))?
-            .into_inner();
-
-        let mut current = kvenginepb::EncryptionEpoch::default();
-        current.set_file_id(file_id);
-        current.set_data_key_id(new_data_key.get_key_id());
-        current.set_created_at(tikv_util::time::UnixSecs::now().into_inner());
-        meta.set_current(current);
-
-        Ok(DeriveResult::NewMeta {
-            meta,
-            file_id,
-            data_key_id: new_data_key.get_key_id(),
-            rotated: Some(true),
-        })
-    }
-
-    async fn derive_enable_cmek(
-        existing_meta_bytes: Option<bytes::Bytes>,
-        keyspace_id: u32,
-        cmek_id: String,
-        vendor: String,
-        region: Option<String>,
-        endpoint: Option<String>,
-        encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
-        pd_client: &Arc<dyn PdClient>,
-    ) -> std::result::Result<DeriveResult, DeriveError> {
-        // Check if shard already has encryption meta
-        if existing_meta_bytes.is_some() {
-            return Err(DeriveError::conflict(
-                "encryption meta already exists for this shard",
-            ));
-        }
-
-        // Build encryption config
-        let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some(cmek_id),
-            vendor: Some(vendor),
-            region,
-            endpoint,
-        };
-
-        let file_id = pd_client
-            .batch_get_tso(1)
-            .await
-            .map_err(|e| DeriveError::internal(format!("failed to get tso: {}", e)))?
-            .into_inner();
-
-        // Build encryption meta using the rfstore helper
-        let rt = encryption_key_manager.get_runtime().clone();
-        let meta = rfstore::store::worker::build_encryption_meta(
-            keyspace_id,
-            file_id,
-            &encryption_cfg,
-            &rt,
-        )
-        .await
-        .map_err(|e| DeriveError::internal(format!("failed to build encryption meta: {}", e)))?;
-
-        let data_key_id = meta.get_current().get_data_key_id();
-
-        Ok(DeriveResult::NewMeta {
-            meta,
-            file_id,
-            data_key_id,
-            rotated: None,
-        })
     }
 
     async fn backup_rfengine(
