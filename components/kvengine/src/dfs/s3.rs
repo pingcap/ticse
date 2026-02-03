@@ -30,7 +30,12 @@ use rusoto_s3::{
     CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
     ListObjectsV2Error, PutObjectError,
 };
-use tikv_util::{box_join_err, errors::BoxError, sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    box_join_err,
+    errors::BoxError,
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
@@ -178,16 +183,19 @@ impl S3Fs {
     }
 
     pub fn new_from_config(conf: Config) -> Self {
-        Self::new(
-            conf.prefix,
+        let speed_limiter = super::build_speed_limiter(conf.max_throughput);
+        let core = Arc::new(S3FsCore::new_with_speed_limiter(
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
             conf.s3_region,
             conf.s3_bucket,
+            conf.prefix,
             conf.conn_options,
             conf.read_only,
-        )
+            speed_limiter,
+        ));
+        Self { core }
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -225,6 +233,7 @@ pub struct S3FsCore {
     virtual_host: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
+    speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
 }
 
@@ -283,6 +292,24 @@ impl S3FsCore {
         Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only)
     }
 
+    fn new_with_speed_limiter(
+        endpoint: String,
+        key_id: String,
+        secret_key: String,
+        region: String,
+        bucket: String,
+        prefix: String,
+        options: ConnOptions,
+        read_only: bool,
+        speed_limiter: Option<Limiter>,
+    ) -> Self {
+        let mut core = Self::new(
+            endpoint, key_id, secret_key, region, bucket, prefix, options, read_only,
+        );
+        core.speed_limiter = speed_limiter;
+        core
+    }
+
     pub fn new_with_s3_client(
         s3c: rusoto_core::Client,
         endpoint: String,
@@ -330,6 +357,7 @@ impl S3FsCore {
             virtual_host,
             opts: options,
             read_only,
+            speed_limiter: None,
             verifier: OperationVerifier::new(1000),
         }
     }
@@ -782,6 +810,9 @@ impl S3FsCore {
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
+            if let Some(speed_limiter) = self.speed_limiter.as_ref() {
+                speed_limiter.consume(chunk.len()).await;
+            }
         }
         if cap > 0 && read_len != cap {
             warn!("content length mismatch";

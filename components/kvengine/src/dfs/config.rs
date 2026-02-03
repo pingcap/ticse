@@ -2,7 +2,7 @@
 
 use std::{env, error::Error, time::Duration};
 
-use tikv_util::config::ReadableDuration;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -11,6 +11,11 @@ pub struct Config {
     pub backend: String,
 
     pub prefix: String,
+
+    /// Global throughput limit (bytes/sec) for DFS reads.
+    ///
+    /// Set to 0 to disable (unlimited).
+    pub max_throughput: ReadableSize,
 
     pub s3_endpoint: String,
 
@@ -41,6 +46,7 @@ impl Default for Config {
         Self {
             backend: "s3".to_string(),
             prefix: "".to_string(),
+            max_throughput: ReadableSize(0),
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),

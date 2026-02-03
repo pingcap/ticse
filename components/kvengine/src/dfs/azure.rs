@@ -23,7 +23,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use futures::StreamExt;
 use http::StatusCode;
-use tikv_util::time::Instant;
+use tikv_util::time::{Instant, Limiter};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
@@ -47,7 +47,8 @@ pub struct AzureFs {
 
 impl AzureFs {
     pub fn new_from_config(conf: Config) -> Self {
-        let core = AzureFsCore::new(conf).unwrap_or_else(|err| {
+        let speed_limiter = super::build_speed_limiter(conf.max_throughput);
+        let core = AzureFsCore::new_with_speed_limiter(conf, speed_limiter).unwrap_or_else(|err| {
             panic!("failed to initialize azure dfs: {:?}", err);
         });
         Self {
@@ -70,6 +71,7 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
+    speed_limiter: Option<Limiter>,
 }
 
 impl AzureFsCore {
@@ -106,8 +108,18 @@ impl AzureFsCore {
             runtime: Some(runtime),
             read_only,
             opts: conn_options,
+            speed_limiter: None,
         };
         core.ensure_container();
+        Ok(core)
+    }
+
+    fn new_with_speed_limiter(
+        conf: Config,
+        speed_limiter: Option<Limiter>,
+    ) -> crate::dfs::Result<Self> {
+        let mut core = Self::new(conf)?;
+        core.speed_limiter = speed_limiter;
         Ok(core)
     }
 
@@ -369,6 +381,7 @@ impl AzureFsCore {
             writer.reserve_capacity(content_len);
             let mut body = response.data;
             let response_len = {
+                let speed_limiter = self.speed_limiter.as_ref();
                 let writer = &mut writer;
                 self.timeout_or_io_err(self.opts.read_body_timeout.0, async move {
                     let mut response_len = 0;
@@ -377,6 +390,9 @@ impl AzureFsCore {
                         writer.write_all(&chunk).map_err(|err| {
                             AzureError::message(ErrorKind::Io, format!("write_all: {}", err))
                         })?;
+                        if let Some(speed_limiter) = speed_limiter {
+                            speed_limiter.consume(chunk.len()).await;
+                        }
                     }
                     Ok(response_len)
                 })

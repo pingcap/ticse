@@ -11,7 +11,13 @@ use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
 use kvproto::cdcpb::ChangeDataRequest;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use tikv_util::{box_err, codec::bytes::decode_bytes, debug, error, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    codec::bytes::decode_bytes,
+    debug, error, info,
+    time::{Instant, Limiter},
+    warn,
+};
 use txn_types::TimeStamp;
 
 use crate::{Error, ticdc_util, ticdc_util::TiCdcError};
@@ -21,6 +27,7 @@ pub(crate) const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 async fn read_hyper_body_to_writer<W: ReservableWriter>(
     mut body: Body,
     timeout: Duration,
+    speed_limiter: Option<&Limiter>,
     mut writer: W,
     timeout_err: String,
 ) -> crate::Result<(W, u64 /* read_len */)> {
@@ -34,6 +41,9 @@ async fn read_hyper_body_to_writer<W: ReservableWriter>(
         writer
             .write_all(&chunk)
             .map_err(|e| -> Error { box_err!("write response body failed: {:?}", e) })?;
+        if let Some(speed_limiter) = speed_limiter {
+            speed_limiter.consume(chunk.len()).await;
+        }
     }
     writer
         .flush()
@@ -45,6 +55,7 @@ pub(crate) async fn send_request_to_store_with_writer<W, F>(
     req: Request<Body>,
     client: &HttpClient,
     timeout: Duration,
+    speed_limiter: Option<&Limiter>,
     build_writer: F,
 ) -> crate::Result<(StatusCode, W, u64 /* read_len */)>
 where
@@ -72,6 +83,7 @@ where
     let (writer, read_len) = read_hyper_body_to_writer(
         resp.into_body(),
         timeout,
+        speed_limiter,
         writer,
         format!("read response from {uri_str}"),
     )
@@ -84,9 +96,10 @@ pub(crate) async fn send_request_to_store(
     client: &HttpClient,
     timeout: Duration,
 ) -> crate::Result<(StatusCode, Bytes)> {
-    let (status, writer, _) =
-        send_request_to_store_with_writer(req, client, timeout, || Ok(BytesMut::new().writer()))
-            .await?;
+    let (status, writer, _) = send_request_to_store_with_writer(req, client, timeout, None, || {
+        Ok(BytesMut::new().writer())
+    })
+    .await?;
     Ok((status, writer.into_inner().freeze()))
 }
 
@@ -323,6 +336,7 @@ mod tests {
         let (writer, read_len) = read_hyper_body_to_writer(
             body,
             Duration::from_secs(5),
+            None,
             BytesMut::new().writer(),
             "read response body".to_string(),
         )
@@ -350,6 +364,7 @@ mod tests {
         let res = read_hyper_body_to_writer(
             body,
             Duration::from_millis(50),
+            None,
             writer,
             "read response body".to_string(),
         )
