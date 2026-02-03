@@ -10,47 +10,13 @@ use std::{sync::mpsc::sync_channel, thread, time::Duration};
 use kvproto::kvrpcpb::{self, Op};
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
-use test_cloud_server::{client::TxnMutations, util::RawRegion, ServerCluster};
+use test_cloud_server::{client::TxnMutations, util::scan_locks_from_storage, ServerCluster};
 use test_pd_client::PdClientExt;
-use tikv::storage::mvcc::CloudReader;
-use tikv_kv::{Engine, SnapContext, Snapshot};
 use tikv_util::{defer, info};
-use txn_types::{Key, Lock, LockType, PessimisticLock, WriteType};
+use txn_types::{Key, LockType, PessimisticLock, WriteType};
 
 use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
-
-fn scan_locks_from_storage(
-    cluster: &ServerCluster,
-    region: &RawRegion,
-    start_key: Option<&[u8]>,
-    end_key: Option<&[u8]>,
-    limit: usize,
-) -> (Vec<(Key, Lock)>, bool) {
-    let leader = cluster.leader_of_region(region.id).unwrap();
-    let mut raftkv = cluster
-        .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
-        .unwrap();
-    let snap_ctx = SnapContext {
-        pb_ctx: &kvrpcpb::Context {
-            region_id: region.id,
-            region_epoch: Some(region.epoch.clone()).into(),
-            peer: Some(leader.clone()).into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let snapshot = raftkv.snapshot(snap_ctx).unwrap();
-    let mut reader = CloudReader::new(snapshot.get_kvengine_snap().unwrap().clone(), false);
-    reader
-        .scan_locks_from_storage(
-            start_key.map(Key::from_raw).as_ref(),
-            end_key.map(Key::from_raw).as_ref(),
-            |_| true,
-            limit,
-        )
-        .unwrap()
-}
 
 /// Test basic in-memory pessimistic lock functionality.
 ///
