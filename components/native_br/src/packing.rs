@@ -148,6 +148,11 @@ impl PackContext {
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+        if config.dfs.backend == "azure" {
+            return Err(Error::Incompatible(
+                "Packing backup from Azure DFS is not supported yet.".to_string(),
+            ));
+        }
         let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let hnd = dfs.get_runtime().handle();
 
