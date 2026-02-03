@@ -874,11 +874,12 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
         cmd.env("FAIL_POINT", "1");
     }
 
-    // Pass through validation testing environment variables
+    // Pass through validation testing and debugging environment variables
     for var in [
         "INJECT_DATA_LOSS",
         "INJECT_PHANTOM_WRITE",
         "INJECT_VALUE_MISMATCH",
+        "RUST_BACKTRACE",
     ] {
         if let Ok(val) = std::env::var(var) {
             cmd.env(var, val);
