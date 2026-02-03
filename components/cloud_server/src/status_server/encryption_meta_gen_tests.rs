@@ -11,10 +11,10 @@ use protobuf::Message;
 use security::GetSecurityManager;
 use txn_types::TimeStamp;
 
-use super::encryption_meta::{
-    self, parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode,
+use super::{
+    encryption_meta::{self, parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode},
+    EncryptionMetaGenRequest, EncryptionMetaGenResponse,
 };
-use super::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
 
 struct TestPdClient {
     next_tso: AtomicU64,

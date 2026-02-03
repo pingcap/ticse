@@ -102,9 +102,8 @@ pub fn parse_and_validate_meta(
     };
 
     let mut meta = kvenginepb::EncryptionMeta::default();
-    meta.merge_from_bytes(&bytes).map_err(|e| {
-        DeriveError::internal(format!("failed to parse encryption meta: {}", e))
-    })?;
+    meta.merge_from_bytes(&bytes)
+        .map_err(|e| DeriveError::internal(format!("failed to parse encryption meta: {}", e)))?;
 
     if meta.keyspace_id != keyspace_id {
         return Err(DeriveError::bad_request(format!(
@@ -212,9 +211,12 @@ pub async fn derive_enable_cmek(
 
     // Build encryption meta using the rfstore helper
     let rt = encryption_key_manager.get_runtime().clone();
-    let meta = rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, &rt)
-        .await
-        .map_err(|e| DeriveError::internal(format!("failed to build encryption meta: {}", e)))?;
+    let meta =
+        rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, &rt)
+            .await
+            .map_err(|e| {
+                DeriveError::internal(format!("failed to build encryption meta: {}", e))
+            })?;
 
     let data_key_id = meta.get_current().get_data_key_id();
 
