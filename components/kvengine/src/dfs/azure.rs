@@ -27,11 +27,12 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    Dfs, Error, Options, ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
+    Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options,
+    ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
     STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
     StorageClass,
     config::{AzureConfig, Config, ConnOptions},
-    metrics::*,
+    get_file_type_from_key,
 };
 
 #[cfg(test)]
@@ -338,6 +339,7 @@ impl AzureFsCore {
         F: Fn() -> std::io::Result<W> + 'static,
     {
         let start_time = Instant::now_coarse();
+        let file_type = get_file_type_from_key(&key);
         let range = self.get_range(&key, opts).await?;
         let blob_client = self.blob_client(&key);
         let builder = if let Some(range) = range {
@@ -400,12 +402,15 @@ impl AzureFsCore {
             return Err(Error::Other(format!("azure get error: {}", err)));
         }
 
-        KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["read"])
+        KVENGINE_DFS_THROUGHPUT
+            .azure
+            .get
+            .get(MetricsFileType::from(file_type))
             .inc_by(read_len);
-        KVENGINE_DFS_LATENCY_VEC
-            .with_label_values(&["read"])
-            .observe(start_time.saturating_elapsed().as_millis() as f64);
+        KVENGINE_DFS_LATENCY
+            .get
+            .get(MetricsFileType::from(file_type))
+            .observe(start_time.saturating_elapsed().as_secs_f64());
         Ok((writer, read_len))
     }
 
@@ -419,6 +424,7 @@ impl AzureFsCore {
             return Err(Error::ReadOnly);
         }
         let start_time = Instant::now_coarse();
+        let file_type = get_file_type_from_key(&key);
         let data_len = data.len();
         let data_mb = data_len as u32 / (1024 * 1024);
         let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
@@ -432,12 +438,15 @@ impl AzureFsCore {
             .await;
         match result {
             Ok(_) => {
-                KVENGINE_DFS_THROUGHPUT_VEC
-                    .with_label_values(&["write"])
+                KVENGINE_DFS_THROUGHPUT
+                    .azure
+                    .put
+                    .get(MetricsFileType::from(file_type))
                     .inc_by(data_len as u64);
-                KVENGINE_DFS_LATENCY_VEC
-                    .with_label_values(&["write"])
-                    .observe(start_time.saturating_elapsed().as_millis() as f64);
+                KVENGINE_DFS_LATENCY
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .observe(start_time.saturating_elapsed().as_secs_f64());
                 Ok(())
             }
             Err(err) => Err(Error::Other(format!("azure put error: {}", err))),
