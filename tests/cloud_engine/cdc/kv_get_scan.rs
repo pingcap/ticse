@@ -1,0 +1,220 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{sync::Arc, time::Duration};
+
+use api_version::ApiV2;
+use cloud_worker::CloudWorker;
+use grpcio::{ChannelBuilder, EnvBuilder, Environment};
+use kvproto::{
+    kvrpcpb::{ApiVersion, Context, GetRequest, ScanRequest},
+    tikvpb::TikvClient,
+};
+use native_br::{backup, backup_worker};
+use pd_client::Config as PdConfig;
+use test_cloud_server::{
+    ServerClusterBuilder, alloc_node_id_vec,
+    client::{CommitAction, MutateOptions, PrewriteExt},
+    keyspace::make_row_key,
+    oss::prepare_dfs,
+    util::Mutation,
+};
+use test_util::{alloc_port, init_log_for_test};
+use tikv::config::TikvConfig;
+use tikv_util::config::ReadableDuration;
+
+const KEYSPACE_ID: u32 = 1;
+const TABLE_ID: i64 = 42;
+
+fn put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
+    Mutation {
+        op: kvproto::kvrpcpb::Op::Put,
+        key: key.into(),
+        value: value.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_replication_worker_kv_get_and_scan_no_local_shards() {
+    init_log_for_test();
+
+    let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_replication_worker_kv_get_scan_");
+
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd_server_cnt(1)
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pure_pd_client();
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let full_key = |i: u32| make_row_key(KEYSPACE_ID, TABLE_ID, format!("k{i:08}").as_bytes());
+    let prefix_len = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID).len();
+    let inner_key = |full: Vec<u8>| full[prefix_len..].to_vec();
+
+    client.put_kv(
+        0..3,
+        |i| full_key(i as u32),
+        |i| format!("v{i:08}").into_bytes(),
+    );
+    let committed_read_ts = client.get_ts().into_inner();
+
+    // Take an initial backup for replication worker to recover from.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        skip_keyspace_meta: true,
+        backup_delay: ReadableDuration::secs(1),
+        ..Default::default()
+    };
+    let backup_worker = backup_worker::BackupWorker::new(
+        backup_config,
+        pd_client.clone(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    rt.block_on(backup_worker.instant_backup())
+        .expect("instant_backup");
+
+    // Start a CloudWorker with replication worker enabled.
+    let worker_port = alloc_port();
+    let grpc_port = alloc_port();
+    let data_dir = tempfile::Builder::new()
+        .prefix("rep_worker_")
+        .tempdir()
+        .unwrap();
+
+    let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.addr = format!("127.0.0.1:{worker_port}");
+    worker_conf.pd = PdConfig::new(cluster.pd_endpoints().to_vec());
+    worker_conf.dfs = dfs_config.clone();
+    worker_conf.data_dir = data_dir.path().display().to_string();
+    worker_conf.replication_worker.enabled = true;
+    worker_conf.replication_worker.grpc_addr = format!("127.0.0.1:{grpc_port}");
+    worker_conf.replication_worker.advertise_addr =
+        worker_conf.replication_worker.grpc_addr.clone();
+    worker_conf.replication_worker.sync_interval = ReadableDuration::secs(60);
+    worker_conf.replication_worker.report_region_interval = ReadableDuration::secs(60);
+    worker_conf.replication_worker.merged_engine.mem_table_size = cluster.get_mem_table_size();
+
+    let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
+    worker.start();
+
+    let env: Arc<Environment> = Arc::new(EnvBuilder::new().cq_count(1).build());
+    let channel = ChannelBuilder::new(env)
+        .keepalive_time(Duration::from_secs(1))
+        .keepalive_timeout(Duration::from_secs(1))
+        .connect(&worker_conf.replication_worker.grpc_addr);
+    let tikv = TikvClient::new(channel);
+
+    let mut ctx = Context::default();
+    ctx.set_api_version(ApiVersion::V2);
+    ctx.set_keyspace_id(KEYSPACE_ID);
+    // Use a fake region id to ensure we don't rely on local shards.
+    ctx.set_region_id(987654321);
+
+    // kv_get should read from upstream and not require local shards.
+    let mut get_req = GetRequest::default();
+    get_req.set_context(ctx.clone());
+    get_req.set_key(inner_key(full_key(0)));
+    get_req.set_version(committed_read_ts);
+    let get_resp = tikv.kv_get(&get_req).unwrap();
+    assert!(
+        get_resp.get_region_error().get_message().is_empty(),
+        "region_error: {:?}",
+        get_resp.get_region_error()
+    );
+    assert!(!get_resp.get_not_found(), "kv_get unexpectedly not_found");
+    assert_eq!(get_resp.get_value(), b"v00000000");
+
+    // kv_scan should trim the keyspace prefix in returned keys.
+    let scan_start_full = make_row_key(KEYSPACE_ID, TABLE_ID, &[]);
+    let scan_end_full = make_row_key(KEYSPACE_ID, TABLE_ID + 1, &[]);
+    let mut scan_req = ScanRequest::default();
+    scan_req.set_context(ctx.clone());
+    scan_req.set_start_key(inner_key(scan_start_full));
+    scan_req.set_end_key(inner_key(scan_end_full));
+    scan_req.set_limit(10);
+    scan_req.set_version(committed_read_ts);
+    let scan_resp = tikv.kv_scan(&scan_req).unwrap();
+    assert!(
+        scan_resp.get_region_error().get_message().is_empty(),
+        "region_error: {:?}",
+        scan_resp.get_region_error()
+    );
+    assert!(
+        scan_resp.get_error().get_retryable().is_empty()
+            && scan_resp.get_error().get_abort().is_empty(),
+        "scan key error: {:?}",
+        scan_resp.get_error()
+    );
+
+    let pairs = scan_resp.get_pairs();
+    assert_eq!(pairs.len(), 3, "pairs: {:?}", pairs);
+    for (i, pair) in pairs.iter().enumerate() {
+        assert_eq!(pair.get_key(), inner_key(full_key(i as u32)));
+        assert_eq!(pair.get_value(), format!("v{i:08}").as_bytes());
+    }
+
+    // Create a lock (prewrite without commit) on upstream and ensure kv_get/kv_scan
+    // return KeyError.
+    let lock_ttl = PrewriteExt {
+        lock_ttl: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let locked_full_key = full_key(100);
+    let locked_inner_key = inner_key(locked_full_key.clone());
+    let locked_start_ts = client.get_ts();
+    client
+        .prewrite_and_commit(
+            vec![put_mutation(locked_full_key, b"locked_value".to_vec())],
+            MutateOptions {
+                start_ts: Some(locked_start_ts),
+                commit_action: CommitAction::NoCommit,
+                ..Default::default()
+            },
+            lock_ttl,
+        )
+        .unwrap();
+    let locked_read_ts = client.get_ts().into_inner();
+
+    let mut locked_get_req = GetRequest::default();
+    locked_get_req.set_context(ctx.clone());
+    locked_get_req.set_key(locked_inner_key.clone());
+    locked_get_req.set_version(locked_read_ts);
+    let locked_get_resp = tikv.kv_get(&locked_get_req).unwrap();
+    assert!(
+        locked_get_resp.get_error().has_locked(),
+        "resp: {:?}",
+        locked_get_resp
+    );
+
+    let mut locked_end_key = locked_inner_key.clone();
+    locked_end_key.push(0);
+    let mut locked_scan_req = ScanRequest::default();
+    locked_scan_req.set_context(ctx);
+    locked_scan_req.set_start_key(locked_inner_key);
+    locked_scan_req.set_end_key(locked_end_key);
+    locked_scan_req.set_limit(10);
+    locked_scan_req.set_version(locked_read_ts);
+    let locked_scan_resp = tikv.kv_scan(&locked_scan_req).unwrap();
+    assert!(
+        locked_scan_resp.get_pairs().is_empty(),
+        "pairs: {:?}",
+        locked_scan_resp.get_pairs()
+    );
+    assert!(
+        locked_scan_resp.get_error().has_locked(),
+        "resp: {:?}",
+        locked_scan_resp
+    );
+
+    worker.shutdown();
+    cluster.stop();
+    oss.shutdown();
+}
