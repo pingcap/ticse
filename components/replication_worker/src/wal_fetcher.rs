@@ -289,11 +289,8 @@ impl RealWalFetcherIo {
         worker_dir: PathBuf,
         wal_config: &WalConfig,
     ) -> Self {
+        info!("create RealWalFetcherIo"; "config" => ?wal_config);
         let store_fetch_speed_limit = wal_fetch_speed_limit(wal_config.store_fetch_max_throughput);
-        info!(
-            "wal fetcher throughput limits";
-            "store_fetch_max_throughput_bytes_sec" => wal_config.store_fetch_max_throughput.0,
-        );
         Self {
             inner: Arc::new(RealWalFetcherIoInner {
                 pd,
@@ -307,12 +304,15 @@ impl RealWalFetcherIo {
         }
     }
 
-    fn store_fetch_limiter(&self, store_id: u64) -> Limiter {
+    fn store_fetch_limiter(&self, store_id: u64) -> Option<Limiter> {
+        let store_fetch_speed_limit = self.inner.store_fetch_speed_limit?;
         let mut store_limiters = self.inner.store_limiters.lock();
-        store_limiters
-            .entry(store_id)
-            .or_insert_with(|| build_wal_fetch_limiter(self.inner.store_fetch_speed_limit))
-            .clone()
+        Some(
+            store_limiters
+                .entry(store_id)
+                .or_insert_with(|| build_wal_fetch_limiter(store_fetch_speed_limit))
+                .clone(),
+        )
     }
 
     fn store_cache_dir(&self, store_id: u64) -> PathBuf {
@@ -368,7 +368,7 @@ struct RealWalFetcherIoInner {
     fs: Arc<dyn Dfs>,
     http_client: Arc<security::HttpClient>,
     worker_dir: PathBuf,
-    store_fetch_speed_limit: f64,
+    store_fetch_speed_limit: Option<f64>,
     store_limiters: Mutex<HashMap<u64, Limiter>>,
     wal_cache: Mutex<WalCache>,
 }
@@ -399,7 +399,7 @@ impl WalFetcherIo for RealWalFetcherIo {
             req,
             self.inner.http_client.as_ref(),
             FETCH_WAL_TIMEOUT,
-            Some(&store_limiter),
+            store_limiter.as_ref(),
             || {
                 let obj = create_temp_wal_spool_object(&cache_dir, store_id, epoch_id, start_off)?;
                 Ok(TempLocalObjectWriter::new(obj))
@@ -445,11 +445,11 @@ impl WalFetcherIo for RealWalFetcherIo {
     }
 }
 
-fn wal_fetch_speed_limit(max_throughput: tikv_util::config::ReadableSize) -> f64 {
+fn wal_fetch_speed_limit(max_throughput: tikv_util::config::ReadableSize) -> Option<f64> {
     if max_throughput.0 == 0 {
-        f64::INFINITY
+        None
     } else {
-        max_throughput.0 as f64
+        Some(max_throughput.0 as f64)
     }
 }
 

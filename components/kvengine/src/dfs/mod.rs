@@ -230,7 +230,7 @@ pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
     }
 }
 
-fn build_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> Option<Limiter> {
+fn build_read_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> Option<Limiter> {
     if max_throughput.0 == 0 {
         return None;
     }

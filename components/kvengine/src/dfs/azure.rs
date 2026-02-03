@@ -47,8 +47,7 @@ pub struct AzureFs {
 
 impl AzureFs {
     pub fn new_from_config(conf: Config) -> Self {
-        let speed_limiter = super::build_speed_limiter(conf.max_throughput);
-        let core = AzureFsCore::new_with_speed_limiter(conf, speed_limiter).unwrap_or_else(|err| {
+        let core = AzureFsCore::new(conf).unwrap_or_else(|err| {
             panic!("failed to initialize azure dfs: {:?}", err);
         });
         Self {
@@ -71,7 +70,7 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    speed_limiter: Option<Limiter>,
+    read_speed_limiter: Option<Limiter>,
 }
 
 impl AzureFsCore {
@@ -80,6 +79,7 @@ impl AzureFsCore {
             azure,
             mut prefix,
             read_only,
+            max_read_throughput: max_throughput,
             conn_options,
             ..
         } = conf;
@@ -102,24 +102,17 @@ impl AzureFsCore {
             prefix.push_str("default");
         }
 
+        let read_speed_limiter = super::build_read_speed_limiter(max_throughput);
+
         let core = Self {
             container_client,
             prefix,
             runtime: Some(runtime),
             read_only,
             opts: conn_options,
-            speed_limiter: None,
+            read_speed_limiter,
         };
         core.ensure_container();
-        Ok(core)
-    }
-
-    fn new_with_speed_limiter(
-        conf: Config,
-        speed_limiter: Option<Limiter>,
-    ) -> crate::dfs::Result<Self> {
-        let mut core = Self::new(conf)?;
-        core.speed_limiter = speed_limiter;
         Ok(core)
     }
 
@@ -381,7 +374,7 @@ impl AzureFsCore {
             writer.reserve_capacity(content_len);
             let mut body = response.data;
             let response_len = {
-                let speed_limiter = self.speed_limiter.as_ref();
+                let read_speed_limiter = self.read_speed_limiter.as_ref();
                 let writer = &mut writer;
                 self.timeout_or_io_err(self.opts.read_body_timeout.0, async move {
                     let mut response_len = 0;
@@ -390,8 +383,8 @@ impl AzureFsCore {
                         writer.write_all(&chunk).map_err(|err| {
                             AzureError::message(ErrorKind::Io, format!("write_all: {}", err))
                         })?;
-                        if let Some(speed_limiter) = speed_limiter {
-                            speed_limiter.consume(chunk.len()).await;
+                        if let Some(read_speed_limiter) = read_speed_limiter {
+                            read_speed_limiter.consume(chunk.len()).await;
                         }
                     }
                     Ok(response_len)

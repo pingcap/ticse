@@ -12,11 +12,6 @@ pub struct Config {
 
     pub prefix: String,
 
-    /// Global throughput limit (bytes/sec) for DFS reads.
-    ///
-    /// Set to 0 to disable (unlimited).
-    pub max_throughput: ReadableSize,
-
     pub s3_endpoint: String,
 
     pub s3_key_id: String,
@@ -36,6 +31,11 @@ pub struct Config {
     /// Set to true during recovery for safety.
     pub read_only: bool,
 
+    /// Read throughput limit (bytes/sec) for DFS reads.
+    ///
+    /// Set to 0 to disable (unlimited).
+    pub max_read_throughput: ReadableSize,
+
     pub conn_options: ConnOptions,
 
     pub azure: AzureConfig,
@@ -46,7 +46,6 @@ impl Default for Config {
         Self {
             backend: "s3".to_string(),
             prefix: "".to_string(),
-            max_throughput: ReadableSize(0),
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),
@@ -56,6 +55,7 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
             read_only: false,
+            max_read_throughput: ReadableSize(0),
             conn_options: ConnOptions::default(),
             azure: AzureConfig::default(),
         }

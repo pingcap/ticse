@@ -32,6 +32,7 @@ use rusoto_s3::{
 };
 use tikv_util::{
     box_join_err,
+    config::ReadableSize,
     errors::BoxError,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
@@ -177,14 +178,21 @@ impl S3Fs {
         read_only: bool,
     ) -> Self {
         let core = Arc::new(S3FsCore::new(
-            endpoint, key_id, secret_key, region, bucket, prefix, options, read_only,
+            endpoint,
+            key_id,
+            secret_key,
+            region,
+            bucket,
+            prefix,
+            options,
+            read_only,
+            ReadableSize(0),
         ));
         Self { core }
     }
 
     pub fn new_from_config(conf: Config) -> Self {
-        let speed_limiter = super::build_speed_limiter(conf.max_throughput);
-        let core = Arc::new(S3FsCore::new_with_speed_limiter(
+        let core = Arc::new(S3FsCore::new(
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
@@ -193,7 +201,7 @@ impl S3Fs {
             conf.prefix,
             conf.conn_options,
             conf.read_only,
-            speed_limiter,
+            conf.max_read_throughput,
         ));
         Self { core }
     }
@@ -233,7 +241,7 @@ pub struct S3FsCore {
     virtual_host: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
-    speed_limiter: Option<Limiter>,
+    read_speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
 }
 
@@ -247,6 +255,7 @@ impl S3FsCore {
         prefix: String,
         options: ConnOptions,
         read_only: bool,
+        max_read_throughput: ReadableSize,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -289,24 +298,9 @@ impl S3FsCore {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only)
-    }
-
-    fn new_with_speed_limiter(
-        endpoint: String,
-        key_id: String,
-        secret_key: String,
-        region: String,
-        bucket: String,
-        prefix: String,
-        options: ConnOptions,
-        read_only: bool,
-        speed_limiter: Option<Limiter>,
-    ) -> Self {
-        let mut core = Self::new(
-            endpoint, key_id, secret_key, region, bucket, prefix, options, read_only,
-        );
-        core.speed_limiter = speed_limiter;
+        let mut core =
+            Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only);
+        core.read_speed_limiter = super::build_read_speed_limiter(max_read_throughput);
         core
     }
 
@@ -357,7 +351,7 @@ impl S3FsCore {
             virtual_host,
             opts: options,
             read_only,
-            speed_limiter: None,
+            read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
         }
     }
@@ -810,8 +804,8 @@ impl S3FsCore {
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
-            if let Some(speed_limiter) = self.speed_limiter.as_ref() {
-                speed_limiter.consume(chunk.len()).await;
+            if let Some(read_speed_limiter) = self.read_speed_limiter.as_ref() {
+                read_speed_limiter.consume(chunk.len()).await;
             }
         }
         if cap > 0 && read_len != cap {

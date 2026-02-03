@@ -119,8 +119,7 @@ Main steps (rough order):
 10. Create `TxnChunkHandler`.
 11. Create `WorkerLimiter` and `MemoryLimiter`.
 12. Create IA context and start local GC if IA is enabled.
-13. Optionally start replication worker (CDC). It uses the shared DFS client
-    (`dfs.max-throughput` applies to all subsystems).
+13. Optionally start replication worker.
 14. Build server context (`server::Context`).
 15. Start HTTP server and optional gRPC remote coprocessor server.
 16. Start schema manager if enabled.

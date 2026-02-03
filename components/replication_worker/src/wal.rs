@@ -96,7 +96,7 @@ impl Default for WalConfig {
             tikv_rfengine_wal_size: ReadableSize::mb(512),
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             max_fetch_concurrency: 9,
-            store_fetch_max_throughput: ReadableSize(0),
+            store_fetch_max_throughput: ReadableSize::mb(256),
             track_wal_progress_timeout: ReadableDuration::secs(30),
             min_target_time_span: ReadableDuration::minutes(5),
             max_target_time_span: ReadableDuration::minutes(20),
