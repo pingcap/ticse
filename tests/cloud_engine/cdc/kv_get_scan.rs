@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use api_version::ApiV2;
 use cloud_worker::CloudWorker;
@@ -161,10 +164,33 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
         assert_eq!(pair.get_value(), format!("v{i:08}").as_bytes());
     }
 
-    // Create a lock (prewrite without commit) on upstream and ensure kv_get/kv_scan
-    // return KeyError.
+    // kv_scan with key_only should still return keys but omit values.
+    let mut scan_key_only_req = scan_req.clone();
+    scan_key_only_req.set_key_only(true);
+    let scan_key_only_resp = tikv.kv_scan(&scan_key_only_req).unwrap();
+    assert!(
+        scan_key_only_resp
+            .get_region_error()
+            .get_message()
+            .is_empty(),
+        "region_error: {:?}",
+        scan_key_only_resp.get_region_error()
+    );
+    let pairs = scan_key_only_resp.get_pairs();
+    assert_eq!(pairs.len(), 3, "pairs: {:?}", pairs);
+    for (i, pair) in pairs.iter().enumerate() {
+        assert_eq!(pair.get_key(), inner_key(full_key(i as u32)));
+        assert!(
+            pair.get_value().is_empty(),
+            "value unexpectedly non-empty: {:?}",
+            pair.get_value()
+        );
+    }
+
+    // Create an expired lock (prewrite without commit) on upstream and ensure
+    // kv_get/kv_scan can resolve it.
     let lock_ttl = PrewriteExt {
-        lock_ttl: Duration::from_secs(60),
+        lock_ttl: Duration::from_millis(1),
         ..Default::default()
     };
     let locked_full_key = full_key(100);
@@ -181,15 +207,35 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
             lock_ttl,
         )
         .unwrap();
+    // Wait for the lock to expire, so the lock resolver can rollback it.
+    std::thread::sleep(Duration::from_millis(20));
     let locked_read_ts = client.get_ts().into_inner();
 
     let mut locked_get_req = GetRequest::default();
     locked_get_req.set_context(ctx.clone());
     locked_get_req.set_key(locked_inner_key.clone());
     locked_get_req.set_version(locked_read_ts);
-    let locked_get_resp = tikv.kv_get(&locked_get_req).unwrap();
+    let start = Instant::now();
+    let locked_get_resp = loop {
+        let resp = tikv.kv_get(&locked_get_req).unwrap();
+        if resp.get_error().has_locked() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        break resp;
+    };
     assert!(
-        locked_get_resp.get_error().has_locked(),
+        locked_get_resp.get_region_error().get_message().is_empty(),
+        "region_error: {:?}",
+        locked_get_resp.get_region_error()
+    );
+    assert!(
+        !locked_get_resp.get_error().has_locked(),
+        "resp: {:?}",
+        locked_get_resp
+    );
+    assert!(
+        locked_get_resp.get_not_found(),
         "resp: {:?}",
         locked_get_resp
     );
@@ -202,16 +248,31 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
     locked_scan_req.set_end_key(locked_end_key);
     locked_scan_req.set_limit(10);
     locked_scan_req.set_version(locked_read_ts);
-    let locked_scan_resp = tikv.kv_scan(&locked_scan_req).unwrap();
+    let start = Instant::now();
+    let locked_scan_resp = loop {
+        let resp = tikv.kv_scan(&locked_scan_req).unwrap();
+        if resp.get_error().has_locked() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        break resp;
+    };
+    assert!(
+        locked_scan_resp.get_region_error().get_message().is_empty(),
+        "region_error: {:?}",
+        locked_scan_resp.get_region_error()
+    );
+    assert!(
+        locked_scan_resp.get_error().get_retryable().is_empty()
+            && locked_scan_resp.get_error().get_abort().is_empty()
+            && !locked_scan_resp.get_error().has_locked(),
+        "resp: {:?}",
+        locked_scan_resp
+    );
     assert!(
         locked_scan_resp.get_pairs().is_empty(),
         "pairs: {:?}",
         locked_scan_resp.get_pairs()
-    );
-    assert!(
-        locked_scan_resp.get_error().has_locked(),
-        "resp: {:?}",
-        locked_scan_resp
     );
 
     worker.shutdown();

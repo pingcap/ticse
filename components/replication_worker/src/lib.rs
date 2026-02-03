@@ -493,8 +493,7 @@ impl ReplicationService {
         let keyspace_id = req.get_context().get_keyspace_id();
         let encoded_key = Self::encode_txn_key_by_keyspace_id(keyspace_id, req.get_key());
         let ts = TxnTimestamp::from_version(req.get_version());
-        let mut snapshot =
-            txn_client.snapshot(ts, TransactionOptions::default().no_resolve_locks());
+        let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
 
         match snapshot.get(encoded_key).await {
             Ok(Some(value)) => resp.set_value(value),
@@ -518,32 +517,49 @@ impl ReplicationService {
             req.get_end_key(),
         );
         let ts = TxnTimestamp::from_version(req.get_version());
-        let mut snapshot =
-            txn_client.snapshot(ts, TransactionOptions::default().no_resolve_locks());
-
-        let pairs = match snapshot
-            .scan(encoded_start..encoded_end, req.get_limit())
-            .await
-        {
-            Ok(pairs) => pairs,
-            Err(err) => {
-                Self::handle_upstream_kv_error(&mut resp, "kv_scan", err)?;
-                return Ok(resp);
-            }
-        };
+        let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
 
         let mut kv_pairs = Vec::with_capacity(req.get_limit() as usize);
-        for pair in pairs {
-            let (key, value): (tikv_client::Key, tikv_client::Value) = pair.into();
-            let key: Vec<u8> = key.into();
-            let trimmed_key = Self::trim_txn_keyspace_prefix_by_keyspace_id(keyspace_id, &key)?;
+        if req.get_key_only() {
+            let keys = match snapshot
+                .scan_keys(encoded_start..encoded_end, req.get_limit())
+                .await
+            {
+                Ok(keys) => keys,
+                Err(err) => {
+                    Self::handle_upstream_kv_error(&mut resp, "kv_scan", err)?;
+                    return Ok(resp);
+                }
+            };
+            for key in keys {
+                let key: Vec<u8> = key.into();
+                let trimmed_key = Self::trim_txn_keyspace_prefix_by_keyspace_id(keyspace_id, &key)?;
 
-            let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
-            kv_pair.set_key(trimmed_key);
-            if !req.get_key_only() {
-                kv_pair.set_value(value);
+                let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
+                kv_pair.set_key(trimmed_key);
+                kv_pairs.push(kv_pair);
             }
-            kv_pairs.push(kv_pair);
+        } else {
+            let pairs = match snapshot
+                .scan(encoded_start..encoded_end, req.get_limit())
+                .await
+            {
+                Ok(pairs) => pairs,
+                Err(err) => {
+                    Self::handle_upstream_kv_error(&mut resp, "kv_scan", err)?;
+                    return Ok(resp);
+                }
+            };
+            for pair in pairs {
+                let (key, value): (tikv_client::Key, tikv_client::Value) = pair.into();
+                let key: Vec<u8> = key.into();
+                let trimmed_key = Self::trim_txn_keyspace_prefix_by_keyspace_id(keyspace_id, &key)?;
+
+                let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
+                kv_pair.set_key(trimmed_key);
+                kv_pair.set_value(value);
+                kv_pairs.push(kv_pair);
+            }
         }
         resp.set_pairs(kv_pairs.into());
         Ok(resp)
