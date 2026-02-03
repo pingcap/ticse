@@ -1498,7 +1498,11 @@ impl EngineCore {
         }));
 
         if update.get_set_snap_version() > 0 {
-            new_levels.l0_snap_version = SnapVersion::from(update.get_set_snap_version());
+            // l0_snap_version is a watermark and must never move backwards.
+            let new_version = SnapVersion::from(update.get_set_snap_version());
+            if new_version > new_levels.l0_snap_version {
+                new_levels.l0_snap_version = new_version;
+            }
         }
 
         if !update.get_pending_columnar_l0_remove_files().is_empty()

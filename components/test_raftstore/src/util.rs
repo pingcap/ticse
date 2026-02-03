@@ -22,6 +22,7 @@ use kvproto::{
     },
     tikvpb::TikvClient,
 };
+use lazy_static::lazy_static;
 use pd_client::PdClient;
 use protobuf::RepeatedField;
 use raft::eraftpb::ConfChangeType;

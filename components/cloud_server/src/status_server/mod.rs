@@ -75,7 +75,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    Either,
+    Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
@@ -2799,6 +2799,26 @@ impl StatusServer {
         Ok(resp)
     }
 
+    fn handle_ready_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        let verbose = req
+            .uri()
+            .query()
+            .is_some_and(|query| query.contains("verbose"));
+
+        let status_code = if GLOBAL_SERVER_READINESS.is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+
+        let body = if verbose {
+            GLOBAL_SERVER_READINESS.to_json()
+        } else {
+            "".to_string()
+        };
+        Ok(make_response(status_code, body))
+    }
+
     fn start_serve<I, C>(&mut self, builder: HyperBuilder<I>)
     where
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
@@ -2864,6 +2884,9 @@ impl StatusServer {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
+                            (Method::GET, "/ready") => {
+                                Self::handle_ready_request(req)
+                            }
                             (Method::GET, "/debug/pprof/heap_list") => {
                                 Ok(make_response(
                                     StatusCode::GONE,
@@ -3104,14 +3127,15 @@ struct X509 {
 // be called where the access should be controlled.
 //
 // For now, the check only verifies the role of the peer certificate.
+// If x509 is unavailable (e.g., rustls), the check is skipped.
 fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
+    let Some(x509) = x509 else {
+        return true;
+    };
     // if `cert_allowed_cn` is empty, skip check and return true
     if !security_config.cert_allowed_cn.is_empty() {
-        if let Some(x509) = x509 {
-            // Check common name in peer cert
-            return security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name);
-        }
-        false
+        // Check common name in peer cert
+        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
     } else {
         true
     }

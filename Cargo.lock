@@ -5485,6 +5485,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "crc32fast",
+ "fail 0.5.0",
  "file_system",
  "kvengine",
  "kvenginepb",
@@ -7562,6 +7563,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "security",
  "semver 0.10.0",
  "serde",
@@ -7571,6 +7573,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "test_pd_client",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_datatype",
@@ -10121,7 +10124,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "7.5.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
@@ -10188,6 +10191,7 @@ dependencies = [
  "openssl",
  "overload_protector",
  "panic_hook",
+ "papaya",
  "parking_lot 0.12.0",
  "paste",
  "pd_client",

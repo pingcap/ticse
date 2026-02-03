@@ -42,6 +42,7 @@ use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind
 use resource_control::TransferLeaderLimiter;
 use schema::schema::StorageClass;
 use tikv_util::{
+    GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, error, info,
     store::QueryStats,
@@ -930,7 +931,7 @@ impl PdRunner {
 
         store_info
             .kv_engine
-            .notify_memtables_size(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_engine_stats.mem_tables_size);
         if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
             mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
         }
@@ -956,6 +957,7 @@ impl PdRunner {
                 .with_label_values(&["kv", CF_NAMES[cf]])
                 .set(kv_engine_stats.cf_total_sizes[cf] as i64);
         }
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(store_info.kv_engine.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
             .set(kv_engine_stats.mem_tables_size as i64);
@@ -993,6 +995,14 @@ impl PdRunner {
                 Ok(_resp) => {
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
+                    if GLOBAL_SERVER_READINESS
+                        .connected_to_pd
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // Log when the server readiness condition changes.
+                        info!("ServerReadiness: connected to PD");
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);

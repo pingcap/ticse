@@ -84,6 +84,12 @@ lazy_static! {
         &["limiter"]
     )
     .unwrap();
+    pub static ref ENGINE_LIMITER_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_throttle_action_counter",
+        "Counter when different throttling actions happen.",
+        &["limiter", "type"]
+    )
+    .unwrap();
     pub static ref ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_region_huge_mem_table_bytes",
         "Histogram of huge mem table bytes for regions",

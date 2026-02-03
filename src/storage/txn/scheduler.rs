@@ -43,6 +43,7 @@ use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
 };
+use papaya::HashMap as PapayaHashMap;
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::{
@@ -59,6 +60,7 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper,
     time::{Instant, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
+    txn_debug,
 };
 use tracker::{TrackerToken, get_tls_tracker_token, set_tls_tracker_token};
 use txn_types::TimeStamp;
@@ -101,10 +103,21 @@ use crate::{
 };
 
 const TASKS_SLOTS_NUM: usize = 1 << 12; // 4096 slots.
+const PER_KEYSPACE_PENDING_WRITE_RATIO_NUMERATOR: usize = 3;
+const PER_KEYSPACE_PENDING_WRITE_RATIO_DENOMINATOR: usize = 10;
 
 // The default limit is set to be very large. Then, requests without
 // `max_exectuion_duration` will not be aborted unexpectedly.
 pub const DEFAULT_EXECUTION_DURATION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
+    if global_threshold == 0 {
+        return 0;
+    }
+    let threshold = global_threshold.saturating_mul(PER_KEYSPACE_PENDING_WRITE_RATIO_NUMERATOR)
+        / PER_KEYSPACE_PENDING_WRITE_RATIO_DENOMINATOR;
+    std::cmp::max(1, threshold)
+}
 
 const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
 pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
@@ -156,6 +169,7 @@ struct TaskContext {
     // `cb` and `pr` safely.
     owned: AtomicBool,
     write_bytes: usize,
+    keyspace_id: u32,
     tag: CommandKind,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
@@ -171,6 +185,7 @@ impl TaskContext {
         prepared_latches: Option<Lock>,
     ) -> TaskContext {
         let tag = task.cmd.tag();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let lock = prepared_latches.unwrap_or_else(|| task.cmd.gen_lock());
         task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id); // keyspace_id may be fixed in `Lock::new`.
 
@@ -194,6 +209,7 @@ impl TaskContext {
             woken_up_resumable_lock_requests: smallvec![],
             owned: AtomicBool::new(false),
             write_bytes,
+            keyspace_id,
             tag,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
@@ -254,6 +270,12 @@ impl SchedulerTaskCallback {
     }
 }
 
+enum TooBusyReason {
+    Global,
+    Keyspace,
+    FlowControl,
+}
+
 struct SchedulerInner<L: LockManager> {
     // slot_id -> { cid -> `TaskContext` } in the slot.
     task_slots: Vec<CachePadded<Mutex<HashMap<u64, TaskContext>>>>,
@@ -264,6 +286,7 @@ struct SchedulerInner<L: LockManager> {
     engine: Option<kvengine::Engine>,
 
     sched_pending_write_threshold: usize,
+    sched_pending_write_threshold_per_keyspace: usize,
 
     // worker pool
     worker_pool: ReadPoolHandle,
@@ -273,6 +296,7 @@ struct SchedulerInner<L: LockManager> {
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
+    running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
 
@@ -322,6 +346,53 @@ impl<L: LockManager> SchedulerInner<L> {
         self.task_slots[id_index(cid)].lock()
     }
 
+    fn keyspace_running_write_bytes(&self, keyspace_id: u32) -> usize {
+        let running_write_bytes_by_keyspace = self.running_write_bytes_by_keyspace.pin();
+        running_write_bytes_by_keyspace
+            .get(&keyspace_id)
+            .map(|value| value.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn inc_running_write_bytes(&self, keyspace_id: u32, bytes: usize) -> (usize, usize) {
+        let running_write_bytes =
+            self.running_write_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+
+        let keyspace_write_bytes = if bytes == 0 {
+            0
+        } else {
+            let running_write_bytes_by_keyspace = self.running_write_bytes_by_keyspace.pin();
+            let counter = running_write_bytes_by_keyspace
+                .get_or_insert_with(keyspace_id, || AtomicUsize::new(0).into());
+            counter.fetch_add(bytes, Ordering::AcqRel) + bytes
+        };
+
+        (running_write_bytes, keyspace_write_bytes)
+    }
+
+    fn dec_running_write_bytes(&self, keyspace_id: u32, bytes: usize) -> (usize, usize) {
+        let running_write_bytes = self.running_write_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(running_write_bytes >= bytes);
+        let running_write_bytes = running_write_bytes.saturating_sub(bytes);
+
+        let keyspace_write_bytes = if bytes == 0 {
+            0
+        } else {
+            let running_write_bytes_by_keyspace = self.running_write_bytes_by_keyspace.pin();
+            let Some(counter) = running_write_bytes_by_keyspace.get(&keyspace_id) else {
+                debug_assert!(false, "missing keyspace write bytes entry");
+                return (running_write_bytes, 0);
+            };
+            let keyspace_write_bytes = counter.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(keyspace_write_bytes >= bytes);
+            // Keep entries even when they reach 0 to avoid races with concurrent increments
+            // that would otherwise detach counters from the map.
+            keyspace_write_bytes.saturating_sub(bytes)
+        };
+
+        (running_write_bytes, keyspace_write_bytes)
+    }
+
     fn new_task_context(
         &self,
         task: Task,
@@ -329,10 +400,9 @@ impl<L: LockManager> SchedulerInner<L> {
         prepared_latches: Option<Lock>,
     ) -> TaskContext {
         let tctx = TaskContext::new(task, callback, prepared_latches);
-        let running_write_bytes = self
-            .running_write_bytes
-            .fetch_add(tctx.write_bytes, Ordering::AcqRel) as i64;
-        SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes + tctx.write_bytes as i64);
+        let (running_write_bytes, _) =
+            self.inc_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
+        SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
         SCHED_CONTEX_GAUGE.inc();
         tctx
     }
@@ -340,10 +410,9 @@ impl<L: LockManager> SchedulerInner<L> {
     fn dequeue_task_context(&self, cid: u64) -> TaskContext {
         let tctx = self.get_task_slot(cid).remove(&cid).unwrap();
 
-        let running_write_bytes = self
-            .running_write_bytes
-            .fetch_sub(tctx.write_bytes, Ordering::AcqRel) as i64;
-        SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes - tctx.write_bytes as i64);
+        let (running_write_bytes, _) =
+            self.dec_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
+        SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
         SCHED_CONTEX_GAUGE.dec();
 
         tctx
@@ -381,10 +450,20 @@ impl<L: LockManager> SchedulerInner<L> {
             .unwrap();
     }
 
-    fn too_busy(&self, region_id: u64) -> bool {
-        fail_point!("txn_scheduler_busy", |_| true);
-        self.running_write_bytes.load(Ordering::Acquire) >= self.sched_pending_write_threshold
-            || self.flow_controller.should_drop(region_id)
+    fn too_busy(&self, keyspace_id: u32, region_id: u64) -> Option<TooBusyReason> {
+        fail_point!("txn_scheduler_busy", |_| Some(TooBusyReason::Global));
+        if self.running_write_bytes.load(Ordering::Acquire) >= self.sched_pending_write_threshold {
+            return Some(TooBusyReason::Global);
+        }
+        if self.keyspace_running_write_bytes(keyspace_id)
+            >= self.sched_pending_write_threshold_per_keyspace
+        {
+            return Some(TooBusyReason::Keyspace);
+        }
+        if self.flow_controller.should_drop(region_id) {
+            return Some(TooBusyReason::FlowControl);
+        }
+        None
     }
 
     /// Tries to acquire all the required latches for a command when waken up by
@@ -408,7 +487,10 @@ impl<L: LockManager> SchedulerInner<L> {
                     .get(tctx.tag)
                     .wakeup_deadline_exceeded
                     .inc();
-                debug!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                txn_debug!(
+                    "acquire_lock_on_wakeup: deadline exceeded";
+                    "cid" => cid, "lock" => ?tctx.lock
+                );
                 return Err((tctx.lock.region_id, e.into()));
             }
             tctx.on_schedule();
@@ -489,12 +571,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .unwrap()
         };
 
+        let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
+        let sched_pending_write_threshold_per_keyspace =
+            per_keyspace_pending_write_threshold(sched_pending_write_threshold);
+
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
-            sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
+            running_write_bytes_by_keyspace: PapayaHashMap::new(),
+            sched_pending_write_threshold,
+            sched_pending_write_threshold_per_keyspace,
             worker_pool: read_pool_handle,
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
@@ -527,14 +615,35 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        txn_debug!(
+            "Scheduler::run_cmd";
+            "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
+        );
+
         let region_id = cmd.ctx().get_region_id();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // write flow control
-        if cmd.need_flow_control() && self.inner.too_busy(region_id) {
-            SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
-            callback.execute(ProcessResult::Failed {
-                err: StorageError::from(StorageErrorInner::SchedTooBusy),
-            });
-            return;
+        if cmd.need_flow_control() {
+            if let Some(reason) = self.inner.too_busy(keyspace_id, region_id) {
+                SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
+                txn_debug!(
+                    "Scheduler::run_cmd flow control rejected";
+                    "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
+                );
+                match reason {
+                    TooBusyReason::Global => {
+                        SCHED_TOO_BUSY_REASON_COUNTER_VEC.global.inc();
+                    }
+                    TooBusyReason::Keyspace => {
+                        SCHED_TOO_BUSY_REASON_COUNTER_VEC.keyspace.inc();
+                    }
+                    TooBusyReason::FlowControl => {}
+                }
+                callback.execute(ProcessResult::Failed {
+                    err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                });
+                return;
+            }
         }
 
         // Workaround for the issue that the pending command is keep increasing, when
@@ -611,7 +720,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
-        debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        txn_debug!(
+            "received new command";
+            "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker
+        );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
 
@@ -792,7 +904,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         F: Future<Output = ()> + Send + 'static,
     {
         if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
-            debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
+            txn_debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -811,6 +923,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
+        txn_debug!(
+            "Scheduler::execute";
+            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
+        );
         let sched = self.clone();
         let pri = task.cmd.priority();
         let cid = task.cid;
@@ -862,17 +978,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         task.extra_op = extra_op;
 
-                        debug!(
+                        txn_debug!(
                             "process cmd with snapshot";
-                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op,
-                            "trakcer" => ?task.tracker
+                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
                         sched.process(snapshot, task).await;
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                        txn_debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
@@ -903,12 +1018,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         StorageError: From<ER>,
     {
         let err = StorageError::from(err);
-        debug!("write command finished with error"; "cid" => cid, "err" => ?err);
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
         let tctx = self.inner.dequeue_task_context(cid);
-
+        let tracker = tctx.task.as_ref().map(|t| t.tracker);
+        txn_debug!(
+            "write command finished with error";
+            "cid" => cid, "err" => ?err, "tracker" => ?tracker
+        );
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
 
         let pr = ProcessResult::Failed { err };
@@ -932,7 +1050,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn on_read_finished(&self, cid: u64, pr: ProcessResult, tag: CommandKind) {
         SCHED_STAGE_COUNTER_VEC.get(tag).read_finish.inc();
 
-        debug!("read command finished"; "cid" => cid);
+        txn_debug!(
+            "Scheduler::on_read_finished";
+            "cid" => cid, "tag" => ?tag, "result" => ?pr
+        );
         let tctx = self.inner.dequeue_task_context(cid);
         if let ProcessResult::NextCommand { cmd } = pr {
             SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
@@ -971,8 +1092,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             SCHED_STAGE_COUNTER_VEC.get(tag).write_finish.inc();
         }
 
-        debug!("write command finished";
-            "cid" => cid, "pipelined" => pipelined, "async_apply_prewrite" => async_apply_prewrite);
+        txn_debug!(
+            "Scheduler::on_write_finished";
+            "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
+            "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
+        );
         drop(lock_guards);
 
         if result.is_ok() && !known_txn_status.is_empty() {
@@ -1069,6 +1193,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
+
+        txn_debug!("wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1218,7 +1344,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        debug!("early return response"; "cid" => cid);
+        txn_debug!("early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1281,7 +1407,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        debug!("process read cmd in worker pool"; "cid" => task.cid);
+        txn_debug!("process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1374,7 +1500,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                debug!("write command failed"; "cid" => cid, "err" => ?err);
+                txn_debug!("write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -1613,7 +1739,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut res = unsafe {
             with_tls_engine(|e: &mut E| {
                 tikv_util::set_current_region(region_id);
-                e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
+                e.async_write(
+                    &ctx,
+                    to_be_write,
+                    subscribed,
+                    Some(on_applied),
+                    Some(tracker),
+                )
             })
         };
         drop(downgraded_guard);
@@ -1988,7 +2120,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
-                        debug!("txn file: get snapshot failed"; "cid" => cid, "cmd" => ?cmd, "err" => ?err);
+                        txn_debug!(
+                            "txn file: get snapshot failed";
+                            "cid" => cid, "cmd" => ?cmd, "err" => ?err
+                        );
                         Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
                     }
                 }
@@ -2034,6 +2169,7 @@ enum PessimisticLockMode {
 mod tests {
     use std::thread;
 
+    use api_version::ApiV2;
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
@@ -2095,9 +2231,56 @@ mod tests {
         )
     }
 
+    fn new_test_scheduler_with_pending_write_threshold(
+        threshold: usize,
+        worker_pool_size: usize,
+    ) -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: worker_pool_size,
+            scheduler_pending_write_threshold: ReadableSize(threshold as u64),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        (
+            Scheduler::new(
+                engine.clone(),
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                },
+                Arc::new(FlowController::NoLimit),
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                latest_feature_gate(),
+                new_read_pool_handle(engine.clone()),
+                None,
+            ),
+            engine,
+        )
+    }
+
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    fn context_with_keyspace_id(keyspace_id: u32) -> Context {
+        let mut ctx = Context::default();
+        ctx.set_keyspace_id(keyspace_id);
+        ctx
+    }
+
+    fn keyspace_key(keyspace_id: u32, payload_len: usize, fill: u8) -> Key {
+        let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw.extend(std::iter::repeat_n(fill, payload_len));
+        Key::from_raw(&raw)
     }
 
     #[test]
@@ -2537,6 +2720,141 @@ mod tests {
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
         block_on(f).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_per_keyspace_pending_write_quota_blocks_only_one_keyspace() {
+        let global_threshold = 1000;
+        let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
+        let (scheduler, _engine) =
+            new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
+
+        let keyspace_a = 1;
+        let keyspace_b = 2;
+
+        let keys_a = vec![
+            keyspace_key(keyspace_a, 220, b'a'),
+            keyspace_key(keyspace_a, 220, b'b'),
+        ];
+        let write_bytes_a: usize = keys_a.iter().map(|k| k.as_encoded().len()).sum();
+        assert!(write_bytes_a > per_keyspace_threshold);
+        assert!(write_bytes_a < global_threshold);
+
+        let (cb_a, f_a) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(keys_a, 200, context_with_keyspace_id(keyspace_a)).into(),
+            StorageCallback::Boolean(cb_a),
+        );
+
+        let (cb_a2, f_a2) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(
+                vec![keyspace_key(keyspace_a, 16, b'c')],
+                0,
+                context_with_keyspace_id(keyspace_a),
+            )
+            .into(),
+            StorageCallback::Boolean(cb_a2),
+        );
+        assert!(matches!(
+            block_on(f_a2).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
+
+        let (cb_b, f_b) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(
+                vec![keyspace_key(keyspace_b, 16, b'd')],
+                0,
+                context_with_keyspace_id(keyspace_b),
+            )
+            .into(),
+            StorageCallback::Boolean(cb_b),
+        );
+        block_on(f_b).unwrap().unwrap();
+        block_on(f_a).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_global_pending_write_quota_still_enforced() {
+        let global_threshold = 1000;
+        let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
+        let (scheduler, _engine) =
+            new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
+
+        let keyspace_ids = [1_u32, 2, 3, 4];
+        let mut futures = Vec::new();
+        let mut total_pending = 0;
+
+        for (idx, keyspace_id) in keyspace_ids.iter().enumerate() {
+            let key = keyspace_key(*keyspace_id, 220, b'a' + idx as u8);
+            let write_bytes = key.as_encoded().len();
+            assert!(write_bytes < per_keyspace_threshold);
+            total_pending += write_bytes;
+
+            let (cb, f) = paired_future_callback();
+            scheduler.run_cmd(
+                commands::Pause::new(vec![key], 200, context_with_keyspace_id(*keyspace_id)).into(),
+                StorageCallback::Boolean(cb),
+            );
+            futures.push(f);
+        }
+        assert!(total_pending > global_threshold);
+
+        let (cb, f) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(
+                vec![keyspace_key(1, 16, b'z')],
+                0,
+                context_with_keyspace_id(1),
+            )
+            .into(),
+            StorageCallback::Boolean(cb),
+        );
+        assert!(matches!(
+            block_on(f).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
+
+        for f in futures {
+            block_on(f).unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_pending_write_quota_uses_context_keyspace_id() {
+        let global_threshold = 1000;
+        let per_keyspace_threshold = per_keyspace_pending_write_threshold(global_threshold);
+        let (scheduler, _engine) =
+            new_test_scheduler_with_pending_write_threshold(global_threshold, 1);
+
+        let keyspace_busy = 1;
+        let keyspace_context = 2;
+        let busy_keys = vec![
+            keyspace_key(keyspace_busy, 220, b'a'),
+            keyspace_key(keyspace_busy, 220, b'b'),
+        ];
+        let busy_write_bytes: usize = busy_keys.iter().map(|k| k.as_encoded().len()).sum();
+        assert!(busy_write_bytes > per_keyspace_threshold);
+
+        let (cb_busy, f_busy) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(busy_keys, 200, context_with_keyspace_id(keyspace_busy)).into(),
+            StorageCallback::Boolean(cb_busy),
+        );
+
+        let (cb_mismatch, f_mismatch) = paired_future_callback();
+        scheduler.run_cmd(
+            commands::Pause::new(
+                vec![keyspace_key(keyspace_busy, 16, b'c')],
+                0,
+                context_with_keyspace_id(keyspace_context),
+            )
+            .into(),
+            StorageCallback::Boolean(cb_mismatch),
+        );
+        block_on(f_mismatch).unwrap().unwrap();
+        block_on(f_busy).unwrap().unwrap();
     }
 
     #[test]

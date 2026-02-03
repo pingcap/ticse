@@ -35,9 +35,10 @@ use kvengine::{
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash};
 use protobuf::Message;
 use raft::eraftpb;
+use rand::seq::SliceRandom;
 use rfengine::{RfEngine, convert_to_decompressed_wal_chunk};
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
@@ -424,6 +425,7 @@ pub fn prepare_and_restore_cluster(
         config.max_retry,
     ));
     let mut restore_bytes = 0;
+    let mut rng = rand::thread_rng();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
         let mut target_regions = match runtime.block_on(get_target_regions(
@@ -473,8 +475,13 @@ pub fn prepare_and_restore_cluster(
         );
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
-        let snapshots = cluster.generate_snapshots(target_shards);
+        let mut snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
+        // Because we scatter regions then split it to finer region, continous regions
+        // are probably placed to the same store.
+        // So shuffle the sorted snapshots hence our requests can be scattered to
+        // stores.
+        snapshots.shuffle(&mut rng);
         let ret = restore_snapshots(
             &keyspace_tag,
             runtime,
@@ -3002,7 +3009,23 @@ fn restore_snapshots(
     let security_mgr = pd_client.get_security_mgr();
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let timeout = config.timeout_restore_snapshot.0;
-    let semaphore = Arc::new(Semaphore::new(config.restore_snapshot_concurrency.max(1)));
+    let store_count = get_all_stores_except_tiflash(pd_client.as_ref())?.len();
+    let max_concurrency = config
+        .restore_snapshot_concurrency_factor
+        .saturating_mul(store_count)
+        .max(1);
+    let configured_concurrency = config.restore_snapshot_concurrency.max(1);
+    let restore_snapshot_concurrency = configured_concurrency.min(max_concurrency);
+
+    let semaphore = Arc::new(Semaphore::new(restore_snapshot_concurrency));
+    info!(
+        "using restore snapshot concurrency";
+        "restore_snapshot_concurrency" => restore_snapshot_concurrency,
+        "configured_concurrency" => configured_concurrency,
+        "restore_snapshot_concurrency_factor" => config.restore_snapshot_concurrency_factor,
+        "store_count" => store_count,
+        "max_by_factor" => max_concurrency
+    );
 
     let mut handles = Vec::with_capacity(snapshots.len());
     for (snap, snapshot_size) in snapshots.into_iter().zip(snapshots_size.into_iter()) {

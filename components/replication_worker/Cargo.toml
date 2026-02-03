@@ -64,3 +64,7 @@ tokio = { version = "1.12", features = ["full"] }
 toml = { version = "0.5", optional = true }
 txn_types = { workspace = true }
 url = "2"
+
+[dev-dependencies]
+rstest = "0.18"
+test_pd_client = { workspace = true }

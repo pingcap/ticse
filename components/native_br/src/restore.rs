@@ -453,7 +453,7 @@ const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
 pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY: usize = 16;
-pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 4;
+pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 8;
 pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
@@ -507,7 +507,8 @@ pub struct RestoreConfig {
     /// Whether to restore from a packed (maybe exotic) backup.
     pub restore_packed_backup: bool,
     /// Maximum concurrent sending restore snapshot requests.
-    /// The global max concurrency is `restore_concurrency_factor * store_count`
+    /// The global max concurrency is `restore_snapshot_concurrency_factor *
+    /// store_count`.
     pub restore_snapshot_concurrency_factor: usize,
 }
 
@@ -530,10 +531,10 @@ impl Default for RestoreConfig {
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
+            restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,
             cache_for_decompressed_wal_chunks: false,
             restore_packed_backup: false,
-            restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
         }
     }
 }

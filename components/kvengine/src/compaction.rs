@@ -394,6 +394,7 @@ pub struct CompactionRequest {
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 
+    #[serde(alias = "gc-safe-point")]
     pub safe_ts: u64,
     pub exported_encryption_key: Vec<u8>,
 
@@ -421,6 +422,7 @@ impl CompactionRequest {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct MajorCompaction {
+    #[serde(alias = "safe-ts", alias = "gc_safe_point", alias = "gc-safe-point")]
     safe_ts: u64,
     l0_tables: Vec<u64>,
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
@@ -432,6 +434,7 @@ pub struct MajorCompaction {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct L0Compaction {
+    #[serde(alias = "safe-ts", alias = "gc_safe_point", alias = "gc-safe-point")]
     safe_ts: u64,
     l0_tables: Vec<u64>,
     multi_cf_l1_tables: Vec<Vec<u64>>,
@@ -443,6 +446,7 @@ pub struct L0Compaction {
 pub struct L1PlusCompaction {
     cf: isize,
     level: usize,
+    #[serde(alias = "safe-ts", alias = "gc_safe_point", alias = "gc-safe-point")]
     safe_ts: u64,
     // Whether to keep the latest tombstone before the safe ts.
     keep_latest_obsolete_tombstone: bool,
@@ -454,6 +458,7 @@ pub struct L1PlusCompaction {
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarCompaction {
     level: u32,
+    #[serde(alias = "safe-ts", alias = "gc_safe_point", alias = "gc-safe-point")]
     safe_ts: u64,
     snap_version: SnapVersion,
     source_row_files: Vec<(u32, u64)>,      // (level, id)
@@ -465,6 +470,7 @@ pub struct ColumnarCompaction {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarMajorCompaction {
+    #[serde(alias = "safe-ts", alias = "gc_safe_point", alias = "gc-safe-point")]
     safe_ts: u64,
     l0_tables: Vec<u64>,
     ln_tables: Vec<(usize /* level */, Vec<u64> /* file ids */)>,
@@ -2822,12 +2828,17 @@ impl Engine {
             .min_by_key(|v| v.snap_version())
             .map(|v| v.snap_version())
             .unwrap_or(SnapVersion::zero());
+        let fts_snap_version = data.fts_levels.l0_snap_version;
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
                     if vec_index_version > SnapVersion::zero() && vec_index_version < version {
+                        continue;
+                    }
+                    // Keep the columnar file if has not converted to FTS index.
+                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -2890,23 +2901,45 @@ impl Engine {
             );
             return None;
         };
+
+        // FTS incremental indexing only consumes columnar L0 files. If we compact away
+        // columnar L0s that are not covered by the current FTS watermark (or
+        // explicitly pending after merge), those changes can become invisible
+        // to both:
+        // - the incremental indexer (which only scans L0); and
+        // - the read fallback path (which uses L0 when the index is not ready).
+        //
+        // Therefore, keep such L0s at level 0 until they are considered tracked by FTS.
+        let should_respect_fts =
+            shard.opt.build_fts_index() && !data.fts_levels.tracked_indexes_ref().is_empty();
+
         let mut req = self.new_compact_request_with_shard(shard);
         let mut total_size = 0;
-        let mut smallest = l0_tbls[0].get_smallest();
-        let mut biggest = l0_tbls[0].get_biggest();
         let mut l0_tbl_ids = Vec::with_capacity(l0_tbls.len());
         let mut snap_version = SnapVersion::zero();
+
         for col in l0_tbls {
-            if smallest > col.get_smallest() {
-                smallest = col.get_smallest();
+            let col_snap_version = col.get_snap_version().unwrap_or_default();
+
+            if should_respect_fts
+                && !data
+                    .fts_levels
+                    .is_columnar_l0_tracked(col.id(), col_snap_version)
+            {
+                continue;
             }
-            if biggest < col.get_biggest() {
-                biggest = col.get_biggest();
-            }
-            let col_snap_version = col.get_snap_version().unwrap();
+
             snap_version = snap_version.max(col_snap_version);
             l0_tbl_ids.push((0, col.get_file().id()));
             total_size += col.get_file().size();
+        }
+
+        if l0_tbl_ids.is_empty() {
+            info!(
+                "{} no eligible columnar L0 tables, skip trigger_columnar_l0_compaction",
+                tag
+            );
+            return None;
         }
 
         let schema_file_id = schema_file.get_file_id();
@@ -7215,4 +7248,163 @@ impl CompactRunner {
 
 fn is_compaction_blocked(keyspace_id: u32) -> bool {
     recovery::is_in_recovery_mode() && !recovery::in_white_list(keyspace_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compaction_request_gc_safe_point_serde_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.safe_ts = 100;
+        req.compaction_tp = CompactionType::Major(Default::default());
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed_json.get("safe-ts").and_then(|v| v.as_u64()),
+            Some(100)
+        );
+        assert_eq!(parsed_json.get("gc-safe-point"), None);
+
+        let req: CompactionRequest = serde_json::from_str(r#"{ "gc-safe-point": 123 }"#).unwrap();
+        assert_eq!(req.safe_ts, 123);
+        let req: CompactionRequest = serde_json::from_str(r#"{ "safe-ts": 456 }"#).unwrap();
+        assert_eq!(req.safe_ts, 456);
+
+        macro_rules! test_compaction_type {
+            ($type_enum:ident, $inner_type:ident, $json_template:expr $(, $extra_args:expr)*) => {
+                // Wrap in a closure so that if the test fails, the stack trace can include
+                // the line number.
+                #[allow(clippy::redundant_closure_call)]
+                (|| {
+                    let mut req = CompactionRequest::default();
+                    let mut inner = $inner_type::default();
+                    inner.safe_ts = 100;
+                    req.compaction_tp = CompactionType::$type_enum(inner);
+                    let json = serde_json::to_string(&req).unwrap();
+                    let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    // Be careful that the inner types are not renamed to kebab-case.
+                    assert_eq!(
+                        parsed_json["compaction-tp"][stringify!($type_enum)]
+                            .get("safe_ts")
+                            .and_then(|v| v.as_u64()),
+                        Some(100)
+                    );
+                    assert_eq!(
+                        parsed_json["compaction-tp"][stringify!($type_enum)].get("gc_safe_point"),
+                        None
+                    );
+
+                    // Tolerate both default snake_case and kebab-case field names.
+                    for json_field_name in ["gc_safe_point", "safe_ts", "gc-safe-point", "safe-ts"] {
+                        let json = format!(
+                            $json_template,
+                            json_field_name,
+                            123
+                            $(, $extra_args)*
+                        );
+                        let req = serde_json::from_str::<CompactionRequest>(&json);
+                        let req = match req {
+                            Ok(r) => r,
+                            Err(e) => panic!("parsing failed. type: {}, field_name: {}, error: {}, json: {}",
+                                stringify!($type_enum),
+                                json_field_name,
+                                e,
+                                json
+                            )
+                        };
+                        match req.compaction_tp {
+                            CompactionType::$type_enum(inner) => {
+                                assert_eq!(
+                                    inner.safe_ts,
+                                    123,
+                                    "failed to parse field {} from {}",
+                                    json_field_name,
+                                    stringify!($inner_type)
+                                );
+                            }
+                            _ => panic!(
+                                "compaction_type mismatches after parsing field {}",
+                                json_field_name
+                            ),
+                        }
+                    }
+                })()};
+        }
+
+        // The inner compaction types didn't specify #[serde(default)], and as a result
+        // it cannot tolerate missing fields. We have to manually give them a
+        // value to make the test work.
+        let empty_sst_config = r#"{ "block_size": 0, "max_table_size": 0, "compression_tps": [0, 0, 0], "compression_lvl": 0, "flush_split_l0": false }"#;
+        test_compaction_type!(
+            Major,
+            MajorCompaction,
+            r#"{{ "compaction-tp": {{ "Major": {{
+                "{}": {},
+                "l0_tables": [],
+                "ln_tables": {{}},
+                "blob_tables": [],
+                "sst_config": {},
+                "bt_config": null
+            }} }} }}"#,
+            empty_sst_config
+        );
+        test_compaction_type!(
+            L0,
+            L0Compaction,
+            r#"{{ "compaction-tp": {{ "L0": {{
+                "{}": {},
+                "l0_tables": [],
+                "multi_cf_l1_tables": [],
+                "sst_config": {},
+                "bt_config": null
+            }} }} }}"#,
+            empty_sst_config
+        );
+        test_compaction_type!(
+            L1Plus,
+            L1PlusCompaction,
+            r#"{{ "compaction-tp": {{ "L1Plus": {{
+                "{}": {},
+                "cf": 0,
+                "level": 0,
+                "keep_latest_obsolete_tombstone": false,
+                "upper_level": [],
+                "lower_level": [],
+                "sst_config": {}
+            }} }} }}"#,
+            empty_sst_config
+        );
+        test_compaction_type!(
+            Columnar,
+            ColumnarCompaction,
+            r#"{{ "compaction-tp": {{ "Columnar": {{
+                "{}": {},
+                "level": 0,
+                "snap_version": 0,
+                "source_row_files": [],
+                "source_columnar_files": [],
+                "schema_file_id": 0,
+                "columnar_table_ids": [],
+                "columnar_config": {{}}
+            }} }} }}"#
+        );
+        test_compaction_type!(
+            ColumnarMajor,
+            ColumnarMajorCompaction,
+            r#"{{ "compaction-tp": {{ "ColumnarMajor": {{
+                "{}": {},
+                "l0_tables": [],
+                "ln_tables": [],
+                "blob_tables": [],
+                "old_columnar_tables": [],
+                "schema_file_id": 0,
+                "table_ids": [[], []],
+                "columnar_config": {{}},
+                "snap_version": 0,
+                "target_level": 0
+            }} }} }}"#
+        );
+    }
 }
