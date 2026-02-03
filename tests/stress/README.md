@@ -3,54 +3,56 @@
 ## 1. Modules
 | Module | Lines | Responsibility |
 |--------|-------|----------------|
-| mod.rs | 755 | Dual-process architecture entry |
-| config.rs | 1263 | STRESS_ARGS parameter parsing |
-| cluster.rs | 588 | TiKV cluster lifecycle |
-| worker.rs | 1769 | Worker main loop, operation execution |
-| workload.rs | 835 | Operation generation, SST ingest, value encoding |
-| oracle.rs | 321 | Test Oracle + pending operation tracking |
-| validator.rs | 866 | Data/LSM/log validation |
-| error_injection.rs | 255 | Failpoint injection config |
-| report.rs | 579 | Test report + failpoint stats |
-| tests/ | 467 | Coverage tests |
+| mod.rs | 982 | Subprocess isolation, control loop, validation orchestration |
+| config.rs | 1356 | Command line parsing, TOML load/save, per-iteration param randomization |
+| cluster.rs | 599 | TiKV cluster lifecycle (start/stop/restart), DFS, SST ingest |
+| worker.rs | 1844 | Worker main loop, operation execution, stats, SyncGate, KeyLock |
+| workload.rs | 1052 | Operation generation, SST ingest helpers, value encoding |
+| oracle.rs | 431 | RefStore (Test Oracle) + PendingTracker |
+| validator.rs | 942 | Data/LSM/log validation, lock resolution |
+| error_injection.rs | 256 | Failpoint group config, per-group rates |
+| report.rs | 579 | Test report, failpoint stats, disk usage |
+| tests/ | 1389 | Coverage tests (blackbox, whitebox, seed, validation, workload_trigger, unit) |
 
 ## 2. Main Flows
 
-### 2.1 Dual-Process Architecture
+### 2.1 Process Architecture
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ Control Process (test_stress entry)                     │
+│ test_stress (harness)                                   │
+│  └─ run_stress_test_subprocess() ── spawns subprocess   │
+│     for isolation (failpoint state, crash simulation)   │
+└─────────────────────────────────────────────────────────┘
+          │
+          ▼
+┌─────────────────────────────────────────────────────────┐
+│ test_stress_runner (STRESS_RUNNER=1) = Control Process  │
 │                                                         │
-│  1. stress_test_main()                                  │
-│     ├─ Clean up previous data                           │
-│     └─ run_stress_test()                                │
-│        │                                                │
-│        ▼ (loop until duration)                          │
-│  2. spawn_worker()  ────────────────┐                   │
-│     └─ Command::new(STRESS_WORKER=1) │                  │
-│                                      │                  │
-│  3. sleep(random interval)           │                  │
-│                                      │                  │
-│  4. SIGKILL worker ◄─────────────────┘                  │
+│  stress_test_main()                                     │
+│    ├─ Clean refstore_path, pending_dir, cluster data    │
+│    └─ run_stress_test()                                 │
+│       │                                                 │
+│       ▼ (loop until duration)                           │
+│  1. spawn_worker()  ────────────────┐                   │
+│     └─ STRESS_WORKER=1 subprocess   │                   │
+│                                     │                   │
+│  2. sleep(random interval)          │ blackbox only     │
+│                                     │                   │
+│  3. SIGKILL worker ◄────────────────┘                   │
 │                                                         │
-│  5. Restart cluster for verification                    │
-│     └─ cluster.start_for_restart()                      │
-│                                                         │
-│  6. validate_all()                                      │
-│     ├─ verify_data() - Test Oracle                      │
-│     ├─ validate_lsm_structure() - LSM                   │
-│     └─ validate_logs() - Log scan                       │
+│  4. cluster.start_for_restart()                         │
+│  5. validate_all() (oracle + LSM + logs)                │
 └─────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────┐
 │ Worker Subprocess (STRESS_WORKER=1)                     │
 │                                                         │
 │  worker_main()                                          │
-│  ├─ Start embedded TiKV cluster                         │
-│  ├─ Initialize RefStore + Checkpoint                    │
-│  ├─ spawn_workload_threads() (N threads)                │
-│  │   └─ Each thread: run_workload_thread()              │
+│  ├─ Start embedded TiKV cluster (or start_for_restart)  │
+│  ├─ RefStore + PendingTracker                           │
+│  ├─ spawn_workload_threads() (stress-worker-N)          │
 │  ├─ spawn_gc_background() (optional)                    │
+│  ├─ min_whitebox_interval → enable failpoints           │
 │  └─ Wait for threads or SIGKILL                         │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -61,7 +63,7 @@
 │                                                        │
 │  1. generator.next_op() → Operation::Put              │
 │                                                        │
-│  2. KeyLock.write_keys() → acquire exclusive lock     │
+│  2. KeyLock.write_keys() (if shared_key_range)        │
 │                                                        │
 │  3. pending.set(keys) + pending.flush()               │
 │     └─ write to pending file + fdatasync              │
@@ -71,9 +73,9 @@
 │                                                        │
 │  5. refstore.put_batch() → update Test Oracle         │
 │                                                        │
-│  6. if should_sync() → Checkpoint.do_checkpoint()      │
-│     ├─ refstore.sync() → RocksDB WAL sync             │
-│     └─ pending.clear() → clear thread's pending       │
+│  6. if ops_since_sync >= ops_per_refstore_sync:       │
+│     ├─ sync_gate.lock() → refstore.sync()             │
+│     └─ pending.clear() (calling thread only)          │
 │                                                        │
 │  ─────────────── SIGKILL may occur here ─────────────  │
 │  ① Before 3: no impact                                │
@@ -93,7 +95,7 @@
 │     │   ├─ if key in pending → skip                   │
 │     │   ├─ cluster.kv_get(key) → read TiKV            │
 │     │   └─ compare value → mismatch = BUG!            │
-│     └─ Lock resolution if needed                       │
+│     └─ Lock resolution (allow_locked_skips in whitebox)│
 │                                                        │
 │  2. State Validation (LSM structure)                  │
 │     └─ Check LSM tree invariants                       │
@@ -109,25 +111,26 @@
 ┌─────────────────────────────────────────────────────────┐
 │                    Shared Resources                     │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐     │
-│  │ StressCluster│  │  RefStore   │  │ Checkpoint  │     │
-│  │ (Arc<Mutex>) │  │(Arc<RocksDB>)│  │ (Mutex gate)│     │
+│  │ StressCluster│  │  RefStore   │  │  SyncGate   │     │
+│  │ (Arc<Mutex>) │  │(Arc<RocksDB>)│  │ (Mutex)    │     │
 │  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘     │
 │         │                │                │             │
 │  ┌──────┴────────────────┴────────────────┴──────┐     │
-│  │              KeyLock (if shared keyspace)      │     │
+│  │              KeyLock (if shared_key_range)     │     │
 │  │              1024 RwLock shards                │     │
 │  └────────────────────────────────────────────────┘     │
 │                                                         │
 ├─────────────────────────────────────────────────────────┤
 │                   Per-Thread Resources                  │
 │                                                         │
-│  Thread 0           Thread 1           Thread N         │
+│  stress-worker-0    stress-worker-1    stress-worker-N  │
 │  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐   │
 │  │ThreadContext│   │ThreadContext│   │ThreadContext│   │
 │  │ ├─Generator │   │ ├─Generator │   │ ├─Generator │   │
-│  │ │  (seed+0) │   │ │  (seed+1) │   │ │  (seed+N) │   │
+│  │ │(seed+1000 │   │ │(seed+1001 │   │ │(seed+1000 │   │
+│  │ │ +id)      │   │ │ +id)      │   │ │ +N)       │   │
 │  │ └─Pending   │   │ └─Pending   │   │ └─Pending   │   │
-│  │   (file_0)  │   │   (file_1)  │   │   (file_N)  │   │
+│  │   (file_N)  │   │   (file_N)  │   │   (file_N)  │   │
 │  └─────────────┘   └─────────────┘   └─────────────┘   │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -135,151 +138,115 @@
 ## 3. Key Design Decisions
 | Design Point | Decision | Rationale |
 |--------------|----------|-----------|
-| Pending Protocol | Mark → Flush → TiKV → RefStore → Checkpoint | Avoid false positives |
+| Pending Protocol | Mark → Flush → TiKV → RefStore → Sync | Avoid false positives |
 | Per-thread Pending | Separate file per thread | Avoid false positives in Delete-tombstone scenarios |
 | KeyLock Sharding | 1024 RwLocks | Reduce lock contention + prevent deadlock |
-| Checkpoint Serialization | Mutex gate | Avoid race conditions from concurrent sync |
+| Sync Serialization | Mutex gate (SyncGate) | Avoid race conditions from concurrent refstore.sync |
 | One-way Verification | RefStore → TiKV | Avoid false positives from extra keys in TiKV |
-| Grace Period | Delayed failpoint activation | Ensure data exists before injecting faults |
+| Grace Period | min_whitebox_interval before failpoints | Ensure data exists before injecting faults |
+| Subprocess Isolation | test_stress → test_stress_runner | Isolate failpoint state, allow crash simulation |
 
 ## 4. Seed Mechanism
 
 ### 4.1 Seed Allocation
 ```
-config.seed = 12345
+config.init_seed = 12345 (or timestamp)
       │
-      ├──► Workload Threads (explicit init)
-      │      Thread 0: seed + 1000 + 0 = 13345
-      │      Thread 1: seed + 1000 + 1 = 13346
-      │      Thread N: seed + 1000 + N = 13345+N
+      ├──► workload_seed = init_seed (constant across iterations)
       │
-      └──► Background Threads (Thread Hook auto-init)
-             compaction: hash(12345, "compaction")
-             flush:      hash(12345, "flush")
-             free-mem:   hash(12345, "free-mem")
+      ├──► iter_param_seed = RNG(init_seed) per iteration
+      │         └─ randomize_params(enable_blob, value_size, write_batch, key_distribution)
+      │
+      └──► Workload Threads (explicit init)
+             stress-worker-0: workload_seed + 1000 + 0
+             stress-worker-1: workload_seed + 1000 + 1
+             stress-worker-N: workload_seed + 1000 + N
 ```
 
-### 4.2 Initialization Mechanism
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                    Thread Initialization Flow                                │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  Worker startup                                                             │
-│       │                                                                     │
-│       ▼                                                                     │
-│  enable_deterministic_with_seed(seed, rate)                                 │
-│       │                                                                     │
-│       ├──► Register Thread Hook (THREAD_START_HOOKS)                        │
-│       │         hook: |thread_name| {                                       │
-│       │             if !thread_name.starts_with("workload-") {              │
-│       │                 let seed = hash(base_seed, thread_name);            │
-│       │                 init_thread(seed, rate);                            │
-│       │             }                                                       │
-│       │         }                                                           │
-│       │                                                                     │
-│       └──► Store Fallback config                                            │
-│             BACKGROUND_THREAD_FALLBACK_SEED = seed                          │
-│             BACKGROUND_THREAD_ERROR_RATE_BITS = rate                        │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  [Path A: Workload Thread]                                                  │
-│  spawn_workload_threads()                                                   │
-│       │                                                                     │
-│       ▼                                                                     │
-│  thread::Builder::new()                                                     │
-│      .name("workload-0")                                                    │
-│      .spawn_wrapper(|| {                                                    │
-│          // Hook skips workload-* threads                                   │
-│          init_thread(seed + 1000 + 0, rate);  // explicit init              │
-│          run_workload_loop();                                               │
-│      })                                                                     │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  [Path B: Background Thread (kvengine)]                                     │
-│  Engine::open()                                                             │
-│       │                                                                     │
-│       ▼                                                                     │
-│  thread::Builder::new()                                                     │
-│      .name("compaction")                                                    │
-│      .spawn_wrapper(|| {                                                    │
-│          call_thread_start_hooks();  // ← Hook triggers!                    │
-│          // hook detects "compaction" != "workload-*"                       │
-│          // calls init_thread(hash(seed, "compaction"), rate)               │
-│          run_compaction();                                                  │
-│      })                                                                     │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  [Path C: Fallback (third-party library threads)]                           │
-│  Some threads not using spawn_wrapper()                                     │
-│       │                                                                     │
-│       ▼                                                                     │
-│  First call to fail_point!("xxx")                                           │
-│       │                                                                     │
-│       ▼                                                                     │
-│  should_inject() detects THREAD_STATE == None                               │
-│       │                                                                     │
-│       ▼                                                                     │
-│  Lazy init using BACKGROUND_THREAD_FALLBACK_SEED                            │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+### 4.2 Failpoint Thread Init (Whitebox)
+Workload threads call `engine_error_injection::init_thread(thread_seed, rate)` with
+`thread_seed = workload_seed + 1000 + thread_id`. Background engine threads use
+their own RNG (engine_traits::error_injection); workload threads get explicit seeds.
 
-### 4.3 Determinism Guarantees
-| Thread Type | Seed Source | Determinism |
-|-------------|-------------|-------------|
-| Workload | `seed + 1000 + thread_id` | Per-thread independent |
-| Background (Hook) | `hash(seed, thread_name)` | Per-thread independent |
-| Fallback | `FALLBACK_SEED` directly | Shared (rare) |
+### 4.3 Determinism
+| Component | Seed Source | Determinism |
+|-----------|-------------|-------------|
+| Workload ops | workload_seed + 1000 + thread_id | Per-thread reproducible |
+| Iter params | iter_param_seed (from init_seed RNG) | Per-iteration diversity |
+| Failpoint (workload) | Same as workload | Per-thread reproducible |
 
-Provide the `seed` value to reproduce fault injection sequences across all threads.
+Provide `init_seed` to reproduce: `cargo test ... -- --init_seed=12345`
 
 ## 5. Operation Types
 | Type | Operations | Updates RefStore | Requires Pending |
 |------|------------|------------------|------------------|
 | Write | Put, Delete, Ingest | Yes | Yes |
 | Read | Get, BatchGet, Scan | No (verify only) | No |
-| Admin | Flush, Compaction, Split, Merge | No | No |
+| Admin | Flush, Compaction, Split, Merge, BatchSplit | No | No |
 
 ## 6. Running Tests
 
+**IMPORTANT**: Stress test only supports `cargo test`, NOT `cargo nextest`.
+
 ### 6.1 Stress Test Entry Point
 ```bash
-# Basic run
-STRESS_ARGS="duration=60 threads=4" \
-  cargo nextest run -p tests test_stress
+# Basic run (all parameters after --)
+cargo test -p tests test_stress -- --nocapture --duration=60 --threads=4
 
 # Whitebox mode (failpoint injection)
-STRESS_ARGS="duration=120 threads=4 fault_mode=whitebox failpoint_rate=0.01" \
-  FAIL_POINT=1 cargo nextest run -p tests test_stress --features failpoints
+FAIL_POINT=1 cargo test -p tests test_stress --features failpoints -- \
+  --nocapture --duration=120 --threads=4 --fault_mode=whitebox --failpoint_rate=0.01
 
 # Blackbox mode (SIGKILL injection)
-STRESS_ARGS="duration=300 threads=8 fault_mode=blackbox min_blackbox_interval=5000 max_blackbox_interval=30000" \
-  cargo nextest run -p tests test_stress
+cargo test -p tests test_stress -- --nocapture \
+  --duration=300 --threads=8 --fault_mode=blackbox \
+  --min_blackbox_interval=5 --max_blackbox_interval=30
+
+# No-fault mode (no crash, no failpoint)
+cargo test -p tests test_stress -- --nocapture --duration=30 --threads=4 --fault_mode=none
+
+# Reproduce with seed
+cargo test -p tests test_stress -- --nocapture --init_seed=12345
 ```
 
 ### 6.2 Coverage Tests
-Coverage tests verify that fault injection mechanisms trigger correctly:
 ```bash
-# Blackbox coverage test: verify SIGKILL triggers
-cargo nextest run -p tests test_blackbox_sigkill_triggers --run-ignored only
+# Blackbox: verify SIGKILL triggers
+cargo test -p tests test_blackbox_sigkill_triggers -- --ignored --nocapture
 
-# Whitebox coverage tests: verify specific failpoints trigger
-cargo nextest run -p tests 'whitebox_test::test_fp_' --run-ignored only --features failpoints
+# Whitebox: verify specific failpoints trigger
+FAIL_POINT=1 cargo test -p tests --features failpoints 'whitebox_test::test_fp_' \
+  -- --ignored --nocapture
 
-# Single failpoint coverage test
-FAIL_POINT=1 cargo nextest run -p tests test_fp_kvengine_sst_write_io_error \
-  --run-ignored only --features failpoints
+# Single failpoint
+FAIL_POINT=1 cargo test -p tests test_fp_kvengine_sst_write_io_error --features failpoints \
+  -- --ignored --nocapture
+
+# Seed reproducibility, validation, workload triggers, unit tests
+cargo test -p tests 'stress::tests::' -- --nocapture
 ```
 
 ### 6.3 Test Report
-After test completion, `test_report.txt` is generated:
+After completion, `test_report.txt` is written to data_dir:
 ```yaml
 stress_test_report
 summary:
   - duration_s: 60
   - threads: 4
   - fault_mode: blackbox
-  - crash_count: 3          # SIGKILL count in blackbox mode
+  - crash_count: 3
 regions:
   - final: 5
   - max: 5
-failpoint_hits: (total=42)  # Failpoint trigger stats in whitebox mode
-  - kvengine_sst_write_io_error: 15
-  - kvengine_sst_sync_io_error: 27
+  - multi_region_covered: true
+disk_usage_bytes:
+  - final: 12345678
+  - max: 12345678
+gc_metrics: ...
+worker_report: (embedded from worker_report.txt)
+  failpoint_hits: (total=42)
+    - kvengine_sst_write_io_error: 15
+    - kvengine_sst_sync_io_error: 27
 ```
+
+Worker report (worker_report.txt) includes ops_breakdown, throughput, latency, write_path_ms, and failpoint_hits.

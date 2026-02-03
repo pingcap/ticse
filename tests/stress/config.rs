@@ -231,6 +231,10 @@ pub struct StressConfig {
     /// ops.
     pub write_only: bool,
 
+    /// Disable normal ops (Put/Get/Delete/Scan/BatchGet). Background ops still
+    /// run based on one_in settings.
+    pub disable_normal_ops: bool,
+
     /// Operation mix percentages (sum must be 100).
     pub op_mix_put_pct: u32,
     pub op_mix_get_pct: u32,
@@ -334,6 +338,7 @@ impl Default for StressConfig {
             batch_split_one_in: 1000,
             batch_split_size: 3,
             write_only: false,
+            disable_normal_ops: false,
             op_mix_put_pct: 60,
             op_mix_get_pct: 20,
             op_mix_delete_pct: 20,
@@ -423,6 +428,9 @@ impl StressConfig {
         if op_mix_sum != 100 {
             anyhow::bail!("op_mix percentages must sum to 100: sum={}", op_mix_sum);
         }
+        if self.write_only && self.disable_normal_ops {
+            anyhow::bail!("write_only and disable_normal_ops cannot both be true");
+        }
         if self.write_only && self.op_mix_put_pct + self.op_mix_delete_pct == 0 {
             anyhow::bail!("write_only requires put/delete mix to be > 0");
         }
@@ -451,72 +459,65 @@ impl StressConfig {
         Ok(())
     }
 
-    /// Parse config from STRESS_ARGS.
+    /// Parse config from command line arguments.
     ///
-    /// Uses `key=value` format to avoid conflicts with libtest's argument
-    /// parser.
+    /// Uses `--key=value` format after `--` separator.
+    /// Falls back to STRESS_ARGS env var for backward compatibility.
     ///
-    /// Supported arguments (from STRESS_ARGS):
-    /// - `config=<path>`: Load config from TOML file
-    /// - `duration=<secs>`: Total test duration (default: 30)
-    /// - `crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
-    /// - `gc_interval_secs=<secs>`: GC trigger interval in seconds (0 =
-    ///   disabled)
-    /// - `dfs_gc_interval_secs=<secs>`: DFS GC trigger interval (0 = disabled)
-    /// - `local_file_gc_interval_secs=<secs>`: Local file GC tick interval
-    /// - `local_file_gc_timeout_secs=<secs>`: Local file GC timeout
-    /// - `dfs_gc_start_time_safe_interval_secs=<secs>`: DFS GC start time safe
+    /// Supported arguments:
+    /// - `--config=<path>`: Load config from TOML file
+    /// - `--duration=<secs>`: Total test duration (default: 30)
+    /// - `--crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
+    /// - `--gc_interval=<secs>`: GC trigger interval in seconds (0 = disabled)
+    /// - `--dfs_gc_interval=<secs>`: DFS GC trigger interval (0 = disabled)
+    /// - `--local_file_gc_interval=<secs>`: Local file GC tick interval
+    /// - `--local_file_gc_timeout=<secs>`: Local file GC timeout
+    /// - `--dfs_gc_start_time_safe_interval=<secs>`: DFS GC start time safe
     ///   interval
-    /// - `dfs_gc_lifetime_secs=<secs>`: DFS GC lifetime (0 = disabled)
-    /// - `threads=<n>`: Number of worker threads (default: 2)
-    /// - `key_range=<n>`: Key range per thread (default: 100000)
-    /// - `shared_key_range=<true|false>`: Share keyspace across threads
-    /// - `key_distribution=<uniform|hot|zipf>`: Key distribution mode
-    /// - `enable_blob=<true|false>`: Enable blob table for default keyspace
-    /// - `hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
-    /// - `hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
-    /// - `zipf_exponent=<n>`: Zipf exponent (zipf mode)
-    /// - `value_size=<n>`: Legacy fixed value size in bytes
-    /// - `value_size_min=<n>`: Minimum value size in bytes
-    /// - `value_size_max=<n>`: Maximum value size in bytes
-    /// - `data_dir=<path>`: Cluster data directory
-    /// - `refstore_path=<path>`: RefStore directory
-    /// - `pending_dir=<path>`: Pending directory
-    /// - `ops_per_refstore_sync=<n>`: Ops before refstore sync (default: 100)
-    /// - `ingest_one_in=<n>`: Trigger ingest every N ops (default: 200,
-    ///   0=disabled)
-    /// - `flush_one_in=<n>`: Trigger flush every N ops (default: 300,
-    ///   0=disabled)
-    /// - `compaction_one_in=<n>`: Trigger compaction every N ops (default: 500,
-    ///   0=disabled)
-    /// - `batch_get_one_in=<n>`: Trigger batch-get every N ops (default: 500,
-    ///   0=disabled)
-    /// - `batch_get_size=<n>`: Number of keys per batch-get (default: 16)
-    /// - `batch_split_one_in=<n>`: Trigger batch-split every N ops (default:
-    ///   1000, 0=disabled)
-    /// - `batch_split_size=<n>`: Number of split keys per batch-split (default:
-    ///   3)
-    /// - `write_batch_min=<n>`: Minimum write batch size (default: 50)
-    /// - `write_batch_max=<n>`: Maximum write batch size (default: 100)
-    /// - `write_only=<true|false>`: Only Put/Delete, skip reads/background ops
-    /// - `op_mix_put_pct=<n>`: Put percent in normal op mix
-    /// - `op_mix_get_pct=<n>`: Get percent in normal op mix
-    /// - `op_mix_delete_pct=<n>`: Delete percent in normal op mix
-    /// - `op_mix_scan_pct=<n>`: Scan percent in normal op mix
-    /// - `op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
+    /// - `--dfs_gc_lifetime=<secs>`: DFS GC lifetime (0 = disabled)
+    /// - `--threads=<n>`: Number of worker threads (default: 2)
+    /// - `--key_range=<n>`: Key range per thread (default: 100000)
+    /// - `--shared_key_range=<true|false>`: Share keyspace across threads
+    /// - `--key_distribution=<uniform|hot|zipf>`: Key distribution mode
+    /// - `--enable_blob=<true|false>`: Enable blob table for default keyspace
+    /// - `--hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
+    /// - `--hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
+    /// - `--zipf_exponent=<n>`: Zipf exponent (zipf mode)
+    /// - `--value_size=<n>`: Legacy fixed value size in bytes
+    /// - `--value_size_min=<n>`: Minimum value size in bytes
+    /// - `--value_size_max=<n>`: Maximum value size in bytes
+    /// - `--data_dir=<path>`: Cluster data directory
+    /// - `--refstore_path=<path>`: RefStore directory
+    /// - `--pending_dir=<path>`: Pending directory
+    /// - `--ops_per_refstore_sync=<n>`: Ops before refstore sync (default: 100)
+    /// - `--ingest_one_in=<n>`: Trigger ingest every N ops (0=disabled)
+    /// - `--flush_one_in=<n>`: Trigger flush every N ops (0=disabled)
+    /// - `--compaction_one_in=<n>`: Trigger compaction every N ops (0=disabled)
+    /// - `--batch_get_one_in=<n>`: Trigger batch-get every N ops (0=disabled)
+    /// - `--batch_get_size=<n>`: Number of keys per batch-get (default: 16)
+    /// - `--batch_split_one_in=<n>`: Trigger batch-split every N ops
+    ///   (0=disabled)
+    /// - `--batch_split_size=<n>`: Number of split keys per batch-split
+    /// - `--write_batch_min=<n>`: Minimum write batch size (default: 50)
+    /// - `--write_batch_max=<n>`: Maximum write batch size (default: 100)
+    /// - `--write_only=<true|false>`: Only Put/Delete, skip reads/background
+    /// - `--disable_normal_ops=<true|false>`: Skip normal ops
+    /// - `--op_mix_put_pct=<n>`: Put percent in normal op mix
+    /// - `--op_mix_get_pct=<n>`: Get percent in normal op mix
+    /// - `--op_mix_delete_pct=<n>`: Delete percent in normal op mix
+    /// - `--op_mix_scan_pct=<n>`: Scan percent in normal op mix
+    /// - `--op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
     ///
     /// Example:
     /// ```sh
-    /// # STRESS_ARGS (space-separated, no leading --)
-    /// STRESS_ARGS="duration=600 fault_mode=whitebox" \
-    ///   FAIL_POINT=1 cargo nextest run -p tests test_stress --features failpoints
+    /// # Command line args (after --)
+    /// cargo test -p tests test_stress -- --nocapture --duration=600 --fault_mode=whitebox
     ///
-    /// # Using config file (via STRESS_ARGS)
-    /// STRESS_ARGS="config=/path/to/config.toml" \
-    ///   cargo nextest run -p tests test_stress
+    /// # Using config file
+    /// cargo test -p tests test_stress -- --nocapture --config=/path/to/config.toml
     /// ```
     pub fn from_args() -> Self {
-        let args = stress_args_from_env();
+        let args = stress_args_from_cmdline();
         let mut config = Self::default();
         let mut config_path = None;
 
@@ -734,6 +735,11 @@ impl StressConfig {
                             config.write_only = flag;
                         }
                     }
+                    "disable_normal_ops" => {
+                        if let Some(flag) = parse_bool_arg(value) {
+                            config.disable_normal_ops = flag;
+                        }
+                    }
                     "op_mix_put_pct" => {
                         if let Ok(n) = value.parse::<u32>() {
                             config.op_mix_put_pct = n;
@@ -943,9 +949,8 @@ impl StressConfig {
     /// Returns a command that can be copy-pasted to reproduce this exact run.
     pub fn reproduction_command(&self) -> String {
         let init_seed = self.init_seed.unwrap_or(0);
-        // No quotes needed since init_seed=N has no spaces
         format!(
-            "STRESS_ARGS=init_seed={} cargo nextest run -p tests test_stress",
+            "cargo test -p tests test_stress -- --nocapture --init_seed={}",
             init_seed
         )
     }
@@ -1044,6 +1049,8 @@ impl TomlFaultConfig {
 struct TomlOperationsConfig {
     #[serde(default)]
     write_only: bool,
+    #[serde(default)]
+    disable_normal_ops: bool,
     #[serde(default = "default_op_mix_put_pct")]
     op_mix_put_pct: u32,
     #[serde(default = "default_op_mix_get_pct")]
@@ -1149,6 +1156,7 @@ impl From<TomlStressConfig> for StressConfig {
             batch_split_one_in: toml.operations.batch_split_one_in,
             batch_split_size: toml.operations.batch_split_size,
             write_only: toml.operations.write_only,
+            disable_normal_ops: toml.operations.disable_normal_ops,
             op_mix_put_pct: toml.operations.op_mix_put_pct,
             op_mix_get_pct: toml.operations.op_mix_get_pct,
             op_mix_delete_pct: toml.operations.op_mix_delete_pct,
@@ -1219,6 +1227,7 @@ impl From<StressConfig> for TomlStressConfig {
             },
             operations: TomlOperationsConfig {
                 write_only: config.write_only,
+                disable_normal_ops: config.disable_normal_ops,
                 op_mix_put_pct: config.op_mix_put_pct,
                 op_mix_get_pct: config.op_mix_get_pct,
                 op_mix_delete_pct: config.op_mix_delete_pct,
@@ -1320,6 +1329,27 @@ fn default_min_whitebox_interval_secs() -> u64 {
 
 fn normalize_arg(arg: &str) -> String {
     arg.strip_prefix("--").unwrap_or(arg).to_string()
+}
+
+/// Collect stress test arguments from command line.
+///
+/// Looks for arguments after `--` in the format `--key=value`.
+/// Falls back to STRESS_ARGS env var for backward compatibility.
+pub fn stress_args_from_cmdline() -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Find `--` separator (libtest convention)
+    if let Some(sep_pos) = args.iter().position(|a| a == "--") {
+        // Everything after `--` is our args
+        return args[sep_pos + 1..]
+            .iter()
+            .filter(|a| a.starts_with("--") && a.contains('='))
+            .map(|a| normalize_arg(a))
+            .collect();
+    }
+
+    // Fallback: check STRESS_ARGS env var (for backward compatibility)
+    stress_args_from_env()
 }
 
 fn stress_args_from_env() -> Vec<String> {

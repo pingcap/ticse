@@ -31,7 +31,7 @@ use crate::{
     oracle::{PendingTracker, RefStore},
     workload::{
         generate_value_with_size, get_value_base, make_user_key, parse_user_key_num, Operation,
-        WorkloadGenerator,
+        WorkloadGenerator, INGEST_RETRY_BACKOFF,
     },
 };
 
@@ -1153,17 +1153,23 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         engine_error_injection::reset_failpoint_hits();
 
         // Priority: failpoint_only > group_rates > legacy uniform rate.
-        let effective_rate = if let Some(ref fp_name) = config.failpoint_only {
+        let effective_rate =
+            if config.failpoint_only.is_some() || config.failpoint_group_rates.any_enabled() {
+                0.01
+            } else {
+                config.failpoint_error_rate
+            };
+        // Enable deterministic gating before configuring failpoints so hits are
+        // recorded.
+        engine_error_injection::enable_deterministic_with_seed(seed, effective_rate);
+
+        if let Some(ref fp_name) = config.failpoint_only {
             error_injection::configure_single_failpoint(fp_name, config.failpoint_error_rate);
-            0.01
         } else if config.failpoint_group_rates.any_enabled() {
             error_injection::configure_failpoints_with_group_rates(&config.failpoint_group_rates);
-            0.01
         } else {
             error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
-            config.failpoint_error_rate
-        };
-        engine_error_injection::enable_deterministic_with_seed(seed, effective_rate);
+        }
 
         info!(
             "Failpoints enabled after grace period";
@@ -1459,7 +1465,21 @@ impl OpExecutor {
                 batch_size,
             } => self.put(pending, stats, key, value, batch_size),
             Operation::Delete { key, batch_size } => self.delete(pending, stats, key, batch_size),
-            Operation::Ingest { keys, values } => self.ingest(pending, stats, keys, values),
+            Operation::Ingest {
+                keys,
+                values,
+                range_start,
+                range_end,
+                retry_count,
+            } => self.ingest(
+                pending,
+                stats,
+                keys,
+                values,
+                range_start,
+                range_end,
+                retry_count,
+            ),
 
             // Read operations (verify against RefStore)
             Operation::Get { key } => self.verify_get(&key),
@@ -1636,13 +1656,45 @@ impl OpExecutor {
         stats: &mut WorkloadStats,
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
+        range_start: Vec<u8>,
+        range_end: Vec<u8>,
+        retry_count: u8,
     ) -> Result<()> {
         let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&keys));
         Self::mark_pending_and_flush(pending, stats, &keys);
 
+        if let Err(err) = self.cluster.split_region(&range_start) {
+            warn!("ingest split start failed"; "error" => ?err);
+            return Err(err);
+        }
+        if let Err(err) = self.cluster.split_region(&range_end) {
+            warn!("ingest split end failed"; "error" => ?err);
+            return Err(err);
+        }
+
         let ingest_start = Instant::now();
         let sst_meta = self.cluster.write_sst(&keys, &values)?;
-        self.cluster.ingest_sst(&sst_meta, &keys[0])?;
+        let mut last_err = None;
+        for attempt in 1..=retry_count.max(1) {
+            match self.cluster.ingest_sst_once(&sst_meta, &range_start) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    if attempt < retry_count && err.should_retry() {
+                        last_err = Some(err);
+                        thread::sleep(INGEST_RETRY_BACKOFF);
+                        continue;
+                    }
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(anyhow::anyhow!("{}", err));
+        }
         stats.add_kv_write_time(ingest_start.elapsed());
 
         let kvs: Vec<_> = keys.into_iter().zip(values).collect();

@@ -421,6 +421,17 @@ impl StressCluster {
         workload::ingest_sst(cluster_ext, sst_meta, target_key)
     }
 
+    /// Ingest SST into kvengine (single attempt).
+    pub fn ingest_sst_once(
+        &self,
+        sst_meta: &SstMeta,
+        target_key: &[u8],
+    ) -> std::result::Result<(), workload::IngestError> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().expect("cluster not started");
+        workload::ingest_sst_once(cluster_ext, sst_meta, target_key)
+    }
+
     /// Flush memtable for a specific region.
     pub fn flush(&self, region_id: u64) -> Result<()> {
         let guard = self.inner.lock().unwrap();

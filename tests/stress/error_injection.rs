@@ -57,6 +57,7 @@ pub const FAILPOINT_GROUPS: &[(&str, &[&str])] = &[
         "rfengine_write",
         &[
             "rfengine_wal_write_io_error",
+            "rfengine_async_wal_write_io_error",
             "rfengine_wal_sync_io_error",
             "rfengine_states_write_error",
             "rfengine_rlog_write_error",
