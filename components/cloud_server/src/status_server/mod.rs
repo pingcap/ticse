@@ -3127,14 +3127,15 @@ struct X509 {
 // be called where the access should be controlled.
 //
 // For now, the check only verifies the role of the peer certificate.
+// If x509 is unavailable (e.g., rustls), the check is skipped.
 fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
+    let Some(x509) = x509 else {
+        return true;
+    };
     // if `cert_allowed_cn` is empty, skip check and return true
     if !security_config.cert_allowed_cn.is_empty() {
-        if let Some(x509) = x509 {
-            // Check common name in peer cert
-            return security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name);
-        }
-        false
+        // Check common name in peer cert
+        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
     } else {
         true
     }
