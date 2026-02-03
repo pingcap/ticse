@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{
-    inject_io_error, inject_s3_error, GetObjectOptions, ListObjectContent, ObjectCacheWithHook,
-    ObjectStorage,
+    inject_io_error, inject_s3_dispatch_error, GetObjectOptions, ListObjectContent,
+    ObjectCacheWithHook, ObjectStorage,
 };
 use fail::fail_point;
 use farmhash::fingerprint64;
@@ -478,8 +478,6 @@ impl S3FsCore {
         bool,           // has_more. Deprecated, use `next_start_after`
         Option<String>, // next_start_after
     )> {
-        inject_io_error!("s3fs_list_objects_error");
-
         let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
         let start_after = format!("{}{}", prefix, start_after);
         let mut retry_cnt = 0;
@@ -496,6 +494,7 @@ impl S3FsCore {
             }
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            inject_s3_dispatch_error!("s3fs_list_objects_error", result);
             if result.is_ok() {
                 let mut response = result.unwrap();
                 let body_res = self.read_body(&mut response).await;
@@ -547,8 +546,6 @@ impl S3FsCore {
         prefix: &str,
         delimiter: Option<&str>,
     ) -> crate::dfs::Result<Vec<String>> {
-        inject_io_error!("s3fs_list_folders_error");
-
         let prefix = format!("{}/{}", self.prefix.clone(), prefix);
         let delimiter = delimiter.unwrap_or("/");
         let mut retry_cnt = 0;
@@ -563,6 +560,7 @@ impl S3FsCore {
             params.put("delimiter", delimiter);
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            inject_s3_dispatch_error!("s3fs_list_folders_error", result);
             if result.is_ok() {
                 let mut response = result.unwrap();
                 let body_res = self.read_body(&mut response).await;
@@ -610,8 +608,6 @@ impl S3FsCore {
     }
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
-        inject_s3_error!("s3fs_get_tagging_error", file_key => file_key);
-
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
@@ -621,6 +617,7 @@ impl S3FsCore {
             let mut result = self
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
+            inject_s3_dispatch_error!("s3fs_get_tagging_error", result, file_key => file_key);
             if result.is_ok() {
                 let mut resp = result.unwrap();
                 let body_res = self.read_body(&mut resp).await;
@@ -677,15 +674,14 @@ impl S3FsCore {
     }
 
     pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
-        inject_io_error!("kvengine_sst_read_io_error", file => file_name.as_str());
-
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
             let req = self.new_request("HEAD", &key);
-            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            let mut result = self.dispatch(req, HeadObjectError::from_response).await;
+            inject_s3_dispatch_error!("kvengine_sst_read_io_error", result, file => file_name.as_str());
             if result.is_ok() {
                 let duration = start_time.saturating_elapsed();
                 KVENGINE_DFS_LATENCY
@@ -855,8 +851,6 @@ impl S3FsCore {
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
     {
-        inject_io_error!("s3fs_get_object_error", file => file_name.as_str());
-
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -867,6 +861,7 @@ impl S3FsCore {
                 req.add_header("Range", &format!("bytes={}", opts.range_string()));
             }
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
+            inject_s3_dispatch_error!("s3fs_get_object_error", result, file => file_name.as_str());
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
@@ -960,8 +955,6 @@ impl S3FsCore {
             ))
         );
 
-        inject_io_error!("kvengine_sst_write_io_error", file => file_name.as_str());
-
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
@@ -998,7 +991,8 @@ impl S3FsCore {
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let result = self.dispatch(req, PutObjectError::from_response).await;
+            let mut result = self.dispatch(req, PutObjectError::from_response).await;
+            inject_s3_dispatch_error!("kvengine_sst_write_io_error", result, file => file_name.as_str());
             if result.is_ok() {
                 inject_io_error!("kvengine_sst_sync_io_error", file => file_name.as_str());
 
@@ -1056,15 +1050,14 @@ impl S3FsCore {
 
     // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
     pub async fn delete_object(&self, key: String, file_name: String) -> crate::dfs::Result<()> {
-        inject_io_error!("kvengine_file_delete_error", file => file_name.as_str());
-
         let mut retry_cnt = 0;
         let file_type = self.get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
             let req = self.new_request("DELETE", &key);
-            let result = self.dispatch(req, DeleteObjectError::from_response).await;
+            let mut result = self.dispatch(req, DeleteObjectError::from_response).await;
+            inject_s3_dispatch_error!("kvengine_file_delete_error", result, file => file_name.as_str());
             if result.is_ok() {
                 info!(
                     "delete file {}, takes {:?}, retry {}",
@@ -1157,8 +1150,6 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
-        inject_s3_error!("s3fs_copy_object_error", target => target_key);
-
         let start_time_with_retry = Instant::now();
         let file_type = self.get_file_type_from_key(target_key);
         let mut retry_cnt = 0;
@@ -1181,7 +1172,9 @@ impl S3FsCore {
                     );
                 }
             }
-            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+            let mut result = self.dispatch(req, CopyObjectError::from_response).await;
+            inject_s3_dispatch_error!("s3fs_copy_object_error", result, target => target_key);
+            if let Err(err) = result {
                 if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .copy
@@ -1465,8 +1458,6 @@ impl Dfs for S3Fs {
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
-        inject_io_error!("s3fs_size_error", file_id => file_id);
-
         // Use HEAD to check and get size from Content-Length where possible
         let key = self.file_key(file_id, opts.file_type);
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
@@ -1476,7 +1467,8 @@ impl Dfs for S3Fs {
         loop {
             let start_time = Instant::now();
             let req = self.new_request("HEAD", &key);
-            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            let mut result = self.dispatch(req, HeadObjectError::from_response).await;
+            inject_s3_dispatch_error!("s3fs_size_error", result, file_id => file_id);
             match result {
                 Ok(resp) => {
                     // Try to parse Content-Length
