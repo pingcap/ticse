@@ -899,7 +899,7 @@ impl StressConfig {
 
     /// Check if config was loaded from a file (config=<path> argument).
     pub fn has_config_file_arg() -> bool {
-        stress_args_from_env()
+        stress_args_from_cmdline()
             .iter()
             .any(|arg| arg.starts_with("config="))
     }
@@ -950,7 +950,7 @@ impl StressConfig {
     pub fn reproduction_command(&self) -> String {
         let init_seed = self.init_seed.unwrap_or(0);
         format!(
-            "cargo test -p tests test_stress -- --nocapture --init_seed={}",
+            "cargo test -p tests test_stress -- --nocapture -- --init_seed={}",
             init_seed
         )
     }

@@ -12,6 +12,7 @@ use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use cloud_server::status_server::SstMeta;
 use futures::executor::block_on;
 use kvengine::{config::PerKeyspaceConfig, dfs::DFSConfig};
+use kvproto::metapb;
 use pd_client::{Config as PdConfig, PdClient};
 use rfengine::RfEngine;
 use security::SecurityConfig;
@@ -488,6 +489,19 @@ impl StressCluster {
     pub fn split_region(&self, split_key: &[u8]) -> Result<()> {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
+        let pd_client = cluster_ext.get_pd_client();
+
+        let encoded_key = encode_bytes(split_key);
+        let region = pd_client
+            .get_region(&encoded_key)
+            .map_err(|e| anyhow::anyhow!("get_region failed: {:?}", e))?;
+        if is_split_boundary_key(&region, &encoded_key) {
+            info!(
+                "Split skipped; key already at region boundary";
+                "split_key" => ?String::from_utf8_lossy(split_key)
+            );
+            return Ok(());
+        }
 
         let mut client = cluster_ext.new_client();
 
@@ -595,5 +609,28 @@ impl StressCluster {
             "gc_safe_point" => ?gc_safe_point
         );
         Ok(())
+    }
+}
+
+fn is_split_boundary_key(region: &metapb::Region, encoded_key: &[u8]) -> bool {
+    encoded_key == region.get_start_key()
+        || (!region.get_end_key().is_empty() && encoded_key == region.get_end_key())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::metapb;
+
+    use super::is_split_boundary_key;
+
+    #[test]
+    fn test_is_split_boundary_key() {
+        let mut region = metapb::Region::default();
+        region.set_start_key(vec![1]);
+        region.set_end_key(vec![9]);
+
+        assert!(is_split_boundary_key(&region, &[1]));
+        assert!(is_split_boundary_key(&region, &[9]));
+        assert!(!is_split_boundary_key(&region, &[5]));
     }
 }

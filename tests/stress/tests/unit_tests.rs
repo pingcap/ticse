@@ -181,6 +181,62 @@ fn test_cmdline_args_receiver() {
     println!("ARGS_TEST:fault_mode={}", mode_str);
 }
 
+/// Test that config file args are detected from cmdline.
+#[test]
+fn test_has_config_file_arg_from_cmdline() {
+    let exe = std::env::current_exe().expect("failed to get current exe");
+
+    let output = Command::new(&exe)
+        .args([
+            "--exact",
+            "tests::unit_tests::test_has_config_file_arg_receiver",
+            "--nocapture",
+            "--",
+            "--config=/tmp/stress-config.toml",
+        ])
+        .env("STRESS_CONFIG_ARG_TEST", "1")
+        .output()
+        .expect("failed to spawn subprocess");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        eprintln!("exit status: {:?}", output.status);
+        eprintln!("stdout: {}", stdout);
+        eprintln!("stderr: {}", stderr);
+    }
+
+    assert!(
+        stdout.contains("CONFIG_ARG:true"),
+        "config arg not detected: {}",
+        stdout
+    );
+}
+
+/// Helper test that reports whether config arg was detected.
+#[test]
+fn test_has_config_file_arg_receiver() {
+    if std::env::var("STRESS_CONFIG_ARG_TEST").is_err() {
+        return;
+    }
+
+    println!("CONFIG_ARG:{}", StressConfig::has_config_file_arg());
+}
+
+#[test]
+fn test_reproduction_command_includes_separator() {
+    let mut config = StressConfig::default();
+    config.init_seed = Some(42);
+
+    let cmd = config.reproduction_command();
+    assert!(
+        cmd.contains("-- --nocapture -- --init_seed=42"),
+        "unexpected reproduction command: {}",
+        cmd
+    );
+}
+
 /// Test that parameters are correctly passed from parent to child subprocess.
 ///
 /// Spawns a parent process that spawns a child, verifying the child receives
