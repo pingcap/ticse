@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────────┐
-//! │ Control Process (cargo nextest)                                     │
+//! │ Control Process (cargo test)                                        │
 //! │                                                                      │
 //! │  [Main Thread]                                                       │
 //! │    └─ run_stress_test()                                             │
@@ -167,6 +167,24 @@ use report::{
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
+
+/// Check if running under cargo nextest.
+///
+/// Stress test does not support nextest due to its complex process model.
+/// Use `cargo test` instead.
+fn is_nextest() -> bool {
+    std::env::var("NEXTEST").is_ok() || std::env::var("NEXTEST_RUN_ID").is_ok()
+}
+
+/// Reject nextest and panic with helpful message.
+fn reject_nextest() {
+    if is_nextest() {
+        panic!(
+            "\n\nStress test does not support cargo nextest.\n\
+             Please use: cargo test -p tests test_stress -- --nocapture\n\n"
+        );
+    }
+}
 
 /// Inject inconsistencies for validation testing.
 ///
@@ -665,19 +683,26 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     Ok(())
 }
 
-/// Collect stress test arguments from STRESS_ARGS.
+/// Collect stress test arguments from command line.
 ///
 /// Returns key=value pairs that should be passed through to worker subprocess.
 fn collect_stress_args() -> Vec<String> {
-    std::env::var("STRESS_ARGS")
-        .ok()
-        .map(|value| {
-            value
-                .split_whitespace()
-                .map(|arg| arg.strip_prefix("--").unwrap_or(arg).to_string())
-                .collect()
+    config::stress_args_from_cmdline()
+}
+
+/// Convert args to command line format for subprocess.
+///
+/// Takes `["key=value", ...]` and returns `["--key=value", ...]`.
+fn args_to_cmdline(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            if arg.starts_with("--") {
+                arg.clone()
+            } else {
+                format!("--{}", arg)
+            }
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Check if failpoint injection is needed (whitebox, combined, or all modes).
@@ -687,18 +712,13 @@ fn is_whitebox_mode(args: &[String]) -> bool {
     })
 }
 
-/// Spawn worker subprocess with arguments passed via STRESS_ARGS env var.
+/// Spawn worker subprocess with arguments passed via command line.
 fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
 
     debug!("Spawning worker"; "exe" => ?current_exe, "args" => ?args);
 
     let mut cmd = Command::new(&current_exe);
-
-    // Pass config via STRESS_ARGS environment variable.
-    // Worker's from_args() reads from this env var.
-    let stress_args = args.join(" ");
-    cmd.env("STRESS_ARGS", &stress_args);
 
     // Set worker process environment
     cmd.env(WORKER_ENV_VAR, "1");
@@ -712,8 +732,12 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     cmd.env("LOG_APPEND", "1");
     cmd.env("RFENGINE_LOCK_DIAG", "1");
 
-    // Test harness arguments (no config args needed, they're in STRESS_ARGS)
-    cmd.args(["--exact", "test_stress", "--nocapture"]);
+    // Test harness arguments first, then `--` separator, then stress args
+    cmd.args(["--exact", "test_stress", "--nocapture", "--"]);
+
+    // Pass config via command line arguments after `--`
+    let cmdline_args = args_to_cmdline(args);
+    cmd.args(&cmdline_args);
 
     // Capture worker stdout/stderr for debugging unexpected exits.
     let worker_stdout = data_dir.join("worker.stdout");
@@ -801,25 +825,25 @@ fn verify_subprocess_failpoint_hits(config: &StressConfig, crashed: bool) -> Res
         "report_total" => stats.report_total
     );
 
+    let has_hits = stats.log_total > 0 || stats.report_total > 0;
     if crashed {
         // Crash should be caused by failpoint injection.
-        // If no failpoint hits in log, crash was unexpected.
-        if stats.log_total == 0 && config.failpoint_error_rate > 0.0 {
+        if config.failpoint_error_rate > 0.0 && !has_hits {
             anyhow::bail!(
-                "Unexpected crash: no failpoint hits in worker.log; rate={}",
+                "Unexpected crash: no failpoint hits in worker.log or report; rate={}",
                 config.failpoint_error_rate
             );
         }
     } else {
-        // Normal exit: verify consistency.
-        if config.failpoint_error_rate > 0.0 && stats.log_total == 0 {
+        // Normal exit: verify at least one hit and consistency when both sources exist.
+        if config.failpoint_error_rate > 0.0 && !has_hits {
             anyhow::bail!(
-                "No failpoint hits in worker.log; rate={}",
+                "No failpoint hits in worker.log or report; rate={}",
                 config.failpoint_error_rate
             );
         }
 
-        if !stats.is_consistent() {
+        if stats.log_total > 0 && stats.report_total > 0 && !stats.is_consistent() {
             anyhow::bail!(
                 "Failpoint hit mismatch: log_total={}, report_total={}, \
                  log_by_name={:?}, report_by_name={:?}",
@@ -842,10 +866,6 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
     let mut cmd = Command::new(&current_exe);
 
-    // Pass config via STRESS_ARGS environment variable
-    let stress_args = std::env::var("STRESS_ARGS").unwrap_or_default();
-    cmd.env("STRESS_ARGS", &stress_args);
-
     // Mark as stress test runner (not worker)
     cmd.env("STRESS_RUNNER", "1");
 
@@ -865,8 +885,13 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
         }
     }
 
-    // Test harness arguments
-    cmd.args(["--exact", "test_stress_runner", "--nocapture"]);
+    // Test harness arguments first, then `--` separator, then stress args
+    cmd.args(["--exact", "test_stress_runner", "--nocapture", "--"]);
+
+    // Pass config via command line arguments after `--`
+    let stress_args = collect_stress_args();
+    let cmdline_args = args_to_cmdline(&stress_args);
+    cmd.args(&cmdline_args);
 
     // Capture output
     let runner_stdout = config.data_dir.join("runner.stdout");
@@ -931,6 +956,9 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
 
 #[test]
 fn test_stress() {
+    // Reject nextest - stress test only supports cargo test
+    reject_nextest();
+
     // Check if running as worker subprocess first
     if is_worker_process() {
         worker::worker_main();

@@ -55,6 +55,9 @@ pub enum Operation {
     Ingest {
         keys: Vec<Vec<u8>>,
         values: Vec<Vec<u8>>,
+        range_start: Vec<u8>,
+        range_end: Vec<u8>,
+        retry_count: u8,
     },
     Flush {
         region_selector: u64,
@@ -89,6 +92,17 @@ pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
     let user_str = std::str::from_utf8(user_key).ok()?;
     let num_str = user_str.strip_prefix(USER_KEY_PREFIX)?;
     num_str.parse().ok()
+}
+
+pub fn parse_ingest_key_num(key: &[u8]) -> Option<(u32, u64)> {
+    let prefix = ApiV2::get_keyspace_prefix(key)?;
+    let user_key = &key[prefix.len()..];
+    let user_str = std::str::from_utf8(user_key).ok()?;
+    let num_str = user_str.strip_prefix(INGEST_KEY_PREFIX)?;
+    let (thread_str, key_str) = num_str.split_once('_')?;
+    let thread_id = thread_str.parse::<u32>().ok()?;
+    let key_num = key_str.parse::<u64>().ok()?;
+    Some((thread_id, key_num))
 }
 
 pub fn make_ingest_key(thread_id: u32, key_num: u64) -> Vec<u8> {
@@ -134,6 +148,7 @@ pub struct WorkloadGenerator {
     write_batch_min: usize,
     write_batch_max: usize,
     write_only: bool,
+    disable_normal_ops: bool,
     ingest_next_key: u64,
     next_value_base: u32,
 }
@@ -186,6 +201,7 @@ impl WorkloadGenerator {
             write_batch_min: config.write_batch_min,
             write_batch_max: config.write_batch_max,
             write_only: config.write_only,
+            disable_normal_ops: config.disable_normal_ops,
             ingest_next_key: 0,
             next_value_base: thread_seed as u32,
         }
@@ -231,6 +247,10 @@ impl WorkloadGenerator {
         }
         if self.one_in(self.batch_get_one_in) {
             return self.generate_batch_get_op();
+        }
+
+        if self.disable_normal_ops {
+            return self.pick_ingest_or_compaction();
         }
 
         self.next_normal_op()
@@ -360,7 +380,8 @@ impl WorkloadGenerator {
         let mut keys = Vec::with_capacity(batch_size);
         let mut values = Vec::with_capacity(batch_size);
         let start = self.ingest_next_key;
-        self.ingest_next_key = self.ingest_next_key.saturating_add(batch_size as u64 + 1);
+        let span = batch_size as u64;
+        self.ingest_next_key = self.ingest_next_key.saturating_add(span);
 
         for i in 0..batch_size {
             keys.push(make_ingest_key(self.thread_id, start + i as u64));
@@ -371,10 +392,44 @@ impl WorkloadGenerator {
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
 
         let (sorted_keys, sorted_values): (Vec<_>, Vec<_>) = kvs.into_iter().unzip();
+        let range_start = make_ingest_key(self.thread_id, start);
+        let range_end = make_ingest_key(self.thread_id, start + span);
+        let retry_count = self.rng.gen_range(1..=5) as u8;
 
         Operation::Ingest {
             keys: sorted_keys,
             values: sorted_values,
+            range_start,
+            range_end,
+            retry_count,
+        }
+    }
+
+    fn pick_ingest_or_compaction(&mut self) -> Operation {
+        let ingest_n = self.ingest_one_in;
+        let compaction_n = self.compaction_one_in;
+        if ingest_n == 0 && compaction_n == 0 {
+            return self.generate_ingest_op();
+        }
+        if compaction_n == 0 {
+            return self.generate_ingest_op();
+        }
+        if ingest_n == 0 {
+            return Operation::Compaction {
+                region_selector: self.next_region_selector(),
+            };
+        }
+        let weight_base = ingest_n.saturating_mul(compaction_n).max(1);
+        let ingest_weight = weight_base / ingest_n;
+        let compaction_weight = weight_base / compaction_n;
+        let total = ingest_weight + compaction_weight;
+        let pick = self.rng.gen_range(0..total);
+        if pick < ingest_weight {
+            self.generate_ingest_op()
+        } else {
+            Operation::Compaction {
+                region_selector: self.next_region_selector(),
+            }
         }
     }
 
@@ -594,7 +649,7 @@ impl std::error::Error for ValueVerifyError {}
 // =============================================================================
 
 const INGEST_RETRY_LIMIT: usize = 3;
-const INGEST_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+pub const INGEST_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 fn parse_error_body(body: &[u8]) -> (Option<errorpb::Error>, String) {
     if body.is_empty() {
@@ -635,7 +690,11 @@ pub fn write_sst(cluster: &ServerCluster, keys: &[Vec<u8>], values: &[Vec<u8>]) 
     info!("write_sst: starting"; "key_count" => keys.len());
     let pd_client = cluster.get_pd_client();
     info!("write_sst: got pd_client");
-    let dfs = cluster.get_dfs().context("DFS not available")?;
+    let dfs = cluster.get_dfs().ok_or_else(|| IngestError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        errpb: None,
+        message: "DFS not available".to_string(),
+    })?;
     info!("write_sst: got dfs");
     let runtime = dfs.get_runtime();
     let cluster_id = pd_client.get_cluster_id().unwrap();
@@ -700,72 +759,127 @@ pub fn write_sst(cluster: &ServerCluster, keys: &[Vec<u8>], values: &[Vec<u8>]) 
     Ok(sst_meta)
 }
 
+#[derive(Debug, Clone)]
+pub struct IngestError {
+    pub status: StatusCode,
+    pub errpb: Option<errorpb::Error>,
+    pub message: String,
+}
+
+impl IngestError {
+    pub fn should_retry(&self) -> bool {
+        ingest_should_retry(self.status, self.errpb.as_ref(), &self.message)
+    }
+}
+
+impl std::fmt::Display for IngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ingest_s3 failed: status {} error {}",
+            self.status, self.message
+        )
+    }
+}
+
+impl std::error::Error for IngestError {}
+
 /// Ingest SST file via tikv-server /ingest_s3 endpoint.
-pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
+pub fn ingest_sst_once(
+    cluster: &ServerCluster,
+    sst_meta: &SstMeta,
+    target_key: &[u8],
+) -> std::result::Result<(), IngestError> {
     let pd_client = cluster.get_pd_client();
-    let dfs = cluster.get_dfs().context("DFS not available")?;
+    let dfs = cluster.get_dfs().ok_or_else(|| IngestError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        errpb: None,
+        message: "DFS not available".to_string(),
+    })?;
     let runtime = dfs.get_runtime();
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let http_client = Client::new();
     let req_body = json!(sst_meta).to_string();
 
-    for attempt in 1..=INGEST_RETRY_LIMIT {
-        let region = pd_client.get_region(target_key)?;
-        let region_id = region.get_id();
-        let epoch = region.get_region_epoch().clone();
+    let region = pd_client.get_region(target_key).map_err(|e| IngestError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        errpb: None,
+        message: format!("get_region failed: {:?}", e),
+    })?;
+    let region_id = region.get_id();
+    let epoch = region.get_region_epoch().clone();
 
-        let node_id = 1u16;
-        let status_addr = cluster.status_addr(node_id);
+    let node_id = 1u16;
+    let status_addr = cluster.status_addr(node_id);
 
-        let ingest_url = format!(
-            "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
-            status_addr,
-            cluster_id,
-            region_id,
-            epoch.get_version()
-        );
+    let ingest_url = format!(
+        "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
+        status_addr,
+        cluster_id,
+        region_id,
+        epoch.get_version()
+    );
 
-        let ingest_req = Request::builder()
-            .method(Method::POST)
-            .uri(&ingest_url)
-            .header("Content-Type", "application/json")
-            .body(Body::from(req_body.clone()))
-            .context("failed to build ingest request")?;
+    let ingest_req = Request::builder()
+        .method(Method::POST)
+        .uri(&ingest_url)
+        .header("Content-Type", "application/json")
+        .body(Body::from(req_body))
+        .map_err(|e| IngestError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            errpb: None,
+            message: format!("failed to build ingest request: {}", e),
+        })?;
 
-        let ingest_resp = runtime
-            .block_on(http_client.request(ingest_req))
-            .context("ingest_s3 request failed")?;
+    let ingest_resp = runtime
+        .block_on(http_client.request(ingest_req))
+        .map_err(|e| IngestError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            errpb: None,
+            message: format!("ingest_s3 request failed: {}", e),
+        })?;
 
-        if ingest_resp.status() == StatusCode::OK {
-            return Ok(());
-        }
-
-        let status = ingest_resp.status();
-        let body = runtime
-            .block_on(hyper::body::to_bytes(ingest_resp.into_body()))
-            .context("failed to read ingest_s3 response body")?;
-        let (errpb, message) = parse_error_body(&body);
-        warn!(
-            "ingest_s3 failed";
-            "status" => status.as_u16(),
-            "attempt" => attempt,
-            "region_id" => region_id,
-            "epoch_version" => epoch.get_version(),
-            "error" => message.as_str()
-        );
-
-        if attempt < INGEST_RETRY_LIMIT && ingest_should_retry(status, errpb.as_ref(), &message) {
-            thread::sleep(INGEST_RETRY_BACKOFF);
-            continue;
-        }
-
-        return Err(anyhow::anyhow!(
-            "ingest_s3 failed: status {} error {}",
-            status,
-            message
-        ));
+    if ingest_resp.status() == StatusCode::OK {
+        return Ok(());
     }
 
+    let status = ingest_resp.status();
+    let body = runtime
+        .block_on(hyper::body::to_bytes(ingest_resp.into_body()))
+        .map_err(|e| IngestError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            errpb: None,
+            message: format!("failed to read ingest_s3 response body: {}", e),
+        })?;
+    let (errpb, message) = parse_error_body(&body);
+    warn!(
+        "ingest_s3 failed";
+        "status" => status.as_u16(),
+        "region_id" => region_id,
+        "epoch_version" => epoch.get_version(),
+        "error" => message.as_str()
+    );
+
+    Err(IngestError {
+        status,
+        errpb,
+        message,
+    })
+}
+
+pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
+    for attempt in 1..=INGEST_RETRY_LIMIT {
+        match ingest_sst_once(cluster, sst_meta, target_key) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt < INGEST_RETRY_LIMIT && err.should_retry() {
+                    thread::sleep(INGEST_RETRY_BACKOFF);
+                    continue;
+                }
+                return Err(anyhow::anyhow!("{}", err));
+            }
+        }
+    }
     Err(anyhow::anyhow!("ingest_s3 failed: retry limit reached"))
 }
 
@@ -846,12 +960,26 @@ mod tests {
 
         let op = gen.generate_ingest_op();
         match op {
-            Operation::Ingest { keys, values } => {
+            Operation::Ingest {
+                keys,
+                values,
+                range_start,
+                range_end,
+                retry_count,
+            } => {
                 assert!(!keys.is_empty(), "ingest keys should not be empty");
                 assert_eq!(keys.len(), values.len(), "keys/values length mismatch");
                 for window in keys.windows(2) {
                     assert!(window[0] < window[1], "ingest keys must be strictly sorted");
                 }
+                let (_, start_num) = parse_ingest_key_num(&range_start).expect("range start");
+                let (_, end_num) = parse_ingest_key_num(&range_end).expect("range end");
+                assert!(end_num > start_num, "ingest range must advance");
+                assert!(
+                    (1..=5).contains(&retry_count),
+                    "retry_count out of range: {}",
+                    retry_count
+                );
             }
             _ => panic!("expected ingest op"),
         }
