@@ -441,7 +441,6 @@ impl Default for Config {
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 4).max(1),
                 low_priority_pool_size: (num_cpus / 4).max(1),
-                ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
             store_io_pool_size: 0,
