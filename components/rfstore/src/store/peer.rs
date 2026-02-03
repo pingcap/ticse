@@ -4020,6 +4020,11 @@ impl Peer {
                 entry_size: data.len() as u64,
             });
         }
+        fail_point!("raft_propose_pause");
+        fail_point!("raft_propose", |_| Err(Error::NotLeader(
+            self.region_id,
+            None
+        )));
         self.raft_group.propose(ctx.to_vec(), data)?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence

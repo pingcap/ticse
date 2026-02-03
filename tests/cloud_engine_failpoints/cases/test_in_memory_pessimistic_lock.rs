@@ -3,7 +3,8 @@
 use std::{sync::mpsc::channel, thread, time::Duration};
 
 use kvproto::kvrpcpb::{self, Op};
-use test_cloud_server::cluster::ServerCluster;
+use raftstore::store::LocksStatus;
+use test_cloud_server::{cluster::ServerCluster, util::scan_locks_from_storage};
 use test_pd_client::PdClientExt;
 use tikv_util::{config::ReadableDuration, defer, info};
 use txn_types::{Key, PessimisticLock};
@@ -297,6 +298,105 @@ fn test_merge_pessimistic_locks_with_concurrent_prewrite() {
         resp2.has_region_error(),
         "region error expected but not preset, resp: {:?}",
         resp2
+    );
+}
+
+#[test]
+fn test_merge_pessimistic_locks_propose_fail() {
+    test_util::init_log_for_test();
+
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
+
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    // Create two adjacent regions.
+    let left_key = i_to_key(10);
+    let right_key = i_to_key(30);
+    client.put_kv([10, 30], i_to_key, i_to_val);
+    client.split(&i_to_key(20));
+    cluster.wait_keys_split(&left_key, &right_key);
+
+    client.clear_region_cache();
+    let node_ids = cluster.get_nodes();
+    let store_ids = node_ids
+        .iter()
+        .map(|&n| cluster.get_store_id(n))
+        .collect::<Vec<_>>();
+    let left = client.get_region_by_key(&left_key);
+    let right = client.get_region_by_key(&right_key);
+
+    cluster.transfer_leader(
+        left.id,
+        left.peers
+            .iter()
+            .find(|p| p.store_id == store_ids[0])
+            .cloned()
+            .unwrap(),
+    );
+
+    // Sending a TransferLeaeder message to make left region fail to propose.
+
+    let lock = PessimisticLock {
+        primary: i_to_key(0).into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: 20.into(),
+        min_commit_ts: 30.into(),
+        last_change_ts: 15.into(),
+        versions_to_last_change: 3,
+    };
+    let txn_ext = cluster.get_txn_ext(left.id).unwrap();
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(Key::from_raw(&i_to_key(0)), lock)])
+        .unwrap();
+
+    fail::cfg("raft_propose_pause", "pause").unwrap();
+
+    client.pd_client.merge_region(left.id, right.id);
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(100));
+        if txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion {
+            break;
+        }
+    }
+    if txn_ext.pessimistic_locks.read().status != LocksStatus::MergingRegion {
+        fail::remove("raft_propose_pause");
+        panic!(
+            "pessimistic locks status should become MergingRegion, but got {:?}",
+            txn_ext.pessimistic_locks.read().status
+        );
+    }
+
+    // With the fail point set, we will fail to propose the locks or the
+    // PrepareMerge request.
+    fail::cfg("raft_propose", "return()").unwrap();
+    fail::remove("raft_propose_pause");
+
+    // But after that, the pessimistic locks status should remain unchanged.
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(500));
+        if txn_ext.pessimistic_locks.read().status == LocksStatus::Normal {
+            let (storage_locks, has_remain) =
+                scan_locks_from_storage(&cluster, &left, None, None, 10);
+            assert!(!has_remain);
+            assert!(storage_locks.is_empty(), "{:?}", storage_locks);
+            fail::remove("raft_propose");
+            return;
+        }
+    }
+    fail::remove("raft_propose");
+    panic!(
+        "pessimistic locks status should return to Normal, but got {:?}",
+        txn_ext.pessimistic_locks.read().status
     );
 }
 
