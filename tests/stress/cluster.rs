@@ -162,9 +162,24 @@ impl StressCluster {
     /// Use this only for initial setup in control process.
     pub fn new_clean(config: &StressConfig) -> Result<Self> {
         if config.data_dir.exists() {
-            std::fs::remove_dir_all(&config.data_dir).context("failed to clean data directory")?;
+            // Clean data_dir but preserve runner stdout/stderr files which are used
+            // by the parent process to capture this subprocess's output.
+            for entry in std::fs::read_dir(&config.data_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name == "runner.stdout" || name == "runner.stderr" {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+        } else {
+            std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
         }
-        std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(None)),
