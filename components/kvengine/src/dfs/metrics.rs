@@ -11,6 +11,7 @@ make_auto_flush_static_metric! {
     pub label_enum DfsType {
         s3,
         local,
+        azure,
     }
 
     pub label_enum S3ApiType {

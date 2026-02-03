@@ -38,6 +38,7 @@ use crate::dfs::{
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
     MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
+    get_file_type_from_key,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -552,7 +553,7 @@ impl S3FsCore {
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(file_key);
+        let file_type = get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
@@ -651,7 +652,7 @@ impl S3FsCore {
         file_name: String,
     ) -> Result<http::HeaderMap<String>, dfs::Error> {
         let mut retry_cnt = 0;
-        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(&key));
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&key));
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -815,7 +816,7 @@ impl S3FsCore {
         F: Fn() -> std::io::Result<W> + 'static,
     {
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -925,7 +926,7 @@ impl S3FsCore {
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         loop {
             let start_time = Instant::now();
             let mut req = self.new_request("PUT", &key);
@@ -1027,7 +1028,7 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -1107,7 +1108,7 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(target_key));
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(target_key));
         let start_time_with_retry = Instant::now_coarse();
         let full_source_key = format!("/{}/{}", self.bucket, source_key);
         loop {
@@ -1212,24 +1213,6 @@ impl S3FsCore {
             self.storage_class_str(StorageClass::InfrequentAccess)
         } else {
             self.storage_class_str(StorageClass::Default)
-        }
-    }
-
-    fn get_file_type_from_key(&self, key: &str) -> &'static str {
-        if key.ends_with(".sst") {
-            "sst"
-        } else if key.ends_with(".blob") {
-            "blob"
-        } else if key.ends_with(".txn") {
-            "txn"
-        } else if key.ends_with(".schema") {
-            "schema"
-        } else if key.ends_with(".col") {
-            "col"
-        } else if key.ends_with(".vec") {
-            "vec"
-        } else {
-            "unknown"
         }
     }
 }

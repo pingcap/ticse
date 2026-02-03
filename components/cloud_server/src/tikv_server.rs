@@ -197,13 +197,10 @@ impl TikvServer {
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
         );
-        let cpu_cores = SysQuota::cpu_cores_quota();
-        let grpc_concurrency =
-            (cpu_cores * config.server.grpc_concurrency_factor).max(1.0) as usize;
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(grpc_concurrency)
+                .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
