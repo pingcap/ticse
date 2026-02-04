@@ -57,6 +57,7 @@ impl<T: PoolTicker> TickerWrapper<T> {
     }
 
     pub fn on_tick(&mut self) {
+        self.last_tick_time = Instant::now_coarse();
         self.ticker.on_tick();
     }
 }

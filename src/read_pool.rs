@@ -746,9 +746,17 @@ fn try_tick_reporter_ticker_every_n_tasks(n: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
     use futures::channel::oneshot;
+    use kvproto::{kvrpcpb::KeyRange, metapb::Peer, pdpb::QueryKind};
     use raftstore::store::{ReadStats, WriteStats};
 
     use super::*;
@@ -760,6 +768,87 @@ mod tests {
     impl FlowStatsReporter for DummyReporter {
         fn report_read_stats(&self, _read_stats: ReadStats) {}
         fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
+    #[derive(Clone)]
+    struct CountingReporter {
+        read_reports: Arc<AtomicUsize>,
+        write_reports: Arc<AtomicUsize>,
+    }
+
+    impl FlowStatsReporter for CountingReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {
+            self.read_reports.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {
+            self.write_reports.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_tokio_ticker_ticks_under_load() {
+        const TASK_COUNT: usize = 2000;
+        const WORK_MS: u64 = 1;
+        const TICK_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
+        const COMPLETE_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: TASK_COUNT + 100,
+            ..Default::default()
+        };
+
+        let read_reports = Arc::new(AtomicUsize::new(0));
+        let reporter = CountingReporter {
+            read_reports: read_reports.clone(),
+            write_reports: Arc::new(AtomicUsize::new(0)),
+        };
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_tokio_pool(&config, reporter, engine);
+        let handle = pool.handle();
+
+        for task_id in 0..TASK_COUNT {
+            let completed = completed.clone();
+            let res = handle.spawn(
+                async move {
+                    let mut read_stats = ReadStats::default();
+                    read_stats.add_query_num(
+                        1,
+                        &Peer::default(),
+                        KeyRange::default(),
+                        QueryKind::Get,
+                    );
+                    crate::storage::metrics::tls_merge_read_stats(read_stats);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(WORK_MS) {
+                        std::hint::spin_loop();
+                    }
+                    completed.fetch_add(1, Ordering::SeqCst);
+                },
+                CommandPri::Normal,
+                task_id as u64,
+            );
+            res.unwrap();
+        }
+
+        let wait_start = Instant::now();
+        while read_reports.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < TICK_WAIT_TIMEOUT {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(read_reports.load(Ordering::SeqCst) > 0);
+        assert!(completed.load(Ordering::SeqCst) < TASK_COUNT);
+
+        let complete_start = Instant::now();
+        while completed.load(Ordering::SeqCst) < TASK_COUNT
+            && complete_start.elapsed() < COMPLETE_WAIT_TIMEOUT
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
     }
 
     #[test]
