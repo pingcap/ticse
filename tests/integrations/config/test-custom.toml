@@ -177,9 +177,11 @@ raft-log-gc-size-limit = "1KB"
 raft-log-reserve-max-ticks = 100
 raft-engine-purge-interval = "20m"
 raft-entry-cache-life-time = "12s"
+split-region-max-keys = 256
 split-region-check-tick-interval = "12s"
 region-split-check-diff = "20MB"
 region-compact-check-interval = "12s"
+region-worker-tick-interval = "1s"
 clean-stale-peer-delay = "0s"
 region-compact-check-step = 1234
 region-compact-min-tombstones = 999
@@ -197,7 +199,9 @@ max-leader-missing-duration = "12h"
 abnormal-leader-missing-duration = "6h"
 peer-stale-state-check-interval = "2h"
 leader-transfer-max-log-lag = 123
+peer-long-check-interval = "2h"
 snap-apply-batch-size = "12MB"
+clean-stale-ranges-tick = 10
 consistency-check-interval = "12s"
 report-region-flow-interval = "12m"
 raft-store-max-leader-lease = "12s"
@@ -211,11 +215,13 @@ local-read-batch-size = 33
 apply-yield-write-size = "12345B"
 apply-max-batch-size = 22
 apply-pool-size = 4
+apply-low-priority-pool-size = 3
 apply-reschedule-duration = "3s"
 apply-before-pause-wait-us = 123
 apply-yield-duration = "333ms"
 store-max-batch-size = 21
-store-pool-size = 3
+store-pool-size = 5
+store-low-priority-pool-size = 6
 store-reschedule-duration = "2s"
 store-before-pause-wait-us = 123
 store-io-pool-size = 5
@@ -579,6 +585,7 @@ ca-path = "invalid path"
 cert-path = "invalid path"
 key-path = "invalid path"
 redact-info-log = true
+cert-reload-interval = "0s"
 cert-allowed-cn = ["example.tikv.com"]
 
 [security.encryption]
@@ -603,6 +610,9 @@ sst-max-size = "789MB"
 [backup.hadoop]
 home = "/root/hadoop"
 linux-user = "hadoop"
+
+[log-backup]
+num-threads = 12
 
 [import]
 num-threads = 123

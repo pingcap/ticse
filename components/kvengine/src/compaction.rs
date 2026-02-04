@@ -807,6 +807,25 @@ pub enum CompactionType {
     FtsCleanup(FtsCleanupUpdate),
 }
 
+/// A safe wrapper to allocate file ids and assign the allocated ids
+/// to the given request.
+macro_rules! try_set_alloc_ids_for_request {
+    ($req:expr, $allocator:expr, $cur_num_files:expr, $num_files_at_most:expr) => {
+        match $allocator
+            .alloc_id_async($num_files_at_most * 2 + 16 + $cur_num_files)
+            .await
+        {
+            Err(e) => {
+                // Failed to allocate ids for new files, return errors directly.
+                return Some(Err(e));
+            }
+            Ok(ids) => {
+                $req.file_ids = ids;
+            }
+        }
+    };
+}
+
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
@@ -1035,20 +1054,6 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn set_alloc_ids_for_request(
-        &self,
-        req: &mut CompactionRequest,
-        cur_num_files: usize,
-        num_files_at_most: usize,
-    ) {
-        let ids = self
-            .id_allocator
-            .alloc_id_async(num_files_at_most * 2 + 16 + cur_num_files)
-            .await
-            .unwrap();
-        req.file_ids = ids;
-    }
-
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
         let exported_encryption_key = shard
             .properties
@@ -1216,8 +1221,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1316,8 +1320,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1435,8 +1438,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
@@ -1529,11 +1531,7 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
-            req.file_ids = self
-                .id_allocator
-                .alloc_id_async(over_bounds.len())
-                .await
-                .unwrap();
+            req.file_ids = self.id_allocator.alloc_id_async(over_bounds.len()).await?;
             let mut columnar_table_ids = meta.columnar_table_ids.clone();
             columnar_table_ids.sort();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
@@ -1790,12 +1788,12 @@ impl Engine {
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
             });
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l0_compaction = L0Compaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: l0_tbls,
@@ -2013,12 +2011,12 @@ impl Engine {
         let mut req = self.new_compact_request_with_shard(shard);
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             upper_level_table_ids.len() + lower_level_table_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
@@ -2107,12 +2105,12 @@ impl Engine {
                 bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
                 sst_config.max_table_size,
             );
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = MajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -2206,8 +2204,7 @@ impl Engine {
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
-            .await;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_l0s, num_l0s);
         info!(
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
@@ -2757,12 +2754,12 @@ impl Engine {
             .iter()
             .map(|(_, files)| files.len())
             .sum::<usize>();
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -2828,12 +2825,17 @@ impl Engine {
             .min_by_key(|v| v.snap_version())
             .map(|v| v.snap_version())
             .unwrap_or(SnapVersion::zero());
+        let fts_snap_version = data.fts_levels.l0_snap_version;
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
                     if vec_index_version > SnapVersion::zero() && vec_index_version < version {
+                        continue;
+                    }
+                    // Keep the columnar file if has not converted to FTS index.
+                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -2864,8 +2866,7 @@ impl Engine {
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_col_files, num_col_files)
-            .await;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_col_files, num_col_files);
         info!(
             "{} start columnar major compact from col, num_ids: {}, input_size: {}",
             shard.tag(),
@@ -2896,30 +2897,56 @@ impl Engine {
             );
             return None;
         };
+
+        // FTS incremental indexing only consumes columnar L0 files. If we compact away
+        // columnar L0s that are not covered by the current FTS watermark (or
+        // explicitly pending after merge), those changes can become invisible
+        // to both:
+        // - the incremental indexer (which only scans L0); and
+        // - the read fallback path (which uses L0 when the index is not ready).
+        //
+        // Therefore, keep such L0s at level 0 until they are considered tracked by FTS.
+        let should_respect_fts =
+            shard.opt.build_fts_index() && !data.fts_levels.tracked_indexes_ref().is_empty();
+
         let mut req = self.new_compact_request_with_shard(shard);
         let mut total_size = 0;
-        let mut smallest = l0_tbls[0].get_smallest();
-        let mut biggest = l0_tbls[0].get_biggest();
         let mut l0_tbl_ids = Vec::with_capacity(l0_tbls.len());
         let mut snap_version = SnapVersion::zero();
+
         for col in l0_tbls {
-            if smallest > col.get_smallest() {
-                smallest = col.get_smallest();
+            let col_snap_version = col.get_snap_version().unwrap_or_default();
+
+            if should_respect_fts
+                && !data
+                    .fts_levels
+                    .is_columnar_l0_tracked(col.id(), col_snap_version)
+            {
+                continue;
             }
-            if biggest < col.get_biggest() {
-                biggest = col.get_biggest();
-            }
-            let col_snap_version = col.get_snap_version().unwrap();
+
             snap_version = snap_version.max(col_snap_version);
             l0_tbl_ids.push((0, col.get_file().id()));
             total_size += col.get_file().size();
         }
 
+        if l0_tbl_ids.is_empty() {
+            info!(
+                "{} no eligible columnar L0 tables, skip trigger_columnar_l0_compaction",
+                tag
+            );
+            return None;
+        }
+
         let schema_file_id = schema_file.get_file_id();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
-            .await;
+        try_set_alloc_ids_for_request!(
+            &mut req,
+            self.id_allocator,
+            l0_tbl_ids.len(),
+            estimated_num_files
+        );
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let col_compaction = ColumnarCompaction {
@@ -3004,12 +3031,12 @@ impl Engine {
 
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l1_tbl_ids.len() + l2_tbl_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let schema_file_id = schema_file.get_file_id();
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();

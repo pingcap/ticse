@@ -6,6 +6,7 @@ use std::{cell::RefCell, mem, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
+use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;

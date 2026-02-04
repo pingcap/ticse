@@ -866,6 +866,9 @@ Invariants:
 
 - Watermark separates historical build from incremental maintenance;
 - Pending ids prevent incorrect coverage assumptions after merge.
+- Columnar L0 compaction must not compact away columnar L0 files that are not
+  tracked by FTS yet (newer than watermark or explicitly pending), because the
+  incremental indexer and read fallback rely on those L0 files.
 
 ## 21. TxnFile And Lock Handling
 

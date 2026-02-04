@@ -20,6 +20,8 @@ cloud-gcp = ["encryption_export/cloud-gcp"]
 nortcheck = ["engine_rocks/nortcheck"]
 testexport = []
 
+jepsen-debug = ["tikv/jepsen-debug"]
+
 [dependencies]
 api_version = { path = "../api_version" }
 async-stream = "0.2"

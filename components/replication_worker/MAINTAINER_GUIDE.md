@@ -73,6 +73,8 @@
 - Incremental scans run on the tokio runtime and are rate-limited by a
   semaphore.
 - Lock scans run on a blocking thread to avoid starving async tasks.
+- WAL chunk spooling writes are offloaded to a blocking thread (`spawn_blocking`)
+  so large downloads do not block tokio worker threads.
 - HTTP requests to TiCDC and stores are performed by async tasks; failures are
   reported back through callbacks.
 - The apply observer defers old-value reads onto the runtime to keep apply
@@ -323,7 +325,8 @@
   (per-store independent limiters). This protects store backends when
   replication_worker runs with high fetch concurrency.
 - Store responses are streamed directly into temporary spool files under the
-  worker directory to avoid large in-memory buffers.
+  worker directory (spool writes run on a blocking thread to avoid blocking the
+  async runtime) to avoid large in-memory buffers.
 - If the store responds `GONE`, the WAL fetcher falls back to DFS for that epoch.
 
 ### Fetching WAL from DFS

@@ -754,11 +754,33 @@ impl Engine {
             source_snap.get_fts_l0_snap_version().into(),
         );
         if !fts_levels.is_empty() {
+            // After shard merge, we advance `l0_snap_version` to the max of
+            // source/target. This can make some source columnar L0 files look "covered"
+            // (<= new watermark) even though they were never indexed on the source
+            // side (their snap_version > source watermark).
+            //
+            // Those files must be marked as explicitly pending, otherwise the read
+            // path may incorrectly skip brute-force and read stale index results.
+            let source_l0_watermark = SnapVersion::from(source_snap.get_fts_l0_snap_version());
+            let mut source_pending_l0_ids = source_snap.get_fts_pending_l0_ids().to_vec();
+            source_pending_l0_ids.extend(source_snap.get_columnar_creates().iter().filter_map(
+                |col| {
+                    if col.get_level() != 0 {
+                        return None;
+                    }
+                    let snap_version = SnapVersion::from(col.get_snap_version());
+                    if snap_version > source_l0_watermark {
+                        Some(col.get_id())
+                    } else {
+                        None
+                    }
+                },
+            ));
             fts_levels.mut_pending_columnar_l0_ids(|ids| {
                 ids.clear();
                 ids.extend(collect_pending_fts_l0_columnar_ids(
                     old_data,
-                    source_snap.get_fts_pending_l0_ids(),
+                    &source_pending_l0_ids,
                 ));
             });
         }
