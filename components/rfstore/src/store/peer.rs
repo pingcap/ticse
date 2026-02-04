@@ -2894,10 +2894,23 @@ impl Peer {
             && applied_index >= self.prepare_merge_fence
         {
             if let Some(req) = self.pending_prepare_merge.take() {
-                // Restore lock status before retrying PrepareMerge.
-                {
+                // Normally we shouldn't see MergingRegion here; pending_prepare_merge is set
+                // before we propose locks. Defensively revert it (like TiKV's post_propose_fail)
+                // if we're not actually merging.
+                let is_merging = self.is_merging()
+                    || self
+                        .cmd_epoch_checker
+                        .last_cmd_index(AdminCmdType::PrepareMerge)
+                        .is_some();
+                if !is_merging {
                     let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
                     if pessimistic_locks.status == LocksStatus::MergingRegion {
+                        warn!(
+                            "pessimistic locks status left in MergingRegion while retrying pending PrepareMerge, reverting to Normal";
+                            "region_id" => self.region_id,
+                            "fence" => self.prepare_merge_fence,
+                            "applied_index" => applied_index,
+                        );
                         pessimistic_locks.status = LocksStatus::Normal;
                     }
                 }
