@@ -198,7 +198,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                         Poll::Ready(Ok(allocated_us)) => {
                             // Allocation succeeded, return to executing
                             // Rate-limit log: always print in debug mode, otherwise every 5 seconds
-                            let should_log = if this.token_handle.config.as_ref().map_or(false, |c| c.debug) {
+                            let should_log = if this.token_handle.config.as_ref().is_some_and(|c| c.debug) {
                                 true
                             } else {
                                 let mut last_log = this.token_handle.last_periodic_allocation_log.write().unwrap();

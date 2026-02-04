@@ -213,8 +213,8 @@ impl Config {
                 .clone(),
             enable_adaptive_estimated_cpu_per_request_us: self
                 .cpu_throttle_enable_adaptive_estimated_cpu_per_request_us,
-            stats_interval_ms: self.stats_interval.as_millis() as u64,
-            refill_interval_ms: self.cpu_throttle_refill_interval.as_millis() as u64,
+            stats_interval_ms: self.stats_interval.as_millis(),
+            refill_interval_ms: self.cpu_throttle_refill_interval.as_millis(),
             enable_dynamic_adjustment: self.cpu_throttle_enable_dynamic_adjustment,
             high_watermark: self.cpu_throttle_high_watermark,
             low_watermark: self.cpu_throttle_low_watermark,

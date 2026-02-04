@@ -398,7 +398,7 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
 
         // Valid config should pass
-        assert!(config.validate().is_ok());
+        config.validate().unwrap();
 
         // Invalid watermarks
         config.high_watermark = 0.5;
@@ -451,7 +451,7 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
 
         // Default config should be valid
-        assert!(config.validate().is_ok());
+        config.validate().unwrap();
 
         // Invalid runtime_check_interval_us
         config.runtime_check_interval_us = 0;
@@ -471,13 +471,13 @@ mod tests {
         config = CpuThrottleConfig::default();
         config.runtime_check_interval_us = 1000;
         config.per_allocation_us = 2000;
-        assert!(config.validate().is_ok());
+        config.validate().unwrap();
 
         // Disabled runtime token management should skip validation
         config = CpuThrottleConfig::default();
         config.enable_runtime_token_management = false;
         config.per_allocation_us = 100; // Would fail if enabled
-        assert!(config.validate().is_ok());
+        config.validate().unwrap();
     }
 
     #[test]

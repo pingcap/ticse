@@ -510,7 +510,7 @@ impl CpuTokenHandle {
 
             if bucket.try_allocate(additional_us) {
                 // Keyspace allocation succeeded
-                let enforce_global = self.config.as_ref().map_or(false, |c| c.enforce_global_limit);
+                let enforce_global = self.config.as_ref().is_some_and(|c| c.enforce_global_limit);
                 let mut global_tracked = false;
                 if enforce_global {
                     if !self.global_bucket.try_allocate(additional_us) {
@@ -538,40 +538,38 @@ impl CpuTokenHandle {
                 return true;
             } else {
                 // Keyspace bucket exhausted, try dynamic burst
-                if self.can_dynamic_burst() {
-                    if self.global_bucket.try_allocate(additional_us) {
-                        // Switch to burst mode
-                        self.is_burst.store(true, Ordering::Release);
-                        let old_global = self.global_allocated_us.load(Ordering::Acquire);
-                        self.global_allocated_us
-                            .store(old_global + additional_us, Ordering::Release);
+                if self.can_dynamic_burst() && self.global_bucket.try_allocate(additional_us) {
+                    // Switch to burst mode
+                    self.is_burst.store(true, Ordering::Release);
+                    let old_global = self.global_allocated_us.load(Ordering::Acquire);
+                    self.global_allocated_us
+                        .store(old_global + additional_us, Ordering::Release);
 
-                        // Log based on debug mode
-                        let should_log = if self.config.as_ref().map_or(false, |c| c.debug) {
+                    // Log based on debug mode
+                    let should_log = if self.config.as_ref().is_some_and(|c| c.debug) {
+                        true
+                    } else {
+                        let mut last_log = self.last_dynamic_burst_log.write().unwrap();
+                        if last_log.elapsed() >= Duration::from_secs(5) {
+                            *last_log = Instant::now();
                             true
                         } else {
-                            let mut last_log = self.last_dynamic_burst_log.write().unwrap();
-                            if last_log.elapsed() >= Duration::from_secs(5) {
-                                *last_log = Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-
-                        if should_log {
-                            info!(
-                                "[CPU throttle] Switched to dynamic burst mode during execution";
-                                "keyspace_id" => self.keyspace_id,
-                                "additional_us" => additional_us,
-                            );
+                            false
                         }
+                    };
 
-                        let old_allocated = self.allocated_us.load(Ordering::Acquire);
-                        self.allocated_us.store(old_allocated + additional_us, Ordering::Release);
-                        self.update_available_metrics();
-                        return true;
+                    if should_log {
+                        info!(
+                            "[CPU throttle] Switched to dynamic burst mode during execution";
+                            "keyspace_id" => self.keyspace_id,
+                            "additional_us" => additional_us,
+                        );
                     }
+
+                    let old_allocated = self.allocated_us.load(Ordering::Acquire);
+                    self.allocated_us.store(old_allocated + additional_us, Ordering::Release);
+                    self.update_available_metrics();
+                    return true;
                 }
                 return false;
             }
@@ -1295,7 +1293,7 @@ impl CpuThrottleManager {
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 };
                 handle.update_available_metrics();
-                return Ok((handle, true));
+                Ok((handle, true))
             } else {
                 // Keyspace exhausted and burst not allowed
                 CPU_THROTTLE_ALLOCATIONS
@@ -1323,7 +1321,7 @@ impl CpuThrottleManager {
                         "global_ratio" => self.cpu_usage_monitor.read().unwrap().global_usage_ratio,
                     );
                 }
-                return Err(ThrottleError::KeyspaceCpuExhaustedNoBurst);
+                Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
             }
         } else {
             // No keyspace limit, allocate from global only
@@ -1378,7 +1376,7 @@ impl CpuThrottleManager {
                 last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
             };
             handle.update_available_metrics();
-            return Ok((handle, false));
+            Ok((handle, false))
         }
     }
 
@@ -1803,11 +1801,8 @@ mod tests {
 
         // Test allocation
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let handle1 = manager.try_allocate(1, 10000, deadline);
-        assert!(handle1.is_ok());
-
-        let handle2 = manager.try_allocate(2, 10000, deadline);
-        assert!(handle2.is_ok());
+        let _handle1 = manager.try_allocate(1, 10000, deadline).unwrap();
+        let _handle2 = manager.try_allocate(2, 10000, deadline).unwrap();
 
         // Check available tokens
         assert_eq!(manager.global_available(), 80000);
@@ -1828,7 +1823,7 @@ mod tests {
         // Exhaust keyspace quota
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let _handle = manager.try_allocate(1, 8000, deadline).unwrap();
-        assert!(manager.try_allocate(1, 3000, deadline).is_err()); // Should fail
+        manager.try_allocate(1, 3000, deadline).unwrap_err(); // Should fail
 
         // Global still has capacity
         assert_eq!(manager.global_available(), 92000);
