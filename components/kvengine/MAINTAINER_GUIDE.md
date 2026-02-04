@@ -1062,10 +1062,11 @@ Why:
 - DFS loading is bounded by a global semaphore.
 - Per-request concurrency also limits file load parallelism.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
-  S3/Azure body streaming loops).
+  body streaming loops).
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
 
