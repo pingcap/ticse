@@ -6388,6 +6388,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "prometheus-static-metric",
  "rand 0.8.5",
  "regex",
  "security",
@@ -7792,12 +7793,14 @@ dependencies = [
  "futures 0.3.28",
  "futures-util",
  "grpcio",
+ "itertools 0.10.5",
  "keys",
  "kvengine",
  "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "memory_trace_macros",
  "online_config",
  "papaya",
  "pd_client",
@@ -7819,6 +7822,8 @@ dependencies = [
  "slog-global",
  "slog-term",
  "sst_importer",
+ "strum 0.20.0",
+ "strum_macros 0.24.3",
  "tempfile",
  "test_pd_client",
  "test_util",
@@ -9172,6 +9177,19 @@ dependencies = [
  "heck 0.3.1",
  "proc-macro2",
  "quote",
+ "syn 1.0.107",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.24.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e385be0d24f186b4ce2f9982191e7101bb737312ad61c1f2f984f34bcf85d59"
+dependencies = [
+ "heck 0.4.0",
+ "proc-macro2",
+ "quote",
+ "rustversion",
  "syn 1.0.107",
 ]
 
