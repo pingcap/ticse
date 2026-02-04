@@ -22,7 +22,6 @@ use std::{
 use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use engine_traits::ObjectStorage;
 use file_system::IoRateLimiter;
 use kvengine::dfs::Dfs;
 use protobuf::Message;
@@ -863,7 +862,6 @@ impl BackupConfig {
 }
 
 pub struct BackupTask {
-    pub object_storage: Box<dyn ObjectStorage>,
     pub callback: Box<dyn FnOnce(Result<StoreBackupMeta>) + Send>,
     pub(crate) file_off: u64,
     pub(crate) config: BackupConfig,
@@ -880,13 +878,11 @@ impl fmt::Debug for BackupTask {
 
 impl BackupTask {
     pub fn new(
-        object_storage: Box<dyn ObjectStorage>,
         callback: Box<dyn FnOnce(Result<StoreBackupMeta>) + Send>,
         config: BackupConfig,
     ) -> Self {
         Self {
             file_off: 0,
-            object_storage,
             callback,
             config,
         }
