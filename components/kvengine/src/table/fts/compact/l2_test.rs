@@ -36,7 +36,7 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
 
     let files = vec![file1, file2];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
+    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default(), false)
         .await?
         .expect("should produce merged file");
     assert_eq!(output.summary.props.get_table_id(), 100);
@@ -153,7 +153,7 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     )?;
     let files = vec![file_slow, file_fast];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
+    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default(), false)
         .await?
         .expect("should produce merged file");
 
@@ -217,6 +217,7 @@ async fn merge_l2_keeps_tombstone_below_safe_ts() -> Result<()> {
         &[tombstone, other],
         SAFE_TS,
         DedicatedFileBuilderOptions::default(),
+        false,
     )
     .await?
     .expect("should produce merged file");
@@ -266,6 +267,62 @@ async fn merge_l2_keeps_tombstone_below_safe_ts() -> Result<()> {
             "tombstone below safe_ts should shadow older live versions"
         );
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_l2_drops_tombstone_below_safe_ts_when_full_merge() -> Result<()> {
+    const TABLE_ID: i64 = 100;
+    const INDEX_ID: i64 = 0;
+    const SAFE_TS: u64 = 200;
+
+    // Simulate a full L2 compaction:
+    // - An older file contains a live version of pk=1.
+    // - A newer file contains a tombstone for pk=1, but it's < safe_ts.
+    // When we merge all L2 files for the LP, it's safe to drop that tombstone
+    // (and everything older), reclaiming space without resurrecting pk=1.
+    let old = new_ded(1)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 120, false, "alpha");
+            d(2, 140, false, "beta");
+        })
+        .finish_as_file();
+
+    let tombstone = new_ded(2)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 150, true, "alpha");
+            d(3, 160, false, "gamma");
+        })
+        .finish_as_file();
+
+    let output = merge_fts_l2_files(
+        &[old, tombstone],
+        SAFE_TS,
+        DedicatedFileBuilderOptions::default(),
+        true,
+    )
+    .await?
+    .expect("should produce merged file");
+
+    let merged = DedicatedFile::from_buffer(output.data.as_ref())?;
+    let merged_int = merged.as_int().unwrap();
+    let reader = merged.cached_read_index().await?;
+
+    assert!(
+        search_doc_ids(&reader, "alpha")?.is_empty(),
+        "tombstone below safe_ts should be dropped in full merge"
+    );
+
+    let beta = search_doc_ids(&reader, "beta")?;
+    assert_eq!(beta.len(), 1);
+    let (pk_bytes, version, is_deleted) = merged_int
+        .async_at(beta[0] as usize, u64::MAX)
+        .await?
+        .expect("beta should exist");
+    assert_eq!(IntPk::decode(pk_bytes.as_ref())?, 2);
+    assert_eq!(version, 140);
+    assert_eq!(is_deleted, 0);
 
     Ok(())
 }
