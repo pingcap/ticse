@@ -11,17 +11,23 @@ use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
 use kvproto::cdcpb::ChangeDataRequest;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use tikv_util::{box_err, codec::bytes::decode_bytes, debug, error, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    codec::bytes::decode_bytes,
+    debug, error, info,
+    time::{Instant, Limiter},
+    warn,
+};
 use txn_types::TimeStamp;
 
 use crate::{Error, ticdc_util, ticdc_util::TiCdcError};
 
 pub(crate) const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(crate) enum WriterWritePolicy {
     Inline,
-    Blocking,
+    Blocking(Option<Limiter>),
 }
 
 const INLINE_WRITE_YIELD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -61,6 +67,7 @@ async fn read_hyper_body_to_writer_blocking<W>(
     mut body: Body,
     timeout: Duration,
     writer: W,
+    speed_limiter: Option<Limiter>,
     timeout_err: String,
 ) -> crate::Result<(W, u64 /* read_len */)>
 where
@@ -76,6 +83,9 @@ where
             writer
                 .write_all(&chunk)
                 .map_err(|e| -> Error { box_err!("write response body failed: {:?}", e) })?;
+            if let Some(speed_limiter) = speed_limiter.as_ref() {
+                speed_limiter.blocking_consume(chunk.len());
+            }
         }
         writer
             .flush()
@@ -148,8 +158,9 @@ where
         WriterWritePolicy::Inline => {
             read_hyper_body_to_writer_inline(body, timeout, writer, timeout_err).await
         }
-        WriterWritePolicy::Blocking => {
-            read_hyper_body_to_writer_blocking(body, timeout, writer, timeout_err).await
+        WriterWritePolicy::Blocking(speed_limiter) => {
+            read_hyper_body_to_writer_blocking(body, timeout, writer, speed_limiter, timeout_err)
+                .await
         }
     }
 }
@@ -510,7 +521,7 @@ mod tests {
             Duration::from_millis(50),
             writer,
             "read response body".to_string(),
-            WriterWritePolicy::Blocking,
+            WriterWritePolicy::Blocking(None),
         )
         .await;
         assert!(matches!(res, Err(Error::StoreTimeout(_))));
@@ -519,7 +530,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_network_error(
         #[case] write_policy: WriterWritePolicy,
@@ -541,7 +552,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_timeout(
         #[case] write_policy: WriterWritePolicy,
@@ -579,7 +590,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_write_error(
         #[case] write_policy: WriterWritePolicy,
@@ -610,7 +621,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_success(
         #[case] write_policy: WriterWritePolicy,
@@ -655,7 +666,7 @@ mod tests {
             req,
             &client,
             Duration::from_secs(5),
-            WriterWritePolicy::Blocking,
+            WriterWritePolicy::Blocking(None),
             || {
                 Ok(TempLocalObjectWriter::new(
                     native_br::common::TempLocalObject::create(path.clone()).unwrap(),

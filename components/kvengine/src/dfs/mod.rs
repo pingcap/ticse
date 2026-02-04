@@ -35,7 +35,10 @@ pub use remote_cached::*;
 pub use s3::*;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
-use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -240,6 +243,18 @@ pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
         "azure" => Arc::new(AzureFs::new_from_config(conf)),
         _ => Arc::new(S3Fs::new_from_config(conf)),
     }
+}
+
+fn build_read_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> Option<Limiter> {
+    if max_throughput.0 == 0 {
+        return None;
+    }
+
+    Some(
+        <Limiter>::builder(max_throughput.0 as f64)
+            .refill(Duration::from_millis(10))
+            .build(),
+    )
 }
 
 pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {

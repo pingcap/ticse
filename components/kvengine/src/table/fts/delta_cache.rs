@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use clara_fts::{IndexReader as ClaraIndexReader, TantivyIndexWriter};
 use quick_cache::{Weighter, sync::Cache};
-use tikv_util::sys::SysQuota;
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    sys::SysQuota,
+};
 
 use super::util::{build_stringify_fn, empty_stringify_fn};
 use crate::table::{
@@ -33,6 +36,23 @@ pub enum FtsDeltaKind {
     RowL0,
     /// A columnar L0 file that is not covered by the official FTS index yet.
     ColumnarL0,
+}
+
+/// Configuration for [`FtsDeltaCache`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FtsDeltaCacheConfig {
+    /// Maximum capacity of the cache.
+    pub cache_cap: AbsoluteOrPercentSize,
+}
+
+impl Default for FtsDeltaCacheConfig {
+    fn default() -> Self {
+        Self {
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(64)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

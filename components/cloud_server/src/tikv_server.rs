@@ -64,12 +64,13 @@ use rfstore::{
     store::{
         BlackList, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator,
         RaftBatchSystem, StoreMeta, StoreMsg, load_raft_engine_meta,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, TikvConfig},
+    config::{ConfigController, LogConfigManager, TikvConfig},
     coprocessor,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
@@ -98,6 +99,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    memory::MemoryTraceManager,
     node::*,
     raftkv::*,
     resolve,
@@ -605,6 +607,7 @@ impl TikvServer {
                 &self.quota_limiter,
             ))),
         );
+        cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
@@ -944,10 +947,13 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
+        let mut mem_trace_metrics = MemoryTraceManager::default();
+        mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
                 io_metrics.flush(now);
+                mem_trace_metrics.flush(now);
             });
     }
 

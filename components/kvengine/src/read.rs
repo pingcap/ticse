@@ -3096,16 +3096,16 @@ impl CloudColumnarReader {
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
         let rt = self.runtime.clone();
-        rt.block_on(self.update_range_handle());
+        rt.block_on(self.update_range_handle())?;
         self.inited = true;
         Ok(())
     }
 
     // Set next range handle.
-    // Return true if next range handle is set, false if no more range.
-    async fn update_range_handle(&mut self) -> bool {
+    // Return Ok(true) if next range handle is set, Ok(false) if no more range.
+    async fn update_range_handle(&mut self) -> Result<bool> {
         if self.ranges.is_empty() {
-            return false;
+            return Ok(false);
         }
         let range = self.ranges.remove(0);
         info!(
@@ -3120,8 +3120,7 @@ impl CloudColumnarReader {
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             self.reader
                 .set_handle_range(start_handle, end_handle)
-                .await
-                .unwrap();
+                .await?;
         } else {
             let start_handle =
                 decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
@@ -3130,10 +3129,9 @@ impl CloudColumnarReader {
                 .unwrap_or(None);
             self.reader
                 .set_int_handle_range(start_handle, end_handle)
-                .await
-                .unwrap();
+                .await?;
         }
-        true
+        Ok(true)
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
@@ -3159,7 +3157,7 @@ impl CloudColumnarReader {
             // Data may be read out and filtered out in previous range, we need to reset the
             // reader here to continue reading.
             self.reader.reset();
-            if !self.update_range_handle().await {
+            if !self.update_range_handle().await? {
                 return Ok(0);
             }
         }
