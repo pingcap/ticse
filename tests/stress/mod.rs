@@ -318,7 +318,7 @@ fn verify_failpoint_hits(config: &StressConfig) -> Result<()> {
         return Ok(());
     }
 
-    let stats = collect_failpoint_hit_stats(&config.data_dir);
+    let stats = collect_failpoint_hit_stats(&config.base_dir);
 
     info!(
         "Failpoint hit verification";
@@ -432,7 +432,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
 
         // Write iteration params to file for testing/debugging
         append_iteration_record(
-            &config.data_dir,
+            &config.base_dir,
             stats.iteration_count,
             iter_param_seed,
             init_seed,
@@ -443,7 +443,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         let iter_args = build_iteration_args(&iter_config);
 
         // Spawn worker subprocess with iteration config
-        let mut worker = spawn_worker(&iter_args, &iter_config.data_dir)?;
+        let mut worker = spawn_worker(&iter_args, &iter_config.base_dir)?;
         let worker_pid = worker.id();
         let mut sigkill_sent = false;
         let wait_for_exit = should_wait_for_worker_exit(&iter_config);
@@ -506,10 +506,10 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         }
 
         // Load refstore state for verification
-        let refstore = RefStore::open(&iter_config.refstore_path)?;
+        let refstore = RefStore::open(&iter_config.refstore_dir())?;
 
         // Inject validation errors for testing (env var controlled)
-        inject_validation_errors(&refstore, &cluster, &iter_config.pending_dir)?;
+        inject_validation_errors(&refstore, &cluster, &iter_config.pending_dir())?;
 
         // Run all validations: test oracle + LSM structure
         let validation_options = ValidationOptions {
@@ -518,7 +518,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         validate_all(
             &refstore,
             &cluster,
-            &iter_config.pending_dir,
+            &iter_config.pending_dir(),
             &validation_options,
         )?;
 
@@ -533,7 +533,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
                 return Err(e);
             }
         };
-        let disk_bytes = match dir_size_bytes(&iter_config.data_dir) {
+        let disk_bytes = match dir_size_bytes(&iter_config.base_dir) {
             Ok(size) => Some(size),
             Err(err) => {
                 warn!("Failed to compute disk usage"; "error" => ?err);
@@ -567,7 +567,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         stats.final_region_count,
         stats.final_region_count.map(|_| stats.max_region_count),
         stats.disk_usage(),
-        read_worker_report(&config.data_dir),
+        read_worker_report(&config.base_dir),
     )?;
 
     // Verify failpoint injection in whitebox mode
@@ -596,9 +596,7 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
     ));
     args.push(format!("enable_blob={}", config.enable_blob));
     args.push(format!("long_running={}", config.long_running));
-    args.push(format!("data_dir={}", config.data_dir.display()));
-    args.push(format!("refstore_path={}", config.refstore_path.display()));
-    args.push(format!("pending_dir={}", config.pending_dir.display()));
+    args.push(format!("base_dir={}", config.base_dir.display()));
 
     // Fault mode
     let fault_mode = if config.fault_mode.blackbox && config.fault_mode.whitebox {
@@ -686,7 +684,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         "threads" => config.threads
     );
 
-    let mut worker = spawn_worker(args, &config.data_dir)?;
+    let mut worker = spawn_worker(args, &config.base_dir)?;
     let status = worker.wait().context("failed to wait for worker")?;
     if !status.success() {
         anyhow::bail!("worker exited with non-zero status");
@@ -695,10 +693,10 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     let mut cluster = StressCluster::new(&config)?;
     cluster.start_for_restart()?;
 
-    let refstore = RefStore::open(&config.refstore_path)?;
+    let refstore = RefStore::open(&config.refstore_dir())?;
 
     // Inject validation errors for testing (env var controlled)
-    inject_validation_errors(&refstore, &cluster, &config.pending_dir)?;
+    inject_validation_errors(&refstore, &cluster, &config.pending_dir())?;
 
     let validation_options = ValidationOptions {
         allow_locked_skips: false,
@@ -706,7 +704,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     validate_all(
         &refstore,
         &cluster,
-        &config.pending_dir,
+        &config.pending_dir(),
         &validation_options,
     )?;
 
@@ -720,7 +718,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
             return Err(e);
         }
     };
-    let disk_usage = match dir_size_bytes(&config.data_dir) {
+    let disk_usage = match dir_size_bytes(&config.base_dir) {
         Ok(size) => Some(DiskUsageStats {
             final_bytes: size,
             max_bytes: size,
@@ -730,7 +728,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
             None
         }
     };
-    let worker_report = read_worker_report(&config.data_dir);
+    let worker_report = read_worker_report(&config.base_dir);
     if let Some(report) = &worker_report {
         info!("Worker report"; "report" => report);
     }
@@ -780,7 +778,7 @@ fn is_whitebox_mode(args: &[String]) -> bool {
 }
 
 /// Spawn worker subprocess with arguments passed via command line.
-fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
+fn spawn_worker(args: &[String], base_dir: &std::path::Path) -> Result<Child> {
     let current_exe = std::env::current_exe().context("failed to get current exe")?;
 
     debug!("Spawning worker"; "exe" => ?current_exe, "args" => ?args);
@@ -807,20 +805,17 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
     let cmdline_args = args_to_cmdline(args);
     cmd.args(&cmdline_args);
 
-    // Capture worker stdout/stderr for debugging unexpected exits.
-    let worker_stdout = data_dir.join("worker.stdout");
-    let worker_stderr = data_dir.join("worker.stderr");
-    let stdout_file = std::fs::OpenOptions::new()
+    // Redirect worker stdout/stderr to worker_process.log (same file as LOG_FILE).
+    // Worker's slog logger writes to this file, stdout/stderr catch any
+    // panics/crashes.
+    let worker_log = base_dir.join("worker_process.log");
+    let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(worker_stdout)
-        .context("failed to open worker stdout log")?;
-    let stderr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(worker_stderr)
-        .context("failed to open worker stderr log")?;
-    cmd.stdout(stdout_file).stderr(stderr_file);
+        .open(&worker_log)
+        .context("failed to open worker log")?;
+    let log_file_clone = log_file.try_clone().context("failed to clone worker log")?;
+    cmd.stdout(log_file).stderr(log_file_clone);
 
     let child = cmd.spawn().context("failed to spawn worker subprocess")?;
 
@@ -840,8 +835,8 @@ pub fn is_worker_process() -> bool {
 /// Initialize logging for control process.
 fn init_control_log(config: &StressConfig) -> Result<()> {
     if std::env::var("LOG_FILE").is_err() {
-        std::fs::create_dir_all(&config.data_dir)?;
-        let log_path = config.data_dir.join("control_process.log");
+        std::fs::create_dir_all(&config.base_dir)?;
+        let log_path = config.base_dir.join("control_process.log");
         std::env::set_var("LOG_FILE", &log_path);
         std::env::set_var("LOG_APPEND", "1");
     }
@@ -851,9 +846,7 @@ fn init_control_log(config: &StressConfig) -> Result<()> {
 
 /// Clean all test state for a fresh run.
 fn clean_all_state(config: &StressConfig) -> Result<()> {
-    let _ = std::fs::remove_dir_all(&config.data_dir);
-    let _ = std::fs::remove_dir_all(&config.refstore_path);
-    clear_pending_dir(&config.pending_dir);
+    let _ = std::fs::remove_dir_all(&config.base_dir);
     Ok(())
 }
 
@@ -867,10 +860,12 @@ pub fn control_process_main(config: StressConfig) -> Result<()> {
 
     // For config replay or long-running mode, preserve existing data.
     if config.long_running || StressConfig::has_config_file_arg() {
-        std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
-        std::fs::create_dir_all(&config.refstore_path)
+        std::fs::create_dir_all(&config.base_dir).context("failed to create base directory")?;
+        std::fs::create_dir_all(config.cluster_dir())
+            .context("failed to create cluster directory")?;
+        std::fs::create_dir_all(config.refstore_dir())
             .context("failed to create refstore directory")?;
-        std::fs::create_dir_all(&config.pending_dir)
+        std::fs::create_dir_all(config.pending_dir())
             .context("failed to create pending directory")?;
     }
 

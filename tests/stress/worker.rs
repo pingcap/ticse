@@ -51,7 +51,7 @@ impl ThreadContext {
     fn new(thread_id: u32, config: &StressConfig, seed: u64) -> Self {
         Self {
             generator: WorkloadGenerator::new(thread_id, config, seed),
-            pending: PendingTracker::new(&config.pending_dir, thread_id),
+            pending: PendingTracker::new(&config.pending_dir(), thread_id),
         }
     }
 }
@@ -177,7 +177,7 @@ fn spawn_gc_background(
     }
 
     let dfsgc_config_path = if config.dfs_gc_interval > Duration::ZERO {
-        let path = config.data_dir.join("dfsgc.toml");
+        let path = config.base_dir.join("dfsgc.toml");
         match cluster.write_dfsgc_config(&path) {
             Ok(()) => Some(path),
             Err(err) => {
@@ -1086,8 +1086,8 @@ fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
 
 fn init_worker_log(config: &StressConfig) -> Result<()> {
     if env::var("LOG_FILE").is_err() {
-        std::fs::create_dir_all(&config.data_dir)?;
-        let worker_log = config.data_dir.join("worker_process.log");
+        std::fs::create_dir_all(&config.base_dir)?;
+        let worker_log = config.base_dir.join("worker_process.log");
         env::set_var("LOG_FILE", worker_log);
         env::set_var("LOG_APPEND", "1");
     }
@@ -1101,12 +1101,12 @@ pub fn run_worker() -> Result<()> {
     init_worker_log(&config)?;
     config.validate()?;
 
-    let has_existing_data = config.data_dir.join("db").exists();
+    let has_existing_data = config.cluster_dir().join("db").exists();
 
     // Finalize and save config only on first run (not restart after crash)
     // and only if not loaded from an explicit config file.
     if !has_existing_data && !StressConfig::has_config_file_arg() {
-        config.finalize_and_save(&config.data_dir.clone())?;
+        config.finalize_and_save()?;
     }
 
     let mut cluster = StressCluster::new(&config)?;
@@ -1116,7 +1116,7 @@ pub fn run_worker() -> Result<()> {
         cluster.start()?;
     }
 
-    let refstore = RefStore::open(&config.refstore_path)?;
+    let refstore = RefStore::open(&config.refstore_dir())?;
 
     info!(
         "Worker started";
@@ -1222,10 +1222,10 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         }
 
         let report = format_test_report(config, &reports);
-        if let Err(err) = write_worker_report(&config.data_dir, &report) {
+        if let Err(err) = write_worker_report(&config.base_dir, &report) {
             warn!("Failed to write worker report"; "error" => ?err);
         } else {
-            info!("Worker report written"; "path" => ?config.data_dir.join("worker_report.txt"));
+            info!("Worker report written"; "path" => ?config.base_dir.join("worker_report.txt"));
         }
         return;
     }
