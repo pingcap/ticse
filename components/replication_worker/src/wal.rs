@@ -63,6 +63,15 @@ pub struct WalConfig {
     /// The hard cap for concurrent remote WAL fetches.
     pub max_fetch_concurrency: usize,
 
+    /// Throughput limit (bytes/sec) for fetching WAL bytes from an upstream
+    /// TiKV store.
+    ///
+    /// This limit is enforced independently per store (i.e. each store has its
+    /// own limiter with the same configured rate).
+    ///
+    /// Set to 0 to disable (unlimited).
+    pub store_fetch_max_throughput: ReadableSize,
+
     /// Timeout for request `track_wal_progress` interface.
     pub track_wal_progress_timeout: ReadableDuration,
 
@@ -87,6 +96,7 @@ impl Default for WalConfig {
             tikv_rfengine_wal_size: ReadableSize::mb(512),
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             max_fetch_concurrency: 9,
+            store_fetch_max_throughput: ReadableSize::mb(256),
             track_wal_progress_timeout: ReadableDuration::secs(30),
             min_target_time_span: ReadableDuration::minutes(5),
             max_target_time_span: ReadableDuration::minutes(20),
