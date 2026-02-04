@@ -48,18 +48,7 @@ impl InstantUsages {
     }
 
     pub(crate) fn cpu_time(&self) -> f64 {
-        let total = self.total();
-        if total > 1 {
-            let oldest_instant_usage = &self.usages[0];
-            let latest_instant_usage = &self.usages[total - 1];
-            {
-                return latest_instant_usage
-                    .usage
-                    .subtract(&oldest_instant_usage.usage)
-                    .cpu_time();
-            }
-        }
-        0.0
+        self.usages.iter().map(|v| v.usage.cpu_time()).sum()
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -88,8 +77,19 @@ impl GlobalInstantUsages {
         self.usages.total()
     }
 
+    /// Calculate CPU time from global metrics using delta semantics.
+    ///
+    /// Global metrics contain cumulative counters from the system, so we compute
+    /// the delta between the latest and oldest samples in the window.
+    /// This is different from keyspace metrics which are per-request samples.
     pub(crate) fn cpu_time(&self) -> f64 {
-        self.usages.cpu_time()
+        let total = self.usages.total();
+        if total > 1 {
+            let oldest = &self.usages.usages[0];
+            let latest = &self.usages.usages[total - 1];
+            return latest.usage.subtract(&oldest.usage).cpu_time();
+        }
+        0.0
     }
 
     #[allow(dead_code)]

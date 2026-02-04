@@ -32,6 +32,46 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_global_bucket_available_us",
+        "Available CPU tokens in global bucket (microseconds)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_global_bucket_capacity_us",
+        "Capacity of global CPU token bucket (microseconds)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_GLOBAL_REFILL_RATE: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_global_refill_rate_us_per_interval",
+        "Current global CPU token refill rate (microseconds per interval)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_cpu_throttle_keyspace_bucket_available_us",
+            "Available CPU tokens in keyspace bucket (microseconds)",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_keyspace_bucket_capacity_us",
+        "Capacity of keyspace CPU token bucket (microseconds)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_KEYSPACE_REFILL_RATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_keyspace_refill_rate_us_per_interval",
+        "Current keyspace CPU token refill rate (microseconds per interval)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_FAIR_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_fair_allocations_total",
         "Total fair allocation triggers when global CPU > threshold",
@@ -53,6 +93,35 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_TOKEN_WAIT_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_cpu_token_wait_duration_seconds",
+        "Histogram of CPU token allocation wait duration",
+        &["keyspace_id", "result"]  // result: success, timeout
+    )
+    .unwrap();
+
+    pub static ref CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_token_runtime_wait_duration_seconds",
+            "Histogram of runtime CPU token allocation wait duration",
+            &["keyspace_id", "result"]  // result: success, timeout
+        )
+        .unwrap();
+
+    pub static ref CPU_TOKEN_RUNTIME_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_token_runtime_allocations_total",
+        "Total runtime CPU token allocations",
+        &["result"]  // result: success, timeout
+    )
+    .unwrap();
+
+    pub static ref CPU_TOKEN_RETRY_COUNT: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_token_allocation_retries_total",
+        "Total number of retries during CPU token allocation",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
     pub static ref CPU_USAGE_MONITOR_GLOBAL: prometheus::Gauge = register_gauge!(
         "tikv_cpu_usage_monitor_global_ratio",
         "Global CPU usage ratio (0.0 - 1.0)"
@@ -65,4 +134,20 @@ lazy_static! {
         &["keyspace_id"]
     )
     .unwrap();
+
+    pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_request_cpu_time_seconds",
+            "Histogram of CPU time per throttled request",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_request_actual_to_estimated_ratio",
+            "Histogram of actual CPU time to estimated ratio per request",
+            &["keyspace_id"]
+        )
+        .unwrap();
 }

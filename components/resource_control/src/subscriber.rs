@@ -25,6 +25,7 @@ pub struct ReadSubscriberData {
     pub(crate) max_read_bytes: u64,
     pub(crate) severity_threshold: SeverityThreshold,
     pub(crate) cpu_severity: Severity,
+    pub(crate) global_cpu_ratio: f64,
     pub(crate) usages: KeyspaceInstantUsages,
     pub(crate) read_limiter: ReadLimiter,
     pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
@@ -38,6 +39,7 @@ impl ReadSubscriberData {
             max_read_bytes: Default::default(),
             severity_threshold: Default::default(),
             cpu_severity: Default::default(),
+            global_cpu_ratio: 0.0,
             usages: Default::default(),
             read_limiter,
             cpu_throttle_manager: None,
@@ -83,6 +85,20 @@ impl ReadSubscriberData {
                 let cpu_time = usages.cpu_time();
 
                 let read_pool_cpu_ratio = cpu_time / self.max_cpu_time;
+
+                // Warn if CPU ratio exceeds 1.0 (CPU time exceeded max expected)
+                if read_pool_cpu_ratio > 1.0 {
+                    tikv_util::warn!(
+                        "Global CPU ratio exceeded 1.0";
+                        "cpu_time" => cpu_time,
+                        "max_cpu_time" => self.max_cpu_time,
+                        "ratio" => read_pool_cpu_ratio,
+                        "resource_type" => ?usages.resource_type,
+                    );
+                }
+
+                // Save the global CPU ratio for later use in Keyspace events
+                self.global_cpu_ratio = read_pool_cpu_ratio;
                 self.cpu_severity =
                     Severity::get_severity(read_pool_cpu_ratio, self.severity_threshold);
                 info!(
@@ -100,9 +116,9 @@ impl ReadSubscriberData {
 
                 // Update CPU throttle manager with global CPU ratio
                 if let Some(ref manager) = self.cpu_throttle_manager {
-                    // For now, just update with the global ratio
+                    // Only update global ratio, preserve existing keyspace ratios
                     // The keyspace ratios will be updated when we receive Keyspace usages
-                    manager.update_usage(read_pool_cpu_ratio, std::collections::HashMap::new());
+                    manager.update_global_ratio(read_pool_cpu_ratio);
                     manager.adjust_refill_rates();
                 }
             }
@@ -128,6 +144,18 @@ impl ReadSubscriberData {
                         } else {
                             0.0
                         };
+
+                        // Warn if keyspace CPU ratio exceeds 1.0
+                        if keyspace_cpu_ratio > 1.0 {
+                            tikv_util::warn!(
+                                "Keyspace CPU ratio exceeded 1.0";
+                                "keyspace_id" => keyspace_id,
+                                "cpu_time" => keyspace_cpu_time,
+                                "max_cpu_time" => self.max_cpu_time,
+                                "ratio" => keyspace_cpu_ratio,
+                            );
+                        }
+
                         keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
 
                         // Update CPU usage gauge metric for this keyspace
@@ -136,21 +164,15 @@ impl ReadSubscriberData {
                             .set(keyspace_cpu_ratio);
                     }
 
-                    // Use the global cpu_severity ratio we calculated earlier
-                    let global_ratio = if self.cpu_severity == Severity::Normal {
-                        0.0
-                    } else {
-                        // Use the severity thresholds as a proxy for the ratio
-                        match self.cpu_severity {
-                            Severity::Stressed => self.severity_threshold.stressed,
-                            Severity::Critical => self.severity_threshold.critical,
-                            Severity::Exhausted => self.severity_threshold.exhausted,
-                            _ => 0.0,
-                        }
-                    };
-
-                    manager.update_usage(global_ratio, keyspace_ratios);
+                    // Use the actual global CPU ratio we saved from Global event
+                    // instead of using severity thresholds as a proxy
+                    manager.update_usage(self.global_cpu_ratio, keyspace_ratios);
                     manager.adjust_refill_rates();
+                }
+
+                // Skip qps/bytes limiter if disabled
+                if !self.config.enable_qps_bytes_limiter {
+                    return;
                 }
 
                 if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
@@ -214,6 +236,16 @@ impl ReadSubscriberData {
                     Severity::Critical => 0.9 * self.config.severity_critical_factor,
                     Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
                 };
+
+                // Guard against divide by zero: if no active keyspaces, return early
+                if active_pos == 0 {
+                    info!(
+                        "read subscriber: no active keyspaces found for quota distribution";
+                        "cpu_severity" => ?self.cpu_severity,
+                    );
+                    return;
+                }
+
                 let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
                 let window_secs = self.config.window_size.as_secs_f64();
                 for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {

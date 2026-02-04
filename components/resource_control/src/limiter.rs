@@ -110,6 +110,7 @@ impl ReadLimiter {
     }
 
     pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
+        info!("set cpu throttle manager");
         let mut guard = self.cpu_throttle_manager.write().unwrap();
         *guard = Some(manager);
     }
@@ -128,12 +129,37 @@ impl ReadLimiter {
             Ok(crate::CpuTokenHandle {
                 keyspace_id,
                 allocated_us: std::sync::atomic::AtomicU64::new(estimated_cpu_us),
+                keyspace_allocated_us: std::sync::atomic::AtomicU64::new(0),
+                global_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 actual_used_us: std::sync::atomic::AtomicU64::new(0),
-                global_bucket: Arc::new(crate::CpuTokenBucket::new(u64::MAX, u64::MAX)),
+                global_bucket: Arc::new(crate::CpuTokenBucket::new(
+                    u64::MAX,
+                    u64::MAX,
+                    Duration::from_millis(100),
+                )),
                 keyspace_bucket: None,
-                is_burst: false,
+                is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
+                skip_throttle: true,
+                cpu_usage_monitor: None,
+                config: None,
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
             })
+        }
+    }
+
+    /// Get the estimated CPU time per request for a keyspace
+    /// Returns the configured value if CPU throttling is enabled, otherwise returns default value
+    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_estimated_cpu_per_request_us(keyspace_id)
+        } else {
+            // Return default value when CPU throttling is not enabled
+            1000 // 1ms default
         }
     }
 
@@ -311,6 +337,8 @@ impl KeyspaceReadLimiter {
     }
 
     pub async fn wait(&self) -> Duration {
+        use tikv_util::retry::sleep_async;
+
         self.waiting_cnt.fetch_add(1, Relaxed);
         let mut wait_time = Duration::default();
         loop {
@@ -318,7 +346,7 @@ impl KeyspaceReadLimiter {
             if dur.is_zero() {
                 break;
             }
-            tokio::time::sleep(dur).await;
+            sleep_async(dur).await;
             wait_time = wait_time.add(dur);
             let avg_wait_time = Duration::from_secs_f64(
                 self.allowed_time
