@@ -477,7 +477,6 @@ impl StressConfig {
     /// Parse config from command line arguments.
     ///
     /// Uses `--key=value` format after `--` separator.
-    /// Falls back to STRESS_ARGS env var for backward compatibility.
     ///
     /// Supported arguments:
     /// - `--config=<path>`: Load config from TOML file
@@ -1027,7 +1026,7 @@ fn normalize_arg(arg: &str) -> String {
 /// Collect stress test arguments from command line.
 ///
 /// With `harness = false`, args are passed directly to the binary.
-/// Accepts `--key=value` format. Falls back to STRESS_ARGS env var.
+/// Accepts `--key=value` format.
 ///
 /// Example:
 /// ```sh
@@ -1037,26 +1036,11 @@ pub fn stress_args_from_cmdline() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
 
     // Skip binary name, parse all --key=value args
-    let parsed: Vec<String> = args
-        .iter()
-        .skip(1) // Skip binary name
+    args.iter()
+        .skip(1)
         .filter(|a| a.starts_with("--") && a.contains('='))
         .map(|a| normalize_arg(a))
-        .collect();
-
-    if !parsed.is_empty() {
-        return parsed;
-    }
-
-    // Fallback: check STRESS_ARGS env var (for backward compatibility)
-    stress_args_from_env()
-}
-
-fn stress_args_from_env() -> Vec<String> {
-    std::env::var("STRESS_ARGS")
-        .ok()
-        .map(|value| value.split_whitespace().map(normalize_arg).collect())
-        .unwrap_or_default()
+        .collect()
 }
 
 fn parse_bool_arg(value: &str) -> Option<bool> {
