@@ -67,20 +67,20 @@ fn run_failpoint_test(config: &FailpointTestConfig) {
 
     let output = Command::new("cargo")
         .args([
-            "nextest",
-            "run",
+            "test",
             "-p",
             "tests",
             "test_stress",
             "--features",
             "failpoints",
-            "--no-capture",
+            "--",
+            "--nocapture",
         ])
         .env("STRESS_ARGS", &args)
         .env("FAIL_POINT", "1")
         .current_dir(&workspace_root)
         .output()
-        .expect("failed to execute cargo nextest");
+        .expect("failed to execute cargo test");
 
     assert!(
         output.status.success(),

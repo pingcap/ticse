@@ -284,8 +284,9 @@ impl StressCluster {
 
         cluster.wait_pd_region_min_count(1);
 
-        // Additional wait for region leader to be fully ready
-        std::thread::sleep(std::time::Duration::from_millis(1000));
+        // Additional wait for region leader to be fully ready. PD readiness
+        // checks can be optimistic after restart; a fixed sleep is more stable.
+        std::thread::sleep(std::time::Duration::from_secs(2));
 
         info!("Cluster restarted"; "regions_recovered" => true);
         Self::ensure_default_keyspace(&cluster);

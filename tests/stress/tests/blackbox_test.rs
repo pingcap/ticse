@@ -49,18 +49,11 @@ fn run_blackbox_test() {
     eprintln!("Running blackbox coverage test (args: {})", args);
 
     let output = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "-p",
-            "tests",
-            "test_stress",
-            "--no-capture",
-        ])
+        .args(["test", "-p", "tests", "test_stress", "--", "--nocapture"])
         .env("STRESS_ARGS", &args)
         .current_dir(&workspace_root)
         .output()
-        .expect("failed to execute cargo nextest");
+        .expect("failed to execute cargo test");
 
     assert!(
         output.status.success(),

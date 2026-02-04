@@ -34,7 +34,7 @@
 
 * **Fault coverage**: Missing systematic IO error injection, random hard kill (SIGKILL), and probabilistic fault injection. Current tests only use graceful node restart, which cannot reproduce real-world failures (power loss, OOM kill, disk failures.
 
-* **Validation**: Only Test Oracle verification and basic region statistics. Missing state consistency checking (LSM-tree file overlap, sequence consistency, metadata consistency) and log validation (ERROR/WARN scanning). Without comprehensive validation, subtle bugs like ingest-compaction race ([#3222](https://github.com/tidbcloud/cloud-storage-engine/issues/3222)) goes undetected, leading to silent data corruption, and ingest-GC race ([#3281](https://github.com/tidbcloud/cloud-storage-engine/issues/3281)) goes undetected, causing disk to be exausted.
+* **Validation**: Only Test Oracle verification and basic region statistics. Missing state consistency checking (LSM-tree file overlap, sequence consistency, metadata consistency). Without comprehensive validation, subtle bugs like ingest-compaction race ([#3222](https://github.com/tidbcloud/cloud-storage-engine/issues/3222)) goes undetected, leading to silent data corruption, and ingest-GC race ([#3281](https://github.com/tidbcloud/cloud-storage-engine/issues/3281)) goes undetected, causing disk to be exausted.
 
 ### 2.2 Engine-Level vs Service-Level Testing
 
@@ -48,7 +48,7 @@ Service-level **test\_random\_all** targets service-level (multi-node cluster, t
 
 3) **Long-running Mode**: Support short-running and long-running modes.
 
-4) **Good Validation**: 3-kind validation after each crash: Test Oracle verification, state consistency checking, and log validation.
+4) **Good Validation**: 2-kind validation after each crash: Test Oracle verification and state consistency checking.
 
 ## 4. Non-Design Goals
 
@@ -137,7 +137,7 @@ The stress test uses a **dual-process architecture**: the control process manage
 
    * Reopen Test Oracle (RocksDB)
 
-   * Run 3-phase validation: Test Oracle verification (compare keys), state consistency checks (LSM structure, metadata), log validation (ERROR/WARN scanning)
+   * Run 2-phase validation: Test Oracle verification (compare keys), state consistency checks (LSM structure, metadata)
 
    * If validation passes: continue running. If fails: terminate and report error.
 
@@ -232,11 +232,11 @@ Failpoints are injected before IO operations in code (e.g., before SST write, WA
 
 Currently implemented: 20 failpoints (all return IOError), categorized by component:
 
-* kvengine local IO: 7 failpoints (SST write/sync/read/rename/delete, local read, sync dir)
+* kvengine local IO: 8 failpoints (SST write/sync/read/rename/delete, local read, sync dir, local file GC remove)
 
-* kvengine S3 IO: 7 failpoints (list/get/get_tagging/copy/size/list_folders, plus existing WAL chunks)
+* kvengine S3 IO: 6 failpoints (list/get/get_tagging/copy/size, plus WAL chunks)
 
-* rfengine: 6 failpoints (WAL write/sync, state files, manifest, recovery read)
+* rfengine: 6 failpoints (WAL write/sync/async, state files, rlog, manifest)
 
 See Appendix B for naming convention and complete list.
 
@@ -454,24 +454,6 @@ Only validate data that both systems have flushed to disk. This avoids per-write
 
 **On failure**: Terminate test with state dump
 
-#### Kind 3: Log Validation
-
-**Purpose**: Detect unexpected errors and warnings in logs that indicate system issues.
-
-**Method**: Parse logs for ERROR/WARN, filter with allowlist loaded from an external TOML file (substring match) to avoid false negative. See Appendix C for format example.
-
-**Validation flow**:
-
-1. Collect all ERROR/WARN lines from logs
-
-2. Filter out allowlisted patterns (exact substring match)
-
-3) If remaining errors exist: dump errors + terminate
-
-4) If all errors allowlisted: pass
-
-**On failure**: Terminate test; full log file preserved
-
 ## 7. Future Enhancements
 
 **Workload enhancements**
@@ -520,7 +502,7 @@ This is implemented in the **first version (MVP)** of the stress test framework.
 
 **Configuration file management**:
 
-The test framework saves **complete configuration** (seed + all parameters + log allowlist path) to a unified TOML file for reproducibility.
+The test framework saves **complete configuration** (seed + all parameters) to a unified TOML file for reproducibility.
 
 **File structure**:
 ```
@@ -534,7 +516,7 @@ The test framework saves **complete configuration** (seed + all parameters + log
 
 1. If user does not specify `config=` parameter, system uses default config
 
-2. If user does not specify `seed=`, system generates one from current timestamp (microseconds)
+2. If user does not specify `init_seed=`, system generates one from current timestamp (microseconds)
 
 3. Complete configuration is saved to `{data_dir}/stress-test.toml`:
 
@@ -542,43 +524,36 @@ The test framework saves **complete configuration** (seed + all parameters + log
    # Stress Test Configuration
    # Auto-generated: 2026-01-17 12:34:56
 
-   [test]
-   seed = 1704067200123456  # Generated from timestamp
+   init_seed = 1704067200123456  # Generated from timestamp
    duration = 90
-  gc_interval_secs = 600
-  dfs_gc_interval_secs = 300
-   threads = 4
+   gc_interval = 30
+   dfs_gc_interval = 60
+   threads = 8
    key_range = 100000
-   value_size = 1024
-  enable_blob = false
-
-   [fault]
-   mode = "combined"
-   min_crash_interval = 5
-   max_crash_interval = 15
-   failpoint_rate = 0.001
-
-   [operations]
-   batch_size = 50
+   value_size_min = 1024
+   value_size_max = 1024
+   enable_blob = false
+   fault_mode = "blackbox"
+   min_blackbox_interval = 5
+   max_blackbox_interval = 15
+   failpoint_error_rate = 0.001
+   write_batch_min = 50
+   write_batch_max = 100
    ingest_one_in = 1000
    flush_one_in = 1000
    compaction_one_in = 1000
-   split_one_in = 500
-   merge_one_in = 1000
+   split_one_in = 100
+   merge_one_in = 200
    scan_one_in = 500
-
-   [paths]
    data_dir = "/tmp/stress_test_data"
    refstore_path = "/tmp/stress_test_refstore"
    pending_dir = "/tmp/stress_test_pending"
 
-  # Log validation allowlist file (substring match)
-  log_allowlist = "/path/to/log_allowlist.toml"
    ```
 
 4. Seed is also printed at test start for quick reference
 
-5. All random decisions use seeded RNG (`StdRng::seed_from_u64(seed)`)
+5. All random decisions use seeded RNG (`StdRng::seed_from_u64(init_seed)`)
 
 6. Config file is preserved across crashes for replay
 
@@ -589,13 +564,13 @@ The test framework saves **complete configuration** (seed + all parameters + log
 2. Run test with saved config:
    ```bash
    # Option 1: Load full config (recommended)
-   cargo nextest run test_stress -- config=/tmp/stress_test_data/stress-test.toml
+   cargo test -p tests test_stress -- --nocapture -- --config=/tmp/stress_test_data/stress-test.toml
 
    # Option 2: Override specific parameters
-   cargo nextest run test_stress -- config=/path/to/config.toml duration=180
+   cargo test -p tests test_stress -- --nocapture -- --config=/path/to/config.toml --duration=180
 
    # Option 3: Just specify seed (use default config otherwise)
-   cargo nextest run test_stress -- seed=1704067200123456
+   cargo test -p tests test_stress -- --nocapture -- --seed=1704067200123456
    ```
 
 3. Same seed + same config produces same operation sequence, increasing bug reproduction probability
@@ -758,7 +733,7 @@ We evaluated proptest as an alternative implementation approach for this stress 
 
 **Complete failpoint list** (20 total, all return IOError):
 
-**kvengine local IO - 7 failpoints**:
+**kvengine local IO - 8 failpoints**:
 
 1. `kvengine_sst_write_io_error` - SST file write during flush/compaction
 
@@ -766,161 +741,159 @@ We evaluated proptest as an alternative implementation approach for this stress 
 
 3. `kvengine_file_rename_error` - File rename failure (atomic commit)
 
-4. `kvengine_file_delete_error` - SST deletion during GC
+4. `kvengine_sync_dir_error` - Directory fsync failure
 
 5. `kvengine_sst_read_io_error` - SST file read during get/scan
 
 6. `kvengine_local_read_error` - Local file read_exact_at failure
 
-7. `kvengine_sync_dir_error` - Directory fsync failure
+7. `kvengine_file_delete_error` - SST deletion during GC
 
-**kvengine S3 IO - 7 failpoints**:
+8. `local_file_gc_remove_error` - Local file GC remove failure
 
-8. `s3fs_put_wal_chunks_error` - S3 PUT for WAL chunks
+**kvengine S3 IO - 6 failpoints**:
 
-9. `s3fs_list_objects_error` - S3 LIST operations (catalog discovery)
+9. `s3fs_put_wal_chunks_error` - S3 PUT for WAL chunks
 
-10. `s3fs_get_object_error` - S3 GET operations (data read)
+10. `s3fs_list_objects_error` - S3 LIST operations (catalog discovery)
 
-11. `s3fs_get_tagging_error` - S3 GET_TAGGING (is_removed check)
+11. `s3fs_get_object_error` - S3 GET operations (data read)
 
-12. `s3fs_copy_object_error` - S3 COPY operations (retagging/backup)
+12. `s3fs_get_tagging_error` - S3 GET_TAGGING (is_removed check)
 
-13. `s3fs_size_error` - S3 HEAD for content-length (size detection)
+13. `s3fs_copy_object_error` - S3 COPY operations (retagging/backup)
 
-14. `s3fs_list_folders_error` - S3 LIST with delimiter (directory listing)
+14. `s3fs_size_error` - S3 HEAD for content-length (size detection)
 
 **rfengine (WAL layer) - 6 failpoints**:
 
 15. `rfengine_wal_write_io_error` - WAL batch write
 
-16. `rfengine_wal_sync_io_error` - WAL fsync
+16. `rfengine_async_wal_write_io_error` - WAL async write
 
-17. `rfengine_states_write_error` - .states file write
+17. `rfengine_wal_sync_io_error` - WAL fsync
 
-18. `rfengine_rlog_write_error` - .rlog file write
+18. `rfengine_states_write_error` - .states file write
 
-19. `rfengine_manifest_update_error` - Manifest update
+19. `rfengine_rlog_write_error` - .rlog file write
 
-20. `rfengine_wal_read_io_error` - WAL replay read during recovery (only triggers during restart, not during normal workloads; excluded from stress test failpoint groups)
+20. `rfengine_manifest_update_error` - Manifest update
 
-**Test execution** (passed after `--` in cargo nextest):
+**Test execution** (stress args passed after the second `--` in cargo test):
 
 Example:
 ```bash
 # Run with default config
-cargo nextest run -p tests test_stress -- duration=90 threads=4 fault_mode=combined
+cargo test -p tests test_stress -- --nocapture -- --duration=90 --threads=4 --fault_mode=blackbox
 
 # Load from saved config
-cargo nextest run -p tests test_stress -- config=/path/to/stress-test.toml
+cargo test -p tests test_stress -- --nocapture -- --config=/path/to/stress-test.toml
 
 # Load config and override parameters
-cargo nextest run -p tests test_stress -- config=/path/to/config.toml duration=180
+cargo test -p tests test_stress -- --nocapture -- --config=/path/to/config.toml --duration=180
 ```
 
 Parameters:
 
-* `config=<path>` - Load configuration from TOML file (optional)
+* `--config=<path>` - Load configuration from TOML file (optional)
   - If specified, loads all parameters from TOML
   - Command-line parameters override TOML values
-  - Example: `config=/tmp/stress_test_data/stress-test.toml`
+  - Example: `--config=/tmp/stress_test_data/stress-test.toml`
 
-* `duration=90` - Test duration in seconds (default: 90 for short-running mode)
+* `--duration=90` - Test duration in seconds (default: 90 for short-running mode)
 
-* `threads=4` - Number of worker threads (default: 4)
+* `--threads=<n>` - Number of worker threads (default: 8)
 
-* `fault_mode=whitebox|blackbox|combined` - Fault injection mode (default: blackbox)
+* `--long_running=true|false` - Use long-running preset (default: false)
+
+* `--fault_mode=whitebox|blackbox` - Fault injection mode (default: blackbox)
   - `whitebox`: Failpoint-based IO errors only
   - `blackbox`: SIGKILL crashes only
-  - `combined`: Both whitebox and blackbox
 
-* `key_range=100000` - Logical key range size per thread (default: 100K keys for short-running mode)
+* `--key_range=100000` - Logical key range size per thread (default: 100K keys for short-running mode)
 
-* `seed=<uint64>` - Seed for reproducible replay (default: auto-generate from timestamp)
+* `--init_seed=<uint64>` - Seed for reproducible replay (default: auto-generate from timestamp)
 
 **Fault injection**:
 
-* `failpoint_rate=0.001` - Global failpoint error rate (default: 0.001, i.e., 1 in 1000 ops)
+* `--failpoint_rate=0.001` - Global failpoint error rate (default: 0.001, i.e., 1 in 1000 ops)
 
-* `min_crash_interval=3` - Minimum seconds between SIGKILL crashes (default: 5s)
+* `--min_blackbox_interval=5` - Minimum seconds between SIGKILL crashes (default: 5s)
 
-* `max_crash_interval=17` - Maximum seconds between SIGKILL crashes (default: 15s)
-
-**Validation**:
-
-* Log validation allowlist is loaded from an external TOML file (substring match)
+* `--max_blackbox_interval=15` - Maximum seconds between SIGKILL crashes (default: 15s)
 
 **Storage/metadata operation triggers** (RocksDB db_stress style):
 
-* `flush_one_in=1000` - Trigger manual flush approximately once every N operations (0 = disabled, default: 1000)
+* `--flush_one_in=1000` - Trigger manual flush approximately once every N operations (0 = disabled, default: 1000)
 
-* `compaction_one_in=1000` - Trigger manual compaction approximately once every N operations (0 = disabled, default: 1000)
+* `--compaction_one_in=1000` - Trigger manual compaction approximately once every N operations (0 = disabled, default: 1000)
 
-* `ingest_one_in=1000` - Trigger ingest operation approximately once every N operations (0 = disabled, default: 1000)
+* `--ingest_one_in=1000` - Trigger ingest operation approximately once every N operations (0 = disabled, default: 1000)
 
-* `split_one_in=500` - Trigger split operation approximately once every N operations (0 = disabled, default: 500)
+* `--split_one_in=100` - Trigger split operation approximately once every N operations (0 = disabled, default: 100)
 
-* `merge_one_in=1000` - Trigger merge operation approximately once every N operations (0 = disabled, default: 1000)
+* `--merge_one_in=200` - Trigger merge operation approximately once every N operations (0 = disabled, default: 200)
 
-* `scan_one_in=500` - Trigger scan operation approximately once every N operations (0 = disabled, default: 500)
+* `--scan_one_in=500` - Trigger scan operation approximately once every N operations (0 = disabled, default: 500)
 
 **Workload configuration**:
 
-* `value_size=1024` - Value size in bytes (default: 1KB)
+* `--value_size_min=1024` - Minimum value size in bytes (default: 1KB)
 
-* `batch_size=50` - Number of KV pairs per batch write (default: 50)
+* `--value_size_max=1024` - Maximum value size in bytes (default: 1KB)
 
-* `scan_max_limit=100` - Maximum number of keys to scan in each scan operation (default: 100)
+* `--write_batch_min=50` - Minimum number of KV pairs per batch write (default: 50)
+
+* `--write_batch_max=100` - Maximum number of KV pairs per batch write (default: 100)
+
+* `--scan_max_limit=100` - Maximum number of keys to scan in each scan operation (default: 100)
 
 ### C. Complete Configuration File Format (stress-test.toml)
 
-This file is auto-generated on test start and saved to `{data_dir}/stress-test.toml`. It contains all test parameters including seed, operation frequencies, fault injection settings, and log validation allowlist.
+This file is auto-generated on test start and saved to `{data_dir}/stress-test.toml`. It contains all test parameters including seed, operation frequencies, and fault injection settings.
 
 ```toml
 # Stress Test Configuration
 # Auto-generated: 2026-01-17 12:34:56
-# Command: cargo nextest run test_stress -- duration=90 threads=4 fault_mode=combined
+# Command: cargo test -p tests test_stress -- --nocapture -- --duration=90 --threads=4 --fault_mode=blackbox
 #
 # Usage:
-#   Replay: cargo nextest run test_stress -- config=/path/to/this/file
-#   Override: cargo nextest run test_stress -- config=/path/to/this/file duration=180
+#   Replay: cargo test -p tests test_stress -- --nocapture -- --config=/path/to/this/file
+#   Override: cargo test -p tests test_stress -- --nocapture -- --config=/path/to/this/file --duration=180
 
-[test]
-seed = 1704067200123456  # Generated from timestamp: 2026-01-17T12:34:56.123456Z
-duration = 90            # Test duration in seconds
-gc_interval_secs = 600   # Safepoint GC interval (0 = disabled)
-dfs_gc_interval_secs = 300 # DFS GC interval via cse-ctl (0 = disabled)
-threads = 4              # Number of worker threads
-key_range = 100000       # Key range per thread
-value_size = 1024        # Value size in bytes
-enable_blob = false      # Enable blob table for default keyspace
-
-[fault]
-mode = "combined"        # whitebox | blackbox | combined
-min_crash_interval = 5   # Minimum seconds between SIGKILL crashes
-max_crash_interval = 15  # Maximum seconds between SIGKILL crashes
-failpoint_rate = 0.001   # Failpoint injection rate (0.1%)
-
-[operations]
-batch_size = 50                # KV pairs per batch transaction
-ops_per_refstore_sync = 1000   # Operations between RefStore syncs
+init_seed = 1704067200123456     # Generated from timestamp: 2026-01-17T12:34:56.123456Z
+duration = 90                    # Test duration in seconds
+gc_interval = 30                 # Safepoint GC interval (0 = disabled)
+dfs_gc_interval = 60             # DFS GC interval via cse-ctl (0 = disabled)
+local_file_gc_interval = 60      # Local file GC tick interval
+local_file_gc_timeout = 300      # Local file GC timeout
+dfs_gc_start_time_safe_interval = 300
+threads = 8                      # Number of worker threads
+key_range = 100000               # Key range per thread
+value_size_min = 1024            # Minimum value size in bytes
+value_size_max = 1024            # Maximum value size in bytes
+enable_blob = false              # Enable blob table for default keyspace
+ops_per_refstore_sync = 1000     # Operations between RefStore syncs
+write_batch_min = 50             # Minimum KV pairs per batch transaction
+write_batch_max = 100            # Maximum KV pairs per batch transaction
+fault_mode = "blackbox"          # whitebox | blackbox
+min_blackbox_interval = 5        # Minimum seconds between SIGKILL crashes
+max_blackbox_interval = 15       # Maximum seconds between SIGKILL crashes
+failpoint_error_rate = 0.001     # Failpoint injection rate (0.1%)
+min_whitebox_interval = 1        # Seconds before enabling failpoints
+long_running = false             # Long-running preset (do not clean between iterations)
+data_dir = "/tmp/stress_test_data"
+refstore_path = "/tmp/stress_test_refstore"
+pending_dir = "/tmp/stress_test_pending"
 
 # Background operation frequencies (0 = disabled)
 ingest_one_in = 1000           # ~1 ingest per 1000 ops
 flush_one_in = 1000            # ~1 flush per 1000 ops
 compaction_one_in = 1000       # ~1 compaction per 1000 ops
-split_one_in = 500             # ~1 split per 500 ops
-merge_one_in = 1000            # ~1 merge per 1000 ops
+split_one_in = 100             # ~1 split per 100 ops
+merge_one_in = 200             # ~1 merge per 200 ops
 scan_one_in = 500              # ~1 scan per 500 ops
 scan_max_limit = 100           # Max keys per scan
-
-[paths]
-data_dir = "/tmp/stress_test_data"
-refstore_path = "/tmp/stress_test_refstore"
-pending_dir = "/tmp/stress_test_pending"
-
-# Log validation allowlist file (substring match)
-log_allowlist = "/path/to/log_allowlist.toml"
 ```
 
 **File locations**:

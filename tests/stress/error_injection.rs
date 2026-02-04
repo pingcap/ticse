@@ -66,160 +66,6 @@ pub const FAILPOINT_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Per-group error rates for failpoint injection.
-#[derive(Debug, Clone)]
-pub struct FailpointGroupRates {
-    pub kvengine_write: f64,
-    pub kvengine_read: f64,
-    pub kvengine_lifecycle: f64,
-    pub s3_metadata: f64,
-    pub s3_data: f64,
-    pub rfengine_write: f64,
-}
-
-impl Default for FailpointGroupRates {
-    fn default() -> Self {
-        Self {
-            kvengine_write: 0.0,
-            kvengine_read: 0.0,
-            kvengine_lifecycle: 0.0,
-            s3_metadata: 0.0,
-            s3_data: 0.0,
-            rfengine_write: 0.0,
-        }
-    }
-}
-
-impl FailpointGroupRates {
-    /// Create rates with all groups set to the same value.
-    pub fn all(rate: f64) -> Self {
-        Self {
-            kvengine_write: rate,
-            kvengine_read: rate,
-            kvengine_lifecycle: rate,
-            s3_metadata: rate,
-            s3_data: rate,
-            rfengine_write: rate,
-        }
-    }
-
-    /// Get rate for a specific group by name.
-    pub fn get(&self, group: &str) -> f64 {
-        match group {
-            "kvengine_write" => self.kvengine_write,
-            "kvengine_read" => self.kvengine_read,
-            "kvengine_lifecycle" => self.kvengine_lifecycle,
-            "s3_metadata" => self.s3_metadata,
-            "s3_data" => self.s3_data,
-            "rfengine_write" => self.rfengine_write,
-            _ => 0.0,
-        }
-    }
-
-    /// Set rate for a specific group by name.
-    pub fn set(&mut self, group: &str, rate: f64) {
-        match group {
-            "kvengine_write" => self.kvengine_write = rate,
-            "kvengine_read" => self.kvengine_read = rate,
-            "kvengine_lifecycle" => self.kvengine_lifecycle = rate,
-            "s3_metadata" => self.s3_metadata = rate,
-            "s3_data" => self.s3_data = rate,
-            "rfengine_write" => self.rfengine_write = rate,
-            _ => {}
-        }
-    }
-
-    /// Validate that all group rates are in [0.0, 1.0] and not NaN.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        let groups: [(&str, f64); 6] = [
-            ("kvengine_write", self.kvengine_write),
-            ("kvengine_read", self.kvengine_read),
-            ("kvengine_lifecycle", self.kvengine_lifecycle),
-            ("s3_metadata", self.s3_metadata),
-            ("s3_data", self.s3_data),
-            ("rfengine_write", self.rfengine_write),
-        ];
-        for (name, rate) in &groups {
-            if *rate < 0.0 || *rate > 1.0 || rate.is_nan() {
-                anyhow::bail!(
-                    "failpoint group rate '{}' must be between 0.0 and 1.0, got {}",
-                    name,
-                    rate
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Check if any group has non-zero rate.
-    pub fn any_enabled(&self) -> bool {
-        self.kvengine_write > 0.0
-            || self.kvengine_read > 0.0
-            || self.kvengine_lifecycle > 0.0
-            || self.s3_metadata > 0.0
-            || self.s3_data > 0.0
-            || self.rfengine_write > 0.0
-    }
-
-    /// Get list of enabled group names.
-    pub fn enabled_groups(&self) -> Vec<&'static str> {
-        let mut groups = Vec::new();
-        if self.kvengine_write > 0.0 {
-            groups.push("kvengine_write");
-        }
-        if self.kvengine_read > 0.0 {
-            groups.push("kvengine_read");
-        }
-        if self.kvengine_lifecycle > 0.0 {
-            groups.push("kvengine_lifecycle");
-        }
-        if self.s3_metadata > 0.0 {
-            groups.push("s3_metadata");
-        }
-        if self.s3_data > 0.0 {
-            groups.push("s3_data");
-        }
-        if self.rfengine_write > 0.0 {
-            groups.push("rfengine_write");
-        }
-        groups
-    }
-}
-
-/// Configure failpoints with per-group rates.
-///
-/// Failpoints in enabled groups are configured with their group's rate.
-/// Failpoints in disabled groups are explicitly set to rate 0 to prevent
-/// them from triggering via the thread default rate.
-pub fn configure_failpoints_with_group_rates(rates: &FailpointGroupRates) {
-    if !rates.any_enabled() {
-        return;
-    }
-
-    let mut configured_count = 0;
-
-    for &(group_name, failpoints) in FAILPOINT_GROUPS {
-        let rate = rates.get(group_name);
-
-        for &fp_name in failpoints {
-            if rate > 0.0 {
-                let _ = fail::cfg(fp_name, "return");
-                set_failpoint_rate(fp_name, rate);
-                configured_count += 1;
-            } else {
-                // Explicitly disable failpoints in disabled groups.
-                set_failpoint_rate(fp_name, 0.0);
-            }
-        }
-    }
-
-    info!(
-        "Configured failpoints with group rates";
-        "enabled_groups" => %format!("{:?}", rates.enabled_groups()),
-        "configured_count" => configured_count
-    );
-}
-
 /// Configure only a single failpoint, disabling all others.
 pub fn configure_single_failpoint(name: &str, rate: f64) {
     let mut found = false;
@@ -252,5 +98,14 @@ pub fn configure_deterministic_failpoints(error_rate: f64) {
         return;
     }
 
-    configure_failpoints_with_group_rates(&FailpointGroupRates::all(error_rate));
+    for &(_group_name, failpoints) in FAILPOINT_GROUPS {
+        for &fp_name in failpoints {
+            let _ = fail::cfg(fp_name, "return");
+            set_failpoint_rate(fp_name, error_rate);
+        }
+    }
+    info!(
+        "Configured failpoints with uniform rate";
+        "rate" => error_rate
+    );
 }

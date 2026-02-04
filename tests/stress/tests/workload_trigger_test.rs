@@ -111,14 +111,7 @@ fn run_stress(args: &str, test_name: &str) -> StressRunResult {
     );
 
     let output = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "-p",
-            "tests",
-            "test_stress",
-            "--no-capture",
-        ])
+        .args(["test", "-p", "tests", "test_stress", "--", "--nocapture"])
         .env("STRESS_ARGS", &full_args)
         .current_dir(&workspace_root)
         .output()

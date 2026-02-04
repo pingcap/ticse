@@ -1,18 +1,18 @@
 # Stress Test Framework
 
 ## 1. Modules
-| Module | Lines | Responsibility |
-|--------|-------|----------------|
-| mod.rs | 982 | Subprocess isolation, control loop, validation orchestration |
-| config.rs | 1356 | Command line parsing, TOML load/save, per-iteration param randomization |
-| cluster.rs | 599 | TiKV cluster lifecycle (start/stop/restart), DFS, SST ingest |
-| worker.rs | 1844 | Worker main loop, operation execution, stats, SyncGate, KeyLock |
-| workload.rs | 1052 | Operation generation, SST ingest helpers, value encoding |
-| oracle.rs | 431 | RefStore (Test Oracle) + PendingTracker |
-| validator.rs | 942 | Data/LSM/log validation, lock resolution |
-| error_injection.rs | 256 | Failpoint group config, per-group rates |
-| report.rs | 579 | Test report, failpoint stats, disk usage |
-| tests/ | 1389 | Coverage tests (blackbox, whitebox, seed, validation, workload_trigger, unit) |
+| Module | Responsibility |
+|--------|----------------|
+| mod.rs | Subprocess isolation, control loop, validation orchestration |
+| config.rs | Command line parsing, TOML load/save, per-iteration param randomization |
+| cluster.rs | TiKV cluster lifecycle (start/stop/restart), DFS, SST ingest |
+| worker.rs | Worker main loop, operation execution, stats, SyncGate, KeyLock |
+| workload.rs | Operation generation, SST ingest helpers, value encoding |
+| oracle.rs | RefStore (Test Oracle) + PendingTracker |
+| validator.rs | Data/LSM validation, lock resolution |
+| error_injection.rs | Failpoint configuration (uniform rate or single failpoint) |
+| report.rs | Test report, failpoint stats, disk usage |
+| tests/ | Coverage tests (blackbox, whitebox, seed, validation, workload_trigger, unit) |
 
 ## 2. Main Flows
 
@@ -29,7 +29,8 @@
 │ test_stress_runner (STRESS_RUNNER=1) = Control Process  │
 │                                                         │
 │  stress_test_main()                                     │
-│    ├─ Clean refstore_path, pending_dir, cluster data    │
+│    ├─ Short-running: clean per-iteration data           │
+│    ├─ Long-running/config replay: keep existing data    │
 │    └─ run_stress_test()                                 │
 │       │                                                 │
 │       ▼ (loop until duration)                           │
@@ -41,7 +42,7 @@
 │  3. SIGKILL worker ◄────────────────┘                   │
 │                                                         │
 │  4. cluster.start_for_restart()                         │
-│  5. validate_all() (oracle + LSM + logs)                │
+│  5. validate_all() (oracle + LSM)                       │
 └─────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────┐
@@ -100,9 +101,6 @@
 │  2. State Validation (LSM structure)                  │
 │     └─ Check LSM tree invariants                       │
 │                                                        │
-│  3. Log Validation                                     │
-│     ├─ Scan tikv.log for ERROR/WARN                   │
-│     └─ Filter by allowlist                            │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -155,7 +153,7 @@ config.init_seed = 12345 (or timestamp)
       ├──► workload_seed = init_seed (constant across iterations)
       │
       ├──► iter_param_seed = RNG(init_seed) per iteration
-      │         └─ randomize_params(enable_blob, value_size, write_batch, key_distribution)
+      │         └─ randomize_params(enable_blob, value_size_min/max, write_batch_min/max, key_distribution)
       │
       └──► Workload Threads (explicit init)
              stress-worker-0: workload_seed + 1000 + 0
@@ -190,23 +188,20 @@ Provide `init_seed` to reproduce: `cargo test ... -- --init_seed=12345`
 
 ### 6.1 Stress Test Entry Point
 ```bash
-# Basic run (all parameters after --)
-cargo test -p tests test_stress -- --nocapture --duration=60 --threads=4
+# Basic run (all parameters after second --)
+cargo test -p tests test_stress -- --nocapture -- --duration=60 --threads=4
 
 # Whitebox mode (failpoint injection)
 FAIL_POINT=1 cargo test -p tests test_stress --features failpoints -- \
-  --nocapture --duration=120 --threads=4 --fault_mode=whitebox --failpoint_rate=0.01
+  --nocapture -- --duration=120 --threads=4 --fault_mode=whitebox --failpoint_rate=0.01
 
 # Blackbox mode (SIGKILL injection)
-cargo test -p tests test_stress -- --nocapture \
+cargo test -p tests test_stress -- --nocapture -- \
   --duration=300 --threads=8 --fault_mode=blackbox \
   --min_blackbox_interval=5 --max_blackbox_interval=30
 
-# No-fault mode (no crash, no failpoint)
-cargo test -p tests test_stress -- --nocapture --duration=30 --threads=4 --fault_mode=none
-
 # Reproduce with seed
-cargo test -p tests test_stress -- --nocapture --init_seed=12345
+cargo test -p tests test_stress -- --nocapture -- --init_seed=12345
 ```
 
 ### 6.2 Coverage Tests

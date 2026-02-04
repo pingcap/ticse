@@ -19,9 +19,6 @@ fn test_should_wait_for_worker_exit() {
     config.fault_mode = FaultMode::blackbox_only();
     assert!(!should_wait_for_worker_exit(&config));
 
-    config.fault_mode = FaultMode::all();
-    assert!(!should_wait_for_worker_exit(&config));
-
     config.fault_mode = FaultMode::none();
     assert!(!should_wait_for_worker_exit(&config));
 }
@@ -110,6 +107,8 @@ fn test_cmdline_args_parsing() {
             "--duration=123",
             "--threads=7",
             "--init_seed=999",
+            "--min_blackbox_interval=3",
+            "--max_blackbox_interval=9",
             "--fault_mode=whitebox",
         ])
         .env("STRESS_ARGS_TEST", "1") // Mark as test mode
@@ -147,6 +146,16 @@ fn test_cmdline_args_parsing() {
         "fault_mode not found in output: {}",
         stdout
     );
+    assert!(
+        stdout.contains("ARGS_TEST:min_blackbox_interval=3"),
+        "min_blackbox_interval not found in output: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("ARGS_TEST:max_blackbox_interval=9"),
+        "max_blackbox_interval not found in output: {}",
+        stdout
+    );
 }
 
 /// Helper test that receives and prints cmdline args.
@@ -168,13 +177,21 @@ fn test_cmdline_args_receiver() {
         "ARGS_TEST:init_seed={}",
         config.init_seed.unwrap_or_default()
     );
+    println!(
+        "ARGS_TEST:min_blackbox_interval={}",
+        config.min_blackbox_interval.as_secs()
+    );
+    println!(
+        "ARGS_TEST:max_blackbox_interval={}",
+        config.max_blackbox_interval.as_secs()
+    );
 
     let mode_str = if config.fault_mode.is_whitebox() && !config.fault_mode.is_blackbox() {
         "whitebox"
     } else if config.fault_mode.is_blackbox() && !config.fault_mode.is_whitebox() {
         "blackbox"
     } else if config.fault_mode.is_whitebox() && config.fault_mode.is_blackbox() {
-        "all"
+        "invalid"
     } else {
         "none"
     };
@@ -283,7 +300,7 @@ fn test_subprocess_args_passthrough() {
     let config_content = fs::read_to_string(&config_path).expect("failed to read config");
 
     assert!(
-        config_content.contains("duration_secs = 42"),
+        config_content.contains("duration = 42"),
         "duration not in config: {}",
         config_content
     );

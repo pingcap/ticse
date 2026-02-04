@@ -51,6 +51,9 @@ impl RefStore {
     /// The writes are buffered in RocksDB WAL. Call sync() to ensure
     /// durability.
     pub fn put_batch(&self, kvs: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        if std::env::var("REFSTORE_FAIL_PUT").is_ok() {
+            return Err(anyhow::anyhow!("injected refstore put failure"));
+        }
         let batch = rocksdb::WriteBatch::default();
         for (key, value) in kvs {
             batch
@@ -69,6 +72,9 @@ impl RefStore {
     /// The writes are buffered in RocksDB WAL. Call sync() to ensure
     /// durability.
     pub fn delete_batch(&self, keys: &[Vec<u8>]) -> Result<()> {
+        if std::env::var("REFSTORE_FAIL_DELETE").is_ok() {
+            return Err(anyhow::anyhow!("injected refstore delete failure"));
+        }
         let batch = rocksdb::WriteBatch::default();
         for key in keys {
             batch
@@ -86,6 +92,9 @@ impl RefStore {
     /// Call this after a batch of put/delete operations to ensure durability.
     /// This forces all buffered writes to persist to disk.
     pub fn sync(&self) -> Result<()> {
+        if std::env::var("REFSTORE_FAIL_SYNC").is_ok() {
+            return Err(anyhow::anyhow!("injected refstore sync failure"));
+        }
         self.db
             .sync_wal()
             .map_err(|e| anyhow::anyhow!("refstore sync failed: {}", e))?;
@@ -283,30 +292,39 @@ impl PendingTracker {
 /// records: [u16-LE length][u32-LE crc32][key bytes].
 /// If a partial or corrupted tail record is detected, the file is truncated
 /// back to the last valid record.
-pub fn load_pending_keys(dir: &Path) -> HashSet<Vec<u8>> {
+pub fn load_pending_keys(dir: &Path) -> Result<HashSet<Vec<u8>>> {
     let mut keys = HashSet::new();
 
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return keys,
-    };
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to read pending dir {}", dir.display()))?;
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry
+            .with_context(|| format!("failed to read pending dir entry in {}", dir.display()))?;
         let path = entry.path();
         if path.is_file() {
-            if let Ok(data) = fs::read(&path) {
-                let last_good = parse_pending_records(&data, &mut keys);
-                if last_good < data.len() {
-                    if let Ok(file) = OpenOptions::new().write(true).open(&path) {
-                        let _ = file.set_len(last_good as u64);
-                        let _ = file.sync_data();
-                    }
-                }
+            let data = fs::read(&path)
+                .with_context(|| format!("failed to read pending file {}", path.display()))?;
+            let last_good = parse_pending_records(&data, &mut keys);
+            if last_good < data.len() {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .with_context(|| format!("failed to open pending file {}", path.display()))?;
+                file.set_len(last_good as u64).with_context(|| {
+                    format!(
+                        "failed to truncate pending file {} to {}",
+                        path.display(),
+                        last_good
+                    )
+                })?;
+                file.sync_data()
+                    .with_context(|| format!("failed to sync pending file {}", path.display()))?;
             }
         }
     }
 
-    keys
+    Ok(keys)
 }
 
 /// Parse length-prefixed binary records from pending file data.
@@ -389,14 +407,14 @@ mod tests {
             .expect("truncate pending file to simulate partial record");
         file.sync_data().expect("sync pending file");
 
-        let keys = load_pending_keys(pending_dir);
+        let keys = load_pending_keys(pending_dir).expect("load pending keys");
         assert!(keys.contains(&key1), "expected key1 present");
         assert!(!keys.contains(&key2), "partial record should be ignored");
 
         pending.set(&key3);
         pending.flush();
 
-        let keys_after = load_pending_keys(pending_dir);
+        let keys_after = load_pending_keys(pending_dir).expect("load pending keys");
         assert!(
             keys_after.contains(&key1),
             "expected key1 present after repair"
@@ -424,7 +442,7 @@ mod tests {
 
         pending0.clear();
 
-        let keys = load_pending_keys(pending_dir);
+        let keys = load_pending_keys(pending_dir).expect("load pending keys");
         assert!(!keys.contains(&key0), "expected thread0 key cleared");
         assert!(keys.contains(&key1), "expected thread1 key preserved");
     }
