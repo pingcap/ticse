@@ -4129,14 +4129,26 @@ mod tests {
             &'static str, // property_key
             bool,         // need_initial_flush
             bool,         // need_flush
-        )> = vec![(TERM_KEY, false, true), (TXN_FILE_REF, true, true)];
+            bool,         // must_persist
+        )> = vec![
+            (TERM_KEY, false, true, false),
+            (INGEST_ID_KEY, true, true, false),
+            (TRIM_OVER_BOUND, true, true, false),
+            (MANUAL_MAJOR_COMPACTION, true, true, false),
+            (TXN_FILE_REF, true, true, true),
+            (DEL_PREFIXES_KEY, false, false, false),
+            (ENCRYPTION_KEY, false, false, false),
+            (STORAGE_CLASS_KEY, false, false, false),
+            ("_unknown_property", false, false, false),
+        ];
 
-        for (property_key, need_initial_flush, need_flush) in cases {
+        for (property_key, need_initial_flush, need_flush, must_persist) in cases {
             assert_eq!(
                 is_property_need_initial_flush(property_key),
                 need_initial_flush
             );
             assert_eq!(is_property_need_flush(property_key), need_flush);
+            assert_eq!(is_property_must_persist(property_key), must_persist);
         }
     }
 }

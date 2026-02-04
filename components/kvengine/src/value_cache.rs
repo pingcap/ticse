@@ -222,3 +222,85 @@ impl ValueCacheValue {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        WRITE_CF, WriteBatch, table::OP_PUT, tests::new_test_engine, util::test_util::KeyBuilder,
+    };
+
+    #[test]
+    fn test_value_cache_start_ts_gating() {
+        ::test_util::init_log_for_test();
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_snap_access(1).unwrap();
+        let cache = ValueCache::new(1024, false);
+        let key = KeyBuilder::new(0, "").i_to_outer_key(1);
+
+        let cached = ValueCacheValue::new(
+            Bytes::from_static(b"v1"),
+            4,
+            10,
+            snap.get_mem_table_snap_version(),
+        );
+        cache.set(&snap, &key, cached);
+
+        assert!(cache.get(&snap, &key, 9, false).is_none());
+        let hit = cache.get(&snap, &key, 10, false).unwrap();
+        assert_eq!(hit.value.as_ref(), b"v1");
+        assert_eq!(hit.version, 10);
+    }
+
+    #[test]
+    fn test_value_cache_validation_updates_snap_version() {
+        ::test_util::init_log_for_test();
+        let (engine, _applier_tx) = new_test_engine();
+        let cache = ValueCache::new(4096, false);
+        let key_builder = KeyBuilder::new(0, "");
+        let key = key_builder.i_to_outer_key(1);
+        let user_meta = UserMeta::new(4, 5).to_array();
+
+        let mut wb = WriteBatch::new(1);
+        wb.put(WRITE_CF, &key, b"v1", OP_PUT, &user_meta, 5);
+        wb.set_sequence(5);
+        engine.write(&mut wb, &[]);
+
+        let snap1 = engine.get_snap_access(1).unwrap();
+        let cached = ValueCacheValue::new(
+            Bytes::from_static(b"v1"),
+            4,
+            5,
+            snap1.get_mem_table_snap_version(),
+        );
+        cache.set(&snap1, &key, cached);
+
+        let key2 = key_builder.i_to_outer_key(2);
+        let user_meta2 = UserMeta::new(6, 6).to_array();
+        let mut wb2 = WriteBatch::new(1);
+        wb2.put(WRITE_CF, &key2, b"v2", OP_PUT, &user_meta2, 6);
+        wb2.set_sequence(6);
+        engine.write(&mut wb2, &[]);
+
+        let snap2 = engine.get_snap_access(1).unwrap();
+        assert!(snap2.get_mem_table_snap_version() > snap1.get_mem_table_snap_version());
+
+        let hit = cache.get(&snap2, &key, 10, false).unwrap();
+        assert_eq!(hit.value.as_ref(), b"v1");
+        assert_eq!(hit.version, 5);
+        assert_eq!(
+            hit.valid_snap_version.load(),
+            snap2.get_mem_table_snap_version()
+        );
+    }
+
+    #[test]
+    fn test_value_cache_double_check_flag() {
+        let cache = ValueCache::new(1024, true);
+        assert!(cache.is_double_check());
+        let cache = ValueCache::new(1024, false);
+        assert!(!cache.is_double_check());
+    }
+}

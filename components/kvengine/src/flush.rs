@@ -813,3 +813,69 @@ pub(crate) struct FlushResult {
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
 }
+
+#[cfg(test)]
+mod tests {
+    use protobuf::Message;
+
+    use super::*;
+
+    #[test]
+    fn test_change_set_snap_version() {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.mut_flush().set_version(10);
+        assert_eq!(change_set_snap_version(&cs), SnapVersion::from(10));
+
+        let mut cs = kvenginepb::ChangeSet::default();
+        let initial_flush = cs.mut_initial_flush();
+        initial_flush.set_base_version(5);
+        initial_flush.set_data_sequence(8);
+        assert_eq!(change_set_snap_version(&cs), SnapVersion::new(5, 8));
+    }
+
+    #[test]
+    fn test_clear_finished_txn_files() {
+        let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(kvenginepb::TxnFileRef {
+                start_ts: 10,
+                version: 5,
+                lock_val_prefix: vec![],
+                ..Default::default()
+            });
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(kvenginepb::TxnFileRef {
+                start_ts: 20,
+                version: 6,
+                lock_val_prefix: vec![],
+                ..Default::default()
+            });
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(kvenginepb::TxnFileRef {
+                start_ts: 30,
+                version: 5,
+                lock_val_prefix: b"lock".to_vec(),
+                ..Default::default()
+            });
+
+        let tag = ShardTag::new(0, IdVer::new(1, 1));
+        let result = clear_finished_txn_files(
+            &tag,
+            txn_file_refs.write_to_bytes().unwrap(),
+            SnapVersion::from(5),
+        );
+
+        let mut decoded = kvenginepb::TxnFileRefs::new();
+        decoded.merge_from_bytes(&result).unwrap();
+        let mut start_ts: Vec<u64> = decoded
+            .get_txn_file_refs()
+            .iter()
+            .map(|r| r.start_ts)
+            .collect();
+        start_ts.sort_unstable();
+        assert_eq!(start_ts, vec![20, 30]);
+    }
+}
