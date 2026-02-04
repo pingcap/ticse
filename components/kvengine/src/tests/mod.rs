@@ -236,7 +236,7 @@ fn test_flush_pending_memtables_on_shutdown_drains() {
     // backlog when shutdown flush begins.
     let mut i = 0;
     while engine.get_shard_stat(1).mem_table_count <= 1 && i < 2000 {
-        let key = i_to_key(i as i32, min_blob_size);
+        let key = i_to_key(i, min_blob_size);
         let big_val = vec![b'x'; 8 * 1024];
         let mut wb = WriteBatch::new(1);
         for cf in 0..3 {

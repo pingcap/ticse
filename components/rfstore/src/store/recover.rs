@@ -856,10 +856,10 @@ mod tests {
         assert_eq!(fetch_calls, expected_fetches);
         assert_eq!(progress_calls, expected_fetches);
         assert_eq!(expected_next, high_idx);
-        assert_eq!(stats.entries, (high_idx - low_idx) as u64);
+        assert_eq!(stats.entries, high_idx - low_idx);
         assert_eq!(
             stats.bytes,
-            (high_idx - low_idx) as u64 * bytes_per_entry as u64
+            (high_idx - low_idx) * bytes_per_entry as u64
         );
     }
 

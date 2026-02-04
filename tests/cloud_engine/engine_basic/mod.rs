@@ -356,7 +356,7 @@ fn test_apply_observer() {
         let start = i * 10;
         client.put_kv(start..start + 10, i_to_key, i_to_val);
     }
-    let recoverer = rfstore::store::RecoverHandler::new(rfengine.clone());
+    let recoverer = rfstore::store::RecoverHandler::new(rfengine.clone(), 32 * 1024 * 1024, None);
     let mut apply_ctx = ApplyContext::new(kvengine.clone(), None, None);
 
     let (tx, rx) = tikv_util::mpsc::unbounded();
