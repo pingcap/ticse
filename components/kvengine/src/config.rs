@@ -115,17 +115,6 @@ pub struct Config {
 
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
-    pub ia: IaConfig,
-
-    pub blob_table_build_options: BlobTableBuildOptions,
-
-    pub columnar_table_build_options: ColumnarTableBuildOptions,
-
-    pub vector_index_build_options: VectorIndexBuildOptions,
-    // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
-    // config will meet the "ValueAfterTable" error.
-    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
     /// If set, kvengine tries to flush pending immutable memtables during a
     /// graceful shutdown and waits for up to the specified duration.
     ///
@@ -149,6 +138,18 @@ pub struct Config {
 
     /// The maximum size of a fetch request for recovery.
     pub recover_fetch_max_size: ReadableSize,
+
+    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    pub ia: IaConfig,
+
+    pub blob_table_build_options: BlobTableBuildOptions,
+
+    pub columnar_table_build_options: ColumnarTableBuildOptions,
+
+    pub vector_index_build_options: VectorIndexBuildOptions,
+    // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
+    // config will meet the "ValueAfterTable" error.
+    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
 impl Default for Config {
@@ -173,6 +174,9 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
+            flush_on_shutdown_timeout: None,
+            recover_skip_replay_threshold: None,
+            recover_fetch_max_size: ReadableSize::mb(32),
             ia: IaConfig {
                 mem_cap: AbsoluteOrPercentSize::Percent(15.0),
                 disk_cap: AbsoluteOrPercentSize::Percent(70.0),
@@ -185,9 +189,6 @@ impl Default for Config {
             build_columnar: false,
             read_columnar: false,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
-            flush_on_shutdown_timeout: None,
-            recover_skip_replay_threshold: None,
-            recover_fetch_max_size: ReadableSize::mb(32),
         }
     }
 }
