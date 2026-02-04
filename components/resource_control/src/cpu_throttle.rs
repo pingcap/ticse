@@ -1480,6 +1480,15 @@ impl CpuThrottleManager {
             );
         }
 
+        let refill_interval_ms = self.refill_interval_ms.max(1);
+        let sum_quotas_millicores: u64 = self
+            .keyspace_quotas
+            .iter()
+            .fold(0, |acc, entry| acc.saturating_add(*entry.value()));
+        let sum_quotas_us = sum_quotas_millicores.saturating_mul(refill_interval_ms);
+        let global_capacity_us = self.global_bucket.capacity();
+        let effective_capacity_us = std::cmp::max(global_capacity_us, sum_quotas_us);
+
         // Adjust keyspace bucket refill rates
         for entry in self.keyspace_buckets.iter() {
             let keyspace_id = *entry.key();
@@ -1490,16 +1499,28 @@ impl CpuThrottleManager {
                     .map(|q| *q.value())
                     .unwrap_or(0);
 
-                // quota_millicores to ratio (assuming total cores from global)
-                // This is a simplified calculation
+                // Align keyspace adjustment conditions with global watermarks.
                 if quota_millicores > 0 {
-                    let quota_ratio = quota_millicores as f64 / 1000.0; // rough estimate
+                    let quota_us = quota_millicores.saturating_mul(refill_interval_ms);
 
-                    if keyspace_ratio > quota_ratio * 0.9 {
-                        // Keyspace usage close to quota, reduce refill rate
-                        let reduction = (keyspace_ratio - quota_ratio * 0.9) / (quota_ratio * 0.1);
+                    // Skip adjustment for unlimited quota or invalid capacity.
+                    if quota_us == u64::MAX || effective_capacity_us == 0 {
+                        continue;
+                    }
+
+                    let quota_ratio = quota_us as f64 / effective_capacity_us as f64;
+                    if quota_ratio <= 0.0 {
+                        continue;
+                    }
+
+                    let normalized_ratio = keyspace_ratio / quota_ratio;
+
+                    if normalized_ratio > self.config.high_watermark {
+                        // Keyspace usage exceeds high watermark, reduce refill rate.
+                        let reduction = (normalized_ratio - self.config.high_watermark)
+                            / (1.0 - self.config.high_watermark);
                         let new_rate = (bucket.base_refill_rate() as f64
-                            * (1.0 - reduction * 0.3)) as u64;
+                            * (1.0 - reduction * 0.5)) as u64;
                         bucket.set_refill_rate(new_rate);
                         CPU_THROTTLE_KEYSPACE_REFILL_RATE
                             .with_label_values(&[&keyspace_id.to_string()])
@@ -1507,8 +1528,8 @@ impl CpuThrottleManager {
                         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                             .with_label_values(&["keyspace", "decrease"])
                             .inc();
-                    } else {
-                        // Restore base rate
+                    } else if normalized_ratio < self.config.low_watermark {
+                        // Restore base rate when below low watermark.
                         bucket.restore_base_rate();
                         CPU_THROTTLE_KEYSPACE_REFILL_RATE
                             .with_label_values(&[&keyspace_id.to_string()])
