@@ -186,3 +186,89 @@ pub fn report_transitions(transited_to_ia: usize) {
             .inc_by(transited_to_ia as u64);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
+    use tikv_util::worker_pool::WorkerPool;
+    use txn_types::TimeStamp;
+
+    use super::{IaAutoFile, TransitResult};
+    use crate::{
+        dfs::{FileType, InMemFs},
+        ia::{
+            ia_file::IaFile,
+            manager::{IaManager, QueueOptions},
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+        table::file::{File, InMemFile},
+    };
+
+    #[test]
+    fn test_ia_auto_file_transitions() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 0,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 0,
+                },
+            })
+            .segment_size(32)
+            .freq_update_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let ia_mgr = IaManager::new(opts, Arc::new(InMemFs::new()), None, worker_pool).unwrap();
+
+        let ia_file = IaFile {
+            id: 1,
+            size: 0,
+            ftype: FileType::Sst,
+            table_meta_off: 0,
+            segment_offsets: vec![0, 1],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+            mgr: ia_mgr,
+        };
+        let local_file = Arc::new(InMemFile::new(2, Bytes::from_static(b"local")));
+
+        let spec = StorageClassSpec {
+            default_tier: StorageClass::Unspecified,
+            transit_rules: vec![
+                StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: Duration::from_secs(3),
+                },
+                StorageClassTransitRule {
+                    tier: StorageClass::Unspecified,
+                    transit_after: Duration::from_secs(6),
+                },
+            ],
+        };
+
+        let max_ts = TimeStamp::compose(10 * 1000, 0).into_inner();
+        let auto = IaAutoFile::new(ia_file, Some(local_file), max_ts, spec);
+        assert!(auto.has_local_file());
+        assert_eq!(auto.storage_class(), StorageClass::Unspecified);
+
+        let ts12 = TimeStamp::compose(12 * 1000, 0).into_inner();
+        assert_eq!(auto.try_transit(ts12), TransitResult::NoChange);
+        assert!(auto.has_local_file());
+
+        let ts13 = TimeStamp::compose(13 * 1000, 0).into_inner();
+        assert_eq!(auto.try_transit(ts13), TransitResult::TransitedToIa);
+        assert!(!auto.has_local_file());
+        assert_eq!(auto.storage_class(), StorageClass::Ia);
+
+        let ts16 = TimeStamp::compose(16 * 1000, 0).into_inner();
+        assert_eq!(auto.try_transit(ts16), TransitResult::NoChange);
+        assert_eq!(auto.storage_class(), StorageClass::Ia);
+    }
+}
