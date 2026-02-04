@@ -11,6 +11,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod encryption;
 mod fts;
 mod http;
 mod materialize_config;
@@ -45,6 +46,7 @@ use crate::{
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
+    encryption::{EncryptionArgs, execute_encryption},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
@@ -64,6 +66,10 @@ use crate::{
 };
 
 fn main() {
+    // Suppress logs for encryption command if LOG_LEVEL is not explicitly set
+    if std::env::args().any(|arg| arg == "encryption") && std::env::var("LOG_LEVEL").is_err() {
+        std::env::set_var("LOG_LEVEL", "error");
+    }
     init_logger();
     step_to_stdout();
     let x: Cli = Cli::parse();
@@ -119,6 +125,9 @@ fn main() {
         }
         MaterializeConfig(args) => {
             execute_materialize_config(args);
+        }
+        Encryption(args) => {
+            execute_encryption(args);
         }
     }
 }
@@ -212,6 +221,8 @@ pub enum Commands {
     /// Materialize a TiKV config with defaults, compatibility adjustments, and
     /// full validation applied.
     MaterializeConfig(MaterializeConfigArgs),
+    /// Show encryption status for regions or keyspaces.
+    Encryption(EncryptionArgs),
 }
 
 #[derive(Args)]
