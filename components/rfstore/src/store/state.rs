@@ -8,7 +8,7 @@ use crate::store::TERM_KEY;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RaftApplyState {
-    pub(crate) applied_index: u64,
+    pub applied_index: u64,
     pub(crate) applied_index_term: u64,
 }
 
@@ -34,6 +34,14 @@ impl RaftApplyState {
         let term_val = kvengine::get_shard_property(TERM_KEY, snap.get_properties()).unwrap();
         let term = term_val.as_slice().get_u64_le();
         Self::new(index, term)
+    }
+
+    pub fn get_applied_index(&self) -> u64 {
+        self.applied_index
+    }
+
+    pub fn get_applied_index_term(&self) -> u64 {
+        self.applied_index_term
     }
 }
 
@@ -122,5 +130,9 @@ impl RaftTruncatedState {
     pub(crate) fn unmarshal(&mut self, mut data: &[u8]) {
         self.truncated_index_term = data.get_u64_le();
         self.truncated_index = data.get_u64_le();
+    }
+
+    pub fn get_index(&self) -> u64 {
+        self.truncated_index
     }
 }

@@ -60,7 +60,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         // It is not allowed for commit to overwrite a protected rollback. So we update
         // max_ts to prevent this case from happening.
-        context.concurrency_manager.update_max_ts(self.start_ts);
+        context
+            .concurrency_manager
+            .update_max_ts(self.start_ts, || {
+                format!("check_secondary_locks-{}", self.start_ts)
+            })?;
 
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
@@ -78,7 +82,21 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                 // The lock exists, the lock information is returned.
                 Some(lock) if lock.ts == self.start_ts => {
                     if lock.lock_type == LockType::Pessimistic {
+                        let for_update_ts = lock.for_update_ts;
+                        let ttl = lock.ttl;
+                        let use_async_commit = lock.use_async_commit;
+                        let min_commit_ts = lock.min_commit_ts;
                         released_lock = txn.unlock_key(key.clone(), true, TimeStamp::zero());
+                        tikv_util::txn_info!(trace_event::types::Category::WriteDetails,
+                            "check_secondary_locks rolled back pessimistic lock";
+                            "key" => %key,
+                            "start_ts" => self.start_ts,
+                            "ttl" => ttl,
+                            "for_update_ts" => for_update_ts,
+                            "use_async_commit" => use_async_commit,
+                            "min_commit_ts" => min_commit_ts,
+                            "request_source" => %self.ctx.get_request_source(),
+                        );
                         let overlapped_write =
                             reader.get_txn_commit_record(&key).await?.unwrap_none();
                         (SecondaryLockStatus::RolledBack, true, overlapped_write)
@@ -117,12 +135,23 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             // status being changed, a rollback may be written and this rollback
             // needs to be protected.
             if need_rollback {
-                if let Some(l) = mismatch_lock {
-                    txn.mark_rollback_on_mismatching_lock(&key, l, true);
+                let has_mismatch_lock = mismatch_lock.is_some();
+                if let Some(ref l) = mismatch_lock {
+                    txn.mark_rollback_on_mismatching_lock(&key, l.clone(), true);
                 }
                 // We must protect this rollback in case this rollback is collapsed and a stale
                 // acquire_pessimistic_lock and prewrite succeed again.
+                let has_overlapped_write = rollback_overlapped_write.is_some();
                 if let Some(write) = make_rollback(self.start_ts, true, rollback_overlapped_write) {
+                    tikv_util::txn_info!(trace_event::types::Category::WriteDetails,
+                        "check_secondary_locks wrote protected rollback";
+                        "key" => %key,
+                        "start_ts" => self.start_ts,
+                        "has_overlapped_write" => has_overlapped_write,
+                        "has_mismatch_lock" => has_mismatch_lock,
+                        "mismatch_lock" => ?mismatch_lock,
+                        "request_source" => %self.ctx.get_request_source(),
+                    );
                     txn.put_write(key.clone(), self.start_ts, write.as_ref().to_bytes());
                     collapse_prev_rollback(&mut txn, &mut reader, &key)?;
                 }
@@ -143,6 +172,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             }
         }
 
+        let write_result_known_txn_status =
+            if let SecondaryLocksStatus::Committed(commit_ts) = &result {
+                vec![(self.start_ts, *commit_ts)]
+            } else {
+                vec![]
+            };
         let mut rows = 0;
         if let SecondaryLocksStatus::RolledBack = &result {
             // One row is mutated only when a secondary lock is rolled back.
@@ -161,6 +196,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            known_txn_status: write_result_known_txn_status,
         })
     }
 }
@@ -176,7 +212,10 @@ pub mod tests {
         kv::TestEngineBuilder,
         lock_manager::MockLockManager,
         mvcc::tests::*,
-        txn::{commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*},
+        txn::{
+            commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*,
+            txn_status_cache::TxnStatusCache,
+        },
         Engine,
     };
 
@@ -206,12 +245,15 @@ pub mod tests {
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     raw_ext: None,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
                 },
             )
             .unwrap();
         if let ProcessResult::SecondaryLocksStatus { status } = result.pr {
             assert_eq!(status, expect_status);
-            write(engine, &ctx, result.to_be_write.modifies);
+            let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
+            data.extra.req_type = txn_types::ReqType::CheckSecondaryLocks;
+            write(engine, &ctx, data);
         } else {
             unreachable!();
         }
@@ -244,6 +286,7 @@ pub mod tests {
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
                         raw_ext: None,
+                        txn_status_cache: &TxnStatusCache::new_for_test(),
                     },
                 )
                 .unwrap();

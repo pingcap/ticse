@@ -1,7 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]: TiKV gRPC APIs implementation
-use std::{mem, sync::Arc};
+use std::{mem, sync::Arc, time::Duration};
 
 use api_version::KvFormat;
 use fail::fail_point;
@@ -27,12 +27,12 @@ use raftstore::{
     Error as RaftStoreError, Result as RaftStoreResult,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
-use tikv_kv::RaftExtension;
+use tikv_kv::{RaftExtension, StageLatencyStats};
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{unbounded, BatchReceiver, Sender, WakePolicy},
     sys::memory_usage_reaches_high_water,
-    time::{duration_to_ms, duration_to_sec, Instant},
+    time::Instant,
     worker::Scheduler,
 };
 use tracker::{set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS};
@@ -41,7 +41,7 @@ use txn_types::{self, Key};
 use super::batch::{BatcherBuilder, ReqBatcher};
 use crate::{
     coprocessor::Endpoint,
-    forward_duplex, forward_unary, log_net_error,
+    coprocessor_v2, forward_duplex, forward_unary, log_net_error,
     server::{
         gc_worker::GcWorker, load_statistics::ThreadLoadPool, metrics::*, snap::Task as SnapTask,
         Error, Proxy, Result as ServerResult,
@@ -70,6 +70,8 @@ pub struct Service<E: Engine, L: LockManager, F: KvFormat> {
     storage: Storage<E, L, F>,
     // For handling coprocessor requests.
     copr: Endpoint<E>,
+    // For handling corprocessor v2 requests.
+    copr_v2: coprocessor_v2::Endpoint,
     // For handling snapshot.
     snap_scheduler: Scheduler<SnapTask>,
     // For handling `CheckLeader` request.
@@ -92,6 +94,7 @@ impl<E: Engine + Clone, L: LockManager + Clone, F: KvFormat> Clone for Service<E
             gc_worker: self.gc_worker.clone(),
             storage: self.storage.clone(),
             copr: self.copr.clone(),
+            copr_v2: self.copr_v2.clone(),
             snap_scheduler: self.snap_scheduler.clone(),
             check_leader_scheduler: self.check_leader_scheduler.clone(),
             enable_req_batch: self.enable_req_batch,
@@ -109,6 +112,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Service<E, L, F> {
         storage: Storage<E, L, F>,
         gc_worker: GcWorker<E>,
         copr: Endpoint<E>,
+        copr_v2: coprocessor_v2::Endpoint,
         snap_scheduler: Scheduler<SnapTask>,
         check_leader_scheduler: Scheduler<CheckLeaderTask>,
         grpc_thread_load: Arc<ThreadLoadPool>,
@@ -121,6 +125,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Service<E, L, F> {
             gc_worker,
             storage,
             copr,
+            copr_v2,
             snap_scheduler,
             check_leader_scheduler,
             enable_req_batch,
@@ -197,6 +202,10 @@ macro_rules! set_total_time {
         $resp
             .mut_exec_details_v2()
             .mut_time_detail()
+            .set_total_rpc_wall_time_ns($duration.as_nanos() as u64);
+        $resp
+            .mut_exec_details_v2()
+            .mut_time_detail_v2()
             .set_total_rpc_wall_time_ns($duration.as_nanos() as u64);
     };
 }
@@ -459,6 +468,36 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         ctx.spawn(task);
     }
 
+    fn raw_coprocessor(
+        &mut self,
+        ctx: RpcContext<'_>,
+        mut req: RawCoprocessorRequest,
+        sink: UnarySink<RawCoprocessorResponse>,
+    ) {
+        let source = req.mut_context().take_request_source();
+        let begin_instant = Instant::now();
+        let future = future_raw_coprocessor(&self.copr_v2, &self.storage, req);
+        let task = async move {
+            let resp = future.await?;
+            sink.success(resp).await?;
+            let elapsed = begin_instant.saturating_elapsed();
+            GRPC_MSG_HISTOGRAM_STATIC
+                .raw_coprocessor
+                .observe(elapsed.as_secs_f64());
+            record_request_source_metrics(source, elapsed);
+            ServerResult::Ok(())
+        }
+        .map_err(|e| {
+            log_net_error!(e, "kv rpc failed";
+                "request" => "coprocessor_v2"
+            );
+            GRPC_MSG_FAIL_COUNTER.raw_coprocessor.inc();
+        })
+        .map(|_| ());
+
+        ctx.spawn(task);
+    }
+
     fn unsafe_destroy_range(
         &mut self,
         ctx: RpcContext<'_>,
@@ -532,7 +571,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                 Ok(_) => {
                     GRPC_MSG_HISTOGRAM_STATIC
                         .coprocessor_stream
-                        .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
                     let _ = sink.close().await;
                 }
                 Err(e) => {
@@ -731,7 +770,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .split_region
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -758,6 +797,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let peer = ctx.peer();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
+        let copr_v2 = self.copr_v2.clone();
         let pool_size = storage.get_normal_pool_size();
         let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
         let request_handler = stream.try_for_each(move |mut req| {
@@ -767,7 +807,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
             for (id, req) in request_ids.into_iter().zip(requests) {
-                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
+                handle_batch_commands_request(
+                    &mut batcher,
+                    &storage,
+                    &copr,
+                    &copr_v2,
+                    &peer,
+                    id,
+                    req,
+                    &tx,
+                );
                 if let Some(batch) = batcher.as_mut() {
                     batch.maybe_commit(&storage, &tx);
                 }
@@ -966,11 +1015,7 @@ fn response_batch_commands_request<F, T>(
 {
     let task = async move {
         if let Ok(resp) = resp.await {
-            let measure = GrpcRequestDuration {
-                begin,
-                label,
-                source,
-            };
+            let measure = GrpcRequestDuration::new(begin, label, source);
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
                 error!("KvService response batch commands fail"; "err" => ?e);
@@ -984,6 +1029,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
     batcher: &mut Option<ReqBatcher>,
     storage: &Storage<E, L, F>,
     copr: &Endpoint<E>,
+    copr_v2: &coprocessor_v2::Endpoint,
     peer: &str,
     id: u64,
     req: batch_commands_request::Request,
@@ -1076,7 +1122,6 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
                 Some(batch_commands_request::request::Cmd::BufferBatchGet(_)) => unimplemented!(),
                 Some(batch_commands_request::request::Cmd::GetHealthFeedback(_)) => unimplemented!(),
                 Some(batch_commands_request::request::Cmd::BroadcastTxnStatus(_)) => unimplemented!(),
-                Some(batch_commands_request::request::Cmd::RawCoprocessor(_)) => unimplemented!(),
             }
         }
     }
@@ -1105,6 +1150,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
         RawScan, future_raw_scan(storage), raw_scan;
         RawDeleteRange, future_raw_delete_range(storage), raw_delete_range;
         RawBatchScan, future_raw_batch_scan(storage), raw_batch_scan;
+        RawCoprocessor, future_raw_coprocessor(copr_v2, storage), coprocessor;
         PessimisticLock, future_acquire_pessimistic_lock(storage), kv_pessimistic_lock;
         PessimisticRollback, future_pessimistic_rollback(storage), kv_pessimistic_rollback;
     }
@@ -1112,7 +1158,6 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
 
 fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
     use BatchCommandsResponse_Response_oneof_cmd::*;
-    let now = Instant::now();
     for (resp, measure) in measures
         .batch_resp
         .mut_responses()
@@ -1123,8 +1168,10 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             label,
             begin,
             source,
+            sent,
         } = measure;
-        let elapsed = now.saturating_duration_since(begin);
+        let elapsed = begin.saturating_elapsed();
+        let wait = sent.saturating_elapsed();
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
@@ -1146,6 +1193,12 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             exec_details
                 .mut_time_detail()
                 .set_total_rpc_wall_time_ns(elapsed.as_nanos() as u64);
+            exec_details
+                .mut_time_detail_v2()
+                .set_total_rpc_wall_time_ns(elapsed.as_nanos() as u64);
+            exec_details
+                .mut_time_detail_v2()
+                .set_kv_grpc_wait_time_ns(wait.as_nanos() as u64);
         }
     }
 }
@@ -1188,7 +1241,7 @@ fn future_get<E: Engine, L: LockManager, F: KvFormat>(
 
     async move {
         let v = v.await;
-        let duration_ms = duration_to_ms(start.saturating_elapsed());
+        let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
@@ -1201,10 +1254,7 @@ fn future_get<E: Engine, L: LockManager, F: KvFormat>(
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(scan_detail_v2);
                     });
-                    let time_detail = exec_detail_v2.mut_time_detail();
-                    time_detail.set_kv_read_wall_time_ms(duration_ms);
-                    time_detail.set_wait_wall_time_ms(stats.latency_stats.wait_wall_time_ms);
-                    time_detail.set_process_wall_time_ms(stats.latency_stats.process_wall_time_ms);
+                    set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     match val {
                         Some(val) => resp.set_value(val),
                         None => resp.set_not_found(true),
@@ -1216,6 +1266,26 @@ fn future_get<E: Engine, L: LockManager, F: KvFormat>(
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
+}
+
+fn set_time_detail(
+    exec_detail_v2: &mut ExecDetailsV2,
+    total_dur: Duration,
+    stats: &StageLatencyStats,
+) {
+    let duration_ns = total_dur.as_nanos() as u64;
+    // deprecated. we will remove the `time_detail` field in future version.
+    {
+        let time_detail = exec_detail_v2.mut_time_detail();
+        time_detail.set_kv_read_wall_time_ms(duration_ns / 1_000_000);
+        time_detail.set_wait_wall_time_ms(stats.wait_wall_time_ns / 1_000_000);
+        time_detail.set_process_wall_time_ms(stats.process_wall_time_ns / 1_000_000);
+    }
+
+    let time_detail_v2 = exec_detail_v2.mut_time_detail_v2();
+    time_detail_v2.set_kv_read_wall_time_ns(duration_ns);
+    time_detail_v2.set_wait_wall_time_ns(stats.wait_wall_time_ns);
+    time_detail_v2.set_process_wall_time_ns(stats.process_wall_time_ns);
 }
 
 fn future_scan<E: Engine, L: LockManager, F: KvFormat>(
@@ -1282,7 +1352,7 @@ fn future_batch_get<E: Engine, L: LockManager, F: KvFormat>(
 
     async move {
         let v = v.await;
-        let duration_ms = duration_to_ms(start.saturating_elapsed());
+        let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
@@ -1296,10 +1366,7 @@ fn future_batch_get<E: Engine, L: LockManager, F: KvFormat>(
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(scan_detail_v2);
                     });
-                    let time_detail = exec_detail_v2.mut_time_detail();
-                    time_detail.set_kv_read_wall_time_ms(duration_ms);
-                    time_detail.set_wait_wall_time_ms(stats.latency_stats.wait_wall_time_ms);
-                    time_detail.set_process_wall_time_ms(stats.latency_stats.process_wall_time_ms);
+                    set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     resp.set_pairs(pairs.into());
                 }
                 Err(e) => {
@@ -1828,6 +1895,15 @@ fn future_copr<E: Engine>(
     async move { Ok(ret.await) }
 }
 
+fn future_raw_coprocessor<E: Engine, L: LockManager, F: KvFormat>(
+    copr_v2: &coprocessor_v2::Endpoint,
+    storage: &Storage<E, L, F>,
+    req: RawCoprocessorRequest,
+) -> impl Future<Output = ServerResult<RawCoprocessorResponse>> {
+    let ret = copr_v2.handle_request(storage, req);
+    async move { Ok(ret.await) }
+}
+
 macro_rules! txn_command_future {
     ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) { $else_branch: expr }) => {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
@@ -2041,13 +2117,19 @@ pub struct GrpcRequestDuration {
     pub begin: Instant,
     pub label: GrpcTypeKind,
     pub source: String,
+    pub sent: Instant,
 }
 impl GrpcRequestDuration {
     pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
+        let sent = match begin {
+            Instant::Monotonic(_) => Instant::now(),
+            Instant::MonotonicCoarse(_) => Instant::now_coarse(),
+        };
         GrpcRequestDuration {
             begin,
             label,
             source,
+            sent,
         }
     }
 }
@@ -2169,5 +2251,21 @@ mod tests {
         };
         poll_future_notify(task);
         assert_eq!(block_on(rx1).unwrap(), 200);
+    }
+
+    #[test]
+    fn test_handle_measures_with_coarse_begin() {
+        let mut measures = MeasuredBatchResponse::default();
+        measures.batch_resp.mut_request_ids().push(1);
+        measures
+            .batch_resp
+            .mut_responses()
+            .push(batch_commands_response::Response::default());
+        measures.measures.push(GrpcRequestDuration::new(
+            Instant::now_coarse(),
+            GrpcTypeKind::invalid,
+            String::default(),
+        ));
+        handle_measures_for_batch_commands(&mut measures);
     }
 }

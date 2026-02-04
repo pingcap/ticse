@@ -31,7 +31,7 @@ fn test_undetermined_write_err() {
 
     fail::cfg("applied_cb_return_undetermined_err", "return()").unwrap();
     let err = client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             primary_key.to_vec().into(),
             None,
             TxnMutations::from_normal(mutations.clone()),
@@ -68,7 +68,7 @@ fn test_raftkv_early_error_report() {
 
     fail::cfg("raftkv_early_error_report", "return").unwrap();
     let prewrite_resp = client
-        .kv_prewrite_single_region_without_retry(
+        .kv_prewrite_single_region(
             primary_key.to_vec().into(),
             None,
             TxnMutations::from_normal(mutations.clone()),

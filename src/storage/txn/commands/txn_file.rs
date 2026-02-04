@@ -95,8 +95,9 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-        txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+        // Prepend keyspace to generate TxnFileRef the same as txn chunk files.
+        txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+        txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
         txn_file_ref
     }
 
@@ -214,11 +215,24 @@ impl TxnFileCommand {
     ) {
         if let Some(txn_file) = snap.get_lock_txn_file(start_ts) {
             txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
-            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
-            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
+            txn_file_ref
+                .set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
         } else {
-            txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-            txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+            txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
+        }
+    }
+
+    fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
+        if let Some(keyspace_id) = snap.prepend_keyspace_id() {
+            let mut buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            buf.extend_from_slice(key.deref());
+            buf
+        } else {
+            key.to_vec()
         }
     }
 
@@ -695,7 +709,6 @@ impl TxnFileCommand {
         if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
             if lock.ts == self.txn_file_ref.start_ts.into() {
                 return self.process_check_txn_status_lock_exists(
-                    primary_key,
                     lock,
                     current_ts,
                     caller_start_ts,
@@ -733,17 +746,10 @@ impl TxnFileCommand {
 
     fn process_check_txn_status_lock_exists(
         &mut self,
-        primary_key: Key,
         mut lock: txn_types::Lock,
         current_ts: TimeStamp,
         caller_start_ts: TimeStamp,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if !primary_key.is_encoded_from(&lock.primary) {
-            return Err(
-                ErrorInner::PrimaryMismatch(lock.into_lock_info(primary_key.into_raw()?)).into(),
-            );
-        }
-
         let txn_status = if lock.ts.physical() + lock.ttl < current_ts.physical() {
             // rollback.
             self.set_committed_or_rolled_back(0);
@@ -943,7 +949,6 @@ impl CommandExt for TxnFileCommand {
             checked_txn_cid: 0,
             txn_file: Some(self.txn_file.clone()),
             count_added: false,
-            deadline: Some(self.deadline()),
         }
     }
 }
@@ -1019,6 +1024,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            // TODO: fix this
+            known_txn_status: vec![],
         };
         Ok(result)
     }

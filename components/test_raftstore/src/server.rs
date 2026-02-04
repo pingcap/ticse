@@ -47,8 +47,8 @@ use security::SecurityManager;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
 use tikv::{
-    config::ConfigController,
-    coprocessor,
+    config::{ConfigController, TikvConfig},
+    coprocessor, coprocessor_v2,
     import::{ImportSstService, SstImporter},
     read_pool::ReadPool,
     server::{
@@ -301,6 +301,7 @@ impl ServerCluster {
         let raft_engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
+            Some(region_info_accessor.clone()),
             region_info_accessor.region_leaders(),
         );
 
@@ -322,6 +323,7 @@ impl ServerCluster {
         let mut engine = RaftKv::new(
             sim_router.clone(),
             engines.kv.clone(),
+            Some(region_info_accessor.clone()),
             region_info_accessor.region_leaders(),
         );
         if let Some(scheduler) = self.txn_extra_schedulers.remove(&node_id) {
@@ -342,6 +344,7 @@ impl ServerCluster {
         );
         gc_worker.start(node_id).unwrap();
 
+        #[cfg(NO_NEXT_GEN_COMPATIBLE)]
         let rts_worker = if cfg.resolved_ts.enable {
             // Resolved ts worker
             let mut rts_worker = LazyWorker::new("resolved-ts");
@@ -406,6 +409,7 @@ impl ServerCluster {
             engine,
             &cfg.storage,
             storage_read_pool.handle(),
+            tikv::storage::txn::SchedulerPool::Merged(storage_read_pool.handle()),
             lock_mgr.clone(),
             concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -470,14 +474,14 @@ impl ServerCluster {
             None,
             Arc::new(SecurityManager::default()),
         );
+        let copr_v2 = coprocessor_v2::Endpoint::new(&cfg.coprocessor_v2);
         let mut server = None;
         // Create Debug service.
         let debug_thread_pool = Arc::new(
             TokioBuilder::new_multi_thread()
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
-                .after_start_wrapper(|| {})
-                .before_stop_wrapper(|| {})
+                .with_sys_hooks()
                 .build()
                 .unwrap(),
         );
@@ -495,6 +499,7 @@ impl ServerCluster {
         raft_store
             .validate(
                 cfg.coprocessor.region_split_size,
+                cfg.coprocessor.region_split_keys,
                 cfg.coprocessor.enable_region_bucket,
                 cfg.coprocessor.region_bucket_size,
             )
@@ -503,7 +508,9 @@ impl ServerCluster {
         let mut node = Node::new(
             system,
             &server_cfg.value().clone(),
-            Arc::new(VersionTrack::new(raft_store)),
+            Arc::new(VersionTrack::new(
+                TikvConfig::compatible_adjust_to_raftstore(&raft_store),
+            )),
             cfg.storage.api_version(),
             Arc::clone(&self.pd_client),
             state,
@@ -521,6 +528,7 @@ impl ServerCluster {
                 &security_mgr,
                 store.clone(),
                 copr.clone(),
+                copr_v2.clone(),
                 resolver.clone(),
                 snap_mgr.clone(),
                 gc_worker.clone(),
@@ -626,7 +634,8 @@ impl ServerCluster {
                 sim_router,
                 sim_trans: simulate_trans,
                 gc_worker,
-                rts_worker,
+                // NO_NEXT_GEN_COMPATIBLE
+                rts_worker: None,
                 rsmeter_cleanup,
             },
         );
@@ -779,7 +788,7 @@ impl Cluster<ServerCluster> {
             ctx.set_peer(leader);
             ctx.set_region_epoch(epoch);
 
-            let mut storage = self.sim.rl().storages.get(&store_id).unwrap().clone();
+            let mut storage = self.must_get_raft_engine(store_id);
             let snap_ctx = SnapContext {
                 pb_ctx: &ctx,
                 ..Default::default()
@@ -793,6 +802,10 @@ impl Cluster<ServerCluster> {
             thread::sleep(Duration::from_millis(200));
         }
         panic!("failed to get snapshot of region {}", region_id);
+    }
+
+    pub fn must_get_raft_engine(&self, store_id: u64) -> SimulateEngine {
+        self.sim.rl().storages.get(&store_id).unwrap().clone()
     }
 }
 

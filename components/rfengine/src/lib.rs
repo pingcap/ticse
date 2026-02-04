@@ -1,9 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![feature(let_chains)]
+#![feature(extract_if)]
+#![feature(never_type)]
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
-#![feature(assert_matches)]
 
 #[cfg(test)]
 extern crate test;
@@ -24,10 +25,7 @@ pub mod load;
 mod log_batch;
 pub mod manifest;
 mod metrics;
-#[cfg(feature = "testexport")]
-pub use metrics::{
-    RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-};
+pub use metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE; // For test purpose.
 pub mod service_worker;
 pub mod traits;
 pub mod utils;
@@ -50,8 +48,30 @@ pub use write_batch::WriteBatch;
 pub use writer::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
+type NotifyOnDrop = tokio::sync::oneshot::Sender<!>;
 
-pub const RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG: &str = "DFS worker unhealthy";
+/// Information about an async fetch request that needs to be handled by upper
+/// layer
+#[derive(Debug, Clone)]
+pub struct AsyncFetchInfo {
+    pub peer_id: u64,
+    pub low: u64,
+    pub high: u64,
+    pub max_size: Option<usize>,
+    pub region_id: u64,
+}
+
+impl std::fmt::Display for AsyncFetchInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AsyncFetch(peer_id={}, region_id={}, range=[{},{}))",
+            self.peer_id, self.region_id, self.low, self.high,
+        )
+    }
+}
+
+impl std::error::Error for AsyncFetchInfo {}
 
 #[derive(Debug, ThisError)]
 pub enum Error {
@@ -76,13 +96,14 @@ pub enum Error {
     SnapshotOversize(u64),
     #[error("Memory limit exceed, request {request}, available {available}")]
     MemoryLimitExceed { request: usize, available: i64 },
-    // Should contain `RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG`.
-    #[error("DFS worker unhealthy, store_id {store_id}, epoch_id {epoch_id}")]
-    DfsWorkerUnhealthy { store_id: u64, epoch_id: u32 },
-    #[error("Backup error: {0}")]
-    Backup(String),
-    #[error("Async writer disabled")]
-    AsyncWriterDisabled,
+    #[error("Async fetch required: {0}")]
+    AsyncFetch(AsyncFetchInfo),
+    #[error("The entries of region is unavailable")]
+    EntriesUnavailable,
+    #[error("The entries of region is compacted")]
+    EntriesCompacted,
+    #[error("max batch size exceeded")]
+    MaxBatchSizeExceeded,
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -105,5 +126,22 @@ impl From<ParseIntError> for Error {
 impl From<String> for Error {
     fn from(msg: String) -> Self {
         Error::Other(msg)
+    }
+}
+
+impl From<Error> for raft::Error {
+    fn from(e: Error) -> raft::Error {
+        match e {
+            Error::EntriesUnavailable => raft::Error::Store(raft::StorageError::Unavailable),
+            Error::EntriesCompacted => raft::Error::Store(raft::StorageError::Compacted),
+            Error::AsyncFetch(async_info) => {
+                let boxed = Box::new(async_info) as Box<dyn std::error::Error + Sync + Send>;
+                raft::Error::Store(raft::StorageError::Other(boxed))
+            }
+            e => {
+                let boxed = Box::new(e) as Box<dyn std::error::Error + Sync + Send>;
+                raft::Error::Store(raft::StorageError::Other(boxed))
+            }
+        }
     }
 }

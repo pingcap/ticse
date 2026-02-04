@@ -14,7 +14,6 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
-use futures::executor;
 use http::Request;
 use hyper::Body;
 use keys::next_key;
@@ -39,10 +38,11 @@ use tikv_util::{
     error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
+    spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
     warn,
 };
-use tokio::runtime;
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
@@ -68,7 +68,7 @@ pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
 pub const REPLICA_NUMS: f64 = 3.0;
-pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.0625;
+pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.125;
 
 pub enum KvPairsWorkerMsg {
     AddChunk {
@@ -703,7 +703,6 @@ impl KvPairsWorker {
             self.key_comm_prefix.len(),
             vec![],
             vec![],
-            self.scheduler.io_runtime.clone(),
         );
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
 
@@ -814,7 +813,7 @@ impl KvPairsWorker {
         let in_mem_size = self.in_mem_size;
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
             match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
@@ -863,7 +862,7 @@ impl KvPairsWorker {
         let worker_id = self.worker_id;
 
         self.l1_file_idx += 1;
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let first_batch = &batches[0];
             let first_key_len = (&first_batch[0..]).get_u16_le();
             let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
@@ -953,7 +952,7 @@ fn new_file_writer(task_ctx: TaskContext, path: PathBuf) -> Result<EncrypterWrit
         Iv::Empty
     };
     let (method, key) = if let Some(key) = &task_ctx.encryption_key {
-        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+        (EncryptionMethod::Aes256Ctr, key.plain_text.as_slice())
     } else {
         (EncryptionMethod::Plaintext, "".as_bytes())
     };
@@ -1276,7 +1275,6 @@ impl BuildingWorker {
             self.key_comm_prefix.len(),
             start_key,
             end_key,
-            self.scheduler.io_runtime.clone(),
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1390,7 +1388,7 @@ impl BuildingWorker {
         let start = Instant::now();
         let count = 64;
         loop {
-            match executor::block_on(self.ctx.pd.batch_get_tso(count as u32)) {
+            match futures::executor::block_on(self.ctx.pd.batch_get_tso(count as u32)) {
                 Ok(ts) => {
                     let last = ts.into_inner();
                     let first = last - count as u64 + 1;
@@ -1460,7 +1458,14 @@ impl BuildingWorker {
 
                 // The key is already trimmed prefix, so we can use `from_inner_buf` here.
                 let inner_key = InnerKey::from_inner_buf(key);
-                builder.add(inner_key, &Value::decode(&val_buf), None);
+                if let Err(e) = builder.add(inner_key, &Value::decode(&val_buf), None) {
+                    info!(
+                        "{} worker-{} failed to build sst file {}, error: {:?}",
+                        task_id, worker_id, file_id, e
+                    );
+                    sender.send(Err(Error::Other(Box::new(e)))).unwrap();
+                    return;
+                }
                 entries += 1;
             }
             batch.clear();
@@ -1787,14 +1792,13 @@ pub fn build_readers(
     key_comm_prefix_len: usize,
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
-    io_runtime: Arc<runtime::Runtime>,
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
         let file = File::open(file_meta.file_path).unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
-            (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+            (EncryptionMethod::Aes256Ctr, key.plain_text.as_slice())
         } else {
             (EncryptionMethod::Plaintext, "".as_bytes())
         };
@@ -1826,7 +1830,6 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
-            io_runtime.clone(),
         );
         readers.push(reader);
     }

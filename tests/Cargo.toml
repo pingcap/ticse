@@ -20,6 +20,11 @@ path = "cloud_engine/mod.rs"
 required-features = ["testexport"]
 
 [[test]]
+name = "cloud_integrations"
+path = "cloud_integrations/mod.rs"
+required-features = ["testexport"]
+
+[[test]]
 name = "random"
 path = "random/mod.rs"
 required-features = ["testexport"]
@@ -33,6 +38,12 @@ required-features = ["failpoints", "testexport"]
 name = "rfstore"
 path = "rfstore/mod.rs"
 required-features = ["testexport"]
+
+[[test]]
+name = "stress"
+path = "stress/mod.rs"
+harness = false
+required-features = ["failpoints", "testexport"]
 
 [[bench]]
 name = "raftstore"
@@ -65,8 +76,22 @@ harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
 [features]
-default = ["failpoints", "testexport", "test-engine-kv-rocksdb", "test-engine-raft-raft-engine", "cloud-aws", "cloud-gcp", "cloud-azure"]
-failpoints = ["fail/failpoints", "tikv/failpoints", "pd_client/failpoints", "tikv_util/failpoints", "native_br/failpoints"]
+default = [
+    "failpoints",
+    "testexport",
+    "test-engine-kv-rocksdb",
+    "test-engine-raft-raft-engine",
+    "cloud-aws",
+    "cloud-gcp",
+    "cloud-azure",
+]
+failpoints = [
+    "fail/failpoints",
+    "tikv/failpoints",
+    "pd_client/failpoints",
+    "tikv_util/failpoints",
+    "native_br/failpoints",
+]
 cloud-aws = ["external_storage_export/cloud-aws"]
 cloud-gcp = ["external_storage_export/cloud-gcp"]
 cloud-azure = ["external_storage_export/cloud-azure"]
@@ -77,12 +102,10 @@ testexport = [
     "kvengine/testexport",
     "schema/testexport",
     "rfstore/testexport",
-    "rfengine/testexport",
     "native_br/testexport",
     "cloud_worker/testexport",
     "test_cloud_server/testexport",
     "tikv_util/testexport",
-    "replication_worker/testexport",
 ]
 profiling = ["profiler/profiling"]
 
@@ -90,18 +113,10 @@ profiling = ["profiler/profiling"]
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging
 env-logger = ["tikv_util/env-logger"]
 
-test-engine-kv-rocksdb = [
-    "raftstore/test-engine-kv-rocksdb"
-]
-test-engine-raft-raft-engine = [
-    "raftstore/test-engine-raft-raft-engine"
-]
-test-engines-rocksdb = [
-    "raftstore/test-engines-rocksdb",
-]
-test-engines-panic = [
-    "raftstore/test-engines-panic",
-]
+test-engine-kv-rocksdb = ["raftstore/test-engine-kv-rocksdb"]
+test-engine-raft-raft-engine = ["raftstore/test-engine-raft-raft-engine"]
+test-engines-rocksdb = ["raftstore/test-engines-rocksdb"]
+test-engines-panic = ["raftstore/test-engines-panic"]
 jemalloc = ["tikv/jemalloc"]
 mimalloc = ["tikv/mimalloc"]
 snmalloc = ["tikv/snmalloc"]
@@ -111,16 +126,14 @@ portable = ["tikv/portable"]
 
 debug-trace-ia-segments = ["kvengine/debug-trace-ia-segments"]
 debug-trace-mem-table = ["kvengine/debug-trace-mem-table"]
-debug-trace-txn-tasks = [
-    "tikv/debug-trace-txn-tasks",
-    "test_cloud_server/debug-trace-txn-tasks",
-]
+debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"
 batch-system = { workspace = true }
 bincode = "1.3"
+builtin_dfs = { workspace = true }
 bytes = "1.1"
 cdc = { workspace = true }
 chrono = "0.4"
@@ -130,6 +143,7 @@ cloud_worker = { workspace = true }
 collections = { workspace = true }
 crc64fast = "0.1"
 crossbeam = "0.8"
+cse-ctl = { path = "../cmd/cse-ctl" }
 dashmap = "4.0"
 encryption = { workspace = true }
 engine_rocks_helper = { workspace = true }
@@ -139,13 +153,14 @@ file_system = { workspace = true }
 futures = "0.3"
 grpcio = { workspace = true }
 grpcio-health = { version = "0.10", default-features = false }
+health_controller = { workspace = true }
 hex = "0.4"
 http = "0.2.8"
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 libc = "0.2"
-load_data = { path = "../components/load_data" }
+load_data = { workspace = true }
 log = "0.4"
 log_wrappers = { workspace = true }
 merged_engine = { workspace = true }
@@ -155,7 +170,9 @@ online_config = { workspace = true }
 paste = "1.0"
 pd_client = { workspace = true }
 protobuf = { version = "2.8", features = ["bytes"] }
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+raft = { version = "0.7.0", default-features = false, features = [
+    "protobuf-codec",
+] }
 raft_log_engine = { workspace = true }
 raftstore = { workspace = true }
 rand = "0.8.3"
@@ -163,12 +180,23 @@ replication_worker = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", package = "rocksdb" }
 schema = { workspace = true }
-serde_json = "1.0"
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
+slog = { version = "2.3", features = [
+    "max_level_trace",
+    "release_max_level_debug",
+] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-sqlx = { version = "0.5", features = ["runtime-tokio-rustls", "mysql", "chrono", "bigdecimal"] }
+sqlx = { version = "0.5", features = [
+    "runtime-tokio-rustls",
+    "mysql",
+    "chrono",
+    "bigdecimal",
+] }
+strum = "0.23"
+strum_macros = "0.23"
 tempfile = "3.0"
+test_rfstore = { workspace = true }
 tidb_query_aggr = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
@@ -182,6 +210,7 @@ tipb = { workspace = true }
 toml = "0.5"
 txn_types = { workspace = true }
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
+zipf = "7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }
@@ -215,6 +244,7 @@ security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
 serde_json = "1.0"
+serial_test = "3.0"
 sst_importer = { workspace = true }
 test_backup = { workspace = true }
 test_cloud_server = { workspace = true }

@@ -72,7 +72,9 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // it infers a read to the value, in which case max_ts need to be updated to
     // guarantee the linearizability and snapshot isolation.
     if should_not_exist || need_value || need_check_existence {
-        txn.concurrency_manager.update_max_ts(for_update_ts);
+        txn.concurrency_manager.update_max_ts(for_update_ts, || {
+            format!("pessimistic_lock-{}-{}", reader.start_ts, for_update_ts)
+        })?;
     }
 
     // When `need_value` is set, the value need to be loaded of course. If
@@ -213,26 +215,41 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     let (prev_write_loaded, mut prev_write) = (true, None);
     let (mut last_change_ts, mut versions_to_last_change);
 
-    // Check EXTRA_CF for cloud_reader.
-    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-        if let Some((ts, write)) = cloud_reader.get_extra(&key, reader.start_ts) {
-            return if write.write_type == WriteType::Rollback {
-                Err(ErrorInner::PessimisticLockRolledBack {
-                    start_ts: ts,
-                    key: key.into_raw()?,
-                }
-                .into())
+    // Check EXTRA_CF for cloud_reader using optimized single scan
+    if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
+        &key,
+        Some(reader.start_ts),
+        Some(for_update_ts),
+    )? {
+        if user_meta.is_rollback() {
+            // Transaction was rolled back
+            return Err(ErrorInner::PessimisticLockRolledBack {
+                start_ts: user_meta.start_ts.into(),
+                key: key.into_raw()?,
+            }
+            .into());
+        } else {
+            // Newer conflict detected
+            MVCC_CONFLICT_COUNTER
+                .acquire_pessimistic_lock_conflict
+                .inc();
+            let commit_ts = user_meta.commit_ts.into();
+            let start_ts = user_meta.start_ts.into();
+            if allow_lock_with_conflict {
+                locked_with_conflict_ts = Some(commit_ts);
+                for_update_ts = commit_ts;
+                need_load_value = true;
             } else {
-                Err(ErrorInner::WriteConflict {
+                return Err(ErrorInner::WriteConflict {
                     start_ts: reader.start_ts,
-                    conflict_start_ts: write.start_ts,
-                    conflict_commit_ts: ts,
+                    conflict_start_ts: start_ts,
+                    conflict_commit_ts: commit_ts,
                     key: key.into_raw()?,
                     primary: primary.to_vec(),
                     reason: WriteConflictReason::PessimisticRetry,
                 }
-                .into())
-            };
+                .into());
+            }
         }
     }
 
@@ -441,11 +458,10 @@ pub mod tests {
             true,
         );
         if res.is_ok() {
-            let modifies = txn.into_modifies();
-            if !modifies.is_empty() {
-                engine
-                    .write(&ctx, WriteData::from_modifies(modifies))
-                    .unwrap();
+            let mut data = WriteData::from_modifies(txn.into_modifies());
+            data.extra.req_type = txn_types::ReqType::PessimisticLock;
+            if !data.modifies.is_empty() {
+                engine.write(&ctx, data).unwrap();
             }
         }
         res.map(|r| r.0)
@@ -511,9 +527,9 @@ pub mod tests {
         .unwrap();
         let modifies = txn.into_modifies();
         if !modifies.is_empty() {
-            engine
-                .write(&ctx, WriteData::from_modifies(modifies))
-                .unwrap();
+            let mut data = WriteData::from_modifies(modifies);
+            data.extra.req_type = txn_types::ReqType::PessimisticLock;
+            engine.write(&ctx, data).unwrap();
         }
         // TODO: Adapt to new interface
         match res.0 {

@@ -1,18 +1,17 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fmt;
+use std::{fmt, future::Future};
 
 use bytes::{Buf, Bytes};
 use collections::HashMap;
+use kvenginepb::TxnFileRef;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
 use tikv_util::box_err;
+use tokio::task::JoinHandle;
 
-use crate::{
-    table::{SnapVersion, TxnFile},
-    DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
-};
+use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -62,17 +61,11 @@ pub fn new_table_create_pb(
     tbl_create
 }
 
-pub fn new_blob_create_pb(
-    id: u64,
-    smallest: Vec<u8>,
-    biggest: Vec<u8>,
-    meta_offset: u32,
-) -> kvenginepb::BlobCreate {
+pub fn new_blob_create_pb(id: u64, smallest: Vec<u8>, biggest: Vec<u8>) -> kvenginepb::BlobCreate {
     let mut blob_create = kvenginepb::BlobCreate::new();
     blob_create.set_id(id);
     blob_create.set_smallest(smallest);
     blob_create.set_biggest(biggest);
-    blob_create.set_meta_offset(meta_offset);
     blob_create
 }
 
@@ -94,31 +87,16 @@ pub fn new_columnar_create_pb(
 
 pub fn new_vector_index_file_pb(
     id: u64,
-    snap_version: SnapVersion,
+    snap_version: u64,
     smallest: Vec<u8>,
     biggest: Vec<u8>,
-    offset: u32,
 ) -> kvenginepb::VectorIndexFile {
     let mut vec_idx_file = kvenginepb::VectorIndexFile::new();
     vec_idx_file.set_id(id);
-    vec_idx_file.set_snap_version(snap_version.into_inner());
+    vec_idx_file.set_snap_version(snap_version);
     vec_idx_file.set_smallest(smallest);
     vec_idx_file.set_biggest(biggest);
-    vec_idx_file.set_meta_offset(offset);
     vec_idx_file
-}
-
-#[inline]
-pub fn is_same_vector_index(a: &kvenginepb::VectorIndex, b: &kvenginepb::VectorIndex) -> bool {
-    a.table_id == b.table_id && a.index_id == b.index_id && a.col_id == b.col_id
-}
-
-#[inline]
-pub fn is_matched_vector_index(
-    a: &kvenginepb::VectorIndex,
-    b: &kvenginepb::UpdateVectorIndex,
-) -> bool {
-    a.table_id == b.table_id && a.index_id == b.index_id && a.col_id == b.col_id
 }
 
 /// Helper for merging or splitting properties.
@@ -304,11 +282,9 @@ impl TxnFileRefPropertyHelper {
         (is_commit, is_rollback)
     }
 
-    pub fn clear_finished_txn_file_lock(&mut self, version: SnapVersion) {
+    pub fn clear_finished(&mut self, version: u64) {
         let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
-        refs.retain(|r| {
-            r.get_version() > version.into_inner() || !r.get_lock_val_prefix().is_empty()
-        });
+        refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
         self.txn_file_refs.set_txn_file_refs(refs.into());
     }
 
@@ -337,6 +313,11 @@ impl TxnFileRefPropertyHelper {
         chunk_ids.sort();
         chunk_ids.dedup();
         chunk_ids
+    }
+
+    /// Iterate over the txn file refs.
+    pub fn mut_txn_file_refs(&mut self) -> impl std::iter::Iterator<Item = &mut TxnFileRef> {
+        self.txn_file_refs.txn_file_refs.iter_mut()
     }
 }
 
@@ -372,11 +353,6 @@ impl TxnFileLocks {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.inner.len()
     }
 
     #[inline]
@@ -436,6 +412,80 @@ impl TxnFileLocks {
             key_errors.push(key_err);
         }
         Ok(key_errors)
+    }
+}
+
+#[derive(Debug)]
+pub enum WorkerPool {
+    Pool(tokio::runtime::Runtime),
+    Handle(tokio::runtime::Handle),
+}
+
+impl WorkerPool {
+    pub fn handle(&self) -> WorkerPoolHandle {
+        match self {
+            Self::Pool(pool) => WorkerPoolHandle::new(pool.handle().clone()),
+            Self::Handle(handle) => WorkerPoolHandle::new(handle.clone()),
+        }
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let future = tikv_util::init_task_local(future);
+        match self {
+            Self::Pool(pool) => pool.spawn(future),
+            Self::Handle(handle) => handle.spawn(future),
+        }
+    }
+
+    pub fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+        match self {
+            Self::Pool(pool) => pool.enter(),
+            Self::Handle(handle) => handle.enter(),
+        }
+    }
+}
+
+impl From<tokio::runtime::Handle> for WorkerPool {
+    fn from(handle: tokio::runtime::Handle) -> Self {
+        Self::Handle(handle)
+    }
+}
+
+impl From<tokio::runtime::Runtime> for WorkerPool {
+    fn from(runtime: tokio::runtime::Runtime) -> Self {
+        Self::Pool(runtime)
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerPoolHandle {
+    handle: tokio::runtime::Handle,
+}
+
+impl WorkerPoolHandle {
+    fn new(handle: tokio::runtime::Handle) -> Self {
+        Self { handle }
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle.spawn(tikv_util::init_task_local(future))
+    }
+
+    pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle
+            .spawn_blocking(move || tikv_util::init_task_local_sync(func))
     }
 }
 

@@ -10,9 +10,6 @@ pub enum DataTypeError {
     #[error("Unsupported collation code: {code}")]
     UnsupportedCollation { code: i32 },
 
-    #[error("Unsupported collation name: {name}")]
-    UnsupportedCollationName { name: String },
-
-    #[error("Unsupported charset: {name}")]
+    #[error("Unsupported charset : {name}")]
     UnsupportedCharset { name: String },
 }

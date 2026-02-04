@@ -19,47 +19,42 @@ use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
-    dfs::{self, Dfs, S3Fs},
+    dfs,
+    dfs::Dfs,
     table::{
+        columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            VectorIndexDef,
+            Schema, SchemaBufBuilder, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
-        schema_file,
-        schema_file::{Schema, SchemaBufBuilder, SchemaFile},
         ChecksumType, NO_COMPRESSION,
     },
     IdAllocator, ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
-use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClassSpec, TableInfo,
-    VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, TableInfo, VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, KvPair, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
-use tokio::sync::Semaphore;
 
 use crate::{
-    error::{Error, Error::SchemaError, Result},
+    error::{Error, Result},
     get_all_stores_except_tiflash,
     server::Context,
 };
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
-const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
-const DEFAULT_SCHEMA_UPLOAD_CONCURRENCY: usize = 16;
+const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
-const META_FILE_FORMAT_VER_V2: u16 = 2;
 const META_FILE_NAME: &str = "schemas.meta";
 
 const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
@@ -82,8 +77,7 @@ struct MetaFile {
 
 struct MetaFileCore {
     files: DashMap<u32 /* keyspace_id */, Vec<(u64 /* file_id */, i64 /* schema_version */)>>,
-    checked_versions: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
-    write_sequences: DashMap<u32 /* keyspace_id */, u64 /* write_sequence */>,
+    checked_version: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +95,7 @@ impl MetaFileFooter {
             checksum: 0,
             checksum_type: ChecksumType::Crc32.value(),
             compression_type: NO_COMPRESSION,
-            format_version: META_FILE_FORMAT_VER_V2,
+            format_version: META_FILE_FORMAT_VER,
             magic: META_FILE_MAGIC,
         }
     }
@@ -114,13 +108,6 @@ impl MetaFileFooter {
             format_version: buf.get_u16_le(),
             magic: buf.get_u32_le(),
         }
-    }
-
-    fn is_valid_version(&self) -> bool {
-        matches!(
-            self.format_version,
-            META_FILE_FORMAT_VER_V2 | META_FILE_FORMAT_VER
-        )
     }
 
     fn write_to(&self, data: &mut Vec<u8>) {
@@ -136,8 +123,7 @@ impl MetaFile {
     fn new() -> Self {
         let core = MetaFileCore {
             files: DashMap::default(),
-            checked_versions: DashMap::default(),
-            write_sequences: DashMap::default(),
+            checked_version: DashMap::default(),
         };
         Self {
             core: Arc::new(core),
@@ -155,11 +141,6 @@ impl MetaFile {
         let mut data = &file_data[..footer_offset];
         if footer.magic != META_FILE_MAGIC {
             return Err(crate::error::Error::FileCorrupted);
-        }
-        if !footer.is_valid_version() {
-            return Err(crate::error::Error::CheckError(
-                "invalid meta file version".to_string(),
-            ));
         }
         let checksum_type = ChecksumType::from(footer.checksum_type);
         let got_checksum = checksum_type.checksum(data);
@@ -180,28 +161,15 @@ impl MetaFile {
             files.insert(keyspace_id, keyspace_files);
         }
         let checked_count = data.get_u64_le();
-        let checked_versions = DashMap::with_capacity(checked_count as usize);
+        let checked_version = DashMap::with_capacity(checked_count as usize);
         for _ in 0..checked_count {
             let keyspace_id = data.get_u32_le();
             let version = data.get_i64_le();
-            checked_versions.insert(keyspace_id, version);
+            checked_version.insert(keyspace_id, version);
         }
-        let write_sequences = if footer.format_version == META_FILE_FORMAT_VER_V2 {
-            let seq_count = data.get_u64_le();
-            let write_sequences = DashMap::with_capacity(seq_count as usize);
-            for _ in 0..seq_count {
-                let keyspace_id = data.get_u32_le();
-                let seq = data.get_u64_le();
-                write_sequences.insert(keyspace_id, seq);
-            }
-            write_sequences
-        } else {
-            DashMap::default()
-        };
         let core = MetaFileCore {
             files,
-            checked_versions,
-            write_sequences,
+            checked_version,
         };
         Ok(MetaFile {
             core: Arc::new(core),
@@ -222,21 +190,13 @@ impl MetaFile {
                 data.put_i64_le(*schema_version);
             }
         }
-        let checked_count = self.core.checked_versions.len();
+        let checked_count = self.core.checked_version.len();
         data.put_u64_le(checked_count as u64);
-        for kv in self.core.checked_versions.iter() {
+        for kv in self.core.checked_version.iter() {
             let keyspace_id = kv.key();
             let ver = kv.value();
             data.put_u32_le(*keyspace_id);
             data.put_i64_le(*ver);
-        }
-        let write_sequence_count = self.core.write_sequences.len();
-        data.put_u64_le(write_sequence_count as u64);
-        for kv in self.core.write_sequences.iter() {
-            let keyspace_id = kv.key();
-            let seq = kv.value();
-            data.put_u32_le(*keyspace_id);
-            data.put_u64_le(*seq);
         }
         let mut footer = MetaFileFooter::new();
         let checksum_type = ChecksumType::Crc32;
@@ -247,7 +207,7 @@ impl MetaFile {
 
     fn add_file(&self, keyspace_id: u32, file_id: u64, schema_version: i64) {
         if let Some((_, version)) = self.get_latest_file(keyspace_id) {
-            assert!(version <= schema_version, "schema version must be in order");
+            assert!(version < schema_version, "schema version must be in order");
         }
 
         self.core
@@ -257,29 +217,13 @@ impl MetaFile {
             .or_insert(vec![(file_id, schema_version)]);
     }
 
-    fn add_default_file(&self, keyspace_id: u32, schema_version: i64) {
-        self.add_file(keyspace_id, 0, schema_version);
-    }
-
     fn add_checked_version(&self, keyspace_id: u32, version: i64) {
-        self.core.checked_versions.insert(keyspace_id, version);
+        self.core.checked_version.insert(keyspace_id, version);
     }
 
     fn get_checked_version(&self, keyspace_id: u32) -> Option<i64> {
         self.core
-            .checked_versions
-            .get(&keyspace_id)
-            .as_deref()
-            .cloned()
-    }
-
-    fn add_write_sequence(&self, keyspace_id: u32, seq: u64) {
-        self.core.write_sequences.insert(keyspace_id, seq);
-    }
-
-    fn get_write_sequence(&self, keyspace_id: u32) -> Option<u64> {
-        self.core
-            .write_sequences
+            .checked_version
             .get(&keyspace_id)
             .as_deref()
             .cloned()
@@ -299,8 +243,7 @@ impl MetaFile {
 
     fn remove_keyspace(&self, keyspace_id: u32) -> Option<(u32, Vec<(u64, i64)>)> {
         // The schema file will be removed by gc.
-        self.core.checked_versions.remove(&keyspace_id);
-        self.core.write_sequences.remove(&keyspace_id);
+        self.core.checked_version.remove(&keyspace_id);
         self.core.files.remove(&keyspace_id)
     }
 }
@@ -311,14 +254,13 @@ impl MetaFile {
 pub struct SchemaManagerConfig {
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
+    pub schema_refresh_threshold: u64,
     pub http_timeout: ReadableDuration,
     pub enabled: bool,
-    // `blacklist_file` is a json file contains a list of keyspace_id.
-    pub blacklist_file: PathBuf,
+    // `whitelist_file` is a json file contains a list of keyspace_id.
+    pub whitelist_file: PathBuf,
     // The tier of TiKV stores to push schema file. Used for canary release.
     pub tikv_stores_tier: String,
-    // Maximum concurrent schema upload tasks
-    pub schema_upload_concurrency: usize,
 }
 
 impl Default for SchemaManagerConfig {
@@ -326,25 +268,33 @@ impl Default for SchemaManagerConfig {
         Self {
             dir: tempfile::tempdir().unwrap().into_path(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
+            schema_refresh_threshold: SCHEMA_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_TIMEOUT,
             enabled: false,
-            blacklist_file: PathBuf::new(), // Empty means no blacklist filtering.
+            whitelist_file: PathBuf::new(), // Empty means no whitelist filtering.
             tikv_stores_tier: "".to_string(), // Empty means match all stores.
-            schema_upload_concurrency: DEFAULT_SCHEMA_UPLOAD_CONCURRENCY,
         }
     }
 }
 
-pub struct SchemaMgrContext {
-    pub s3fs: Arc<S3Fs>,
-    pub pd: Arc<dyn PdClient>,
-}
-
-impl From<Arc<Context>> for SchemaMgrContext {
-    fn from(ctx: Arc<Context>) -> Self {
+impl SchemaManagerConfig {
+    pub fn new(
+        dir: PathBuf,
+        keyspace_refresh_interval: ReadableDuration,
+        schema_refresh_threshold: u64,
+        http_timeout: ReadableDuration,
+        enabled: bool,
+        whitelist_file: PathBuf,
+        tikv_stores_tier: String,
+    ) -> Self {
         Self {
-            s3fs: ctx.s3fs.clone(),
-            pd: ctx.pd.clone(),
+            dir,
+            keyspace_refresh_interval,
+            schema_refresh_threshold,
+            http_timeout,
+            enabled,
+            whitelist_file,
+            tikv_stores_tier,
         }
     }
 }
@@ -363,16 +313,15 @@ impl Deref for SchemaManager {
 }
 
 impl SchemaManager {
-    pub fn new(
-        ctx: Arc<SchemaMgrContext>,
+    pub(crate) fn new(
+        ctx: Arc<Context>,
         security_mgr: Arc<SecurityManager>,
         security_config: SecurityConfig,
         config: SchemaManagerConfig,
         endpoints: &[String],
     ) -> Self {
         let runtime = ctx.s3fs.get_runtime();
-        let mut client_config = tikv_client::Config::default()
-            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
+        let mut client_config = tikv_client::Config::default();
         if !security_config.ca_path.is_empty()
             || !security_config.cert_path.is_empty()
             || !security_config.key_path.is_empty()
@@ -404,10 +353,6 @@ impl SchemaManager {
     }
 
     pub(crate) fn run(&self, runtime: Arc<tokio::runtime::Runtime>) {
-        if let Err(e) = self.repair_meta_file_if_needed() {
-            error!("repair meta file error: {:?}", e);
-        }
-
         let self_clone = self.clone();
         runtime.spawn(async move {
             loop {
@@ -440,7 +385,7 @@ impl SchemaManager {
         });
     }
 
-    pub async fn refresh_keyspace_stats(
+    pub(crate) async fn refresh_keyspace_stats(
         &self,
         keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
@@ -477,410 +422,234 @@ impl SchemaManager {
         {
             return;
         }
-        // Skip the empty keyspace or tombstone keyspace.
-        if is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
-            && shard_stats.total_size == 0
-        {
-            return;
-        }
         keyspace_stats
             .entry(keyspace_id)
             .or_default()
             .push(shard_stats);
     }
 
-    /// Validates if a keyspace should be processed for schema refresh
-    /// Returns None if keyspace should be skipped, Some(write_sequence) if
-    /// should continue
-    fn validate_keyspace_for_refresh(
+    pub(crate) async fn refresh_keyspace_schema(
         &self,
-        keyspace_id: u32,
-        keyspace_shard_stats: &[ShardStatsLite],
-    ) -> Option<Option<u64>> {
-        // Skip the default keyspace. The tikv-client not support the default keyspace
-        // with ApiV2NoPrefixCodec.
-        if keyspace_id == DEFAULT_KEYSPACE_ID {
-            return None;
-        }
-
-        if self.in_blacklist(keyspace_id) {
-            // Remove the keyspace schema file and index from meta file.
-            if let Ok(true) = self.remove_keyspace_local_file(keyspace_id) {
-                info!(
-                    "{}: keyspace is in blacklist, remove local schema files",
-                    keyspace_id
-                );
-            }
-            return None;
-        }
-
-        // Check write sequence for single-shard keyspaces
-        let update_write_sequence = if keyspace_shard_stats.len() == 1 {
-            let seq = self.meta_file.get_write_sequence(keyspace_id);
-            let shard_stats = keyspace_shard_stats.first().unwrap();
-            if seq.is_some_and(|seq| seq == shard_stats.write_sequence) {
-                debug!(
-                    "{}: write sequence is not changed, skip",
-                    keyspace_id;
-                    "seq" => ?seq, "shard_stats" => ?shard_stats
-                );
-                return None;
-            }
-            Some(shard_stats.write_sequence)
-        } else {
-            None
-        };
-
-        debug!(
-            "{}: update write sequence: {}",
-            keyspace_id,
-            update_write_sequence.is_some()
-        );
-
-        // Check if keyspace has any data
-        let keyspace_total_size = keyspace_shard_stats
-            .iter()
-            .map(|s| s.total_size)
-            .sum::<u64>();
-        if keyspace_total_size == 0 {
-            debug!("{}: keyspace total size is 0, ignore keyspace", keyspace_id);
-            return None;
-        }
-
-        // Check if keyspace restore is in progress
-        if self.check_if_keyspace_restore_in_progress(keyspace_shard_stats) {
-            info!("{}: keyspace restore in progress, skip", keyspace_id);
-            return None;
-        }
-
-        Some(update_write_sequence)
-    }
-
-    /// Processes local schema file and determines current schema version
-    /// Returns (local_schema_file, cur_schema_version, handle_next_keyspace)
-    async fn process_local_schema_file(
-        &self,
-        keyspace_id: u32,
-        keyspace_shard_stats: &[ShardStatsLite],
+        keyspace_stats: &HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
-    ) -> Result<(Option<SchemaFile>, Option<i64>, bool)> {
-        // Try to read schema file from local.
-        let local_schema_file =
-            match read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id) {
-                Ok(Some(local_schema_file)) => Some(local_schema_file),
-                Ok(None) => None,
-                Err(err) => {
-                    warn!("read schema file from local failed: {:?}", err);
-                    None
+    ) -> Result<()> {
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let runtime = self.ctx.s3fs.get_runtime();
+        let mut spawn_task_count = 0;
+        for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
+            v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
+        }) {
+            // Skip the default keyspace. The tikv-client not support the default keyspace
+            // with ApiV2NoPrefixCodec.
+            if !self.in_whitelist(keyspace_id) || keyspace_id == DEFAULT_KEYSPACE_ID {
+                continue;
+            }
+            // 1. Try to read schema file from local.
+            let local_schema_file =
+                match read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id) {
+                    Ok(Some(local_schema_file)) => Some(local_schema_file),
+                    Ok(None) => None,
+                    Err(err) => {
+                        warn!("read schema file from local failed: {:?}", err);
+                        None
+                    }
+                };
+
+            // Check the remote schema_version in store shard_stats to ensure the state
+            // applied to kvengine.
+            let cur_schema_version = if let Some(schema_file) = &local_schema_file {
+                let cur_schema_version = schema_file.get_version();
+                let cur_restore_version = schema_file.get_restore_version();
+                debug!(
+                    "{}: schema_file_id: {}, schema_version: {}, restore_version: {}",
+                    keyspace_id,
+                    schema_file.get_file_id(),
+                    schema_file.get_version(),
+                    cur_restore_version,
+                );
+                if self.check_if_keyspace_restored(
+                    keyspace_id,
+                    keyspace_shard_stats,
+                    cur_schema_version,
+                    cur_restore_version,
+                ) {
+                    // If the keyspace is just restored, the schema_restore_version in shard will be
+                    // reset to backup_ts after restoration. In this case, we should remove the old
+                    // schema file and try to rebuild it in next loop.
+                    if let Some((_, files)) = self.meta_file.remove_keyspace(keyspace_id) {
+                        let file_ids: Vec<u64> = files.iter().map(|f| f.0).collect();
+                        remove_schema_file_from_local(&self.config.dir, keyspace_id, &file_ids)
+                            .map_err(|err| -> Error {
+                                box_err!(
+                                    "{}: remove_schema_file_from_local failed {:?}",
+                                    keyspace_id,
+                                    err
+                                )
+                            })?;
+                    }
+                    info!(
+                        "{}: keyspace is restored, remove local schema files",
+                        keyspace_id
+                    );
+                    continue;
                 }
+                if self
+                    .check_store_schema_version(
+                        keyspace_id,
+                        cur_schema_version,
+                        schema_file,
+                        keyspace_shard_stats,
+                        stores,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                Some(cur_schema_version)
+            } else {
+                None
             };
 
-        // Check the remote schema_version in store shard_stats to ensure the state
-        // applied to kvengine.
-        let cur_schema_version = if let Some(schema_file) = &local_schema_file {
-            let cur_schema_version = schema_file.get_version();
-            let cur_restore_version = schema_file.get_restore_version();
-            debug!(
-                "{}: schema_file_id: {}, schema_version: {}, restore_version: {}",
+            // 2. Check the latest schema version compare with cache, if any
+            // update, fetch all the new schemas and update to S3.
+            let checked_version = self.meta_file.get_checked_version(keyspace_id);
+            if let (Some(checked), Some(cur)) = (checked_version, cur_schema_version) {
+                debug_assert!(checked >= cur, "{} {}", checked, cur);
+            }
+            let checked_version = checked_version.or(cur_schema_version);
+
+            let kv_scanner = Arc::new(self.clone());
+            let kv_getter = Arc::new(self.clone());
+            let (schema_version, table_infos) =
+                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, checked_version)
+                    .await
+                    .map_err(|e| Error::SchemaError(e))?;
+            if checked_version.is_some_and(|v| v == schema_version) {
+                debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
+                    "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
+                if self.meta_file.get_checked_version(keyspace_id).is_none() {
+                    self.meta_file
+                        .add_checked_version(keyspace_id, schema_version);
+                }
+                continue;
+            }
+            info!(
+                "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}",
                 keyspace_id,
-                schema_file.get_file_id(),
-                schema_file.get_version(),
-                cur_restore_version,
+                schema_version,
+                checked_version,
+                table_infos.len()
             );
-            if self.check_if_keyspace_restored(
-                keyspace_id,
-                keyspace_shard_stats,
-                cur_schema_version,
-                cur_restore_version,
-            ) {
-                // If the keyspace is just restored, the schema_restore_version in shard will be
-                // reset to backup_ts after restoration. In this case, we should remove the old
-                // schema file and try to rebuild it in next loop.
-                self.remove_keyspace_local_file(keyspace_id)?;
-                info!(
-                    "{}: keyspace is restored, remove local schema files",
-                    keyspace_id
-                );
-                return Ok((None, None, true));
-            }
-            if self
-                .check_store_schema_version(
-                    keyspace_id,
-                    cur_schema_version,
-                    schema_file,
-                    keyspace_shard_stats,
-                    stores,
-                )
-                .await
+            debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
+
+            let old_storage_class_tables = local_schema_file
+                .as_ref()
+                .map(|schema_file| schema_file.tables_with_storage_class());
+            // If the old specified storage class becomes unspecified, the storage class is
+            // removed from the schema file.
+            let sc_need_update_schema = table_infos.iter().any(|ti| {
+                ti.with_storage_class()
+                    || old_storage_class_tables
+                        .as_ref()
+                        .is_some_and(|tables| tables.contains(&ti.id))
+            });
+            let columnar_need_update_schema = table_infos.iter().any(|ti| {
+                // local schema file not exist, need to update.
+                if local_schema_file.is_none() {
+                    return true;
+                }
+                // If ti has columnar or schema has columnar, need to update.
+                let local_schema = local_schema_file.as_ref().unwrap().get_table(ti.id);
+                ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
+            });
+
+            if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema
             {
-                return Ok((local_schema_file, Some(cur_schema_version), true));
-            }
-            Some(cur_schema_version)
-        } else {
-            get_stats_schema_version(keyspace_shard_stats)
-        };
-
-        Ok((local_schema_file, cur_schema_version, false))
-    }
-
-    /// Synchronizes schema from TiKV and handles up-to-date cases
-    /// Returns (schema_version, table_infos, handle_next_keyspace)
-    async fn sync_schema_and_check_updates(
-        &self,
-        keyspace_id: u32,
-        local_schema_file: &Option<SchemaFile>,
-        cur_schema_version: Option<i64>,
-        update_write_sequence: Option<u64>,
-    ) -> Result<(i64, Vec<TableInfo>, bool)> {
-        // Check the latest schema version compare with cache, if any
-        // update, fetch all the new schemas and update to S3.
-        let checked_version = self.meta_file.get_checked_version(keyspace_id);
-        if let (Some(checked), Some(cur)) = (checked_version, cur_schema_version) {
-            debug_assert!(checked >= cur, "{} {}", checked, cur);
-        }
-        let checked_version = checked_version.or(cur_schema_version);
-        let sync_from_version = if local_schema_file.is_some() {
-            checked_version
-        } else {
-            // If local schema file not exists, trigger full schema sync.
-            None
-        };
-
-        let kv_scanner = Arc::new(self.clone());
-        let kv_getter = Arc::new(self.clone());
-
-        // Get schema version without sync schema diff. We can avoid scanning schema
-        // diffs if the schema version not changed.
-        let schema_version = match schema::get_schema_version(kv_getter.clone(), keyspace_id).await
-        {
-            // If the schema version is 0, it means the keyspace has been unsafe destroyed or
-            // created without bootstraped.
-            Ok(0) => {
-                info!(
-                    "{}: schema version is 0, skip, remove keyspace",
-                    keyspace_id
-                );
-                self.remove_keyspace_local_file(keyspace_id)?;
-                return Ok((0, vec![], true));
-            }
-            Ok(schema_version) => schema_version,
-            Err(err) => {
-                error!("{}: get schema version failed, skip", keyspace_id; "err" => ?err);
-                return Err(Error::Other(box_err!(
-                    "get schema version failed: {:?}",
-                    err
-                )));
-            }
-        };
-
-        if checked_version.is_some_and(|v| v == schema_version) {
-            debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
-                "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
-            if self.meta_file.get_checked_version(keyspace_id).is_none() {
+                debug!("{}: schema has no required changes, skip", keyspace_id;
+                    "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
+                continue;
             }
-            if let Some(write_sequence) = update_write_sequence {
-                self.meta_file
-                    .add_write_sequence(keyspace_id, write_sequence);
-            }
-            if local_schema_file.is_none() {
-                self.meta_file.add_default_file(keyspace_id, schema_version);
-            }
-            return Ok((schema_version, vec![], true));
-        }
 
-        let (schema_version, table_infos) = match schema::sync_schema(
-            kv_getter,
-            kv_scanner,
-            keyspace_id,
-            sync_from_version,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                // TODO: report metrics and alarm.
-                error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
-                return Err(Error::Other(box_err!("sync schema failed: {:?}", err)));
+            let schema_restore_version = keyspace_shard_stats
+                .iter()
+                .map(|s| s.schema_restore_version)
+                .max()
+                .unwrap_or(0);
+            info!("{}: sync schema: rebuild schema", keyspace_id;
+                "cur_schema_ver" => ?cur_schema_version,
+                "schema_ver" => schema_version,
+                "schema_restore_ver" => schema_restore_version,
+                "table_infos" => table_infos.len());
+            // 3. Build the schema file and upload to S3.
+            let schemas = self.build_new_schema(local_schema_file.as_ref(), table_infos);
+            debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?cur_schema_version, "schema_ver" => schema_version);
+            if schemas.is_none() {
+                self.meta_file
+                    .add_checked_version(keyspace_id, schema_version);
+                continue;
             }
-        };
-        if schema_version == 0 {
-            info!(
-                "{}: schema version is 0, skip, remove keyspace",
-                keyspace_id
+
+            // build schema file with the schema restore version from shard stats.
+            let new_schema_file_data = columnar::build_schema_file(
+                keyspace_id,
+                schema_version,
+                schemas.unwrap(),
+                schema_restore_version,
             );
-            self.remove_keyspace_local_file(keyspace_id)?;
-            return Ok((0, vec![], true));
+            let file_id = *self
+                .id_allocator
+                .alloc_id(1)
+                .map_err(|e| Error::Other(box_err!(e.to_string())))?
+                .first()
+                .unwrap();
+            let dfs = self.ctx.s3fs.clone();
+            let tx_clone = tx.clone();
+            spawn_task_count += 1;
+            runtime.spawn(async move {
+                let data = Bytes::from(new_schema_file_data.clone());
+                let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+                if let Err(err) = dfs.create(file_id, data.clone(), opts).await {
+                    tx_clone
+                        .send((
+                            keyspace_id,
+                            file_id,
+                            schema_version,
+                            data,
+                            Err(Error::DfsError(err)),
+                        ))
+                        .unwrap();
+                } else {
+                    tx_clone
+                        .send((keyspace_id, file_id, schema_version, data, Ok(file_id)))
+                        .unwrap();
+                }
+            });
         }
 
-        info!(
-            "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}",
-            keyspace_id,
-            schema_version,
-            checked_version,
-            table_infos.len()
-        );
-        debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
-
-        Ok((schema_version, table_infos, false))
-    }
-
-    /// Checks if schema needs update and prepares schemas for building
-    /// Returns (schemas, handle_next_keyspace)
-    fn check_schema_update_requirements(
-        &self,
-        keyspace_id: u32,
-        local_schema_file: &Option<SchemaFile>,
-        table_infos: Vec<TableInfo>,
-        schema_version: i64,
-        checked_version: Option<i64>,
-        update_write_sequence: Option<u64>,
-    ) -> Result<(Option<Vec<Schema>>, bool)> {
-        let old_storage_class_tables = local_schema_file
-            .as_ref()
-            .map(|schema_file| schema_file.tables_with_storage_class());
-        // If the old specified storage class becomes unspecified, the storage class is
-        // removed from the schema file.
-        let sc_need_update_schema = table_infos.iter().any(|ti| {
-            ti.with_storage_class_spec()
-                || old_storage_class_tables
-                    .as_ref()
-                    .is_some_and(|tables| tables.contains(&ti.id))
-        });
-        let columnar_need_update_schema = table_infos.iter().any(|ti| {
-            // local schema file not exist, need to update.
-            if local_schema_file.is_none() {
-                return true;
-            }
-            // If ti has columnar or schema has columnar, need to update.
-            let local_schema = local_schema_file.as_ref().unwrap().get_table(ti.id);
-            ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
-        });
-
-        if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema {
-            debug!("{}: schema has no required changes, skip", keyspace_id;
-                "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
-            self.meta_file
-                .add_checked_version(keyspace_id, schema_version);
-            if let Some(write_sequence) = update_write_sequence {
-                self.meta_file
-                    .add_write_sequence(keyspace_id, write_sequence);
-            }
-            return Ok((None, true));
-        }
-
-        info!("{}: sync schema: rebuild schema", keyspace_id;
-            "cur_schema_ver" => ?checked_version,
-            "schema_ver" => schema_version,
-            "table_infos" => table_infos.len());
-
-        // Build the schema file and upload to S3.
-        let schemas = match self.build_new_schema(local_schema_file.as_ref(), table_infos) {
-            Ok(schema) => schema,
-            Err(err) => {
-                // TODO: report metrics and alarm.
-                error!("{}: build new schema failed", keyspace_id; "err" => ?err);
-                return Err(err);
-            }
-        };
-        debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?checked_version, "schema_ver" => schema_version);
-
-        if schemas.is_none() {
-            self.meta_file
-                .add_checked_version(keyspace_id, schema_version);
-            if let Some(write_sequence) = update_write_sequence {
-                self.meta_file
-                    .add_write_sequence(keyspace_id, write_sequence);
-            }
-            return Ok((None, true));
-        }
-
-        // No tables need to build.
-        if checked_version == Some(0) && schemas.as_ref().unwrap().is_empty() {
-            self.meta_file
-                .add_checked_version(keyspace_id, schema_version);
-            // Add default file to indicate the keyspace is already synced. There is no
-            // valid schema file in local.
-            self.meta_file.add_default_file(keyspace_id, 0);
-            if let Some(write_sequence) = update_write_sequence {
-                self.meta_file
-                    .add_write_sequence(keyspace_id, write_sequence);
-            }
-            return Ok((None, true));
-        }
-
-        Ok((schemas, false))
-    }
-
-    /// Spawns async task to build and upload schema file
-    /// Returns the spawned task count increment
-    fn spawn_schema_upload_task(
-        &self,
-        keyspace_id: u32,
-        schema_version: i64,
-        schemas: Vec<Schema>,
-        keyspace_shard_stats: &[ShardStatsLite],
-        stores: &[Store],
-        tx: tikv_util::mpsc::Sender<(u32, u64, i64)>,
-        runtime: &tokio::runtime::Runtime,
-    ) -> Result<u32> {
-        let schema_restore_version = keyspace_shard_stats
-            .first()
-            .map(|s| s.schema_restore_version)
-            .unwrap_or(0);
-
-        // Build schema file with the schema restore version from shard stats.
-        let new_schema_file_data = schema_file::build_schema_file(
-            keyspace_id,
-            schema_version,
-            schemas,
-            schema_restore_version,
-        );
-        let file_id = *self
-            .id_allocator
-            .alloc_id(1)
-            .map_err(|e| Error::Other(box_err!(e.to_string())))?
-            .first()
-            .unwrap();
-
-        let dfs = self.ctx.s3fs.clone();
-        let tx_clone = tx.clone();
-        let self_clone = self.clone();
-        let stores = stores.to_vec();
-        let semaphore = self.schema_upload_semaphore.clone();
-
-        runtime.spawn(async move {
-            // Acquire semaphore permit to limit concurrency.
-            let _permit = semaphore.acquire().await.unwrap();
-
-            let data = Bytes::from(new_schema_file_data.clone());
-            let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
-            let res: Result<u64> = dfs
-                .create(file_id, data.clone(), opts)
-                .await
-                .map(|()| file_id)
-                .map_err(Into::into);
+        for _ in 0..spawn_task_count {
+            let (keyspace_id, file_id, schema_version, data, res) = rx.recv().unwrap();
             if let Err(err) = res {
                 error!("{}: failed to update schema file", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
-                return;
+                continue;
             }
             if let Err(err) =
-                write_schema_file_to_local(&self_clone.config.dir, keyspace_id, file_id, data)
+                write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
             {
                 error!("{}: failed to write schema file to local", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
-                return;
+                continue;
             }
 
-            // Callback TiKV to update the new schema file to shard meta.
+            // 4. Callback TiKV to update the new schema file to shard meta.
             info!("{}: broadcast schema update to stores", keyspace_id;
                 "file_id" => file_id, "schema_ver" => schema_version);
             if let Err(err) = broadcast_schema_update_to_all_stores(
-                &stores,
-                self_clone.security_mgr.clone(),
-                self_clone.config.http_timeout.0,
+                stores,
+                self.security_mgr.clone(),
+                self.config.http_timeout.0,
                 keyspace_id,
                 file_id,
             )
@@ -891,138 +660,16 @@ impl SchemaManager {
                 error!("{}: failed to broadcast schema update", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
             }
-            let _ = tx_clone
-                .send((keyspace_id, file_id, schema_version))
-                .map_err(|err| {
-                    // Should happen only when `refresh_keyspace_schema` is aborted.
-                    warn!("{} refresh keyspace schema: send failed: {:?}", keyspace_id, err;
-                        "file_id" => file_id, "schema_ver" => schema_version);
-                });
-        });
 
-        Ok(1)
-    }
-
-    /// Handles completion of all spawned tasks and saves meta file
-    fn handle_task_completion(
-        &self,
-        rx: tikv_util::mpsc::Receiver<(u32, u64, i64)>,
-        spawn_task_count: u32,
-    ) -> Result<()> {
-        for _ in 0..spawn_task_count {
-            let (keyspace_id, file_id, schema_version) = rx.recv().unwrap();
             self.meta_file
                 .add_file(keyspace_id, file_id, schema_version);
             self.meta_file
                 .add_checked_version(keyspace_id, schema_version);
-            // Note: we don't update the write sequence here in case of
-            // broadcast some stores failure. We can retry check the store
-            // status to broadcast again for small keyspaces. The write sequence
-            // will be updated if schema up to date.
         }
         // Save meta_file.
         let meta = self.meta_file.write();
         write_meta_file_to_local(&self.config.dir, Bytes::from(meta))
             .map_err(|err| -> Error { box_err!("write_meta_file_to_local failed: {:?}", err) })?;
-        Ok(())
-    }
-
-    pub(crate) async fn refresh_keyspace_schema(
-        &self,
-        keyspace_stats: &HashMap<u32, Vec<ShardStatsLite>>,
-        stores: &[Store],
-    ) -> Result<()> {
-        let (tx, rx) = tikv_util::mpsc::unbounded::<(u32, u64, i64)>();
-        let runtime = self.ctx.s3fs.get_runtime();
-        let mut spawn_task_count = 0;
-
-        for (&keyspace_id, keyspace_shard_stats) in keyspace_stats {
-            // 1. Validate keyspace for processing
-            let update_write_sequence =
-                match self.validate_keyspace_for_refresh(keyspace_id, keyspace_shard_stats) {
-                    Some(write_seq) => write_seq,
-                    None => continue, // Skip this keyspace
-                };
-
-            // 2. Process local schema file
-            let (local_schema_file, cur_schema_version, handle_next_keyspace) = match self
-                .process_local_schema_file(keyspace_id, keyspace_shard_stats, stores)
-                .await
-            {
-                Ok((local, cur, cont)) => (local, cur, cont),
-                Err(err) => {
-                    error!("{}: process local schema file failed", keyspace_id; "err" => ?err);
-                    continue;
-                }
-            };
-            if handle_next_keyspace {
-                continue;
-            }
-
-            // 3. Sync schema and check for updates
-            let (schema_version, table_infos, handle_next_keyspace) = match self
-                .sync_schema_and_check_updates(
-                    keyspace_id,
-                    &local_schema_file,
-                    cur_schema_version,
-                    update_write_sequence,
-                )
-                .await
-            {
-                Ok((ver, tables, cont)) => (ver, tables, cont),
-                Err(err) => {
-                    error!("{}: sync schema and check updates failed", keyspace_id; "err" => ?err);
-                    continue;
-                }
-            };
-            if handle_next_keyspace {
-                continue;
-            }
-
-            // 4. Check schema update requirements
-            let checked_version = self
-                .meta_file
-                .get_checked_version(keyspace_id)
-                .or(cur_schema_version);
-            let (schemas, handle_next_keyspace) = match self.check_schema_update_requirements(
-                keyspace_id,
-                &local_schema_file,
-                table_infos,
-                schema_version,
-                checked_version,
-                update_write_sequence,
-            ) {
-                Ok((schemas, cont)) => (schemas, cont),
-                Err(err) => {
-                    error!("{}: check schema update requirements failed", keyspace_id; "err" => ?err);
-                    continue;
-                }
-            };
-            if handle_next_keyspace {
-                continue;
-            }
-
-            // 5. Spawn schema upload task
-            let schemas = schemas.unwrap();
-            match self.spawn_schema_upload_task(
-                keyspace_id,
-                schema_version,
-                schemas,
-                keyspace_shard_stats,
-                stores,
-                tx.clone(),
-                runtime,
-            ) {
-                Ok(task_count) => spawn_task_count += task_count,
-                Err(err) => {
-                    error!("{}: spawn schema upload task failed", keyspace_id; "err" => ?err);
-                    continue;
-                }
-            }
-        }
-
-        // 6. Handle task completion
-        self.handle_task_completion(rx, spawn_task_count)?;
         Ok(())
     }
 
@@ -1039,14 +686,14 @@ impl SchemaManager {
             .map(|s| s.schema_version)
             .max()
             .unwrap_or_default();
-        // NOTE: schema_restore_version is the same for all shards.
         let stats_restore_version = keyspace_shard_stats
-            .first()
+            .iter()
             .map(|s| s.schema_restore_version)
+            .max()
             .unwrap_or_default();
-        // If the restored_version in local schema file is not the same as shard stats,
-        // it means the keyspace is just restored.
-        if stats_restore_version != cur_restore_version {
+        // If the schema_version in local schema file is larger than shard stats, or the
+        // restore_version is inconsistent, it means the keyspace is just restored.
+        if stats_restore_version > cur_restore_version {
             info!("{}: keyspace restored", keyspace_id;
                 "stats_restore_ver" => stats_restore_version,
                 "cur_restore_ver" => cur_restore_version,
@@ -1057,19 +704,6 @@ impl SchemaManager {
             return true;
         }
         false
-    }
-
-    fn check_if_keyspace_restore_in_progress(
-        &self,
-        keyspace_shard_stats: &[ShardStatsLite],
-    ) -> bool {
-        let first_restore_version = keyspace_shard_stats
-            .first()
-            .map(|s| s.schema_restore_version)
-            .unwrap_or(0);
-        keyspace_shard_stats
-            .iter()
-            .any(|s| s.schema_restore_version != first_restore_version)
     }
 
     // return true if sent broadcast to stores
@@ -1139,7 +773,7 @@ impl SchemaManager {
         &self,
         local_schema_file: Option<&SchemaFile>,
         table_infos: Vec<TableInfo>,
-    ) -> Result<Option<Vec<Schema>>> {
+    ) -> Option<Vec<Schema>> {
         // 3. Build the schema file and upload to S3.
         let mut schemas = if let Some(schema_file) = local_schema_file {
             Vec::with_capacity(table_infos.len() + schema_file.schema_count())
@@ -1152,166 +786,38 @@ impl SchemaManager {
                 to_be_removed.push(ti.id);
                 continue;
             }
-            schemas.push(table_info_to_schema(&ti).map_err(|err| {
-                error!("convert table info to schema failed"; "err" => ?err, "table" => ?ti);
-                SchemaError(format!("{err:?}"))
-            })?);
+            schemas.push(table_info_to_schema(&ti));
         }
 
         if let Some(schema_file) = &local_schema_file {
             // Check if the schemas contains in schema file to avoid useless update.
             if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
                 // The schema has no change or not relevant, skip.
-                return Ok(None);
+                return None;
             }
 
             // Merge schemas in file to build the new one.
             let base = schema_file.export_schemas();
             schemas = merge_schema_diffs(base, schemas, &to_be_removed);
         }
-
-        Ok(Some(schemas))
-    }
-
-    fn remove_keyspace_local_file(&self, keyspace_id: u32) -> Result<bool> {
-        if let Some((_, files)) = self.meta_file.remove_keyspace(keyspace_id) {
-            let file_ids: Vec<u64> = files.iter().map(|f| f.0).filter(|f| *f > 0).collect();
-            remove_schema_file_from_local(&self.config.dir, keyspace_id, &file_ids).map_err(
-                |err| -> Error {
-                    box_err!(
-                        "{}: remove_schema_file_from_local failed {:?}",
-                        keyspace_id,
-                        err
-                    )
-                },
-            )?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    fn repair_meta_file_if_needed(&self) -> Result<()> {
-        let mut repaired_schemas = 0;
-        let mut repaired_keyspaces = 0;
-
-        let entries = match fs::read_dir(&self.config.dir) {
-            Ok(entries) => entries,
-            Err(_) => return Ok(()),
-        };
-
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(name) => name,
-                None => continue,
-            };
-            let keyspace_id = match dir_name.parse::<u32>() {
-                Ok(id) => id,
-                Err(_) => continue,
-            };
-            let latest_file_id = self
-                .meta_file
-                .get_latest_file(keyspace_id)
-                .map(|f| f.0)
-                .unwrap_or(0);
-            let mut keyspace_repaired = false;
-            if let Ok(file_names) = get_all_schema_files_in_order(&path) {
-                for file_name in file_names {
-                    if let Ok(file_id) =
-                        u64::from_str_radix(file_name.strip_suffix(".schema").unwrap_or(""), 16)
-                    {
-                        if file_id <= latest_file_id {
-                            continue;
-                        }
-                        if let Ok(schema_file) =
-                            self.read_and_validate_schema_file(keyspace_id, file_id, &path)
-                        {
-                            let schema_version = schema_file.get_version();
-                            self.meta_file
-                                .add_file(keyspace_id, file_id, schema_version);
-                            info!(
-                                "repaired meta_file for keyspace {}: file_id={:016x}, schema_version={}",
-                                keyspace_id, file_id, schema_version
-                            );
-                            repaired_schemas += 1;
-                            keyspace_repaired = true;
-                        }
-                    }
-                }
-            }
-            if keyspace_repaired {
-                repaired_keyspaces += 1;
-            }
-        }
-
-        if repaired_keyspaces > 0 {
-            let meta = self.meta_file.write();
-            write_meta_file_to_local(&self.config.dir, Bytes::from(meta)).map_err(
-                |err| -> Error { box_err!("failed to persist repaired meta_file: {:?}", err) },
-            )?;
-
-            info!(
-                "meta_file repaired for {} keyspaces, {} schemas",
-                repaired_keyspaces, repaired_schemas
-            );
-        }
-
-        Ok(())
-    }
-
-    fn read_and_validate_schema_file(
-        &self,
-        keyspace_id: u32,
-        file_id: u64,
-        keyspace_dir: &Path,
-    ) -> Result<SchemaFile> {
-        let file_path = keyspace_dir.join(format!("{:016x}.schema", file_id));
-
-        if !file_path.exists() {
-            return Err(Error::CheckError(format!(
-                "schema file not found: {}",
-                file_path.display()
-            )));
-        }
-        let fd = Arc::new(fs::File::open(&file_path)?);
-        let local_file = Arc::new(LocalFile::from_file(file_id, file_path, fd)?);
-        let schema_file = SchemaFile::open(local_file)?;
-        if schema_file.get_file_id() != file_id {
-            return Err(Error::CheckError(format!(
-                "schema file ID mismatch: expected {}, got {}",
-                file_id,
-                schema_file.get_file_id()
-            )));
-        }
-        debug!(
-            "validated schema file for keyspace {}: file_id={:016x}, version={}",
-            keyspace_id,
-            file_id,
-            schema_file.get_version()
-        );
-        Ok(schema_file)
+        Some(schemas)
     }
 }
 
-fn table_info_to_partition_sc_spec(ti: &TableInfo) -> Option<Vec<(i64, StorageClassSpec)>> {
+fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>> {
     ti.partition.as_ref().map(|p| {
         p.definitions
             .iter()
-            .map(|d| (d.id, d.storage_class_spec()))
+            .map(|d| (d.id, d.storage_class()))
             .collect::<Vec<_>>()
     })
 }
 
-fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
+fn table_info_to_schema(ti: &TableInfo) -> Schema {
     let mut builder = SchemaBufBuilder::new(ti.id);
     builder
-        .storage_class_spec(ti.storage_class_spec())
-        .partitions(table_info_to_partition_sc_spec(ti));
+        .storage_class(ti.storage_class())
+        .partitions(table_info_to_partition_sc(ti));
 
     if ti.with_columnar() {
         let ti_cols = ti.cols.as_ref().unwrap();
@@ -1325,8 +831,8 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             }
         }
         let pk_col_ids: Vec<i64> = ti_pk_cols.iter().map(|c| c.id).collect();
-        let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle)?;
-        let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle)?;
+        let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle);
+        let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle);
         columns.retain(|c| !pk_col_ids.contains(&c.get_column_id()));
         if !ti.pk_is_handle {
             // make sure the common handle columns are ordered by offset.
@@ -1348,65 +854,56 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             new_version_column_info(),
             columns,
             pk_col_ids,
-            ti.max_col_id,
             vector_indexes,
         );
     }
 
-    Ok(builder.build().into())
+    builder.build().into()
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct BlacklistKeyspace {
+struct WhiteListKeyspace {
     keyspace_ids: Vec<u32>,
 }
 
 pub struct SchemaManagerCore {
-    ctx: Arc<SchemaMgrContext>,
+    ctx: Arc<Context>,
     security_mgr: Arc<SecurityManager>,
     config: SchemaManagerConfig,
     txn_client: TxnClient,
     meta_file: MetaFile,
     id_allocator: Arc<dyn IdAllocator>,
-    blacklist_keyspaces: Option<HashSet<u32>>,
-    schema_upload_semaphore: Arc<Semaphore>,
+    whitelist_keyspaces: Option<HashSet<u32>>,
 }
 
 impl SchemaManagerCore {
     pub(crate) fn new(
-        ctx: Arc<SchemaMgrContext>,
+        ctx: Arc<Context>,
         security_mgr: Arc<SecurityManager>,
         config: SchemaManagerConfig,
         txn_client: TxnClient,
     ) -> Self {
-        let blacklist_keyspaces: Option<HashSet<u32>> =
-            (!config.blacklist_file.as_os_str().is_empty()).then(|| {
-                let data = fs::read_to_string(&config.blacklist_file).unwrap();
-                let blacklist: BlacklistKeyspace = serde_json::from_str(&data).unwrap();
-                let blacklist_keyspaces: HashSet<u32> =
-                    blacklist.keyspace_ids.iter().cloned().collect();
+        let whitelist_keyspaces: Option<HashSet<u32>> =
+            (!config.whitelist_file.as_os_str().is_empty()).then(|| {
+                let data = fs::read_to_string(&config.whitelist_file).unwrap();
+                let whitelist: WhiteListKeyspace = serde_json::from_str(&data).unwrap();
+                let whitelist_keyspaces: HashSet<u32> =
+                    whitelist.keyspace_ids.iter().cloned().collect();
                 info!(
-                    "blacklist keyspaces count: {}, keyspaces: {:?}",
-                    blacklist_keyspaces.len(),
-                    blacklist_keyspaces
+                    "whitelist keyspaces count: {}, keyspaces: {:?}",
+                    whitelist_keyspaces.len(),
+                    whitelist_keyspaces
                 );
-                blacklist_keyspaces
+                whitelist_keyspaces
             });
         let meta_file_path = config.dir.join(META_FILE_NAME);
         let meta_file = if meta_file_path.exists() {
-            MetaFile::open(LocalFile::open(0, meta_file_path, None, false).unwrap()).unwrap()
+            MetaFile::open(LocalFile::open(0, meta_file_path.as_path(), false).unwrap()).unwrap()
         } else {
             MetaFile::new()
         };
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
-        let concurrency = if config.schema_upload_concurrency > 0 {
-            config.schema_upload_concurrency
-        } else {
-            DEFAULT_SCHEMA_UPLOAD_CONCURRENCY
-        };
-        let schema_upload_semaphore = Arc::new(Semaphore::new(concurrency));
-
         let mgr = Self {
             ctx,
             security_mgr,
@@ -1414,8 +911,7 @@ impl SchemaManagerCore {
             txn_client,
             meta_file,
             id_allocator,
-            blacklist_keyspaces,
-            schema_upload_semaphore,
+            whitelist_keyspaces,
         };
 
         if !mgr.config.tikv_stores_tier.is_empty() {
@@ -1429,15 +925,15 @@ impl SchemaManagerCore {
         mgr
     }
 
-    // Return whether the keyspace_id is in the blacklist, return false if blacklist
+    // Return whether the keyspace_id is in the whitelist, return true if whitelist
     // not configured.
-    fn in_blacklist(&self, keyspace_id: u32) -> bool {
-        self.blacklist_keyspaces
+    fn in_whitelist(&self, keyspace_id: u32) -> bool {
+        self.whitelist_keyspaces
             .as_ref()
-            .map_or(false, |blacklist| blacklist.contains(&keyspace_id))
+            .map_or(true, |whitelist| whitelist.contains(&keyspace_id))
     }
 
-    pub fn get_tikv_stores(&self) -> (Vec<Store>, Vec<Store> /* stores_not_match */) {
+    fn get_tikv_stores(&self) -> (Vec<Store>, Vec<Store> /* stores_not_match */) {
         let all_stores = match get_all_stores_except_tiflash(&self.ctx.pd) {
             Ok(stores) => stores,
             Err(err) => {
@@ -1459,13 +955,7 @@ impl SchemaManagerCore {
             (all_stores, vec![])
         }
     }
-
-    pub fn get_schema_file_from_local(&self, keyspace_id: u32) -> Result<Option<SchemaFile>> {
-        read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id)
-    }
 }
-
-const SCAN_BATCH_SIZE: u32 = 4096;
 
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
@@ -1483,13 +973,14 @@ impl schema::KvScanner for SchemaManager {
             .txn_client
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
 
+        const BATCH_SIZE: u32 = 10240;
         let mut pairs = Vec::new();
         let mut current_key = start.to_vec();
 
         loop {
             let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
             let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, SCAN_BATCH_SIZE)
+                .scan(scan_range, BATCH_SIZE)
                 .await
                 .map_err(|e| e.to_string())?
                 .collect();
@@ -1504,7 +995,7 @@ impl schema::KvScanner for SchemaManager {
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
-            if batch_len < SCAN_BATCH_SIZE as usize {
+            if batch_len < BATCH_SIZE as usize {
                 // end of scan, no need to continue
                 break;
             }
@@ -1619,25 +1110,6 @@ fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>
     Ok(latest_file)
 }
 
-fn get_all_schema_files_in_order<P: AsRef<Path>>(dir_path: P) -> Result<Vec<String>> {
-    let mut files: Vec<String> = Vec::new();
-    info!(
-        "searching all schema files in order in {}",
-        dir_path.as_ref().display()
-    );
-    let entries = fs::read_dir(&dir_path)?;
-    for entry in entries {
-        let entry = entry?;
-        if let Ok(file_name) = entry.file_name().into_string() {
-            if file_name.ends_with(".schema") {
-                files.push(file_name);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
 fn merge_schema_diffs(
     mut base: BTreeMap<i64, Schema>,
     added: Vec<Schema>,
@@ -1671,13 +1143,9 @@ fn read_schema_file_from_local<P: AsRef<Path>>(
         let latest_schema_filename = latest_schema_filename.unwrap();
         u64::from_str_radix(latest_schema_filename.strip_suffix(".schema").unwrap(), 16)?
     };
-    if file_id == 0 {
-        return Ok(None);
-    }
 
     let file_path = dir.join(format!("{:016x}.schema", file_id));
-    let fd = Arc::new(fs::File::open(file_path.as_path())?);
-    let local_file = Arc::new(LocalFile::from_file(file_id, file_path, fd)?);
+    let local_file = Arc::new(LocalFile::open(file_id, file_path.as_path(), false)?);
     let file = SchemaFile::open(local_file)?;
     Ok(Some(file))
 }
@@ -1752,7 +1220,7 @@ pub async fn broadcast_schema_update_to_all_stores(
     Ok(())
 }
 
-pub async fn get_keyspace_stats_from_store(
+async fn get_keyspace_stats_from_store(
     store: &Store,
     security_mgr: Arc<SecurityManager>,
     timeout: Duration,
@@ -1768,24 +1236,6 @@ pub async fn get_keyspace_stats_from_store(
     Ok(resp)
 }
 
-fn get_stats_schema_version(keyspace_shard_stats: &[ShardStatsLite]) -> Option<i64> {
-    let mut valid_versions = keyspace_shard_stats
-        .iter()
-        .filter(|s| s.schema_version > 0)
-        .map(|s| s.schema_version);
-
-    if let Some(first_version) = valid_versions.next() {
-        if valid_versions.all(|v| v == first_version) {
-            Some(first_version)
-        } else {
-            None
-        }
-    } else {
-        // No valid schema version found, return 0.
-        Some(0)
-    }
-}
-
 #[inline]
 fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
     stores.iter().map(|s| s.get_status_address()).collect()
@@ -1798,16 +1248,24 @@ mod tests {
     use bytes::Bytes;
     use kvengine::{
         table::{
-            columnar::{new_int_handle_column_info, new_version_column_info},
+            columnar::{
+                build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+            },
             file::LocalFile,
-            schema_file::{build_schema_file, SchemaBuf},
         },
         ShardStatsLite,
     };
-    use schema::schema::StorageClassSpec;
+    use schema::schema::StorageClass;
     use tikv_util::info;
 
-    use super::*;
+    use super::{
+        read_schema_file_from_local, write_meta_file_to_local, write_schema_file_to_local,
+        META_FILE_NAME,
+    };
+    use crate::{
+        schema_manager::{find_latest_schema_file, MetaFile},
+        SchemaManager,
+    };
 
     #[test]
     fn test_find_latest_schema_file() {
@@ -1840,9 +1298,8 @@ mod tests {
                 new_version_column_info(),
                 vec![new_int_handle_column_info()],
                 vec![],
-                0,
                 vec![],
-                StorageClassSpec::default(),
+                StorageClass::default(),
                 None,
             );
             schemas.push(schema.into());
@@ -1856,9 +1313,8 @@ mod tests {
                 new_version_column_info(),
                 vec![new_int_handle_column_info()],
                 vec![],
-                0,
                 vec![],
-                StorageClassSpec::default(),
+                StorageClass::default(),
                 None,
             )
             .into(),
@@ -1896,7 +1352,7 @@ mod tests {
         let data = meta.write();
         write_meta_file_to_local(&dir, Bytes::from(data)).unwrap();
         let meta_file_path = dir.as_ref().join(META_FILE_NAME);
-        let meta_file = LocalFile::open(0, meta_file_path, None, false).unwrap();
+        let meta_file = LocalFile::open(0, &meta_file_path, false).unwrap();
         let read_meta = MetaFile::open(meta_file).unwrap();
         for i in 1..100 {
             let (file_id, schema_version) = read_meta.get_latest_file(i).unwrap();
@@ -1921,8 +1377,7 @@ mod tests {
                 total_size: 0,
                 schema_version: 1000,
                 schema_restore_version: 0,
-                write_sequence: 0,
-                storage_class_spec: Default::default(),
+                storage_class: Default::default(),
                 columnar_tables: 0,
             }
         };
@@ -1940,10 +1395,6 @@ mod tests {
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 1);
         let shard_stats = make_shard_stats(2, vec![120, 0, 0, 2], vec![120, 0, 0, 3]);
-        SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
-        assert_eq!(keyspace_stats.len(), 1);
-        let mut shard_stats = make_shard_stats(2, vec![120, 0, 0, 2], vec![120, 0, 0, 3]);
-        shard_stats.total_size = 100;
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 2);
         let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);

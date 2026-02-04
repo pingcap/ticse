@@ -4,15 +4,11 @@ use std::{path::PathBuf, sync::Arc};
 
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
-use quick_cache::sync::Cache;
 
 use crate::{
     dfs,
     ia::manager::IaManager,
-    table::{
-        columnar::ColumnarFileCache, file::File, schema_file::SchemaFile, sstable::BlockCache,
-        vector_index::VectorIndexCache,
-    },
+    table::{columnar::SchemaFile, sstable::BlockCache},
     txn_chunk_manager::TxnChunkManager,
 };
 
@@ -21,34 +17,12 @@ pub struct SnapCtx {
     pub dfs: Arc<dyn dfs::Dfs>,
     pub master_key: MasterKey,
     pub block_cache: BlockCache,
-    pub vector_index_cache: Option<VectorIndexCache>,
-    pub columnar_file_cache: Option<ColumnarFileCache>,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub prepare_type: PrepareType,
     pub read_columnar: bool,
-    pub meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
-}
-
-const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB
-
-pub fn new_meta_file_cache(capacity: u64) -> Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>> {
-    let estimated_items = (capacity / ESTIMATED_META_FILE_SIZE).max(64);
-    Arc::new(Cache::with_weighter(
-        estimated_items as usize,
-        capacity,
-        MetaFileCacheWeighter {},
-    ))
-}
-
-#[derive(Clone)]
-pub struct MetaFileCacheWeighter;
-
-impl quick_cache::Weighter<u64, Arc<dyn File>> for MetaFileCacheWeighter {
-    fn weight(&self, _: &u64, value: &Arc<dyn File>) -> u64 {
-        value.mem_size() + 8 // 8 bytes for the key
-    }
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,7 +35,7 @@ pub enum PrepareType {
 #[derive(Clone)]
 pub enum IaCtx {
     Disabled,
-    Enabled(IaManager, Arc<Vec<PathBuf>>), // (manager, meta_paths)
+    Enabled(IaManager, Arc<PathBuf>),
 }
 
 impl IaCtx {

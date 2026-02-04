@@ -78,6 +78,7 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{raw_ttl::ttl_to_expire_ts, CfName, CF_DEFAULT, CF_LOCK, CF_WRITE, DATA_CFS};
 use futures::prelude::*;
+use hex;
 use kvproto::{
     kvrpcpb::{
         ApiVersion, ChecksumAlgorithm, CommandPri, Context, GetRequest, IsolationLevel, KeyRange,
@@ -94,7 +95,8 @@ use tikv_util::{
     deadline::Deadline,
     future::try_poll,
     quota_limiter::QuotaLimiter,
-    time::{duration_to_ms, duration_to_sec, Instant, ThreadReadId},
+    time::{duration_to_sec, Instant, ThreadReadId},
+    txn_debug,
 };
 use tracker::{
     clear_tls_tracker_token, set_tls_tracker_token, with_tls_tracker, TrackedFuture, TrackerToken,
@@ -260,6 +262,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         engine: E,
         config: &Config,
         read_pool: ReadPoolHandle,
+        scheduler_pool: txn::SchedulerPool,
         lock_mgr: L,
         concurrency_manager: ConcurrencyManager,
         dynamic_switches: DynamicConfigs,
@@ -284,7 +287,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             resource_tag_factory.clone(),
             Arc::clone(&quota_limiter),
             feature_gate,
-            read_pool.clone(),
+            scheduler_pool,
         );
 
         info!("Storage started.");
@@ -591,152 +594,173 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key: Key,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
+        txn_debug!(trace_event::types::Category::ReqResp,
+            "Storage::get entry";
+            "key" => %key,
+            "start_ts" => ?start_ts,
+            "keyspace_id" => ctx.get_keyspace_id(),
+            "request_source" => %ctx.get_request_source(),
+            "region_id" => ctx.get_region_id(),
+            "peer_id" => ctx.get_peer().get_id(),
+            "term" => ctx.get_term()
+        );
+
         let stage_begin_ts = Instant::now();
         const CMD: CommandKind = CommandKind::get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
+        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+            &ctx,
+            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
+        );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
         let quota_limiter = self.quota_limiter.clone();
         let mut sample = quota_limiter.new_sample(true);
 
-        tls_collect_query(
-            ctx.get_region_id(),
-            ctx.get_peer(),
-            key.as_encoded(),
-            key.as_encoded(),
-            false,
-            QueryKind::Get,
-        );
-        self.maybe_flush_read_stats();
-
-        KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
-        SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
-            .get(priority_tag)
-            .inc();
-        let mut engine = self.engine.clone();
-        let read_pool = self.read_pool.clone();
-        let task_id = thread_rng().next_u64();
-        async move {
-            Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
-
-            let command_duration = Instant::now();
-
-            // The bypass_locks and access_locks set will be checked at most once.
-            // `TsSet::vec` is more efficient here.
-            let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
-
-            let snap_ctx = prepare_snap_ctx(
-                &ctx,
-                iter::once(&key),
-                start_ts,
-                &bypass_locks,
-                &concurrency_manager,
-                CMD,
-            )?;
-            let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
-            let is_sync = snapshot.is_sync();
-            let task = async move {
-                let begin_instant = Instant::now();
-                let stage_snap_recv_ts = begin_instant;
-                let buckets = snapshot.ext().get_buckets();
-                let mut statistics = Statistics::default();
-                let result = {
-                    let snap_store = CloudStore::new(
-                        snapshot,
-                        start_ts.into_inner(),
-                        bypass_locks,
-                        !ctx.get_not_fill_cache(),
-                    );
-                    let res = if snap_store.is_sync() {
-                        let _guard = sample.observe_cpu();
-                        snap_store.get(&key, &mut statistics)
-                    } else {
-                        let (cpu_time, res) = sample
-                            .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
-                            .await;
-                        sample.add_cpu_time(cpu_time);
-                        res
-                    };
-                    // map storage::txn::Error -> storage::Error
-                    res.map_err(Error::from).map(|r| {
-                        KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                        r
-                    })
-                };
-                metrics::tls_collect_scan_details(CMD, &statistics);
-                metrics::tls_collect_read_flow(
+        let res = self.read_pool.spawn_handle(
+            async move {
+                let stage_scheduled_ts = Instant::now();
+                tls_collect_query(
                     ctx.get_region_id(),
-                    Some(key.as_encoded()),
-                    Some(key.as_encoded()),
-                    &statistics,
-                    buckets.as_ref(),
+                    ctx.get_peer(),
+                    key.as_encoded(),
+                    key.as_encoded(),
+                    false,
+                    QueryKind::Get,
                 );
-                let now = Instant::now();
-                SCHED_PROCESSING_READ_HISTOGRAM_STATIC
-                    .get(CMD)
-                    .observe(duration_to_sec(
-                        now.saturating_duration_since(begin_instant),
-                    ));
-                SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
-                    now.saturating_duration_since(command_duration),
-                ));
 
-                let read_bytes = key.len()
-                    + result
-                        .as_ref()
-                        .unwrap_or(&None)
-                        .as_ref()
-                        .map_or(0, |v| v.len());
-                sample.add_read_bytes(read_bytes);
-                let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                if !quota_delay.is_zero() {
-                    TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+                    .get(priority_tag)
+                    .inc();
+
+                Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
+
+                let command_duration = Instant::now();
+
+                // The bypass_locks and access_locks set will be checked at most once.
+                // `TsSet::vec` is more efficient here.
+                let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+
+                let snap_ctx = prepare_snap_ctx(
+                    &ctx,
+                    iter::once(&key),
+                    start_ts,
+                    &bypass_locks,
+                    &concurrency_manager,
+                    CMD,
+                )?;
+                let snapshot =
+                    Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
+
+                {
+                    let begin_instant = Instant::now();
+                    let stage_snap_recv_ts = begin_instant;
+                    let buckets = snapshot.ext().get_buckets();
+                    let mut statistics = Statistics::default();
+                    let result = {
+                        let snap_store = CloudStore::new(
+                            snapshot,
+                            start_ts.into_inner(),
+                            bypass_locks,
+                            !ctx.get_not_fill_cache(),
+                        );
+                        let res = if snap_store.is_sync() {
+                            let _guard = sample.observe_cpu();
+                            snap_store.get(&key, &mut statistics)
+                        } else {
+                            let (cpu_time, res) = sample
+                                .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
+                                .await;
+                            sample.add_cpu_time(cpu_time);
+                            res
+                        };
+                        // map storage::txn::Error -> storage::Error
+                        res.map_err(Error::from).map(|r| {
+                            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                            r
+                        })
+                    };
+                    metrics::tls_collect_scan_details(CMD, &statistics);
+                    metrics::tls_collect_read_flow(
+                        ctx.get_region_id(),
+                        Some(key.as_encoded()),
+                        Some(key.as_encoded()),
+                        &statistics,
+                        buckets.as_ref(),
+                    );
+                    let now = Instant::now();
+                    SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                         .get(CMD)
-                        .inc_by(quota_delay.as_micros() as u64);
+                        .observe(duration_to_sec(
+                            now.saturating_duration_since(begin_instant),
+                        ));
+                    SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
+                        now.saturating_duration_since(command_duration),
+                    ));
+
+                    let read_bytes = key.len()
+                        + result
+                            .as_ref()
+                            .unwrap_or(&None)
+                            .as_ref()
+                            .map_or(0, |v| v.len());
+                    sample.add_read_bytes(read_bytes);
+                    let quota_delay = quota_limiter.consume_sample(sample, true).await;
+                    if !quota_delay.is_zero() {
+                        TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                            .get(CMD)
+                            .inc_by(quota_delay.as_micros() as u64);
+                    }
+
+                    let stage_finished_ts = Instant::now();
+                    let schedule_wait_time =
+                        stage_scheduled_ts.saturating_duration_since(stage_begin_ts);
+                    let snapshot_wait_time =
+                        stage_snap_recv_ts.saturating_duration_since(stage_scheduled_ts);
+                    let wait_wall_time =
+                        stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
+                    let process_wall_time =
+                        stage_finished_ts.saturating_duration_since(stage_snap_recv_ts);
+                    let latency_stats = StageLatencyStats {
+                        schedule_wait_time_ns: schedule_wait_time.as_nanos() as u64,
+                        snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
+                        wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
+                        process_wall_time_ns: process_wall_time.as_nanos() as u64,
+                    };
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.read_pool_schedule_wait_nanos =
+                            schedule_wait_time.as_nanos() as u64;
+                    });
+                    txn_debug!(trace_event::types::Category::ReqResp,
+                        "Storage::get result";
+                        "key" => %key,
+                        "start_ts" => ?start_ts,
+                        "keyspace_id" => ctx.get_keyspace_id(),
+                        "request_source" => %ctx.get_request_source(),
+                        "region_id" => ctx.get_region_id(),
+                        "peer_id" => ctx.get_peer().get_id(),
+                        "term" => ctx.get_term(),
+                        "result" => ?result.as_ref().map(|v| v.as_ref().map(|val| log_wrappers::Value::value(val)))
+                    );
+                    Ok((
+                        result?,
+                        KvGetStatistics {
+                            stats: statistics,
+                            latency_stats,
+                        },
+                    ))
                 }
-
-                let stage_finished_ts = Instant::now();
-                let snapshot_wait_time =
-                    stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let wait_wall_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let process_wall_time =
-                    stage_finished_ts.saturating_duration_since(stage_snap_recv_ts);
-                let latency_stats = StageLatencyStats {
-                    schedule_wait_time_ms: 0,
-                    snapshot_wait_time_ms: duration_to_ms(snapshot_wait_time),
-                    wait_wall_time_ms: duration_to_ms(wait_wall_time),
-                    process_wall_time_ms: duration_to_ms(process_wall_time),
-                };
-                Ok((
-                    result?,
-                    KvGetStatistics {
-                        stats: statistics,
-                        latency_stats,
-                    },
-                ))
-            };
-            if is_sync {
-                task.await
-            } else {
-                read_pool
-                    .spawn_handle(task, priority, task_id)
-                    .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
-                    .await?
             }
-        }
-    }
-
-    fn maybe_flush_read_stats(&self) {
-        if let Some(read_stats) = tls_maybe_take_read_stats() {
-            let _ = self.read_pool.spawn(
-                async move {
-                    tls_merge_read_stats(read_stats);
-                },
-                CommandPri::Normal,
-                thread_rng().next_u64(),
-            );
+            .in_resource_metering_tag(resource_tag),
+            priority,
+            thread_rng().next_u64(),
+        );
+        async move {
+            res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
+                .await?
         }
     }
 
@@ -954,6 +978,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         keys: Vec<Key>,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
+        let keys_count = keys.len();
+        txn_debug!(trace_event::types::Category::ReqResp,
+            "Storage::batch_get entry";
+            "keys_count" => keys_count,
+            "start_ts" => ?start_ts,
+            "region_id" => ctx.get_region_id(),
+            "peer_id" => ctx.get_peer().get_id(),
+            "term" => ctx.get_term()
+        );
+
         let stage_begin_ts = Instant::now();
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
@@ -1100,11 +1134,27 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             schedule_wait_time.as_nanos() as u64;
                     });
                     let latency_stats = StageLatencyStats {
-                        schedule_wait_time_ms: duration_to_ms(schedule_wait_time),
-                        snapshot_wait_time_ms: duration_to_ms(snapshot_wait_time),
-                        wait_wall_time_ms: duration_to_ms(wait_wall_time),
-                        process_wall_time_ms: duration_to_ms(process_wall_time),
+                        schedule_wait_time_ns: schedule_wait_time.as_nanos() as u64,
+                        snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
+                        wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
+                        process_wall_time_ns: process_wall_time.as_nanos() as u64,
                     };
+                    txn_debug!(trace_event::types::Category::ReqResp,
+                        "Storage::batch_get result";
+                        "keys_count" => keys_count,
+                        "start_ts" => ?start_ts,
+                        "region_id" => ctx.get_region_id(),
+                        "peer_id" => ctx.get_peer().get_id(),
+                        "term" => ctx.get_term(),
+                        "result" => ?result.as_ref().map(|pairs| {
+                            pairs.iter().map(|r| {
+                                match r {
+                                    Ok((key, value)) => format!("{}:{}", hex::encode(key), hex::encode(value)),
+                                    Err(e) => format!("Error: {}", e)
+                                }
+                            }).collect::<Vec<_>>()
+                        }).map_err(|e| format!("{:?}", e))
+                    );
                     Ok((
                         result?,
                         KvGetStatistics {
@@ -1142,6 +1192,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key_only: bool,
         reverse_scan: bool,
     ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
+        let start_key_clone = start_key.clone();
+        let end_key_clone = end_key.clone();
+        txn_debug!(trace_event::types::Category::ReqResp,
+            "Storage::scan entry";
+            "start_key" => ?start_key,
+            "end_key" => ?end_key,
+            "limit" => limit,
+            "start_ts" => ?start_ts,
+            "key_only" => key_only,
+            "reverse_scan" => reverse_scan,
+            "region_id" => ctx.get_region_id(),
+            "peer_id" => ctx.get_peer().get_id(),
+            "term" => ctx.get_term()
+        );
+
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1199,7 +1264,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 // Update max_ts and check the in-memory lock table before getting the snapshot
                 if !ctx.get_stale_read() {
-                    concurrency_manager.update_max_ts(start_ts);
+                    concurrency_manager
+                        .update_max_ts(start_ts, "scan")
+                        .map_err(txn::Error::from)?;
                 }
                 if need_check_locks(ctx.get_isolation_level()) {
                     let begin_instant = Instant::now();
@@ -1291,15 +1358,40 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         now.saturating_duration_since(command_duration),
                     ));
 
-                    res.map_err(Error::from).map(|results| {
-                        KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
-                            .get(CMD)
-                            .observe(results.len() as f64);
-                        results
+                    let final_results = res.map_err(Error::from).map(|results| {
+                        let result_count = results.len();
+                        let final_results: Vec<Result<KvPair>> = results
                             .into_iter()
                             .map(|x| x.map_err(Error::from))
-                            .collect()
-                    })
+                            .collect();
+                        KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
+                            .get(CMD)
+                            .observe(result_count as f64);
+                        final_results
+                    });
+
+                    txn_debug!(trace_event::types::Category::ReqResp,
+                        "Storage::scan result";
+                        "start_key" => ?start_key_clone,
+                        "end_key" => ?end_key_clone,
+                        "limit" => limit,
+                        "start_ts" => ?start_ts,
+                        "key_only" => key_only,
+                        "reverse_scan" => reverse_scan,
+                        "region_id" => ctx.get_region_id(),
+                        "peer_id" => ctx.get_peer().get_id(),
+                        "term" => ctx.get_term(),
+                        "result" => ?final_results.as_ref().map(|pairs| {
+                            pairs.iter().map(|r| {
+                                match r {
+                                    Ok((key, value)) => Ok((log_wrappers::Value::key(key), log_wrappers::Value::value(value))),
+                                    Err(e) => Err(e)
+                                }
+                            }).collect::<Vec<_>>()
+                        }).map_err(|e| format!("{:?}", e))
+                    );
+
+                    final_results
                 }
             }
             .in_resource_metering_tag(resource_tag),
@@ -1321,6 +1413,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         end_key: Option<Key>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<LockInfo>>> {
+        txn_debug!(trace_event::types::Category::ReqResp,
+            "Storage::scan_lock entry";
+            "max_ts" => ?max_ts,
+            "start_key" => ?start_key,
+            "end_key" => ?end_key,
+            "limit" => limit,
+            "region_id" => ctx.get_region_id(),
+            "peer_id" => ctx.get_peer().get_id(),
+            "term" => ctx.get_term()
+        );
+
         const CMD: CommandKind = CommandKind::scan_lock;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1369,7 +1472,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 let command_duration = Instant::now();
 
-                concurrency_manager.update_max_ts(max_ts);
+                concurrency_manager
+                    .update_max_ts(max_ts, "scan_lock")
+                    .map_err(txn::Error::from)?;
                 let begin_instant = Instant::now();
                 // TODO: Though it's very unlikely to find a conflicting memory lock here, it's
                 // not a good idea to return an error to the client, making the GC fail. A
@@ -1405,7 +1510,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 let snapshot =
                     Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
-                Self::with_perf_context(CMD, || {
+                let result = Self::with_perf_context(CMD, || {
                     let begin_instant = Instant::now();
                     let mut statistics = Statistics::default();
                     let buckets = snapshot.ext().get_buckets();
@@ -1449,7 +1554,27 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ));
 
                     Ok(locks)
-                })
+                });
+
+                txn_debug!(trace_event::types::Category::ReqResp,
+                    "Storage::scan_lock result";
+                    "max_ts" => ?max_ts,
+                    "start_key" => ?start_key,
+                    "end_key" => ?end_key,
+                    "limit" => limit,
+                    "region_id" => ctx.get_region_id(),
+                    "peer_id" => ctx.get_peer().get_id(),
+                    "term" => ctx.get_term(),
+                    "result" => ?result.as_ref().map(|locks| {
+                        locks.iter().map(|lock| {
+                            format!("key:{},lock_type:{:?},ts:{}",
+                                log_wrappers::Value::key(&lock.key),
+                                lock.lock_type,
+                                lock.lock_version)
+                        }).collect::<Vec<_>>()
+                    }).map_err(|e| format!("{:?}", e))
+                );
+                result
             }
             .in_resource_metering_tag(resource_tag),
             priority,
@@ -2938,7 +3063,11 @@ fn prepare_snap_ctx<'a>(
 ) -> Result<SnapContext<'a>> {
     // Update max_ts and check the in-memory lock table before getting the snapshot
     if !pb_ctx.get_stale_read() {
-        concurrency_manager.update_max_ts(start_ts);
+        concurrency_manager
+            .update_max_ts(start_ts, || {
+                format!("prepare_snap_ctx-{}-{}", cmd, start_ts)
+            })
+            .map_err(txn::Error::from)?;
     }
     fail_point!("before-storage-check-memory-locks");
     let isolation_level = pb_ctx.get_isolation_level();
@@ -3074,8 +3203,10 @@ impl<E: Engine> Engine for TxnTestEngine<E> {
         batch: WriteData,
         subscribed: u8,
         on_applied: Option<OnAppliedCb>,
+        tracker: Option<TrackerToken>,
     ) -> Self::WriteRes {
-        self.engine.async_write(ctx, batch, subscribed, on_applied)
+        self.engine
+            .async_write(ctx, batch, subscribed, on_applied, tracker)
     }
 }
 
@@ -3207,10 +3338,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             None
         };
 
+        let read_pool_handle = ReadPool::from(read_pool).handle();
         Storage::from_engine(
             self.engine,
             &self.config,
-            ReadPool::from(read_pool).handle(),
+            read_pool_handle.clone(),
+            txn::SchedulerPool::Merged(read_pool_handle),
             self.lock_mgr,
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
@@ -3237,10 +3370,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             engine.clone(),
         );
 
+        let read_pool_handle = ReadPool::from(read_pool).handle();
         Storage::from_engine(
             engine,
             &self.config,
-            ReadPool::from(read_pool).handle(),
+            read_pool_handle.clone(),
+            txn::SchedulerPool::Merged(read_pool_handle),
             self.lock_mgr,
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
@@ -3582,7 +3717,15 @@ pub mod test_util {
 
     pub fn latest_feature_gate() -> FeatureGate {
         let feature_gate = FeatureGate::default();
-        feature_gate.set_version(env!("CARGO_PKG_VERSION")).unwrap();
+        feature_gate
+            .set_version(crate::tikv_build_version())
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to set feature gate version to {}: {}",
+                    crate::tikv_build_version(),
+                    e
+                )
+            });
         feature_gate
     }
 
@@ -3688,6 +3831,7 @@ mod tests {
                 commands,
                 commands::{AcquirePessimisticLock, Prewrite},
                 tests::must_rollback,
+                txn_status_cache::TxnStatusCache,
                 Error as TxnError, ErrorInner as TxnErrorInner,
             },
             types::{PessimisticLockKeyResult, PessimisticLockResults},
@@ -3719,6 +3863,7 @@ mod tests {
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     raw_ext: None,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
                 },
             )
             .unwrap();
@@ -9586,7 +9731,7 @@ mod tests {
             .build()
             .unwrap();
         let cm = storage.concurrency_manager.clone();
-        cm.update_max_ts(10.into());
+        cm.update_max_ts(10.into(), "").unwrap();
 
         // Optimistic prewrite
         let (tx, rx) = channel();
@@ -9635,7 +9780,7 @@ mod tests {
             .unwrap();
         rx.recv().unwrap();
 
-        cm.update_max_ts(1000.into());
+        cm.update_max_ts(1000.into(), "").unwrap();
 
         let (tx, rx) = channel();
         storage
@@ -10721,5 +10866,526 @@ mod tests {
             .unwrap();
         // Prewrite still succeeds
         rx.recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_prewrite_cached_committed_transaction_do_not_skip_constraint_check() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let cm = storage.concurrency_manager.clone();
+        let k1 = Key::from_raw(b"k1");
+        let pk = b"pk";
+        // Simulate the case that the current TiKV instance have a non-unique
+        // index key of a pessimistic transaction. It won't be pessimistic
+        // locked, and prewrite skips constraint checks.
+        // Simulate the case that a prewrite is performed twice, with async
+        // commit enabled, and max_ts changes when the second request arrives.
+
+        // A retrying prewrite request arrives.
+        cm.update_max_ts(20.into(), "test").unwrap();
+        let mut ctx = Context::default();
+        ctx.set_is_retry_request(true);
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::new(
+                    vec![(
+                        Mutation::make_put(k1.clone(), b"v".to_vec()),
+                        SkipPessimisticCheck,
+                    )],
+                    pk.to_vec(),
+                    10.into(),
+                    3000,
+                    10.into(),
+                    1,
+                    11.into(),
+                    0.into(),
+                    Some(vec![]),
+                    false,
+                    AssertionLevel::Off,
+                    ctx,
+                ),
+                Box::new(move |res| {
+                    tx.send(res).unwrap();
+                }),
+            )
+            .unwrap();
+
+        let res = rx.recv().unwrap().unwrap();
+        assert_eq!(res.min_commit_ts, 21.into());
+
+        // Commit it.
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    vec![k1.clone()],
+                    10.into(),
+                    21.into(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        // The txn's status is cached
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(10.into())
+                .unwrap(),
+            21.into()
+        );
+
+        // Check committed; push max_ts to 30
+        assert_eq!(
+            block_on(storage.get(Context::default(), k1.clone(), 30.into()))
+                .unwrap()
+                .0,
+            Some(b"v".to_vec())
+        );
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::new(
+                    vec![(
+                        Mutation::make_put(k1.clone(), b"v".to_vec()),
+                        SkipPessimisticCheck,
+                    )],
+                    pk.to_vec(),
+                    10.into(),
+                    3000,
+                    10.into(),
+                    1,
+                    11.into(),
+                    0.into(),
+                    Some(vec![]),
+                    false,
+                    AssertionLevel::Off,
+                    Context::default(),
+                ),
+                Box::new(move |res| {
+                    tx.send(res).unwrap();
+                }),
+            )
+            .unwrap();
+        let res = rx.recv().unwrap().unwrap();
+        assert_eq!(res.min_commit_ts, 21.into());
+
+        // Key must not be locked.
+        assert_eq!(
+            block_on(storage.get(Context::default(), k1, 50.into()))
+                .unwrap()
+                .0,
+            Some(b"v".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_updating_txn_status_cache() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let cm = storage.concurrency_manager.clone();
+
+        // Commit
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::new(
+                    vec![(
+                        Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec()),
+                        SkipPessimisticCheck,
+                    )],
+                    b"k1".to_vec(),
+                    10.into(),
+                    3000,
+                    10.into(),
+                    1,
+                    11.into(),
+                    0.into(),
+                    Some(vec![]),
+                    false,
+                    AssertionLevel::Off,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(10.into())
+                .is_none()
+        );
+
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    vec![Key::from_raw(b"k1")],
+                    10.into(),
+                    20.into(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(10.into())
+                .unwrap(),
+            20.into()
+        );
+
+        // Unsuccessful commit won't update cache
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    vec![Key::from_raw(b"k2")],
+                    30.into(),
+                    40.into(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_fail_callback(tx, 0, |_| ()),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(30.into())
+                .is_none()
+        );
+
+        // 1PC update
+        let (tx, rx) = channel();
+        cm.update_max_ts(59.into(), "test").unwrap();
+        storage
+            .sched_txn_command(
+                Prewrite::new(
+                    vec![Mutation::make_put(Key::from_raw(b"k3"), b"v3".to_vec())],
+                    b"k3".to_vec(),
+                    50.into(),
+                    3000,
+                    false,
+                    1,
+                    51.into(),
+                    0.into(),
+                    Some(vec![]),
+                    true,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                ),
+                Box::new(move |res| {
+                    tx.send(res).unwrap();
+                }),
+            )
+            .unwrap();
+        let res = rx.recv().unwrap().unwrap();
+        assert_eq!(res.one_pc_commit_ts, 60.into());
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(50.into())
+                .unwrap(),
+            60.into()
+        );
+
+        // Resolve lock commit
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                Prewrite::new(
+                    vec![Mutation::make_put(Key::from_raw(b"k4"), b"v4".to_vec())],
+                    b"pk".to_vec(),
+                    70.into(),
+                    3000,
+                    false,
+                    1,
+                    0.into(),
+                    0.into(),
+                    None,
+                    false,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        storage
+            .sched_txn_command(
+                commands::ResolveLockReadPhase::new(
+                    vec![(TimeStamp::from(70), TimeStamp::from(80))]
+                        .into_iter()
+                        .collect(),
+                    None,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(70.into())
+                .unwrap(),
+            80.into()
+        );
+
+        // Resolve lock lite
+        storage
+            .sched_txn_command(
+                Prewrite::new(
+                    vec![Mutation::make_put(Key::from_raw(b"k5"), b"v5".to_vec())],
+                    b"pk".to_vec(),
+                    90.into(),
+                    3000,
+                    false,
+                    1,
+                    0.into(),
+                    0.into(),
+                    None,
+                    false,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        storage
+            .sched_txn_command(
+                commands::ResolveLockLite::new(
+                    90.into(),
+                    100.into(),
+                    vec![Key::from_raw(b"k5")],
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(90.into())
+                .unwrap(),
+            100.into()
+        );
+
+        // CheckTxnStatus: uncommitted transaction
+        storage
+            .sched_txn_command(
+                commands::CheckTxnStatus::new(
+                    Key::from_raw(b"k1"),
+                    9.into(),
+                    110.into(),
+                    110.into(),
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(9.into())
+                .is_none()
+        );
+
+        // CheckTxnStatus: committed transaction
+        storage.sched.get_txn_status_cache().remove(10.into());
+        storage
+            .sched_txn_command(
+                commands::CheckTxnStatus::new(
+                    Key::from_raw(b"k1"),
+                    10.into(),
+                    110.into(),
+                    110.into(),
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(10.into())
+                .unwrap(),
+            20.into()
+        );
+
+        // CheckSecondaryLocks: uncommitted transaction
+        storage
+            .sched_txn_command(
+                Prewrite::new(
+                    vec![Mutation::make_put(Key::from_raw(b"k6"), b"v6".to_vec())],
+                    b"pk".to_vec(),
+                    120.into(),
+                    3000,
+                    false,
+                    1,
+                    0.into(),
+                    0.into(),
+                    Some(vec![]),
+                    false,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        // Lock exists but the transaction status is still unknown
+        storage
+            .sched_txn_command(
+                commands::CheckSecondaryLocks::new(
+                    vec![Key::from_raw(b"k6")],
+                    120.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(120.into())
+                .is_none()
+        );
+
+        // One of the lock doesn't exist so the transaction becomes rolled-back status.
+        storage
+            .sched_txn_command(
+                commands::CheckSecondaryLocks::new(
+                    vec![Key::from_raw(b"k6"), Key::from_raw(b"k7")],
+                    120.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(120.into())
+                .is_none()
+        );
+
+        // CheckSecondaryLocks: committed transaction
+        storage
+            .sched_txn_command(
+                Prewrite::new(
+                    vec![
+                        Mutation::make_put(Key::from_raw(b"k8"), b"v8".to_vec()),
+                        Mutation::make_put(Key::from_raw(b"k9"), b"v9".to_vec()),
+                    ],
+                    b"pk".to_vec(),
+                    130.into(),
+                    3000,
+                    false,
+                    1,
+                    0.into(),
+                    0.into(),
+                    Some(vec![]),
+                    false,
+                    AssertionLevel::Off,
+                    vec![],
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        // Commit one of the key
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    vec![Key::from_raw(b"k9")],
+                    130.into(),
+                    140.into(),
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .remove(130.into())
+                .unwrap(),
+            140.into()
+        );
+
+        storage
+            .sched_txn_command(
+                commands::CheckSecondaryLocks::new(
+                    vec![Key::from_raw(b"k8"), Key::from_raw(b"k9")],
+                    130.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        assert_eq!(
+            storage
+                .sched
+                .get_txn_status_cache()
+                .get_no_promote(130.into())
+                .unwrap(),
+            140.into()
+        );
     }
 }

@@ -4,23 +4,22 @@ use std::{
     cmp,
     collections::HashMap,
     convert::Infallible,
-    fs,
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::SeekFrom,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context};
+use bytes::Buf;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use engine_traits::ListObjectContent;
-use file_system::{IoOp, IoRateLimitMode, IoRateLimiter, IoType};
+use filetime::FileTime;
 use futures::{future::ok, StreamExt, TryStreamExt};
 use glob::glob;
 use hyper::{
@@ -30,28 +29,30 @@ use hyper::{
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
 use kvengine::dfs::{CommonPrefix, DFSConfig, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
+use rand::Rng;
 use regex::Regex;
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
-use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use tokio::{
+    fs,
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    runtime::Runtime,
+    sync::oneshot,
+    task::JoinHandle,
+};
 use url::form_urlencoded;
 
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
 
-const OSS_SERVER_THREADS: usize = 64; // It's large as we are using sync io.
-
-const READ_IO_TYPE: IoType = IoType::ForegroundRead;
-const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
-
 struct ServiceContext {
     store_path: PathBuf,
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
-    read_limiter: Arc<IoRateLimiter>,
-    write_limiter: Arc<IoRateLimiter>,
+    as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl ServiceContext {
@@ -100,6 +101,14 @@ impl ServiceContext {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
     }
+
+    fn maybe_override_mtime(&self, file_path: &Path) -> Result<()> {
+        if let Some(as_if_date) = *self.as_if_date.lock().unwrap() {
+            let file_time = FileTime::from_system_time(as_if_date.into());
+            filetime::set_file_mtime(file_path, file_time)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct ObjectStorageService {
@@ -111,14 +120,13 @@ pub struct ObjectStorageService {
     runtime: Runtime,
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
-    read_limiter: Arc<IoRateLimiter>,
-    write_limiter: Arc<IoRateLimiter>,
+    as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl ObjectStorageService {
     pub fn new(store_path: impl Into<PathBuf>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(OSS_SERVER_THREADS)
+            .worker_threads(4)
             .enable_all()
             .thread_name("oss")
             .build()
@@ -132,8 +140,7 @@ impl ObjectStorageService {
             runtime,
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
-            read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
-            write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
+            as_if_date: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -151,36 +158,72 @@ impl ObjectStorageService {
             .insert(keyword.to_string(), delay.as_millis() as u64);
     }
 
-    // Set rate as `0` to disable rate limit.
-    pub fn set_max_read_bytes_per_sec(&self, rate: usize) {
-        self.read_limiter.set_io_rate_limit(rate);
+    pub fn set_as_if_date(&self, as_if_date: Option<DateTime<Utc>>) {
+        let mut guard = self.as_if_date.lock().unwrap();
+        *guard = as_if_date;
     }
 
-    // Set rate as `0` to disable rate limit.
-    pub fn set_max_write_bytes_per_sec(&self, rate: usize) {
-        self.write_limiter.set_io_rate_limit(rate);
-    }
+    /// Remove objects under `prefix` whose modified time is older than
+    /// `expire_dur`.
+    ///
+    /// The current time is anchored to `as_if_date` if it is set; otherwise it
+    /// falls back to `Utc::now()`. Returns the number of removed objects.
+    pub fn expire_path(&self, prefix: &str, expire_dur: Duration) -> Result<usize> {
+        let root = self
+            .store_path
+            .join(prefix.trim_start_matches('/'))
+            .to_path_buf();
 
-    pub fn read_limiter(&self) -> Arc<IoRateLimiter> {
-        self.read_limiter.clone()
-    }
+        if !root.exists() {
+            return Ok(0);
+        }
 
-    pub fn write_limiter(&self) -> Arc<IoRateLimiter> {
-        self.write_limiter.clone()
-    }
+        let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
+        let expire = chrono::Duration::from_std(expire_dur)
+            .unwrap_or_else(|_| chrono::Duration::max_value());
 
-    pub fn read_bytes_stats(&self) -> usize {
-        self.read_limiter
-            .statistics()
-            .unwrap()
-            .fetch(READ_IO_TYPE, IoOp::Read)
-    }
+        let mut removed = 0usize;
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path)? {
+                    stack.push(entry?.path());
+                }
+                continue;
+            }
 
-    pub fn written_bytes_stats(&self) -> usize {
-        self.write_limiter
-            .statistics()
-            .unwrap()
-            .fetch(WRITE_IO_TYPE, IoOp::Write)
+            let metadata = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    debug!("skip path metadata error"; "path" => %path.display(), "error" => %e);
+                    continue;
+                }
+            };
+
+            let modified = match metadata.modified() {
+                Ok(m) => m,
+                Err(e) => {
+                    debug!("skip path get mtime error"; "path" => %path.display(), "error" => %e);
+                    continue;
+                }
+            };
+
+            let modified: DateTime<Utc> = modified.into();
+            let age = now.signed_duration_since(modified);
+            if age >= expire {
+                match std::fs::remove_file(&path) {
+                    Ok(_) => {
+                        removed += 1;
+                        debug!("expired object removed"; "path" => %path.display());
+                    }
+                    Err(e) => {
+                        error!("failed to remove expired object"; "path" => %path.display(), "error" => %e);
+                    }
+                }
+            }
+        }
+
+        Ok(removed)
     }
 
     fn make_file_path(store_path: &Path, uri: &str) -> PathBuf {
@@ -191,11 +234,6 @@ impl ObjectStorageService {
         ctx: Arc<ServiceContext>,
         req: Request<Body>,
     ) -> Result<Response<Body>> {
-        lazy_static::lazy_static! {
-            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
-        }
-
-        let start_time = Instant::now_coarse();
         let (parts, mut body) = req.into_parts();
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let parent = file_path
@@ -210,15 +248,15 @@ impl ObjectStorageService {
             parent.to_path_buf().join(format!(
                 "{}.{}.tmp",
                 file_name,
-                TMP_ID.fetch_add(1, Ordering::Relaxed)
+                rand::thread_rng().gen::<u16>()
             ))
         };
 
         ctx.do_delay().await;
         ctx.do_put_delay(parts.uri.path()).await;
 
-        fs::create_dir_all(parent).context("create_dir")?;
-        let mut file = File::create(&tmp_file_path).context("create")?;
+        fs::create_dir_all(parent).await?;
+        let mut file = File::create(&tmp_file_path).await?;
         debug!(
             "handle_put_object: ready to save object, store_path: {:?}, file_path: {}, tmp_file_path: {}",
             ctx.store_path,
@@ -226,33 +264,23 @@ impl ObjectStorageService {
             tmp_file_path.to_str().unwrap()
         );
 
-        let mut total_len = 0;
         while let Some(chunk) = body.next().await {
-            let chunk = chunk?;
-            let mut remains = chunk.len();
-            total_len += remains;
-            let mut pos = 0;
-            while remains > 0 {
-                let allowed = ctx
-                    .write_limiter
-                    .async_request(WRITE_IO_TYPE, IoOp::Write, remains)
-                    .await;
-                file.write_all(&chunk.slice(pos..pos + allowed))
-                    .context("write_all")?;
-                pos += allowed;
-                remains -= allowed;
-            }
+            file.write_all(chunk?.chunk()).await?;
         }
+        file.sync_all().await?;
+        let len = file.metadata().await?.len();
         drop(file);
-        fs::rename(&tmp_file_path, &file_path).context("rename")?;
+        fs::rename(&tmp_file_path, &file_path).await?;
+        ctx.maybe_override_mtime(&file_path)?;
+        // sync_dir, see `file_system::sync_dir`
+        File::open(parent).await?.sync_all().await?;
 
         info!(
-            "handle_put_object: object save succeed, local file: {}, len: {}, takes: {:?}",
+            "handle_put_object: object save succeed, local file: {}, len: {}",
             file_path.to_str().unwrap(),
-            total_len,
-            start_time.saturating_elapsed()
+            len
         );
-        let resp = Response::new(Body::from(format!("file length {}", total_len)));
+        let resp = Response::new(Body::from(format!("file length {}", len)));
         Ok(resp)
     }
 
@@ -299,8 +327,15 @@ impl ObjectStorageService {
             "handle_head_object: file_path {}",
             file_path.to_str().unwrap()
         );
-        let res = match fs::metadata(file_path.to_str().unwrap()) {
-            Ok(_) => Response::new(Body::empty()),
+        let res = match fs::metadata(file_path.to_str().unwrap()).await {
+            Ok(meta) => Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&meta.len().to_string()).unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
             Err(_) => {
                 info!("handle_get_object: path not found: {}", parts.uri.path());
                 Self::not_found()
@@ -319,7 +354,7 @@ impl ObjectStorageService {
             "handle_delete_object: file_path {}",
             file_path.to_str().unwrap()
         );
-        let res = match fs::remove_file(file_path.to_str().unwrap()) {
+        let res = match fs::remove_file(file_path.to_str().unwrap()).await {
             Ok(_) => Response::new(Body::empty()),
             Err(_) => {
                 info!("handle_get_object: path not found: {}", parts.uri.path());
@@ -333,18 +368,30 @@ impl ObjectStorageService {
         ctx: Arc<ServiceContext>,
         req: Request<Body>,
     ) -> Result<Response<Body>> {
-        let start_time = Instant::now_coarse();
         let (parts, _) = req.into_parts();
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
             return Ok(Self::bad_request("bad range".to_string()));
         };
-        let res = if let Ok(mut file) = File::open(&file_path) {
+        let res = if let Ok(mut file) = File::open(&file_path).await {
             ctx.do_delay().await;
 
-            let file_len = file.metadata().context("metadata")?.len();
-            let (start, end, content_range) = match (start, end) {
-                (None, None) => (0, file_len, None),
+            let file_len = file.metadata().await.context("metadata")?.len();
+            info!(
+                "handle_get_object: file_path {}, len {}, range [{:?}, {:?})",
+                file_path.to_str().unwrap(),
+                file_len,
+                start,
+                end
+            );
+
+            let (body, content_range) = match (start, end) {
+                (None, None) => {
+                    let mut buf = Vec::with_capacity(file_len as usize);
+                    let read_len = file.read_to_end(&mut buf).await.context("read_to_end")?;
+                    assert_eq!(read_len, file_len as usize);
+                    (Body::from(buf), None)
+                }
                 (start, end) => {
                     let (start, end) = match (start, end) {
                         (Some(s), Some(e)) => (s, cmp::min(e, file_len)),
@@ -354,51 +401,32 @@ impl ObjectStorageService {
                     };
 
                     if start >= end {
-                        // Note: S3 accept "start >= end" and return the whole object. We are
-                        // stricter here.
+                        // Note: S3 accept "start >= end" and return the whole object. We are more
+                        // strict here.
                         return Ok(Self::bad_request(format!(
                             "invalid range: [{}, {})",
                             start, end
                         )));
                     }
 
+                    file.seek(SeekFrom::Start(start)).await.context("seek")?;
+                    let read_total = end - start;
+                    let mut buf = vec![0; read_total as usize];
+                    file.read_exact(buf.as_mut_slice())
+                        .await
+                        .context("read_exact")?;
+
                     // Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range.
                     let range_resp = format!("bytes {start}-{end}/{file_len}");
-                    (start, end, Some(range_resp))
+
+                    (Body::from(buf), Some(range_resp))
                 }
             };
-
-            if start > 0 {
-                file.seek(SeekFrom::Start(start)).context("seek")?;
-            }
-            let mut remains = (end - start) as usize;
-            let mut pos = 0;
-            let mut buf = vec![0; remains];
-            while remains > 0 {
-                let allowed = ctx
-                    .read_limiter
-                    .async_request(READ_IO_TYPE, IoOp::Read, remains)
-                    .await;
-                file.read_exact(&mut buf[pos..pos + allowed])
-                    .context("read_exact")?;
-                pos += allowed;
-                remains -= allowed;
-            }
-
-            info!(
-                "handle_get_object: file_path {}, len {}, range [{:?}, {:?}), takes {:?}",
-                file_path.to_str().unwrap(),
-                file_len,
-                start,
-                end,
-                start_time.saturating_elapsed()
-            );
-
             let mut resp = Response::builder();
             if let Some(content_range) = content_range {
                 resp = resp.header("Content-Range", content_range);
             }
-            resp.status(StatusCode::OK).body(Body::from(buf)).unwrap()
+            resp.status(StatusCode::OK).body(body).unwrap()
         } else {
             info!("handle_get_object: path not found: {}", parts.uri.path());
             Self::not_found()
@@ -448,16 +476,26 @@ impl ObjectStorageService {
             .to_str()
             .unwrap();
         let target = parts.uri.path().strip_prefix('/').unwrap();
-        if copy_source != target {
-            return Err(anyhow!(
-                "support copy from same source only, source {}, target {}",
-                copy_source,
-                target
-            ));
-        }
-
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
+
+        if copy_source != target {
+            let source = Self::make_file_path(&ctx.store_path, &format!("/{}", copy_source));
+            let parent = file_path.parent().unwrap();
+            info!("moving local file"; "copy_source" => copy_source, "target" => target,
+                "file_path" => %file_path.display(), "source" => %source.display());
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+            std::fs::copy(&source, &file_path).with_context(|| {
+                format!(
+                    "Failed to copy file from {} to {}",
+                    source.display(),
+                    file_path.display(),
+                )
+            })?;
+        }
+
+        ctx.maybe_override_mtime(&file_path)?;
 
         let tagging_directive = parts
             .headers
@@ -687,8 +725,7 @@ impl ObjectStorageService {
             tagging: Default::default(),
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
-            read_limiter: self.read_limiter.clone(),
-            write_limiter: self.write_limiter.clone(),
+            as_if_date: self.as_if_date.clone(),
         });
         let make_svc = make_service_fn(move |_conn| {
             let ctx = ctx.clone();
@@ -787,13 +824,16 @@ pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::FileExt;
+    use std::{
+        io::{Read, Seek},
+        os::unix::fs::FileExt,
+    };
 
     use bytes::Bytes;
-    use futures::future::join_all;
+    use chrono::TimeZone;
     use kvengine::{
         dfs,
-        dfs::{DFSConnOptions, Dfs, FileType, Options, S3Fs},
+        dfs::{Dfs, FileType, Options, S3Fs},
     };
     use rand::prelude::*;
     use tempfile::tempfile;
@@ -821,9 +861,6 @@ mod tests {
         let mut oss = ObjectStorageService::new(base_dir.path());
         oss.start_server();
 
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-
         let s3fs = S3Fs::new(
             "oss_test".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
@@ -831,21 +868,14 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            DFSConnOptions::default(),
         );
 
         let runtime = s3fs.get_runtime();
         let mut rng = rand::thread_rng();
-        let mut file_ids = collections::HashSet::default();
         let mut handles = Vec::with_capacity(TEST_COUNT);
         for idx in 0..TEST_COUNT {
             let options = Options::default();
-            let file_id = loop {
-                let file_id = rng.gen::<u32>() as u64;
-                if file_ids.insert(file_id) {
-                    break file_id;
-                }
-            };
+            let file_id = rng.gen::<u32>() as u64;
             let write_data = {
                 let mut buf = [0u8; TEST_DATA_SIZE];
                 rng.fill(&mut buf);
@@ -923,6 +953,81 @@ mod tests {
     }
 
     #[test]
+    fn test_oss_as_if_date_and_expire() {
+        test_util::init_log_for_test();
+
+        let base_dir = tempfile::Builder::new()
+            .prefix("test_oss_as_if_date_")
+            .tempdir()
+            .unwrap();
+
+        let mut oss = ObjectStorageService::new(base_dir.path());
+        let create_date = Utc.with_ymd_and_hms(2020, 1, 2, 3, 4, 5).single().unwrap();
+        oss.set_as_if_date(Some(create_date));
+        oss.start_server();
+
+        let bucket = "bkt";
+        let prefix = "pfx";
+        let s3fs = S3Fs::new(
+            prefix.to_string(),
+            format!("http://127.0.0.1:{}", oss.port()),
+            "admin".to_string(),
+            "admin".to_string(),
+            "local".to_string(),
+            bucket.to_string(),
+        );
+        let runtime = s3fs.get_runtime();
+
+        // Put the first object with the initial as_if_date.
+        let old_key = format!("{}/old.obj", prefix);
+        runtime
+            .block_on(s3fs.put_object(
+                old_key.clone(),
+                Bytes::from("hello".as_bytes().to_vec()),
+                old_key.clone(),
+            ))
+            .unwrap();
+
+        let old_path = oss.store_path.join(format!("{}/{}", bucket, old_key));
+        let old_mtime: DateTime<Utc> = std::fs::metadata(&old_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        assert_eq!(old_mtime, create_date);
+
+        // Advance the reference time and create a second object.
+        let ref_date = create_date + chrono::Duration::days(10);
+        oss.set_as_if_date(Some(ref_date));
+        let new_key = format!("{}/new.obj", prefix);
+        runtime
+            .block_on(s3fs.put_object(
+                new_key.clone(),
+                Bytes::from("world".as_bytes().to_vec()),
+                new_key.clone(),
+            ))
+            .unwrap();
+        let new_path = oss.store_path.join(format!("{}/{}", bucket, new_key));
+        let new_mtime: DateTime<Utc> = std::fs::metadata(&new_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        assert_eq!(new_mtime, ref_date);
+
+        // Expire files older than 5 days relative to the current as_if_date.
+        let removed = oss
+            .expire_path(bucket, Duration::from_secs(5 * 24 * 3600))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    #[test]
     fn test_oss_shutdown() {
         test_util::init_log_for_test();
 
@@ -941,7 +1046,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            DFSConnOptions::default(),
         );
         let runtime = s3fs.get_runtime();
 
@@ -1006,7 +1110,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            DFSConnOptions::default(),
         );
 
         let runtime = s3fs.get_runtime();
@@ -1058,7 +1161,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
-            DFSConnOptions::default(),
         );
 
         let prefix = s3fs.get_prefix();
@@ -1188,8 +1290,6 @@ mod tests {
 
         let mut oss = ObjectStorageService::new(base_dir.path());
         oss.start_server();
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
 
         let s3fs = S3Fs::new(
             "oss_test".to_string(),
@@ -1198,7 +1298,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            DFSConnOptions::default(),
         );
 
         let mut data = vec![0u8; OBJECT_SIZE];
@@ -1207,8 +1306,8 @@ mod tests {
         let data_len = data.len();
         assert_eq!(data_len, OBJECT_SIZE);
 
-        let runtime = s3fs.get_runtime().handle().clone();
-        s3fs.get_runtime().block_on(async {
+        let runtime = s3fs.get_runtime();
+        runtime.block_on(async {
             s3fs.create(1, data.clone(), Options::default())
                 .await
                 .unwrap();
@@ -1223,48 +1322,41 @@ mod tests {
                 (None, Some(data_len as u64 + 1), data.clone()),
             ];
 
-            let mut handles = Vec::with_capacity(cases.len());
             for (start_off, end_off, expected) in cases {
                 let s3fs = s3fs.clone();
-                let h = runtime.spawn(async move {
-                    let key = s3fs.file_key(1, FileType::Sst);
-                    let file_name = "1".to_string();
-                    let opts = engine_traits::GetObjectOptions { start_off, end_off };
-                    let read_data = s3fs
-                        .get_object(key.clone(), file_name.clone(), opts)
-                        .await
-                        .unwrap();
-                    assert_eq!(read_data, expected);
+                let key = s3fs.file_key(1, FileType::Sst);
+                let file_name = "1".to_string();
+                let opts = engine_traits::GetObjectOptions { start_off, end_off };
+                let read_data = s3fs
+                    .get_object(key.clone(), file_name.clone(), opts)
+                    .await
+                    .unwrap();
+                assert_eq!(read_data, expected);
 
-                    let mut f = tempfile().unwrap();
-                    let len = s3fs
-                        .get_object_to_writer(key, file_name, opts, &mut f)
-                        .await
-                        .unwrap();
-                    assert_eq!(len as usize, expected.len());
-                    {
-                        let mut read_data = Vec::with_capacity(len as usize);
-                        f.rewind().unwrap();
-                        f.read_to_end(&mut read_data).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
-                    {
-                        // Test for `read_exact_at`:
-                        let mut read_data = vec![0; len as usize];
-                        f.read_exact_at(&mut read_data, 0).unwrap();
-                        assert_eq!(&read_data, expected.as_ref());
-                    }
-                });
-                handles.push(h);
+                let build_writer = || {
+                    let f = tempfile().unwrap();
+                    Ok(std::io::BufWriter::new(f))
+                };
+                let (writer, len) = s3fs
+                    .get_object_to_writer(key, file_name, opts, build_writer)
+                    .await
+                    .unwrap();
+                let mut f = writer.into_inner().unwrap();
+                assert_eq!(len as usize, expected.len());
+                {
+                    let mut read_data = Vec::with_capacity(len as usize);
+                    f.rewind().unwrap();
+                    f.read_to_end(&mut read_data).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
+                }
+                {
+                    // Test for `read_exact_at`:
+                    let mut read_data = vec![0; len as usize];
+                    f.read_exact_at(&mut read_data, 0).unwrap();
+                    assert_eq!(&read_data, expected.as_ref());
+                }
             }
-            join_all(handles).await.into_iter().for_each(|h| h.unwrap());
         });
-
-        info!(
-            "stats: read {}, written {}",
-            oss.read_bytes_stats(),
-            oss.written_bytes_stats()
-        );
 
         drop(s3fs);
         oss.graceful_shutdown();

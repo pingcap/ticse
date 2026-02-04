@@ -18,7 +18,7 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
+        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
     ia::util::IaConfig,
@@ -32,15 +32,17 @@ use crate::{
 // work for most applications. Consider using that as a starting point before
 // customizing it for your own needs.
 pub struct Options {
-    pub local_dirs: Vec<PathBuf>,
-
-    /// Base_size is th maximum L1 size before trigger a compaction.
-    /// The L2 size is 10x of the base size, L3 size is 100x of the base size.
+    pub local_dir: PathBuf,
+    // base_size is th maximum L1 size before trigger a compaction.
+    // The L2 size is 10x of the base size, L3 size is 100x of the base size.
     pub base_size: u64,
 
     pub max_block_cache_size: i64,
 
-    /// Number of compaction workers to run concurrently.
+    /// Memory limit in bytes for DFS file loading operations.
+    pub dfs_load_memory_limit: u64,
+
+    // Number of compaction workers to run concurrently.
     pub num_compactors: usize,
 
     pub table_builder_options: sstable::TableBuilderOptions,
@@ -57,9 +59,6 @@ pub struct Options {
 
     pub preparation_concurrency: usize,
 
-    /// Concurrency per request (e.g. prepare change set) for loading dfs files.
-    pub dfs_load_concurrency_per_request: usize,
-
     pub max_mem_table_size: u64,
 
     pub allow_fallback_local: bool,
@@ -70,13 +69,17 @@ pub struct Options {
 
     pub max_del_range_delay: Duration,
 
+    pub enable_inner_key_offset: bool,
+
+    pub update_inner_key_offset: bool,
+
     /// Indicate kvengine is used for restore or not.
     pub for_restore: bool,
 
-    /// Start try to get gc safe point from gc v2 cache.
+    // Start try to get gc safe point from gc v2 cache.
     pub enable_safe_point_v2: bool,
 
-    /// Block keyspace gc safe point back to gc v1.
+    // Block keyspace gc safe point back to gc v1.
     pub disable_safe_point_fallback_v1: bool,
 
     pub compaction_request_version: u32,
@@ -99,20 +102,22 @@ pub struct Options {
     build_columnar: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
-    /// Enable gc lock & extra cf.
-    pub gc_lock_extra_cf: bool,
 
     /// Threshold of low available space. Reject some requests when available
     /// space is lower than this.
     pub low_space_threshold: u64,
+
+    /// File TTL in seconds for idle file expiration.
+    pub file_ttl: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            local_dirs: vec![PathBuf::from("/tmp")],
-            base_size: DEFAULT_BASE_SIZE,
+            local_dir: PathBuf::from("/tmp"),
+            base_size: 16 << 20,
             max_block_cache_size: 0,
+            dfs_load_memory_limit: 0, // Will be set at runtime based on system memory
             num_compactors: 3,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
@@ -121,12 +126,13 @@ impl Default for Options {
             remote_compactor_addr: Default::default(),
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),
-            dfs_load_concurrency_per_request: 16,
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,
             blob_table_gc_ratio: 0.5,
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
+            enable_inner_key_offset: false,
+            update_inner_key_offset: false,
             for_restore: false,
             enable_safe_point_v2: false,
             disable_safe_point_fallback_v1: false,
@@ -139,8 +145,8 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
-            gc_lock_extra_cf: false,
             low_space_threshold: 0,
+            file_ttl: 1800, // 30 minutes
         }
     }
 }
@@ -175,8 +181,6 @@ pub struct FlowControlOptions {
     pub enable: bool,
     pub soft_region_mem_limit: u64,
     pub hard_region_mem_limit: u64,
-    pub soft_region_l0table_size_limit: u64,
-    pub hard_region_l0table_size_limit: u64,
     pub max_region_speed_limit: u64,
     pub min_region_speed_limit: u64,
 }
@@ -187,32 +191,20 @@ impl Default for FlowControlOptions {
             enable: false,
             soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
             hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
-            soft_region_l0table_size_limit: DEFAULT_BASE_SIZE * 4,
-            hard_region_l0table_size_limit: DEFAULT_BASE_SIZE * 16,
             max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
             min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
         }
     }
 }
 
-impl FlowControlOptions {
-    pub fn region_memtable_limiter_options(&self) -> limiter::LimiterOptions {
-        limiter::LimiterOptions {
-            enable: self.enable,
-            soft_limit: self.soft_region_mem_limit,
-            hard_limit: self.hard_region_mem_limit,
-            max_speed_limit: self.max_region_speed_limit,
-            min_speed_limit: self.min_region_speed_limit,
-        }
-    }
-
-    pub fn region_l0table_limiter_options(&self) -> limiter::LimiterOptions {
-        limiter::LimiterOptions {
-            enable: self.enable,
-            soft_limit: self.soft_region_l0table_size_limit,
-            hard_limit: self.hard_region_l0table_size_limit,
-            max_speed_limit: self.max_region_speed_limit,
-            min_speed_limit: self.min_region_speed_limit,
+impl From<&FlowControlOptions> for limiter::LimiterOptions {
+    fn from(opt: &FlowControlOptions) -> Self {
+        Self {
+            enable: opt.enable,
+            soft_limit: opt.soft_region_mem_limit,
+            hard_limit: opt.hard_region_mem_limit,
+            max_speed_limit: opt.max_region_speed_limit,
+            min_speed_limit: opt.min_region_speed_limit,
         }
     }
 }

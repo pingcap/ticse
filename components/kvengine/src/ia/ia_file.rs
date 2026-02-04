@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
     convert::TryFrom,
     fmt, fs,
     io::{ErrorKind, Write},
@@ -15,7 +14,6 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
-use schema::schema::StorageClass;
 
 use crate::{
     dfs,
@@ -24,18 +22,15 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    metrics::ENGINE_IA_SYNC_READ_COUNTER,
-    new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
+    new_columnar_filename, new_sst_filename,
     table::{
-        blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, InMemFile, MmapData},
+        file::{File, MmapData},
         search, sstable,
-        sstable::{Index, SsTable},
-        vector_index::VectorIndexFileFooter,
+        sstable::SsTable,
         Error, Result,
     },
-    FileMeta, IoContext,
+    IoContext,
 };
 
 #[derive(Clone)]
@@ -64,24 +59,22 @@ impl fmt::Debug for IaFile {
 impl IaFile {
     pub fn open(
         id: u64,
-        fm: &FileMeta,
+        ftype: FileType,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
     ) -> Result<Self> {
-        match fm.file_type {
-            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
+        match ftype {
+            FileType::Sst => Self::open_for_sst(id, ftype, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
-            FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
-            FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
-                "{id} open: file type not supported: {:?}",
-                fm.file_type
+                "{id} open: file type not supported: {ftype:?}"
             ))),
         }
     }
 
-    pub(crate) fn open_for_sst(
+    fn open_for_sst(
         id: u64,
+        ftype: FileType,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
     ) -> Result<Self> {
@@ -106,7 +99,7 @@ impl IaFile {
         let mut f = Self {
             id,
             size: table_meta_off + meta_size,
-            ftype: FileType::Sst,
+            ftype,
             table_meta_off,
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
@@ -190,91 +183,6 @@ impl IaFile {
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
-        Ok(f)
-    }
-
-    // table_meta_file maybe the whole vector index file if table_offset is 0.
-    fn open_for_vector(
-        id: u64,
-        fm: &FileMeta,
-        table_meta_file: Arc<dyn File>,
-        mgr: IaManager,
-    ) -> Result<Self> {
-        let file_len = table_meta_file.size();
-        let footer_size = VectorIndexFileFooter::size();
-        let footer_data = table_meta_file.read_footer(footer_size)?;
-        let mut footer = VectorIndexFileFooter::default();
-        footer.unmarshal(&footer_data);
-        let meta_size = footer.props_size() + footer_size;
-        let (file_size, meta_offset) = if fm.table_meta_off == 0 {
-            // If the table_meta_off is 0, it means the vector index file is built by old
-            // version, and the table_meta_file is the whole file.
-            let meta_offset = file_len - meta_size as u64;
-            (file_len, meta_offset)
-        } else {
-            (
-                fm.table_meta_off as u64 + meta_size as u64,
-                fm.table_meta_off as u64,
-            )
-        };
-        // If the table_meta_file is the whole file, we need to truncate it from the
-        // meta_offset to the end.
-        // NOTE: If all the tikv-server & tikv-worker are upgraded to the new version,
-        // we can remove this logic.
-        let table_meta_file = if table_meta_file.size() > meta_size as u64 {
-            let truncated_meta_data = table_meta_file.read_table_meta(meta_offset, meta_size)?;
-            let truncated_meta_file: Arc<dyn File> =
-                Arc::new(InMemFile::new(id, truncated_meta_data));
-            truncated_meta_file
-        } else {
-            table_meta_file
-        };
-        let f = Self {
-            id,
-            size: file_size,
-            ftype: FileType::VectorIndex,
-            table_meta_off: meta_offset,
-            segment_offsets: vec![meta_offset],
-            table_meta_file,
-            mgr,
-        };
-
-        debug!("{} ia open for vector: {:?}", id, f);
-        Ok(f)
-    }
-
-    fn open_for_blob(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
-        let footer_data = table_meta_file.read_footer(BlobTable::footer_size())?;
-        let mut footer = blobtable::builder::BlobFooter::default();
-        footer.unmarshal(&footer_data);
-        if !footer.is_match() {
-            return Err(Error::IaMgr(format!(
-                "{id} open for blob: footer not match"
-            )));
-        }
-
-        let meta_size = table_meta_file.size();
-        let table_meta_off = footer.index_offset as u64;
-        let segment_size = mgr.segment_size() as u64;
-        let mut f = Self {
-            id,
-            size: table_meta_off + meta_size,
-            ftype: FileType::Blob,
-            table_meta_off,
-            segment_offsets: vec![],
-            table_meta_file: table_meta_file.clone(),
-            mgr,
-        };
-
-        let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
-        let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = Index::new_for_blob(table_offsets_data)?;
-        for pos in 0..index.num_blocks() {
-            builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
-        }
-        builder.push_boundary(table_meta_off);
-        f.segment_offsets = builder.finish();
-
         Ok(f)
     }
 
@@ -377,10 +285,6 @@ impl IaFile {
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
         Ok(())
     }
-
-    pub(crate) fn table_meta_file(&self) -> &Arc<dyn File> {
-        &self.table_meta_file
-    }
 }
 
 #[async_trait]
@@ -397,33 +301,12 @@ impl File for IaFile {
         false
     }
 
-    fn read(&self, off: u64, length: usize) -> Result<Bytes> {
-        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
-        let this = self.clone();
-        let res = tokio::task::block_in_place(move || {
-            let task = async move {
-                let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
-                drop(_guard);
-                res
-            };
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(task)
-            } else {
-                self.mgr.runtime_handle().block_on(task)
-            }
-        })
-        .expect("timeout");
-
-        ENGINE_IA_SYNC_READ_COUNTER.inc();
-        let bt = backtrace::Backtrace::new();
-        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
-        res
+    fn read(&self, _off: u64, _length: usize) -> Result<Bytes> {
+        unimplemented!()
     }
 
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let data = self.read(offset, buf.len())?;
-        buf.copy_from_slice(&data);
-        Ok(())
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> Result<()> {
+        unimplemented!()
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -465,67 +348,24 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    async fn mmap_async(&self) -> Result<MmapData> {
-        let file_size = self.size();
-        if file_size == 0 {
-            return Err(Error::Other("file size is 0".to_string()));
-        }
-
-        assert!(self.table_meta_off > 0);
-        let ident = FileSegmentIdent {
-            file_id: self.id(),
-            start_off: 0,
-            end_off: self.table_meta_off,
-        };
-
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
-
-        let file = segment_handle.into_inner();
-        Ok(file.mmap()?.to_aligned())
-    }
-
     fn get_remote_segments(
         &self,
-        ranges: &[(u64 /* start_off */, u64 /* end_off */)],
+        start_off: u64,
+        end_off: u64,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if ranges.is_empty() {
-            return Ok((vec![], 0));
-        }
-        let mut total_segments = 0;
         let mut segments = vec![];
-        let mut ident_set = HashSet::new();
-        for &(start_off, end_off) in ranges {
-            let mut off = start_off;
-            while off < end_off {
-                let ident = self.align_to_segment(off, off + 1)?;
-                off = ident.end_off;
-                if ident_set.contains(&ident.start_off) {
-                    continue;
-                }
-                ident_set.insert(ident.start_off);
-                if !self.mgr.is_segment_cached(ident) {
-                    segments.push(ident);
-                }
-                total_segments += 1;
+        let mut total_segments = 0;
+        let mut off = start_off;
+        while off < end_off {
+            let ident = self.align_to_segment(off, off + 1)?;
+            off = ident.end_off;
+
+            if !self.mgr.is_segment_cached(&ident) {
+                segments.push(ident);
             }
+            total_segments += 1;
         }
         Ok((segments, total_segments))
-    }
-
-    fn get_segment_ident(&self, offset: u64) -> Result<FileSegmentIdent> {
-        align_to_segment(self.id, &self.segment_offsets, offset, offset + 1)
-    }
-
-    fn storage_class(&self) -> StorageClass {
-        StorageClass::Ia
-    }
-
-    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-
-    fn mem_size(&self) -> u64 {
-        self.table_meta_file.size() + self.segment_offsets.len() as u64 * 8 + 8 * 3 + 1
     }
 }
 
@@ -636,16 +476,6 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
             new_columnar_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
-        FileType::VectorIndex => data_dir.join(format!(
-            "{}.{}",
-            new_vector_index_filename(file_id).display(),
-            TABLE_META_LOCAL_FILE_SUFFIX
-        )),
-        FileType::Blob => data_dir.join(format!(
-            "{}.{}",
-            new_blob_filename(file_id).display(),
-            TABLE_META_LOCAL_FILE_SUFFIX
-        )),
         _ => unimplemented!("file type not supported: {:?}", file_type),
     }
 }
@@ -663,18 +493,15 @@ pub fn parse_table_meta_filename(filename: &str) -> Option<(u64 /* file_id */, F
 
 #[cfg(any(test, feature = "testexport"))]
 impl IaFile {
-    pub fn open_in_path(id: u64, fm: &FileMeta, data_dir: &Path, mgr: IaManager) -> Result<Self> {
+    pub fn open_in_path(id: u64, ftype: FileType, data_dir: &Path, mgr: IaManager) -> Result<Self> {
         use crate::table::file::LocalFile;
 
         // mtime is set during prepare.
-        let table_meta_file = LocalFile::open(
-            id,
-            table_meta_file_local_path(id, fm.file_type, data_dir),
-            None,
-            false,
-        )
-        .map_err(|err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)))?;
-        Self::open(id, fm, Arc::new(table_meta_file), mgr)
+        let table_meta_file =
+            LocalFile::open(id, &table_meta_file_local_path(id, ftype, data_dir), false).map_err(
+                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
+            )?;
+        Self::open(id, ftype, Arc::new(table_meta_file), mgr)
     }
 
     pub async fn multi_read_async(&self, off: u64, length: usize) -> Result<Bytes> {

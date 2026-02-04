@@ -2,7 +2,13 @@
 
 // The implementation of this crate when jemalloc is turned on
 
-use std::{collections::HashMap, ptr, slice, sync::Mutex, thread};
+use std::{
+    collections::HashMap,
+    ptr::{self, NonNull},
+    slice,
+    sync::Mutex,
+    thread,
+};
 
 use libc::{self, c_char, c_void};
 use tikv_jemalloc_ctl::{epoch, stats, Error};
@@ -19,27 +25,134 @@ pub const fn allocator() -> Allocator {
 lazy_static! {
     static ref THREAD_MEMORY_MAP: Mutex<HashMap<ThreadId, MemoryStatsAccessor>> =
         Mutex::new(HashMap::new());
+
+    // thread id -> (thread name, arena index)
+    static ref THREAD_ARENA_MAP: Mutex<HashMap<ThreadId, (String, u32)>> = Mutex::new(HashMap::new());
+
+    // For shared arenas: thread_name/prefix -> (arena index, reference count)
+    // Note: The thread_name here should match the thread_name in THREAD_ARENA_MAP for shared threads
+    static ref SHARED_THREAD_ARENA_MAP: Mutex<HashMap<String, (u32, u64)>> = Mutex::new(HashMap::new());
+}
+
+/// The struct for tracing the statistic of another thread.
+/// The target pointer should be bound to some TLS of another thread, this
+/// structure is just "peeking" it -- with out modifying.
+// It should be covariant so we wrap it with `NonNull`.
+#[repr(transparent)]
+struct PeekableRemoteStat<T>(Option<NonNull<T>>);
+
+// SAFETY: all constructors of `PeekableRemoteStat` returns pointer points to a
+// thread local variable. Once this be sent, a reasonable life time of this
+// variable should be as long as the thread holding the underlying thread local
+// variable. But it is impossible to express such lifetime in current Rust.
+// Then it is the user's responsibility to trace that lifetime.
+unsafe impl<T: Send> Send for PeekableRemoteStat<T> {}
+
+impl<T: Copy> PeekableRemoteStat<T> {
+    /// Try access the underlying data. When the pointer is `nullptr`, returns
+    /// `None`.
+    ///
+    /// # Safety
+    ///
+    /// The pointer should not be dangling. (i.e. the thread to be traced should
+    /// be accessible.)
+    unsafe fn peek(&self) -> Option<T> {
+        self.0
+            .map(|nlp| unsafe { core::intrinsics::atomic_load_seqcst(nlp.as_ptr()) })
+    }
+
+    fn from_raw(ptr: *mut T) -> Self {
+        Self(NonNull::new(ptr))
+    }
+}
+
+impl PeekableRemoteStat<u64> {
+    fn allocated() -> Self {
+        // SAFETY: it is transparent.
+        // NOTE: perhaps we'd better add something like `as_raw()` for `ThreadLocal`...
+        Self::from_raw(
+            tikv_jemalloc_ctl::thread::allocatedp::read()
+                .map(|x| unsafe { std::mem::transmute(x) })
+                .unwrap_or(std::ptr::null_mut()),
+        )
+    }
+
+    fn deallocated() -> Self {
+        // SAFETY: it is transparent.
+        Self::from_raw(
+            tikv_jemalloc_ctl::thread::deallocatedp::read()
+                .map(|x| unsafe { std::mem::transmute(x) })
+                .unwrap_or(std::ptr::null_mut()),
+        )
+    }
 }
 
 struct MemoryStatsAccessor {
-    // TODO: trace arena, allocated, deallocated. Original implement doesn't
-    // work actually.
+    allocated: PeekableRemoteStat<u64>,
+    deallocated: PeekableRemoteStat<u64>,
     thread_name: String,
 }
 
-pub fn add_thread_memory_accessor() {
+impl MemoryStatsAccessor {
+    fn get_allocated(&self) -> u64 {
+        // SAFETY: `add_thread_memory_accessor` is unsafe, and that is the only way for
+        // outer crates to create this.
+        unsafe { self.allocated.peek().unwrap_or_default() }
+    }
+
+    fn get_deallocated(&self) -> u64 {
+        // SAFETY: `add_thread_memory_accessor` is unsafe, and that is the only way for
+        // outer crates to create this.
+        unsafe { self.deallocated.peek().unwrap_or_default() }
+    }
+}
+
+/// Register the current thread to the collector that collects the jemalloc
+/// allocation / deallocation info.
+///
+/// Generally you should call this via `spawn_wrapper`s instead of invoke this
+/// directly. The former is a safe function.
+///
+/// # Safety
+///
+/// Make sure the `remove_thread_memory_accessor` is called before the thread
+/// exits.
+pub unsafe fn add_thread_memory_accessor() {
     let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
-    thread_memory_map.insert(
-        thread::current().id(),
-        MemoryStatsAccessor {
-            thread_name: thread::current().name().unwrap().to_string(),
-        },
-    );
+    thread_memory_map
+        .entry(thread::current().id())
+        .or_insert_with(|| {
+            let allocated = PeekableRemoteStat::allocated();
+            let deallocated = PeekableRemoteStat::deallocated();
+
+            MemoryStatsAccessor {
+                thread_name: thread::current().name().unwrap_or("<unknown>").to_string(),
+                allocated,
+                deallocated,
+            }
+        });
 }
 
 pub fn remove_thread_memory_accessor() {
-    let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
-    thread_memory_map.remove(&thread::current().id());
+    let tid = thread::current().id();
+    let thread_name = thread::current().name().unwrap_or("<unknown>").to_string();
+    // Remove it from the thread memory map.
+    {
+        let mut thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
+        thread_memory_map.remove(&tid);
+    }
+    // Remove it from the thread arena map.
+    {
+        let not_shared_prefix_arena = SHARED_THREAD_ARENA_MAP
+            .lock()
+            .unwrap()
+            .get(&thread_name)
+            .is_none();
+        if not_shared_prefix_arena {
+            let mut thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
+            thread_arena_map.remove(&tid);
+        }
+    }
 }
 
 use std::thread::ThreadId;
@@ -82,13 +195,86 @@ pub fn fetch_stats() -> Result<Option<AllocStats>, Error> {
         ("retained", stats::retained::read()?),
         (
             "dirty",
-            stats::resident::read()? - stats::active::read()? - stats::metadata::read()?,
+            stats::resident::read()?
+                .saturating_sub(stats::active::read()?)
+                .saturating_sub(stats::metadata::read()?),
         ),
         (
             "fragmentation",
             stats::active::read()? - stats::allocated::read()?,
         ),
     ]))
+}
+
+/// remove the postfix of threads generated by the thread pool.
+/// For instance, YATP will append the id of the threads in a thread pool, which
+/// will bring too many labels to the metric (and usually the memory usage
+/// should be evenly distributed among these threads).
+/// Fine-grained memory statistic is still available in the interface provided
+/// for `tikv-ctl`.
+fn trim_thread_suffix(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-')
+}
+
+/// Iterate over the allocation stat.
+/// Format of the callback: `(name, allocated, deallocated)`.
+pub fn iterate_thread_allocation_stats(mut f: impl FnMut(&str, u64, u64)) {
+    // Given we have called `epoch::advance()` in `fetch_stats`, we (magically!)
+    // skip advancing the epoch here.
+    let thread_memory_map = THREAD_MEMORY_MAP.lock().unwrap();
+    let mut collected = HashMap::<&str, (u64, u64)>::with_capacity(thread_memory_map.len());
+    for (_, accessor) in thread_memory_map.iter() {
+        let ent = collected
+            .entry(trim_thread_suffix(&accessor.thread_name))
+            .or_default();
+        ent.0 += accessor.get_allocated();
+        ent.1 += accessor.get_deallocated();
+    }
+    for (name, val) in collected {
+        f(name, val.0, val.1)
+    }
+}
+
+/// Iterate over the allocation stat.
+/// Format of the callback: `(name, allocated, deallocated)`.
+pub fn iterate_arena_allocation_stats(mut f: impl FnMut(&str, u64, u64, u64)) {
+    // Given we have called `epoch::advance()` in `fetch_stats`, we (magically!)
+    // skip advancing the epoch here.
+    let shared_arena_map = get_shared_arena_memory_distribution();
+    let thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
+    let mut collected = HashMap::<&str, (u64, u64, u64)>::with_capacity(thread_arena_map.len());
+    for (_, (name, index)) in thread_arena_map.iter() {
+        let stats = if let Some(stats) = shared_arena_map.get(index) {
+            *stats
+        } else {
+            fetch_arena_stats(*index)
+        };
+        let ent = collected.entry(trim_thread_suffix(name)).or_default();
+        ent.0 += stats.0;
+        ent.1 += stats.1;
+        ent.2 += stats.2;
+    }
+    for (name, val) in collected {
+        f(name, val.0, val.1, val.2)
+    }
+}
+
+/// Calculate average memory usage per thread for shared arenas.
+/// Returns (arena_index, total_mapped_memory, reference_count, avg_per_thread)
+fn get_shared_arena_memory_distribution() -> HashMap<u32, (u64, u64, u64)> {
+    let shared_map = SHARED_THREAD_ARENA_MAP.lock().unwrap();
+    let mut collected = HashMap::<u32, (u64, u64, u64)>::with_capacity(shared_map.len());
+
+    for (_, (arena_index, ref_count)) in shared_map.iter() {
+        let (resident, mapped, retained) = fetch_arena_stats(*arena_index);
+        let avg_per_thread = if *ref_count > 0 {
+            mapped / *ref_count
+        } else {
+            mapped // If no active threads, show total arena memory
+        };
+        collected.insert(*arena_index, (resident, avg_per_thread, retained));
+    }
+    collected
 }
 
 #[allow(clippy::cast_ptr_alignment)]
@@ -106,28 +292,236 @@ extern "C" fn write_cb(printer: *mut c_void, msg: *const c_char) {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        add_thread_memory_accessor, imp::THREAD_MEMORY_MAP, remove_thread_memory_accessor,
+    };
 
+    fn assert_delta(name: impl std::fmt::Display, delta: f64, a: u64, b: u64) {
+        let (base, diff) = if a > b { (a, a - b) } else { (b, b - a) };
+        let error = diff as f64 / base as f64;
+        assert!(
+            error < delta,
+            "{}: the error is too huge: a={}, b={}, base={}, diff={}, error={}",
+            name,
+            a,
+            b,
+            base,
+            diff,
+            error
+        );
+    }
     #[test]
     fn dump_stats() {
         assert_ne!(super::dump_stats().len(), 0);
+    }
+
+    #[test]
+    fn test_allocation_stat() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut threads = vec![];
+        for i in 1..6 {
+            let tx = tx.clone();
+            // It is in test... let skip calling hooks.
+            #[allow(clippy::disallowed_methods)]
+            let hnd = std::thread::Builder::new()
+                .name(format!("test_allocation_stat_{i}"))
+                .spawn(move || {
+                    if i == 5 {
+                        return;
+                    }
+                    // SAFETY: we call `remove_thread_memory_accessor` below.
+                    unsafe {
+                        add_thread_memory_accessor();
+                    }
+                    let (tx2, rx2) = std::sync::mpsc::channel::<()>();
+                    let v = vec![42u8; 1024 * 1024 * i];
+                    drop(v);
+                    let _v2 = vec![42u8; 512 * 1024 * i];
+                    tx.send((i, std::thread::current().id(), tx2)).unwrap();
+                    drop(tx);
+                    rx2.recv().unwrap();
+                    remove_thread_memory_accessor();
+                })
+                .unwrap();
+            threads.push(hnd);
+        }
+        drop(tx);
+
+        let chs = rx.into_iter().collect::<Vec<_>>();
+        let l = THREAD_MEMORY_MAP.lock().unwrap();
+        for (i, tid, tx) in chs {
+            let a = l.get(&tid).unwrap();
+            unsafe {
+                let alloc = a.allocated.peek().unwrap();
+                let dealloc = a.deallocated.peek().unwrap();
+                assert_delta(i, 0.05, alloc, (1024 + 512) * 1024 * i as u64);
+                assert_delta(i, 0.05, dealloc, (1024) * 1024 * i as u64);
+            }
+            tx.send(()).unwrap();
+        }
+        drop(l);
+        for th in threads.into_iter() {
+            th.join().unwrap();
+        }
     }
 }
 
 #[cfg(feature = "mem-profiling")]
 mod profiling {
-    use std::ffi::CString;
+    use std::{
+        ffi::CString,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
+    };
 
     use libc::c_char;
 
     use super::{ProfError, ProfResult};
 
+    static ENABLE_THREAD_EXCLUSIVE_ARENA: AtomicBool = AtomicBool::new(false);
+
+    lazy_static! {
+        static ref ARENA_ALLOC_MUTEX: Mutex<()> = Mutex::new(());
+    }
+
     // C string should end with a '\0'.
     const PROF_ACTIVE: &[u8] = b"prof.active\0";
     const PROF_DUMP: &[u8] = b"prof.dump\0";
     const PROF_RESET: &[u8] = b"prof.reset\0";
+    const PROF_SAMPLE: &[u8] = b"prof.lg_sample\0";
+    const OPT_PROF: &[u8] = b"opt.prof\0";
+    const ARENAS_CREATE: &[u8] = b"arenas.create\0";
+    const THREAD_ARENA: &[u8] = b"thread.arena\0";
+    const BACKGROUND_THREAD: &[u8] = b"background_thread\0";
+
+    pub fn set_thread_exclusive_arena(enable: bool) {
+        ENABLE_THREAD_EXCLUSIVE_ARENA.store(enable, Ordering::Relaxed);
+    }
+
+    /// Allocate arena with the arena index returns.
+    fn allocate_exclusive_arena() -> ProfResult<u32> {
+        let _arena_mtx = ARENA_ALLOC_MUTEX.lock();
+        unsafe {
+            let mut index: u32 = tikv_jemalloc_ctl::raw::read(THREAD_ARENA).map_err(|e| {
+                ProfError::JemallocError(format!("failed to get thread's arena: {}", e))
+            })?;
+            // Verify the arena is properly bound
+            let count: usize = tikv_jemalloc_ctl::raw::read(
+                format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+            )
+            .unwrap_or(0);
+            // If the arena has already been bind to the other thread, create a new arena.
+            if count >= 1 {
+                index = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE).map_err(|e| {
+                    ProfError::JemallocError(format!("failed to create arena: {}", e))
+                })?;
+                if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+                    return Err(ProfError::JemallocError(format!(
+                        "failed to set thread's arena: {}",
+                        e
+                    )));
+                }
+            }
+            Ok(index)
+        }
+    }
+
+    /// Set exclusive arena for the current thread to avoid contention.
+    pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
+        if !ENABLE_THREAD_EXCLUSIVE_ARENA.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let index = allocate_exclusive_arena()?;
+        super::THREAD_ARENA_MAP.lock().unwrap().insert(
+            std::thread::current().id(),
+            (
+                std::thread::current()
+                    .name()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                index,
+            ),
+        );
+        Ok(())
+    }
+
+    /// Set shared exclusive arena for the current anonymous thread to avoid
+    /// contention.
+    pub fn thread_allocate_shared_exclusive_arena() -> ProfResult<()> {
+        if !ENABLE_THREAD_EXCLUSIVE_ARENA.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let shared_prefix = std::thread::current()
+            .name()
+            .unwrap_or("unknown")
+            .to_string();
+        let mut shared_thread_arena_map = super::SHARED_THREAD_ARENA_MAP.lock().unwrap();
+        if let Some((arena_index, ref_count)) = shared_thread_arena_map.get_mut(&shared_prefix) {
+            // The given prefix is already allocated with a specific arena index,
+            // shares and binds it to this calling thread. This handles both active
+            // arenas (ref_count > 0) and idle arenas (ref_count == 0) for reuse.
+            let arena_idx = *arena_index;
+            *ref_count += 1; // Increment reference count
+            debug_assert!(*ref_count >= 1);
+            // Bind the given shared arena to this thread.
+            unsafe {
+                if let Err(e) = tikv_jemalloc_ctl::raw::update(THREAD_ARENA, arena_idx) {
+                    *ref_count -= 1; // Rollback on error
+                    return Err(ProfError::JemallocError(format!(
+                        "failed to reset thread's arena with a shared index: {}",
+                        e
+                    )));
+                }
+            }
+        } else {
+            // Create new arena if the shared prefix is new. This thread is the first
+            // thread belonging to this thread prefix, regarding this thread as the
+            // leader of this prefix.
+            let index = allocate_exclusive_arena()?;
+            shared_thread_arena_map.insert(shared_prefix.clone(), (index, 1)); // Initial ref count = 1
+            // Adds it to update thread arena map.
+            super::THREAD_ARENA_MAP
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id(), (shared_prefix, index));
+        }
+        Ok(())
+    }
+
+    fn enable_background_thread() -> ProfResult<()> {
+        unsafe {
+            if let Err(e) = tikv_jemalloc_ctl::raw::write(BACKGROUND_THREAD, true) {
+                return Err(ProfError::JemallocError(format!(
+                    "failed to enable background thread: {}",
+                    e
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fetch_arena_stats(index: u32) -> (u64, u64, u64) {
+        let resident = unsafe {
+            tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.resident\0", index).as_bytes())
+                .unwrap_or(0)
+        };
+        let mapped = unsafe {
+            tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.mapped\0", index).as_bytes())
+                .unwrap_or(0)
+        };
+        let retained = unsafe {
+            tikv_jemalloc_ctl::raw::read(format!("stats.arenas.{}.retained\0", index).as_bytes())
+                .unwrap_or(0)
+        };
+        (resident, mapped, retained)
+    }
 
     pub fn set_prof_sample(rate: u64) -> ProfResult<()> {
-        let rate = (rate as f64).log2().ceil() as usize;
+        let rate = (rate as f64).log2().ceil() as u64;
         unsafe {
             if let Err(e) = tikv_jemalloc_ctl::raw::write(PROF_RESET, rate) {
                 return Err(ProfError::JemallocError(format!(
@@ -139,6 +533,15 @@ mod profiling {
         Ok(())
     }
 
+    pub fn get_prof_sample() -> u64 {
+        let rate: u64 = unsafe { tikv_jemalloc_ctl::raw::read(PROF_SAMPLE).unwrap() };
+        2_u64.pow(rate as u32)
+    }
+
+    pub fn get_arena_count() -> u32 {
+        tikv_jemalloc_ctl::arenas::narenas::read().unwrap()
+    }
+
     pub fn activate_prof() -> ProfResult<()> {
         unsafe {
             if let Err(e) = tikv_jemalloc_ctl::raw::update(PROF_ACTIVE, true) {
@@ -148,6 +551,7 @@ mod profiling {
                 )));
             }
         }
+        enable_background_thread()?;
         Ok(())
     }
 
@@ -178,22 +582,45 @@ mod profiling {
         Ok(())
     }
 
+    pub fn is_profiling_active() -> bool {
+        match unsafe { tikv_jemalloc_ctl::raw::read(PROF_ACTIVE) } {
+            Err(e) => {
+                panic!("is_profiling_active: {:?}", e);
+            }
+            Ok(prof) => prof,
+        }
+    }
+
+    pub fn is_profiling_enabled() -> bool {
+        match unsafe { tikv_jemalloc_ctl::raw::read(OPT_PROF) } {
+            Err(e) => {
+                // Shouldn't be possible since mem-profiling is set
+                panic!("is_profiling_enabled: {:?}", e);
+            }
+            Ok(prof) => prof,
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use std::fs;
 
         use tempfile::Builder;
 
-        const OPT_PROF: &[u8] = b"opt.prof\0";
+        use super::*;
 
-        fn is_profiling_on() -> bool {
-            match unsafe { tikv_jemalloc_ctl::raw::read(OPT_PROF) } {
-                Err(e) => {
-                    // Shouldn't be possible since mem-profiling is set
-                    panic!("is_profiling_on: {:?}", e);
-                }
-                Ok(prof) => prof,
-            }
+        #[test]
+        #[ignore = "#ifdef MALLOC_CONF"]
+        fn test_profiling_active() {
+            // Make sure somebody has turned on profiling
+            assert!(is_profiling_enabled(), "set MALLOC_CONF=prof:true");
+            activate_prof().unwrap();
+            assert!(is_profiling_active());
+            deactivate_prof().unwrap();
+            assert!(!is_profiling_active());
+
+            super::set_prof_sample(256 * 1024).unwrap();
+            assert_eq!(256 * 1024, super::get_prof_sample());
         }
 
         // Only trigger this test with jemallocs `opt.prof` set to
@@ -209,7 +636,7 @@ mod profiling {
         #[ignore = "#ifdef MALLOC_CONF"]
         fn test_profiling_memory_ifdef_malloc_conf() {
             // Make sure somebody has turned on profiling
-            assert!(is_profiling_on(), "set MALLOC_CONF=prof:true");
+            assert!(is_profiling_enabled(), "set MALLOC_CONF=prof:true");
 
             let dir = Builder::new()
                 .prefix("test_profiling_memory")
@@ -218,11 +645,11 @@ mod profiling {
 
             let os_path = dir.path().to_path_buf().join("test1.dump").into_os_string();
             let path = os_path.into_string().unwrap();
-            super::dump_prof(&path).unwrap();
+            dump_prof(&path).unwrap();
 
             let os_path = dir.path().to_path_buf().join("test2.dump").into_os_string();
             let path = os_path.into_string().unwrap();
-            super::dump_prof(&path).unwrap();
+            dump_prof(&path).unwrap();
 
             let files = fs::read_dir(dir.path()).unwrap().count();
             assert_eq!(files, 2);
@@ -260,5 +687,23 @@ mod profiling {
     }
     pub fn set_prof_sample(_rate: u64) -> ProfResult<()> {
         Err(ProfError::MemProfilingNotEnabled)
+    }
+    pub fn get_arena_count() -> u32 {
+        0
+    }
+    pub fn is_profiling_active() -> bool {
+        false
+    }
+    pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
+        Ok(())
+    }
+    pub fn thread_allocate_shared_exclusive_arena() -> ProfResult<()> {
+        Ok(())
+    }
+    pub fn set_thread_exclusive_arena(_enable: bool) {
+        // Do nothing
+    }
+    pub fn fetch_arena_stats(_index: u32) -> (u64, u64, u64) {
+        (0, 0, 0)
     }
 }

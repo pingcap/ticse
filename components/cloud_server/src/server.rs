@@ -15,22 +15,28 @@ use api_version::KvFormat;
 use engine_traits::Error as EngineTraitError;
 use futures::{channel::oneshot::Canceled, compat::Stream01CompatExt, stream::StreamExt};
 use grpcio::{
-    ChannelBuilder, Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer,
-    ServerBuilder,
+    ChannelBuilder,
+    CompressionLevel::{
+        GRPC_COMPRESS_LEVEL_HIGH, GRPC_COMPRESS_LEVEL_LOW, GRPC_COMPRESS_LEVEL_NONE,
+    },
+    Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer, ServerBuilder,
 };
-use grpcio_health::{create_health, HealthService, ServingStatus};
+use grpcio_health::create_health;
+use health_controller::HealthController;
 use hyper::Error as HttpError;
 use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
 use pd_client::Error as PdError;
 use protobuf::ProtobufError;
-use rfstore::{router::RaftStoreRouter, Error as RaftServerError};
+use rfstore::{router::RaftStoreRouter, store::CheckLeaderTask, Error as RaftServerError};
 use security::SecurityManager;
 use thiserror::Error;
 use tikv::{
     coprocessor::Endpoint,
+    coprocessor_v2,
     read_pool::ReadPool,
     server::{
+        config::GrpcCompressionType,
         load_statistics::*,
         metrics::{MEMORY_USAGE_GAUGE, SERVER_INFO_GAUGE_VEC},
         resolve::StoreAddrResolver,
@@ -44,8 +50,10 @@ use tikv::{
 use tikv_util::{
     codec::Error as CodecError,
     config::VersionTrack,
-    sys::{get_global_memory_usage, record_global_memory_usage},
+    sys::{get_global_memory_usage, record_global_memory_usage, thread::ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
+    worker::Scheduler,
+    yatp_pool::ScalableTokioRuntime,
     Either,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -124,6 +132,7 @@ impl From<RaftServerError> for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+#[allow(dead_code)]
 /// The TiKV server
 ///
 /// It hosts various internal components, including gRPC, the raftstore router
@@ -134,10 +143,10 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     ///
     /// If the listening port is configured, the server will be started lazily.
     builder_or_server: Option<Either<ServerBuilder, GrpcServer>>,
+    grpc_mem_quota: ResourceQuota,
     local_addr: SocketAddr,
     // Transport.
     trans: ServerTransport<T, S>,
-    trans_idle: ServerTransport<T, S>,
     _raft_router: T,
 
     // Currently load statistics is done in the thread.
@@ -145,7 +154,8 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
-    health_service: HealthService,
+    scheduler_runtime: Option<ScalableTokioRuntime>,
+    health_controller: HealthController,
     timer: Handle,
 }
 
@@ -157,11 +167,15 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         security_mgr: &Arc<SecurityManager>,
         storage: Storage<RaftKv, L, F>,
         copr: Endpoint<RaftKv>,
+        copr_v2: coprocessor_v2::Endpoint,
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
+        health_controller: HealthController,
+        check_leader_scheduler: Scheduler<CheckLeaderTask>,
+        scheduler_runtime: Option<ScalableTokioRuntime>,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
         let stats_pool = if cfg.value().stats_concurrency > 0 {
@@ -169,6 +183,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 RuntimeBuilder::new_multi_thread()
                     .thread_name(STATS_THREAD_PREFIX)
                     .worker_threads(cfg.value().stats_concurrency)
+                    .with_sys_hooks()
                     .build()
                     .unwrap(),
             )
@@ -179,39 +194,63 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             cfg.value().heavy_load_threshold,
         ));
 
+        let health_feedback_interval = if cfg.value().health_feedback_interval.0.is_zero() {
+            None
+        } else {
+            Some(cfg.value().health_feedback_interval.0)
+        };
+
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
         let kv_service = KvService::new(
             store_id,
             storage,
             copr,
+            copr_v2,
             raft_router.clone(),
             Arc::clone(&grpc_thread_load),
             cfg.value().enable_request_batch,
             proxy,
+            check_leader_scheduler,
+            health_controller.clone(),
+            health_feedback_interval,
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
             .resize_memory(cfg.value().grpc_memory_pool_quota.0 as usize);
+
+        // Best-effort algorithm selection: If the client doesn't support the specified
+        // algorithm, the server may fall back to a different one or disable
+        // compression entirely.
+        //
+        // This is a bit hacky to map Low and High to gzip and deflate respectively.
+        // See CompressionAlgorithmForLevel in gRPC implementation for details.
+        //
+        // We cannot set default compression algorithm here, because it won't check
+        // whether the client side supports the algorithm
+        let compression_level = match cfg.value().grpc_compression_type {
+            GrpcCompressionType::None => GRPC_COMPRESS_LEVEL_NONE,
+            GrpcCompressionType::Deflate => GRPC_COMPRESS_LEVEL_HIGH,
+            GrpcCompressionType::Gzip => GRPC_COMPRESS_LEVEL_LOW,
+        };
         let channel_args = ChannelBuilder::new(Arc::clone(&env))
             .stream_initial_window_size(cfg.value().grpc_stream_initial_window_size.0 as i32)
             .max_concurrent_stream(cfg.value().grpc_concurrent_stream)
             .max_receive_message_len(-1)
-            .set_resource_quota(mem_quota)
+            .set_resource_quota(mem_quota.clone())
             .max_send_message_len(-1)
             .http2_max_ping_strikes(i32::MAX) // For pings without data from clients.
             .keepalive_time(cfg.value().grpc_keepalive_time.into())
             .keepalive_timeout(cfg.value().grpc_keepalive_timeout.into())
-            .default_compression_algorithm(cfg.value().grpc_compression_algorithm())
             .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level)
+            .default_compression_level(compression_level)
             .build_args();
-        let health_service = HealthService::default();
         let builder = {
             let mut sb = ServerBuilder::new(Arc::clone(&env))
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
-                .register_service(create_health(health_service.clone()));
+                .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
         };
@@ -224,25 +263,23 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             raft_router.clone(),
             grpc_thread_load.clone(),
         );
-        let raft_client = RaftClient::new(conn_builder.clone());
-        let trans = ServerTransport::new(raft_client);
+        let raft_client = RaftClient::new(conn_builder);
 
-        let raft_idle_client = RaftClient::new(conn_builder);
-        let trans_idle = ServerTransport::new(raft_idle_client);
-        health_service.set_serving_status("", ServingStatus::NotServing);
+        let trans = ServerTransport::new(raft_client);
 
         let svr = Server {
             env: Arc::clone(&env),
             builder_or_server: Some(builder),
+            grpc_mem_quota: mem_quota,
             local_addr: addr,
             trans,
-            trans_idle,
             _raft_router: raft_router,
             stats_pool,
             grpc_thread_load,
             read_pool: Some(read_pool),
             debug_thread_pool,
-            health_service,
+            scheduler_runtime,
+            health_controller,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -257,12 +294,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         self.trans.clone()
     }
 
-    pub fn transport_idle(&self) -> ServerTransport<T, S> {
-        self.trans_idle.clone()
-    }
-
     pub fn env(&self) -> Arc<Environment> {
         self.env.clone()
+    }
+
+    pub fn get_grpc_mem_quota(&self) -> &ResourceQuota {
+        &self.grpc_mem_quota
     }
 
     /// Register a gRPC service.
@@ -342,8 +379,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 option_env!("TIKV_BUILD_GIT_HASH").unwrap_or("None"),
             ])
             .set(startup_ts as i64);
-        self.health_service
-            .set_serving_status("", ServingStatus::Serving);
+        self.health_controller.set_is_serving(true);
 
         info!("TiKV is ready to serve");
         Ok(())
@@ -360,8 +396,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         if let Some(read_pool) = self.read_pool.take() {
             read_pool.shutdown();
         }
-        self.health_service
-            .set_serving_status("", ServingStatus::NotServing);
+        self.scheduler_runtime.take();
+        self.health_controller.set_is_serving(false);
         Ok(())
     }
 

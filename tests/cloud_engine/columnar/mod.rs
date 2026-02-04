@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod copr;
-mod fts_index;
 mod vector_index;
 
 use std::{
@@ -16,7 +15,7 @@ use dashmap::DashMap;
 use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs,
     dfs::{FileType, S3Fs},
     ia::{
@@ -26,19 +25,18 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            filter::TableScanCtx, new_int_handle_column_info, new_version_column_info,
-            ColumnarFilterReader,
+            build_schema_file, filter::TableScanCtx, new_int_handle_column_info,
+            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
         },
-        schema_file::{build_schema_file, Schema, SchemaBuf},
         sstable::{BlockCache, BlockCacheType},
     },
-    ColumnarStatusResp, SnapAccess, STORAGE_CLASS_KEY, WRITE_CF,
+    ColumnarStatusResp, Engine, SnapAccess, STORAGE_CLASS_KEY, WRITE_CF,
 };
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use test_cloud_server::{
     client::{CommitAction, MutateOptions},
     keyspace::CreateKeyspaceOptions,
@@ -63,7 +61,7 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
-use crate::{alloc_node_id, request_dump_snapshot_on_store};
+use crate::{alloc_node_id, destroy_range, request_dump_snapshot_on_store};
 
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -73,6 +71,7 @@ fn test_schema_file() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -212,6 +211,7 @@ fn test_covert_row_to_columnar_with_ia() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_covert_row_to_columnar_with_ia");
 
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -311,8 +311,7 @@ fn test_covert_row_to_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
-        .unwrap()
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -338,6 +337,7 @@ fn test_sst_and_columnar_with_ia() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_sst_and_columnar_with_ia");
 
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -365,8 +365,7 @@ fn test_sst_and_columnar_with_ia() {
         .block_on(create_keyspace_and_split_tables(&mut cluster));
     let table_id = table_ids[1];
     let mut schema_buf = build_columnar_schema_buf(table_id);
-    let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
-    schema_buf.set_storage_class_spec(sc_spec_ia.clone());
+    schema_buf.set_storage_class(StorageClass::Ia);
     let schemas: Vec<Schema> = vec![schema_buf.clone().into()];
     let schema = schemas[0].clone();
     let schema_version = 10;
@@ -390,9 +389,7 @@ fn test_sst_and_columnar_with_ia() {
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_schema_file().is_some()
-                        && shard.storage_class_spec_equals(&sc_spec_ia)
-                    {
+                    if shard.get_schema_file().is_some() && shard.use_ia() {
                         return true;
                     }
                 }
@@ -421,7 +418,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     let stats = shard.get_stats();
-                    let snap_version = shard.get_persisted_snap_version();
+                    let snap_version = shard.get_snap_version();
                     let columnar_snap_version = shard.get_columnar_snap_version();
                     if stats.cfs[0].levels[0].num_tables > 0
                         && snap_version == columnar_snap_version
@@ -441,7 +438,7 @@ fn test_sst_and_columnar_with_ia() {
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    let snap_version = shard.get_persisted_snap_version();
+                    let snap_version = shard.get_snap_version();
                     let columnar_snap_version = shard.get_columnar_snap_version();
                     info!(
                         "shard: {:?}, snap_version: {}, columnar_snap_version: {}",
@@ -458,8 +455,7 @@ fn test_sst_and_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
-        .unwrap()
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -484,18 +480,18 @@ fn test_sst_and_columnar_with_ia() {
     dfs.get_runtime()
         .block_on(dfs.create(new_schema_file_id, new_schema_file_data.into(), opts))
         .unwrap();
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        new_schema_file_id,
+    ));
     must_wait(
         || {
-            dfs.get_runtime().block_on(send_schema_file_request(
-                &status_addr,
-                keyspace_id,
-                new_schema_file_id,
-            ));
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && !shard.get_storage_class_spec().is_specified()
+                        && !shard.get_storage_class().is_specified()
                     {
                         assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
                         let (_, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -523,6 +519,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_get_snapshot_from_leader_by_status_api");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -635,14 +632,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
         dfs: dfs.clone(),
         master_key,
         block_cache: BlockCache::None,
-        vector_index_cache: None,
-        columnar_file_cache: None,
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled,
         prepare_type: PrepareType::All,
         read_columnar: true,
-        meta_file_cache: new_meta_file_cache(1024 * 1024),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -715,6 +710,7 @@ fn test_region_merge_with_columnar() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -822,8 +818,7 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
-        .unwrap()
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -846,6 +841,7 @@ fn test_columnar_ia_file() {
     // prepare dfs
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("test_columnar_ia_file");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -871,14 +867,14 @@ fn test_columnar_ia_file() {
         .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
+    runtime.block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        schema_file_id,
+    ));
     let kvengine = cluster.get_kvengine(node_id);
     must_wait(
         || {
-            runtime.block_on(send_schema_file_request(
-                &status_addr,
-                keyspace_id,
-                schema_file_id,
-            ));
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
@@ -938,7 +934,7 @@ fn test_columnar_ia_file() {
         .unwrap();
     let schema_files = Arc::new(DashMap::new());
     let local_path = temp_dir.path().join("ia");
-    let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
+    let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 1000.into());
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
         .segment_size(64)
@@ -948,23 +944,20 @@ fn test_columnar_ia_file() {
     let ia_mgr = IaManager::new(
         options,
         Arc::new(s3fs.clone()),
-        None,
         runtime.handle().clone().into(),
     )
     .unwrap();
-    let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(vec![local_path]));
+    let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
         master_key,
         block_cache: BlockCache::None,
-        vector_index_cache: None,
-        columnar_file_cache: None,
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
-        meta_file_cache: new_meta_file_cache(1024 * 1024),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
@@ -981,8 +974,7 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
-        .unwrap()
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -1001,11 +993,9 @@ fn test_columnar_ia_file() {
     oss.shutdown();
 }
 
-#[test]
-fn test_columnar_scan_with_filter() {
-    test_util::init_log_for_test();
-    let node_id = alloc_node_id();
+fn prepare_columnar_cluster(node_id: u16) -> (ServerCluster, Schema, u32) {
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -1014,6 +1004,7 @@ fn test_columnar_scan_with_filter() {
             .pack_max_row_count = 9;
         conf.kvengine.build_columnar = true;
         conf.kvengine.read_columnar = true;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
     });
     let dfs = cluster.get_dfs().unwrap();
     let (keyspace_id, table_ids) = dfs
@@ -1052,13 +1043,10 @@ fn test_columnar_scan_with_filter() {
         10,
         || "failed to build schema file".to_string(),
     );
-    let mut client = cluster.new_client();
-    let ctx = Mutex::new(EvalContext::default());
-    client.put_kv(
-        0..1000,
-        |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
-    );
+    (cluster, schema, keyspace_id)
+}
+
+fn wait_columnar_built(kvengine: &Engine, table_id: i64) -> u64 {
     let mut shard_id = None;
     must_wait(
         || {
@@ -1076,7 +1064,69 @@ fn test_columnar_scan_with_filter() {
         10,
         || "failed to build columnar file".to_string(),
     );
-    let shard_id = shard_id.unwrap();
+    shard_id.unwrap()
+}
+
+#[test]
+fn test_columnar_destroy_range() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let table_id = schema.table_id;
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..500,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, table_id);
+    let compact_fp = "kvengine_l0_to_columnar";
+    fail::cfg(compact_fp, "return").unwrap();
+    client.put_kv(
+        500..1000,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            let stats = shard.get_stats();
+            stats.unconverted_l0_count > 0
+        },
+        10,
+        || "failed to build columnar file".to_string(),
+    );
+    let store_id = cluster.get_stores()[0];
+    let range_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    destroy_range(&mut client, store_id, &range_prefix);
+    must_wait(
+        || {
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            let stats = shard.get_stats();
+            stats.unconverted_l0_count == 0
+        },
+        10,
+        || "failed to clear unconverted l0".to_string(),
+    );
+}
+
+#[test]
+fn test_columnar_scan_with_filter() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let table_id = schema.table_id;
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..1000,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let shard_id = wait_columnar_built(&kvengine, table_id);
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
@@ -1087,8 +1137,7 @@ fn test_columnar_scan_with_filter() {
         .set_columns(schema.columns.clone().into());
     let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts, None)
-        .unwrap()
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts)
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -1182,9 +1231,8 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
         new_version_column_info(),
         vec![c1, c2],
         vec![],
-        0,
         vec![],
-        StorageClassSpec::default(),
+        StorageClass::default(),
         None,
     )
 }

@@ -176,10 +176,10 @@ fn test_split_regions() {
         .collect();
     {
         let new_regions =
-            block_on(pd_client.split_regions_with_retry(keys1.clone(), Duration::from_secs(30)))
+            block_on(pd_client.split_regions_with_retry(keys1.clone(), Duration::from_secs(10)))
                 .unwrap();
         cluster.wait_pd_region_count(keys1.len() + 1 + 1); // The `1` is 20 of keys0.
-        let mut new_region_keys = new_regions
+        let mut region_keys = new_regions
             .into_iter()
             .map(|region_id| {
                 block_on(pd_client.get_region_by_id(region_id))
@@ -188,19 +188,9 @@ fn test_split_regions() {
                     .start_key
             })
             .collect::<Vec<_>>();
-        new_region_keys.sort();
+        region_keys.sort();
         keys1.retain(|k| !keys0.contains(k));
-        if new_region_keys != keys1 {
-            // There are chances that some new regions are not returned. See
-            // `split_regions_with_retry`.
-            // Just check that no more region than `keys1` are returned.
-            assert!(
-                new_region_keys.iter().all(|k| keys1.contains(k)),
-                "new_region_keys: {:?}, keys1: {:?}",
-                new_region_keys,
-                keys1
-            );
-        }
+        assert_eq!(region_keys, keys1);
 
         let mut all_regions = block_on(pd_client.scan_regions(vec![], vec![], 100))
             .unwrap()
@@ -327,16 +317,16 @@ fn test_txn_client() {
                 .unwrap();
             ref_store.destroy_range(&key100, &key200);
 
-            let snap0 = cluster.get_latest_snap(&key0).unwrap();
+            let snap0 = cluster.get_active_snap(&key0).unwrap();
             assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
 
-            let snap50 = cluster.get_latest_snap(&i_to_key(50)).unwrap();
+            let snap50 = cluster.get_active_snap(&i_to_key(50)).unwrap();
             assert!(snap50.has_data_in_prefix(prefix0));
             assert!(!snap50.has_data_in_prefix(prefix1));
 
-            let snap150 = cluster.get_latest_snap(&i_to_key(150)).unwrap();
+            let snap150 = cluster.get_active_snap(&i_to_key(150)).unwrap();
             assert!(!snap150.has_data_in_prefix(prefix1));
-            let snap200 = cluster.get_latest_snap(&i_to_key(200)).unwrap();
+            let snap200 = cluster.get_active_snap(&i_to_key(200)).unwrap();
             assert!(snap200.has_data_in_prefix(prefix2));
 
             // Wait for del prefixes finished.
@@ -385,10 +375,6 @@ fn test_on_real_pd() {
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, _| {})
         .pd(pd_wrapper)
         .build();
-
-    let mut client = cluster.new_client();
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
-    client.split_keyspace(keyspace_id);
 
     runtime.block_on(async {
         let pd_client = cluster.get_pd_client_ext();
@@ -450,6 +436,7 @@ fn test_pd_control() {
     let pd_ctl = Arc::new(pd_wrapper.get_pd_control().unwrap());
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, _| {})
         .pd(pd_wrapper)
+        .skip_wait_pd(true)
         .build();
 
     runtime.block_on(async {
@@ -609,6 +596,37 @@ fn test_pd_control() {
         );
         let schedulers = pd_ctl.list_schedulers(None).await.unwrap();
         info!("pd_control::list_schedulers after resume: {:?}", schedulers);
+
+        let rule_id = "123".to_string();
+        let rule = pd_client::pd_control::LabelRule {
+            id: rule_id.clone(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".into(),
+                value: "deny".into(),
+                ttl: format!("{}s", pause_dur.as_secs()),
+            }],
+            rule_type: "key-range".into(),
+            data: vec![pd_client::pd_control::KeyRangeRule {
+                start_key: hex::encode(""),
+                end_key: hex::encode(""),
+            }],
+        };
+        pd_ctl.set_region_label_rule(&rule).await.unwrap();
+
+        let rules = pd_ctl
+            .get_region_label_rule(vec![rule_id.clone()])
+            .await
+            .unwrap();
+        info!(
+            "pd_control::get rule after pause {:?}: {:?}",
+            pause_dur, rules
+        );
+        assert!(!rules.is_empty());
+        assert_eq!(rules[0].id, rule_id);
+
+        tokio::time::sleep(pause_dur + Duration::from_secs(1)).await;
+        let rules = pd_ctl.get_region_label_rule(vec![rule_id]).await.unwrap();
+        assert!(rules.is_empty());
     });
 
     cluster.stop();

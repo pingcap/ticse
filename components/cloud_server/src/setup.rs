@@ -156,6 +156,7 @@ pub fn initial_logger(config: &TikvConfig) {
         let drainer = logger::LogDispatcher::new(normal, rocksdb, raftdb, slow);
         let level = config.log.level;
         let slow_threshold = config.slow_log_threshold.as_millis();
+        logger::set_txn_info_logging(config.log.txn_info_logging);
         logger::init_log(drainer, level.into(), true, true, vec![], slow_threshold).unwrap_or_else(
             |e| {
                 fatal!("failed to initialize log: {}", e);
@@ -229,8 +230,11 @@ pub fn initial_metric(cfg: &MetricConfig) {
     INIT.call_once(|| {
         tikv_util::metrics::monitor_process()
             .unwrap_or_else(|e| fatal!("failed to start process monitor: {}", e));
+        tikv_util::metrics::warn_if_kernel_metrics_disabled();
         tikv_util::metrics::monitor_threads("tikv")
             .unwrap_or_else(|e| fatal!("failed to start thread monitor: {}", e));
+        tikv_util::metrics::monitor_system_psi("tikv")
+            .unwrap_or_else(|e| fatal!("failed to start PSI monitor: {}", e));
         tikv_util::metrics::monitor_allocator_stats("tikv")
             .unwrap_or_else(|e| fatal!("failed to monitor allocator stats: {}", e));
         write_empty_metrics_for_metrics_checker();

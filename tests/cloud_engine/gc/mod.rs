@@ -1,12 +1,11 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use collections::HashSet;
 use kvengine::{
-    new_schema_filename, new_tmp_filename, new_vector_index_filename,
-    table::{get_local_dir, sstable::new_filename},
-    ShardStats,
+    new_columnar_filename, new_schema_filename, new_tmp_filename, new_vector_index_filename,
+    table::sstable::new_filename, ShardStats,
 };
 use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
@@ -18,6 +17,7 @@ use tikv_util::{
     info,
     time::Instant,
 };
+use uuid::Uuid;
 
 use crate::alloc_node_id;
 
@@ -31,28 +31,38 @@ fn test_local_file_gc() {
     });
     let kv = cluster.get_kvengine(node_id);
     let mut client = cluster.new_client();
-    let mut new_file_paths = vec![];
-    let mut new_tmp_file_paths = vec![];
-    let mut new_schema_file_paths = vec![];
-    let mut new_vector_index_file_paths = vec![];
-    for local_dir in &kv.opts.local_dirs {
-        info!("local_dir {}", local_dir.to_string_lossy());
-        let new_file_id = client.get_ts().into_inner();
-        let new_file_path = new_filename(new_file_id, local_dir.as_path());
-        fs::write(&new_file_path, "abc").unwrap();
-        new_file_paths.push(new_file_path);
-        let new_tmp_file_path = local_dir.join(new_tmp_filename(new_file_id, 1));
-        fs::write(&new_tmp_file_path, "def").unwrap();
-        new_tmp_file_paths.push(new_tmp_file_path);
-        let new_file_id = client.get_ts().into_inner();
-        let new_schema_file_path = local_dir.join(new_schema_filename(new_file_id));
-        fs::write(&new_schema_file_path, "jkl").unwrap();
-        new_schema_file_paths.push(new_schema_file_path);
-        let new_file_id = client.get_ts().into_inner();
-        let new_vector_index_file_path = local_dir.join(new_vector_index_filename(new_file_id));
-        fs::write(&new_vector_index_file_path, "mno").unwrap();
-        new_vector_index_file_paths.push(new_vector_index_file_path);
-    }
+    let new_file_id = client.get_ts().into_inner();
+    let new_file_path = new_filename(new_file_id, kv.opts.local_dir.as_path());
+    fs::write(&new_file_path, "abc").unwrap();
+    let new_tmp_file_path = kv.opts.local_dir.join(new_tmp_filename(new_file_id, 1));
+    fs::write(&new_tmp_file_path, "def").unwrap();
+    let new_file_id = client.get_ts().into_inner();
+    let new_columnar_file_path = kv.opts.local_dir.join(new_columnar_filename(new_file_id));
+    fs::write(&new_columnar_file_path, "ghi").unwrap();
+    let new_file_id = client.get_ts().into_inner();
+    let new_schema_file_path = kv.opts.local_dir.join(new_schema_filename(new_file_id));
+    fs::write(&new_schema_file_path, "jkl").unwrap();
+    let new_file_id = client.get_ts().into_inner();
+    let new_vector_index_file_path = kv
+        .opts
+        .local_dir
+        .join(new_vector_index_filename(new_file_id));
+    fs::write(&new_vector_index_file_path, "mno").unwrap();
+    let new_file_id = client.get_ts().into_inner();
+    let txn_dir = kv.opts.local_dir.join("txn");
+    fs::create_dir_all(&txn_dir).unwrap();
+    let new_txn_file_path = txn_dir.join(format!("{:016x}.txn", new_file_id));
+    fs::write(&new_txn_file_path, "pqr").unwrap();
+    // Create txn tmp file
+    let new_txn_tmp_file_path = txn_dir.join(format!("{:016x}.1.tmp", new_file_id));
+    fs::write(&new_txn_tmp_file_path, "txn_tmp").unwrap();
+    // Create importer file
+    let config = cluster.get_node_config(node_id);
+    let import_dir = Path::new(&config.storage.data_dir).join("import");
+    fs::create_dir_all(&import_dir).unwrap();
+    let uuid = Uuid::new_v4();
+    let new_importer_file_path = import_dir.join(format!("{}_{}_{}_{}_default.sst", uuid, 1, 1, 1));
+    fs::write(&new_importer_file_path, "importer_sst_data").unwrap();
     cluster.wait_pd_region_count(1);
     client.put_kv(0..1000, gen_key, gen_val);
     client.split(&gen_key(500));
@@ -71,26 +81,28 @@ fn test_local_file_gc() {
     }
     assert!(!all_files.is_empty());
     for &file_id in &all_files {
-        let local_dir = get_local_dir(&kv.opts.local_dirs, file_id);
-        let file_path = new_filename(file_id, local_dir.as_path());
+        let file_path = new_filename(file_id, kv.opts.local_dir.as_path());
         assert!(file_path.exists());
     }
-    for (i, (new_file_path, new_tmp_file_path)) in new_file_paths
-        .iter()
-        .zip(new_tmp_file_paths.iter())
-        .enumerate()
-    {
-        for _ in 0..20 {
-            if !new_file_path.exists() && !new_tmp_file_path.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..20 {
+        if !new_file_path.exists()
+            && !new_tmp_file_path.exists()
+            && !new_txn_file_path.exists()
+            && !new_txn_tmp_file_path.exists()
+            && !new_importer_file_path.exists()
+        {
+            break;
         }
-        assert!(!new_file_path.exists());
-        assert!(!new_tmp_file_path.exists());
-        assert!(!new_schema_file_paths[i].exists());
-        assert!(!new_vector_index_file_paths[i].exists());
+        std::thread::sleep(Duration::from_secs(1));
     }
+    assert!(!new_file_path.exists());
+    assert!(!new_tmp_file_path.exists());
+    assert!(!new_columnar_file_path.exists());
+    assert!(!new_schema_file_path.exists());
+    assert!(!new_vector_index_file_path.exists());
+    assert!(!new_txn_file_path.exists());
+    assert!(!new_txn_tmp_file_path.exists());
+    assert!(!new_importer_file_path.exists());
     cluster.stop();
 }
 

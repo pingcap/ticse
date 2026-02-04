@@ -6,7 +6,7 @@ use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::{mapref::entry::Entry, DashMap};
 use futures::executor::block_on;
-use http::{header, request::Parts, Method, Response, StatusCode};
+use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs,
@@ -27,12 +27,14 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, error, info};
+use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
-    common::{get_param, make_response},
+    common::{get_body, get_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
+
+const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 
 /// Remote load data worker API:
 ///
@@ -63,10 +65,9 @@ use crate::{
 ///   DELETE /load_data?cluster_id=%d&task_id=%s
 pub(crate) async fn handle_load_data(
     manager: Arc<LoadDataManager>,
-    parts: Parts,
-    body: Bytes,
+    req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let query = parts.uri.query().unwrap_or("");
+    let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let cluster_id = get_param::<u64>(&query_pairs, "cluster_id").unwrap_or_default();
     let pd_cluster_id = manager.ctx.pd.get_cluster_id().unwrap();
@@ -84,7 +85,7 @@ pub(crate) async fn handle_load_data(
         .map(|x| x.to_string())
         .unwrap_or_default();
     if task_id.is_empty() {
-        if parts.method == Method::GET {
+        if *req.method() == Method::GET {
             let tasks = manager.list_tasks();
             let json = serde_json::to_string(&tasks).unwrap();
             return Ok(Response::builder()
@@ -92,11 +93,9 @@ pub(crate) async fn handle_load_data(
                 .body(json.into())
                 .unwrap());
         }
-        if parts.method != Method::DELETE {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
-        }
+        return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
     }
-    match parts.method {
+    match *req.method() {
         Method::GET => {
             if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
@@ -248,8 +247,9 @@ pub(crate) async fn handle_load_data(
                     "writer id is missing",
                 ));
             }
+            let body = get_body(req).await?;
             let put_chunk_res = manager
-                .put_chunk(&task_id, writer_id.unwrap(), chunk_id.unwrap(), body)
+                .put_chunk(&task_id, writer_id.unwrap(), chunk_id.unwrap(), body.into())
                 .await;
 
             let json = serde_json::to_string(&put_chunk_res).unwrap();
@@ -259,23 +259,6 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
-            let task_id_prefix =
-                get_param::<String>(&query_pairs, "task_id_prefix").unwrap_or_default();
-            // Handle bulk delete by task_id_prefix
-            if !task_id_prefix.is_empty() {
-                manager
-                    .delete_by_task_id_prefix(task_id_prefix.as_str())
-                    .await;
-                return Ok(make_response(StatusCode::OK, ""));
-            }
-
-            // For single task deletion, validate task_id
-            if task_id.is_empty() {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    "task_id is required",
-                ));
-            }
             if !manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
@@ -306,6 +289,7 @@ impl LoadDataManager {
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
         config: LoadDataConfig,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Self {
         let context = LoadDataContext {
             pd,
@@ -313,6 +297,7 @@ impl LoadDataManager {
             dfs,
             runtime,
             master_key,
+            encryption_key_manager,
         };
         Self {
             running_tasks: Arc::new(DashMap::default()),
@@ -363,9 +348,12 @@ impl LoadDataManager {
             FINISHED_TASK_EXPIRE_SEC,
             IDLE_TASK_EXPIRE_SEC,
         );
-        std::thread::spawn(move || {
-            cleanup_worker.run();
-        });
+        std::thread::Builder::new()
+            .name("cleanup-worker".into())
+            .spawn_wrapper(move || {
+                cleanup_worker.run();
+            })
+            .unwrap();
 
         // recover tasks from checkpoint files
         let files = fs::read_dir(checkpoint_dir).unwrap();
@@ -427,9 +415,12 @@ impl LoadDataManager {
             checkpoint_ctx,
         );
         let mut scheduler = dispatcher.get_scheduler();
-        let thread_handle = std::thread::spawn(move || {
-            dispatcher.run();
-        });
+        let thread_handle = std::thread::Builder::new()
+            .name(LOAD_DATA_WORKER_NAME.into())
+            .spawn_wrapper(move || {
+                dispatcher.run();
+            })
+            .unwrap();
 
         scheduler.set_thread_handle(thread_handle);
         self.running_tasks.insert(task_id, scheduler);
@@ -450,9 +441,12 @@ impl LoadDataManager {
                     checkpoint_ctx,
                 );
                 let mut scheduler = dispatcher.get_scheduler();
-                let thread_handle = std::thread::spawn(move || {
-                    dispatcher.run();
-                });
+                let thread_handle = std::thread::Builder::new()
+                    .name(LOAD_DATA_WORKER_NAME.into())
+                    .spawn_wrapper(move || {
+                        dispatcher.run();
+                    })
+                    .unwrap();
 
                 scheduler.set_thread_handle(thread_handle);
                 entry.insert(scheduler);
@@ -540,22 +534,6 @@ impl LoadDataManager {
     pub(crate) fn delete(&self, task_id: &str) {
         if let Some(scheduler) = self.running_tasks.get(task_id) {
             scheduler.cancel("deleted".to_string());
-        }
-    }
-
-    pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
-        info!("Deleting tasks with prefix: {}", task_id_prefix);
-        self.running_tasks
-            .iter()
-            .filter(|entry| entry.key().starts_with(task_id_prefix))
-            .for_each(|entry| {
-                info!("{} task is being cleaned up", entry.key());
-                entry.value().cancel("deleted".to_string());
-            });
-
-        // clean up task in scaler
-        if let Some(scaler) = &self.worker_scaler {
-            scaler.delete_by_task_id_prefix(task_id_prefix).await;
         }
     }
 }

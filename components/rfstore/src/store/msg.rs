@@ -1,9 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::{table::schema_file::SchemaFile, FilePrepareType};
+use health_controller::{InspectFactor, LatencyInspector};
+use kvengine::table::columnar::SchemaFile;
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -15,15 +16,23 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{
+    fsm::ChangeObserver,
+    local_metrics::{RaftMetrics, TimeTracker},
+};
+use smallvec::{smallvec, SmallVec};
+use strum::{EnumCount, EnumVariantNames};
 use tikv_util::time::Instant;
+use trace_event::types::TraceContext;
+use tracker::{get_tls_tracker_token, TrackerToken};
 
-use super::{Peer, PeerInbox, RaftApplyState};
+use super::{Peer, RaftApplyState};
 use crate::store::{
-    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
+    util::KeysInfoFormatter, ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot,
+    TrimOverBoundParameter,
 };
 
-#[derive(Debug)]
+#[derive(EnumCount, EnumVariantNames, Debug)]
 pub enum PeerMsg {
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
@@ -35,7 +44,7 @@ pub enum PeerMsg {
     /// bad things happen like some peers will be considered dead in the
     /// group.
     SignificantMsg(SignificantMsg),
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -50,9 +59,7 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
-    Idle(PeerInbox),
-    WakeUp(PeerInbox),
-    StoreMsgForWakeUp(StoreMsg),
+    RaftlogFetched(crate::store::worker::FetchedLogs),
 }
 
 impl PeerMsg {
@@ -72,56 +79,46 @@ impl PeerMsg {
                 }
                 0
             }
+            PeerMsg::RaftlogFetched(res) => {
+                if let Ok(ents) = &res.logs.ents {
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
+                }
+                0
+            }
             _ => 0,
         }
     }
 
-    pub(crate) fn type_str(&self) -> &str {
+    pub(crate) fn discriminant(&self) -> usize {
         match self {
-            PeerMsg::RaftMessage(_) => "RaftMessage",
-            PeerMsg::RaftCommand(_) => "RaftCommand",
-            PeerMsg::Tick => "Tick",
-            PeerMsg::Start => "Start",
-            PeerMsg::ApplyResult(_) => "ApplyResult",
-            PeerMsg::CasualMessage(_) => "CasualMessage",
-            PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
-            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
-            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
-            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
-            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
-            PeerMsg::Persisted(_) => "Persisted",
-            PeerMsg::Idle(_) => "Idle",
-            PeerMsg::WakeUp(_) => "WakeUp",
-            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
-        }
-    }
-
-    pub(crate) fn type_code(&self) -> u8 {
-        match self {
-            PeerMsg::RaftMessage(_) => 1,
-            PeerMsg::RaftCommand(_) => 2,
-            PeerMsg::Tick => 3,
-            PeerMsg::Start => 4,
-            PeerMsg::ApplyResult(_) => 5,
-            PeerMsg::CasualMessage(_) => 6,
-            PeerMsg::SignificantMsg(_) => 7,
-            PeerMsg::GenerateEngineChangeSet(..) => 8,
-            PeerMsg::ApplySnapshotResult(_) => 9,
-            PeerMsg::PrepareChangeSetResult(..) => 10,
-            PeerMsg::PrepareCommitMergeResult(..) => 11,
-            PeerMsg::PrepareTxnFileResult { .. } => 12,
-            PeerMsg::Persisted(_) => 13,
-            PeerMsg::Idle(_) => 14,
-            PeerMsg::WakeUp(_) => 15,
-            PeerMsg::StoreMsgForWakeUp(_) => 16,
+            PeerMsg::RaftMessage(_) => 0,
+            PeerMsg::RaftCommand(_) => 1,
+            PeerMsg::Tick => 2,
+            PeerMsg::Start => 3,
+            PeerMsg::ApplyResult(_) => 4,
+            PeerMsg::CasualMessage(_) => 5,
+            PeerMsg::SignificantMsg(_) => 6,
+            PeerMsg::GenerateEngineChangeSet(_) => 7,
+            PeerMsg::ApplySnapshotResult(_) => 8,
+            PeerMsg::PrepareChangeSetResult(..) => 9,
+            PeerMsg::PrepareCommitMergeResult(..) => 10,
+            PeerMsg::PrepareTxnFileResult { .. } => 11,
+            PeerMsg::Persisted(_) => 12,
+            PeerMsg::RaftlogFetched(_) => 13,
         }
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum ApplyMsg {
-    Apply(MsgApply),
+    Apply {
+        start: std::time::Instant,
+        apply: MsgApply,
+    },
     Registration(MsgRegistration),
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
@@ -130,7 +127,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        prepare_type: FilePrepareType,
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     },
     PrepareMerge,
     PrepareCommitMerge {
@@ -145,7 +142,7 @@ pub(crate) enum ApplyMsg {
     UnsafeDestroy {
         region_id: u64,
     },
-    CheckSwitchMemTable {
+    Maintenance {
         region_id: u64,
     },
     PrepareTxnFile {
@@ -155,27 +152,54 @@ pub(crate) enum ApplyMsg {
     },
     ResumeTxnFile(u64 /* commit index */),
     TriggerRefreshShardStates,
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
+}
+
+impl ApplyMsg {
+    pub fn estimated_size(&self) -> usize {
+        match self {
+            // Currently only MsgApply (potentially large) is
+            // considered.
+            ApplyMsg::Apply { apply: m, .. } => m.estimated_size(),
+            _ => 0,
+        }
+    }
+
+    pub fn on_schedule(&mut self, metrics: &RaftMetrics, now: std::time::Instant) {
+        if let ApplyMsg::Apply { apply: m, .. } = self {
+            for cb in &mut m.cbs {
+                for tracker in cb.cb.write_trackers_mut() {
+                    tracker.observe(now, &metrics.store_time, |t| {
+                        t.metrics.write_instant = Some(now);
+                        &mut t.metrics.store_time_nanos
+                    });
+                    tracker.reset(now);
+                }
+            }
+        }
+    }
 }
 
 pub enum StoreMsg {
     Tick,
+    PdStoreHeartbeatTick,
     Start {
         store: metapb::Store,
     },
     StoreUnreachable {
         store_id: u64,
     },
-    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet),
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {
         start: Vec<u8>,
         end: Vec<u8>,
         callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
-    },
-    GetRegionById {
-        region_id: u64,
-        callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
     SyncRegion {
         start: Vec<u8>,
@@ -196,16 +220,134 @@ pub enum StoreMsg {
     PrepareMerge {
         region_id: u64,
         req: RaftCmdRequest,
+        callback: Callback,
     },
     CheckMerge(u64),
+    /// Inspect the latency of rfstore.
+    LatencyInspect {
+        factor: InspectFactor,
+        send_time: Instant,
+        inspector: LatencyInspector,
+    },
     Stop,
 }
 
-impl fmt::Debug for StoreMsg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        // dummy implementation for debug peer message.
-        write!(f, "StoreMsg")
+impl StoreMsg {
+    pub(crate) fn to_debug(&self) -> StoreMsgDebug {
+        match self {
+            StoreMsg::Tick => StoreMsgDebug::Tick,
+            StoreMsg::PdStoreHeartbeatTick => StoreMsgDebug::PdStoreHeartbeatTick,
+            StoreMsg::Start { store } => StoreMsgDebug::Start {
+                store: store.clone(),
+            },
+            StoreMsg::StoreUnreachable { store_id } => StoreMsgDebug::StoreUnreachable {
+                store_id: *store_id,
+            },
+            StoreMsg::GenerateEngineChangeSet(cs) => StoreMsgDebug::GenerateEngineChangeSet {
+                shard_id: cs.shard_id,
+                shard_ver: cs.shard_ver,
+            },
+            StoreMsg::RaftMessage(msg) => StoreMsgDebug::RaftMessage {
+                region_id: msg.region_id,
+                from_peer: msg.get_from_peer().id,
+                to_peer: msg.get_to_peer().id,
+                msg_type: msg.get_message().msg_type,
+                is_tombstone: msg.is_tombstone,
+            },
+            StoreMsg::SnapshotReady(region_id) => StoreMsgDebug::SnapshotReady(*region_id),
+            StoreMsg::GetRegionsInRange { start, end, .. } => StoreMsgDebug::GetRegionsInRange {
+                start: start.clone(),
+                end: end.clone(),
+            },
+            StoreMsg::SyncRegion {
+                start,
+                end,
+                limit,
+                reverse,
+                ..
+            } => StoreMsgDebug::SyncRegion {
+                start: start.clone(),
+                end: end.clone(),
+                limit: *limit,
+                reverse: *reverse,
+            },
+            StoreMsg::SyncRegionById { region_id, .. } => StoreMsgDebug::SyncRegionById {
+                region_id: *region_id,
+            },
+            StoreMsg::ApplyResult { region_id, peer_id } => StoreMsgDebug::ApplyResult {
+                region_id: *region_id,
+                peer_id: *peer_id,
+            },
+            StoreMsg::DependentsEmpty(region_id) => StoreMsgDebug::DependentsEmpty(*region_id),
+            StoreMsg::PrepareMerge { region_id, .. } => StoreMsgDebug::PrepareMerge {
+                region_id: *region_id,
+            },
+            StoreMsg::CheckMerge(region_id) => StoreMsgDebug::CheckMerge(*region_id),
+            StoreMsg::LatencyInspect {
+                factor, send_time, ..
+            } => StoreMsgDebug::LatencyInspect {
+                factor: *factor,
+                send_time: *send_time,
+            },
+            StoreMsg::Stop => StoreMsgDebug::Stop,
+        }
     }
+}
+
+/// A clone of [`StoreMsg`] which is cheap to clone from [`StoreMsg`] and have
+/// enough information for debugging.
+// allow dead_code because there is a false positive where enum fields are used
+// in derived Debug.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum StoreMsgDebug {
+    Tick,
+    PdStoreHeartbeatTick,
+    Start {
+        store: metapb::Store,
+    },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    GenerateEngineChangeSet {
+        shard_id: u64,
+        shard_ver: u64,
+    },
+    RaftMessage {
+        region_id: u64,
+        from_peer: u64,
+        to_peer: u64,
+        msg_type: eraftpb::MessageType,
+        is_tombstone: bool,
+    },
+    SnapshotReady(u64),
+    GetRegionsInRange {
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
+    SyncRegion {
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+    },
+    SyncRegionById {
+        region_id: u64,
+    },
+    ApplyResult {
+        region_id: u64,
+        peer_id: u64,
+    },
+    DependentsEmpty(u64 /* region id */),
+    PrepareMerge {
+        region_id: u64,
+    },
+    CheckMerge(u64),
+    LatencyInspect {
+        factor: InspectFactor,
+        send_time: Instant,
+    },
+    Stop,
 }
 
 #[derive(Debug)]
@@ -222,19 +364,31 @@ pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    pub(crate) send_time: Instant,
+}
+
+pub(crate) enum IoWorkerTask {
+    IoTask(IoTask),
+    UpdateConfig {
+        max_batch_size: Option<usize>,
+        min_write_duration: Option<Duration>,
+    },
 }
 
 #[derive(Debug)]
 pub struct RaftCommand {
     pub send_time: Instant,
     pub request: RaftCmdRequest,
+    pub trace_ctx: TraceContext,
     pub callback: Callback,
 }
 
 impl RaftCommand {
-    pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+    pub fn new(request: RaftCmdRequest, trace_ctx: TraceContext, callback: Callback) -> Self {
         Self {
             request,
+            trace_ctx,
             callback,
             send_time: Instant::now(),
         }
@@ -302,6 +456,11 @@ impl MsgApply {
             bucket_meta: None,
         }
     }
+
+    pub fn estimated_size(&self) -> usize {
+        let entries_size: usize = self.entries.iter().map(|e| e.data.len()).sum();
+        entries_size
+    }
 }
 
 #[derive(Debug)]
@@ -364,7 +523,11 @@ pub enum Callback {
     /// No callback.
     None,
     /// Read callback.
-    Read(ReadCallback),
+    Read {
+        cb: ReadCallback,
+
+        tracker: TrackerToken,
+    },
     /// Write callback.
     Write {
         cb: WriteCallback,
@@ -377,10 +540,17 @@ pub enum Callback {
         /// it's being applied, and it's guaranteed that the request
         /// will be successfully applied soon.
         committed_cb: Option<ExtCallback>,
+
+        trackers: SmallVec<[TimeTracker; 4]>,
     },
 }
 
 impl Callback {
+    pub fn read(cb: ReadCallback) -> Self {
+        let tracker = get_tls_tracker_token();
+        Callback::Read { cb, tracker }
+    }
+
     pub fn write(cb: WriteCallback) -> Self {
         Self::write_ext(cb, None, None)
     }
@@ -390,10 +560,12 @@ impl Callback {
         proposed_cb: Option<ExtCallback>,
         committed_cb: Option<ExtCallback>,
     ) -> Self {
+        let tracker = TimeTracker::default();
         Callback::Write {
             cb,
             proposed_cb,
             committed_cb,
+            trackers: smallvec![tracker],
         }
     }
 
@@ -408,13 +580,13 @@ impl Callback {
     ) {
         match self {
             Callback::None => (),
-            Callback::Read(read) => {
+            Callback::Read { cb, .. } => {
                 let resp = ReadResponse {
                     response: resp,
                     snapshot: None,
                     txn_extra_op: TxnExtraOp::Noop,
                 };
-                read(resp);
+                cb(resp);
             }
             Callback::Write { cb, .. } => {
                 let resp = WriteResponse {
@@ -452,7 +624,7 @@ impl Callback {
 
     pub fn invoke_read(self, args: ReadResponse) {
         match self {
-            Callback::Read(read) => read(args),
+            Callback::Read { cb, .. } => cb(args),
             other => panic!("expect Callback::Read(..), got {:?}", other),
         }
     }
@@ -460,13 +632,36 @@ impl Callback {
     pub fn is_none(&self) -> bool {
         matches!(self, Callback::None)
     }
+
+    pub fn read_tracker(&self) -> Option<TrackerToken> {
+        let Callback::Read { tracker, .. } = self else {
+            return None;
+        };
+        Some(*tracker)
+    }
+
+    #[inline]
+    pub fn write_trackers(&self) -> &[TimeTracker] {
+        match self {
+            Callback::Write { trackers, .. } => trackers,
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub fn write_trackers_mut(&mut self) -> &mut [TimeTracker] {
+        match self {
+            Callback::Write { trackers, .. } => trackers.as_mut(),
+            _ => &mut [],
+        }
+    }
 }
 
 impl fmt::Debug for Callback {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Callback::None => write!(fmt, "Callback::None"),
-            Callback::Read(_) => write!(fmt, "Callback::Read(..)"),
+            Callback::Read { .. } => write!(fmt, "Callback::Read(..)"),
             Callback::Write { .. } => write!(fmt, "Callback::Write(..)"),
         }
     }
@@ -476,7 +671,17 @@ impl fmt::Debug for Callback {
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
-    StoreUnreachable { store_id: u64 },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.
@@ -517,7 +722,6 @@ pub enum CasualMessage {
     TriggerTrimOverBound(TrimOverBoundParameter),
     MajorCompact {
         major_compact: bool,
-        columnar: bool,
         callback: Callback,
     },
     UpdateSchemaFile(SchemaFile),
@@ -525,14 +729,8 @@ pub enum CasualMessage {
         shard_ver: u64,
         callback: Callback,
     },
-    ClearColumnar {
-        restore_version: Option<u64>,
-    },
+    ClearColumnar,
     TriggerRefreshShardStates,
-    ForceSwitchMemTable {
-        current_size: u64,
-        callback: Callback,
-    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -563,16 +761,8 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::TriggerTrimOverBound(param) => {
                 write!(fmt, "trigger trim over bound {:?}", param)
             }
-            CasualMessage::MajorCompact {
-                major_compact,
-                columnar,
-                ..
-            } => {
-                write!(
-                    fmt,
-                    "major compact {:?}, columnar: {}",
-                    major_compact, columnar
-                )
+            CasualMessage::MajorCompact { major_compact, .. } => {
+                write!(fmt, "major compact {:?}", major_compact)
             }
             CasualMessage::UpdateSchemaFile(schema_file) => {
                 write!(
@@ -585,18 +775,11 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
             }
-            CasualMessage::ClearColumnar { restore_version } => {
-                write!(
-                    fmt,
-                    "clear columnar, restore_version: {:?}",
-                    restore_version
-                )
+            CasualMessage::ClearColumnar => {
+                write!(fmt, "clear columnar",)
             }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")
-            }
-            CasualMessage::ForceSwitchMemTable { .. } => {
-                write!(fmt, "manual flush")
             }
         }
     }

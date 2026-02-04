@@ -13,20 +13,20 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    convert::TryInto,
     env, fmt,
     fs::{self, File},
     net::SocketAddr,
-    ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
+    sync::{atomic::AtomicU64, Arc, Mutex, Once},
     thread, u64,
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, PdClientToTsoProvider, LIMIT_VALID_TIME_MULTIPLIER};
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use file_system::{
@@ -35,18 +35,21 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
+use health_controller::HealthController;
 use kvengine::{
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
-    IoContext,
 };
 use kvproto::{
-    brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
-    import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
+    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
+    diagnosticspb_grpc::create_diagnostics, import_sstpb_grpc::create_import_sst,
+    kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
+    resource_usage_agent::create_resource_metering_pub_sub,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl, PdClient, RpcClient, INVALID_ID,
+    keyspace::init_keyspace_manager, metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    PdClient, RpcClient, INVALID_ID,
 };
 use prometheus::labels;
 use protobuf::Message;
@@ -57,26 +60,31 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
-use resource_control::{CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
+#[cfg(feature = "testexport")]
+use rfstore::store::Transport;
 use rfstore::{
     store::{
-        load_raft_engine_meta, BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator,
-        RaftBatchSystem, StoreMeta, StoreMsg, PENDING_MSG_CAP,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, CheckLeaderRunner, Engines,
+        LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg,
+        PENDING_MSG_CAP,
     },
-    RaftRouter,
+    CdcRaftRouter, RaftRouter, ServerRaftStoreRouter,
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, TikvConfig},
-    coprocessor,
-    read_pool::{build_tokio_pool, build_yatp_read_pool},
+    config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
+    coprocessor, coprocessor_v2,
+    read_pool::{build_tokio_pool, build_yatp_read_pool, ReadPoolConfigManager},
     server::{
-        config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
-        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
+        config::{Config as ServerConfig, ServerConfigManager},
+        lock_manager::LockManager,
+        raftkv::ReplicaReadLockChecker,
+        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX, MEMORY_LIMIT_GAUGE,
     },
     storage::{
+        config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
@@ -84,12 +92,20 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_kv::Engine;
+#[cfg(feature = "testexport")]
+use tikv_util::worker::Scheduler;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
-    get_panic_region_count, mpsc,
+    get_panic_region_count,
+    memory::MemoryQuota,
+    mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
+    sys::{
+        disk, register_memory_usage_high_water,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+        SysQuota,
+    },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
@@ -98,6 +114,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    memory::MemoryTraceManager,
     node::*,
     raftkv::*,
     resolve,
@@ -105,11 +122,13 @@ use crate::{
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
+    transport::ServerTransport,
 };
 
 const RESERVED_OPEN_FDS: u64 = 1000;
 
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
+const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
@@ -117,8 +136,24 @@ const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
-const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
-const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
+pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+#[derive(Default)]
+#[cfg(feature = "testexport")]
+/// A set of hooks for tweaking TikvServer during testing.
+pub struct TestExport {
+    // These hooks may be set before `run`.
+    pub on_cdc_creation: Option<Box<dyn FnOnce(CdcCreationContext<'_>)>>,
+    // Override the transport used for server cluster.
+    pub override_transport: Option<Box<dyn FnOnce(CloudServerTransport) -> Box<dyn Transport>>>,
+}
+
+#[cfg(feature = "testexport")]
+pub struct CdcCreationContext<'a> {
+    pub endpoint: &'a mut cdc::Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>,
+    pub scheduler: &'a Scheduler<cdc::Task>,
+    pub observer: &'a cdc::CdcObserver,
+}
 
 /// A complete TiKV server.
 pub struct TikvServer {
@@ -131,7 +166,7 @@ pub struct TikvServer {
     resolver: resolve::PdStoreAddrResolver,
     store_path: PathBuf,
     raw_engines: Engines,
-    raft_kv: Option<RaftKv>,
+    engines: Option<TikvEngines>,
     servers: Option<Servers>,
     region_info_accessor: RegionInfoAccessor,
     coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
@@ -139,12 +174,21 @@ pub struct TikvServer {
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
+    check_leader_worker: Worker,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
-    resource_controller: ResourceController,
+    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
+
+    #[cfg(feature = "testexport")]
+    pub test_export: TestExport,
+}
+
+struct TikvEngines {
+    store_meta: Arc<Mutex<StoreMeta>>,
+    engine: RaftKv,
 }
 
 struct Servers {
@@ -152,6 +196,16 @@ struct Servers {
     server: Server<RaftRouter, resolve::PdStoreAddrResolver>,
     node: Node,
     importer: Arc<SstImporter>,
+    rsmeter_pubsub_service: resource_metering::PubSubService,
+    cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
+    cdc_memory_quota: Arc<MemoryQuota>,
+}
+
+#[cfg(feature = "testexport")]
+impl TikvServer {
+    pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
+        self.system.as_mut().unwrap()
+    }
 }
 
 impl TikvServer {
@@ -194,21 +248,20 @@ impl TikvServer {
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
         );
-        let cpu_cores = SysQuota::cpu_cores_quota();
-        let grpc_concurrency =
-            (cpu_cores * config.server.grpc_concurrency_factor).max(1.0) as usize;
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(grpc_concurrency)
+                .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
                 .after_start(move || {
-                    // Don't need to `add_thread_name_to_map`. See `grpc_load_stats` in
-                    // `Server::start`.
-                    tikv_alloc::add_thread_memory_accessor();
                     tikv_util::thread_group::set_properties(props.clone());
+                    // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
+                    unsafe {
+                        tikv_alloc::add_thread_memory_accessor();
+                    };
+                    tikv_alloc::thread_allocate_exclusive_arena().unwrap();
                 })
-                .before_stop(move || {
+                .before_stop(|| {
                     tikv_alloc::remove_thread_memory_accessor();
                 })
                 .build(),
@@ -232,7 +285,14 @@ impl TikvServer {
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
+            Arc::new(kvengine::dfs::S3Fs::new(
+                dfs_conf.prefix.clone(),
+                dfs_conf.s3_endpoint.clone(),
+                dfs_conf.s3_key_id.clone(),
+                dfs_conf.s3_secret_key.clone(),
+                dfs_conf.s3_region.clone(),
+                dfs_conf.s3_bucket.clone(),
+            ))
         };
 
         (security_mgr, env, pd_client, dfs)
@@ -247,9 +307,13 @@ impl TikvServer {
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
-        let config = cfg_controller.get_current();
+        let mut config = cfg_controller.get_current();
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(
+            IoRateLimitMode::WriteOnly,
+            config.storage.io_rate_limit.strict,
+            true,
+        ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
         let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
@@ -265,10 +329,18 @@ impl TikvServer {
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        config
+            .raft_store
+            .validate(
+                config.coprocessor.region_split_size,
+                config.coprocessor.region_split_keys,
+                config.coprocessor.enable_region_bucket,
+                config.coprocessor.region_bucket_size,
+            )
+            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
         // Initialize raftstore channels.
-        let rfstore_conf =
-            rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
+        let conf = Arc::new(VersionTrack::new(config.raft_store.clone()));
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, conf);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -302,8 +374,20 @@ impl TikvServer {
         if latest_ts.is_none() {
             panic!("failed to get timestamp from PD");
         }
-        let concurrency_manager =
-            ConcurrencyManager::new_opt(latest_ts.unwrap(), config.storage.check_backup_ts);
+        let concurrency_manager = ConcurrencyManager::new_with_config(
+            latest_ts.unwrap(),
+            (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
+            config
+                .storage
+                .max_ts
+                .action_on_invalid_update
+                .as_str()
+                .try_into()
+                .unwrap(),
+            Some(pd_client.clone().as_tso_provider()),
+            config.storage.max_ts.max_drift.0,
+            config.storage.check_backup_ts,
+        );
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
@@ -316,12 +400,37 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let resource_controller = Self::init_resource_controller(&config);
+
+        let mut causal_ts_provider = None;
+        if config.storage.api_version() == ApiVersion::V2 {
+            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
+                pd_client.clone(),
+                config.causal_ts.renew_interval.0,
+                config.causal_ts.alloc_ahead_buffer.0,
+                config.causal_ts.renew_batch_min_size,
+                config.causal_ts.renew_batch_max_size,
+            ));
+            if let Err(e) = tso {
+                fatal!("Causal timestamp provider initialize failed: {:?}", e);
+            }
+            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
+            info!("Causal timestamp provider startup.");
+        }
+
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
-        std::thread::spawn(move || {
-            overload_protector_worker.run();
-        });
+        std::thread::Builder::new()
+            .name("overload-protect-worker".into())
+            .spawn_wrapper(move || {
+                overload_protector_worker.run();
+            })
+            .unwrap();
+
+        init_keyspace_manager(pd_client.clone());
+        // Run check leader in a dedicate thread, because it is time sensitive
+        // and crucial to TiCDC replication lag.
+        let check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
+
         info!("created tikv server");
         TikvServer {
             config,
@@ -333,7 +442,7 @@ impl TikvServer {
             resolver,
             store_path,
             raw_engines,
-            raft_kv: None,
+            engines: None,
             servers: None,
             region_info_accessor,
             coprocessor_host,
@@ -341,12 +450,16 @@ impl TikvServer {
             lock_files: vec![],
             concurrency_manager,
             env,
+            check_leader_worker,
             background_worker,
             quota_limiter,
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
-            resource_controller,
+            causal_ts_provider,
+
+            #[cfg(feature = "testexport")]
+            test_export: TestExport::default(),
         }
     }
 
@@ -358,34 +471,23 @@ impl TikvServer {
         self.check_conflict_addr();
         self.init_fs();
         self.init_yatp();
-        let store_meta = StoreMeta::new(PENDING_MSG_CAP);
-        self.init_raftkv(&store_meta);
+        self.init_engines();
 
         let server_config = dispatch_api_version!(self.config.storage.api_version(), {
-            self.init_servers::<API>(store_meta)
+            self.init_servers::<API>()
         });
 
         self.register_services();
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
+        self.init_cgroup_monitor();
         self.run_server(server_config);
         self.run_status_server();
-        if self.config.gc.enable_safe_point_v2 {
-            self.run_watch_ks_gc_safepoint();
-        }
         if !self.config.server.push_metrics_addr.is_empty()
             && !self.config.server.push_metrics_interval.is_zero()
         {
             self.run_prometheus_push();
         }
-        self.resource_controller.run();
-    }
-
-    fn run_watch_ks_gc_safepoint(&mut self) {
-        let pd_clone = self.pd_client.clone();
-        self.background_worker.remote().spawn(async move {
-            pd_clone.watch_gc_safepoint_v2().await;
-        });
     }
 
     fn run_prometheus_push(&mut self) {
@@ -563,20 +665,26 @@ impl TikvServer {
         })
     }
 
-    fn init_raftkv(&mut self, store_meta: &StoreMeta) {
-        info!("init raftkv");
-        let raft_kv = RaftKv::new(LocalReader::new(
+    fn init_engines(&mut self) {
+        info!("init engines");
+        let store_meta = StoreMeta::new(PENDING_MSG_CAP);
+        let engine = RaftKv::new(
+            ServerRaftStoreRouter::new(
+                self.router.clone(),
+                LocalReader::new(
+                    self.raw_engines.kv.clone(),
+                    store_meta.readers.clone(),
+                    self.router.clone(),
+                ),
+            ),
             self.raw_engines.kv.clone(),
-            store_meta.readers.clone(),
-            self.router.clone(),
-        ));
-        self.raft_kv = Some(raft_kv);
+            Some(self.region_info_accessor.clone()),
+        );
+        let store_meta = Arc::new(Mutex::new(store_meta));
+        self.engines = Some(TikvEngines { store_meta, engine });
     }
 
-    fn init_servers<F: KvFormat>(
-        &mut self,
-        store_meta: StoreMeta,
-    ) -> Arc<VersionTrack<ServerConfig>> {
+    fn init_servers<F: KvFormat>(&mut self) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
@@ -587,30 +695,58 @@ impl TikvServer {
                 &self.quota_limiter,
             ))),
         );
+        cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
+        cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
+        cfg_controller.register(
+            tikv::config::Module::PessimisticTxn,
+            Box::new(lock_mgr.config_manager()),
+        );
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
 
-        let raft_kv = self.raft_kv.as_mut().unwrap();
+        let engines = self.engines.as_mut().unwrap();
+
+        // Create cdc.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
+        let cdc_scheduler = cdc_worker.scheduler();
+        let txn_extra_scheduler =
+            cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+
+        engines
+            .engine
+            .set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
 
         let pd_worker = LazyWorker::new("pd-worker");
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
+        let flow_reporter_for_scheduler =
+            rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 
         let unified_pool_cfg = &self.config.readpool.unified;
         let unified_read_pool = if unified_pool_cfg.use_tokio {
             build_tokio_pool(
                 &self.config.readpool.unified,
                 flow_reporter,
-                raft_kv.clone(),
+                engines.engine.clone(),
             )
         } else {
             build_yatp_read_pool(
                 &self.config.readpool.unified,
                 flow_reporter.clone(),
-                raft_kv.clone(),
+                engines.engine.clone(),
             )
         };
+        cfg_controller.register(
+            tikv::config::Module::Readpool,
+            Box::new(ReadPoolConfigManager::new(
+                unified_read_pool.handle(),
+                &self.background_worker,
+                self.config.readpool.unified.max_thread_count,
+                self.config.readpool.unified.auto_adjust_pool_size,
+            )),
+        );
 
         // The `DebugService` and `DiagnosticsService` will share the same thread pool
         let props = tikv_util::thread_group::current_properties();
@@ -618,11 +754,12 @@ impl TikvServer {
             Builder::new_multi_thread()
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
-                .after_start_wrapper(move || {
-                    tikv_alloc::add_thread_memory_accessor();
-                    tikv_util::thread_group::set_properties(props.clone());
-                })
-                .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)
+                .with_sys_and_custom_hooks(
+                    move || {
+                        tikv_util::thread_group::set_properties(props.clone());
+                    },
+                    || {},
+                )
                 .build()
                 .unwrap(),
         );
@@ -639,9 +776,10 @@ impl TikvServer {
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
             self.config.resource_metering.receiver_address.clone(),
             self.env.clone(),
-            data_sink_reg_handle,
+            data_sink_reg_handle.clone(),
         );
         self.to_stop.push(single_target_worker);
+        let rsmeter_pubsub_service = resource_metering::PubSubService::new(data_sink_reg_handle);
 
         let cfg_manager = resource_metering::ConfigManager::new(
             self.config.resource_metering.clone(),
@@ -663,21 +801,43 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
-        let resource_control_cfg_manager = resource_control::ConfigManager::new(
-            self.resource_controller.publisher(),
-            self.config.resource_control.clone(),
-        );
-        cfg_controller.register(
-            tikv::config::Module::ResourceControl,
-            Box::new(resource_control_cfg_manager),
-        );
-
+        let health_controller = HealthController::new();
         let storage_read_pool_handle = unified_read_pool.handle();
+
+        // Build scheduler pool based on configuration
+        let mut scheduler_runtime = None;
+        let scheduler_pool = if self.config.storage.use_separated_scheduler_pool {
+            // Separated mode: build dedicated scheduler pool
+            let pool = if self.config.storage.scheduler_use_tokio {
+                let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
+                    engines.engine.clone(),
+                    self.config.storage.scheduler_worker_pool_size,
+                    self.pd_client.feature_gate().clone(),
+                    "sched-tokio-pool",
+                );
+                scheduler_runtime = Some(runtime);
+                pool
+            } else {
+                tikv::storage::txn::sched_pool::SchedPool::new_yatp(
+                    engines.engine.clone(),
+                    self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
+                    self.pd_client.feature_gate().clone(),
+                    "sched-yatp-pool",
+                )
+            };
+            tikv::storage::txn::SchedulerPool::Separated(pool)
+        } else {
+            // Merged mode: reuse unified read pool
+            tikv::storage::txn::SchedulerPool::Merged(unified_read_pool.handle())
+        };
+
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
         let storage = create_raft_storage::<_, F>(
-            raft_kv.clone(),
+            engines.engine.clone(),
             &self.config.storage,
             storage_read_pool_handle,
+            scheduler_pool,
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -688,6 +848,15 @@ impl TikvServer {
             self.pd_client.feature_gate().clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
+        cfg_controller.register(
+            tikv::config::Module::Storage,
+            Box::new(StorageConfigManger::new(
+                storage.get_concurrency_manager(),
+                self.io_rate_limiter.clone(),
+                storage.get_scheduler(),
+                self.config.storage.use_separated_scheduler_pool,
+            )),
+        );
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
@@ -697,21 +866,9 @@ impl TikvServer {
 
         let server_config = Arc::new(VersionTrack::new(self.config.server.clone()));
 
-        self.config
-            .raft_store
-            .validate(
-                self.config.coprocessor.region_split_size,
-                self.config.coprocessor.enable_region_bucket,
-                self.config.coprocessor.region_bucket_size,
-            )
-            .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raftstore_conf =
-            rfstore::store::Config::from_old(&self.config.raft_store, &self.config.coprocessor);
-        let raft_store = Arc::new(VersionTrack::new(raftstore_conf));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
-            raft_store,
             self.pd_client.clone(),
             self.background_worker.clone(),
             tikv_build_version(),
@@ -720,6 +877,23 @@ impl TikvServer {
         node.try_bootstrap_store(self.raw_engines.clone())
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
+
+        // Register cdc.
+        let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+        cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+        // Register cdc config manager.
+        cfg_controller.register(
+            tikv::config::Module::Cdc,
+            Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+        );
+
+        let check_leader_runner = CheckLeaderRunner::new(
+            engines.store_meta.clone(),
+            self.coprocessor_host.clone().unwrap(),
+        );
+        let check_leader_scheduler = self
+            .check_leader_worker
+            .start("check-leader", check_leader_runner);
 
         let mut copr = coprocessor::Endpoint::new(
             &server_config.value(),
@@ -735,12 +909,9 @@ impl TikvServer {
             self.config.kvengine.remote_coprocessor_addr.clone(),
             self.config.kvengine.remote_coprocessor_min_blocks_size,
             self.config.kvengine.remote_coprocessor_num_ranges,
-            self.config
-                .kvengine
-                .remote_coprocessor_min_process_duration
-                .0,
         );
-        copr.set_resource_controller(self.resource_controller.clone());
+        let copr_config_manager = copr.config_manager();
+
         // Create server
         let server = Server::new(
             node.id(),
@@ -748,13 +919,25 @@ impl TikvServer {
             &self.security_mgr,
             storage,
             copr,
+            coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.router.clone(),
             self.resolver.clone(),
             self.env.clone(),
             unified_read_pool,
             debug_thread_pool,
+            health_controller.clone(),
+            check_leader_scheduler,
+            scheduler_runtime,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
+        cfg_controller.register(
+            tikv::config::Module::Server,
+            Box::new(ServerConfigManager::new(
+                server_config.clone(),
+                server.get_grpc_mem_quota().clone(),
+                copr_config_manager,
+            )),
+        );
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -794,25 +977,73 @@ impl TikvServer {
             .registry
             .register_consistency_check_observer(100, observer);
 
+        #[cfg(not(feature = "testexport"))]
+        let transport = Box::new(server.transport());
+        #[cfg(feature = "testexport")]
+        let transport = if let Some(ot) = self.test_export.override_transport.take() {
+            ot(server.transport())
+        } else {
+            Box::new(server.transport())
+        };
         node.start(
             self.raw_engines.clone(),
-            Box::new(server.transport()),
-            Box::new(server.transport_idle()),
+            transport,
             pd_worker,
-            store_meta,
+            engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
+            health_controller,
             self.concurrency_manager.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
+
         initial_metric(&self.config.metric);
 
+        // Start CDC.
+        #[allow(unused_mut)]
+        let mut cdc_endpoint = cdc::Endpoint::new(
+            self.config.server.cluster_id,
+            &self.config.cdc,
+            &self.config.resolved_ts,
+            self.config.storage.api_version(),
+            self.pd_client.clone(),
+            cdc_scheduler.clone(),
+            CdcRaftRouter(self.router.clone()),
+            cdc_ob.clone(),
+            engines.store_meta.clone(),
+            self.concurrency_manager.clone(),
+            server.env(),
+            self.security_mgr.clone(),
+            cdc_memory_quota.clone(),
+            self.causal_ts_provider.clone(),
+        );
+        #[cfg(feature = "testexport")]
+        if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
+            on_cdc_creation(CdcCreationContext {
+                endpoint: &mut cdc_endpoint,
+                scheduler: &cdc_scheduler,
+                observer: &cdc_ob,
+            });
+        }
+
+        cdc_worker.start_with_timer(cdc_endpoint);
+        self.to_stop.push(cdc_worker);
+
         self.servers = Some(Servers {
+            cdc_scheduler,
             lock_mgr,
             server,
             node,
             importer,
+            rsmeter_pubsub_service,
+            cdc_memory_quota,
         });
 
         server_config
@@ -820,14 +1051,14 @@ impl TikvServer {
 
     fn register_services(&mut self) {
         let servers = self.servers.as_mut().unwrap();
-        let raft_kv = self.raft_kv.as_ref().unwrap();
+        let engines = self.engines.as_ref().unwrap();
 
         // Import SST service.
         let (import_service, threads_pool) = ImportSstService::new(
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
-            raft_kv.kv_engine().unwrap(),
+            engines.engine.kv_engine().unwrap(),
             servers.importer.clone(),
         );
         if servers
@@ -860,6 +1091,16 @@ impl TikvServer {
             )
             .unwrap_or_else(|e| fatal!("failed to start lock manager: {}", e));
 
+        if servers
+            .server
+            .register_service(create_resource_metering_pub_sub(
+                servers.rsmeter_pubsub_service.clone(),
+            ))
+            .is_some()
+        {
+            fatal!("failed to register resource metering pubsub service");
+        }
+
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
         let backup_scheduler = backup_worker.scheduler();
@@ -871,12 +1112,24 @@ impl TikvServer {
         {
             fatal!("failed to register backup service");
         }
+        let cdc_service = cdc::Service::new(
+            servers.cdc_scheduler.clone(),
+            servers.cdc_memory_quota.clone(),
+            Arc::new(self.background_worker.clone()),
+        );
+        if servers
+            .server
+            .register_service(create_change_data(cdc_service))
+            .is_some()
+        {
+            fatal!("failed to register cdc service");
+        }
 
         let backup_endpoint = backup::Endpoint::new(
             servers.node.id(),
-            raft_kv.clone(),
+            engines.engine.clone(),
             self.region_info_accessor.clone(),
-            raft_kv.kv_engine().unwrap(),
+            engines.engine.kv_engine().unwrap(),
             self.config.backup.clone(),
             self.concurrency_manager.clone(),
             self.config.storage.api_version(),
@@ -916,6 +1169,8 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
+        let mut mem_trace_metrics = MemoryTraceManager::default();
+        mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
         let kv = self.raw_engines.kv.clone();
         let raft = self.raw_engines.raft.clone();
         self.background_worker
@@ -924,6 +1179,27 @@ impl TikvServer {
                 KvEngine::flush_metrics(&kv, "kv");
                 RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
+                mem_trace_metrics.flush(now);
+            });
+    }
+
+    fn init_cgroup_monitor(&mut self) {
+        let mut last_cpu_quota: f64 = 0.0;
+        let mut last_memory_limit: u64 = 0;
+        self.background_worker
+            .spawn_interval_task(DEFAULT_CGROUP_MONITOR_INTERVAL, move || {
+                let cpu_quota = SysQuota::cpu_cores_quota_current();
+                if cpu_quota != last_cpu_quota {
+                    info!("cpu quota set to {:?}", cpu_quota);
+                    CPU_CORES_QUOTA_GAUGE.set(cpu_quota);
+                    last_cpu_quota = cpu_quota;
+                }
+                let memory_limit = SysQuota::memory_limit_in_bytes_current();
+                if memory_limit != last_memory_limit {
+                    info!("memory limit set to {:?}", memory_limit);
+                    MEMORY_LIMIT_GAUGE.set(memory_limit as f64);
+                    last_memory_limit = memory_limit;
+                }
             });
     }
 
@@ -951,8 +1227,6 @@ impl TikvServer {
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
                 self.concurrency_manager.clone(),
-                self.pd_client.clone(),
-                self.region_info_accessor.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
@@ -988,15 +1262,9 @@ impl TikvServer {
 
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
-        self.raw_engines.raft.close_writer();
         self.overload_protector.stop();
-        self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
-
-        for f in self.lock_files {
-            let _ = f.unlock();
-        }
     }
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
@@ -1005,6 +1273,10 @@ impl TikvServer {
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {
         self.raw_engines.raft.clone()
+    }
+
+    pub fn get_raft_kv(&self) -> Option<RaftKv> {
+        self.engines.as_ref().map(|es| es.engine.clone())
     }
 
     pub fn get_store_id(&self) -> u64 {
@@ -1018,26 +1290,34 @@ impl TikvServer {
     pub fn get_raft_router(&self) -> RaftRouter {
         self.router.clone()
     }
+
+    pub fn get_concurrency_manager(&self) -> &ConcurrencyManager {
+        &self.concurrency_manager
+    }
+
+    pub fn get_causal_ts_provider(&self) -> Option<&Arc<CausalTsProviderImpl>> {
+        self.causal_ts_provider.as_ref()
+    }
 }
 
 impl TikvServer {
-    // This method is also used for restore.
-    // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
-    // corrupt the WAL chunks in DFS.
-    pub fn init_raft_engine(
-        conf: &TikvConfig,
-        dfs: Option<Arc<dyn Dfs>>,
-    ) -> rfengine::Result<RfEngine> {
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
         let data_dir = Path::new(&conf.storage.data_dir);
-        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
+        RfEngine::open(
+            raft_db_path,
+            &conf.rfengine,
+            Some(data_dir),
+            Some(conf.dfs.clone()),
+        )
     }
 
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
         PathBuf::from(conf.storage.data_dir.clone()).join(Path::new("db"))
     }
 
-    // This method is also used for restore.
+    // This method is also used by cse-ctl for cluster restore.
     pub fn init_kv_engine(
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
@@ -1061,18 +1341,12 @@ impl TikvServer {
             None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
             Some(c) => c.0 as usize,
         };
-        kv_opts.local_dirs = vec![kv_engine_path];
-        for dir in &conf.kvengine.extra_dirs {
-            kv_opts.local_dirs.push(PathBuf::from(dir));
-        }
-        for local_dir in &kv_opts.local_dirs {
-            if !local_dir.exists() {
-                fs::create_dir_all(local_dir).unwrap();
-            }
-            if !local_dir.is_dir() {
-                panic!("path {:?} is not dir", local_dir);
-            }
-        }
+        let dfs_load_memory_limit = {
+            let ratio = conf.kvengine.dfs_load_memory_ratio;
+            ((total_mem as f64) * ratio) as u64
+        };
+
+        kv_opts.local_dir = kv_engine_path;
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
@@ -1086,6 +1360,7 @@ impl TikvServer {
         // size when we increase the region_split_size.
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
+        kv_opts.dfs_load_memory_limit = dfs_load_memory_limit;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
         kv_opts.disable_safe_point_fallback_v1 = conf.gc.disable_safe_point_fallback_v1;
@@ -1102,26 +1377,23 @@ impl TikvServer {
         kv_opts.table_builder_options.flush_split_l0 = conf.kvengine.flush_split_l0;
         kv_opts.blob_table_build_options = conf.kvengine.blob_table_build_options;
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
+        kv_opts.enable_inner_key_offset = conf.raft_store.enable_inner_key_offset;
+        kv_opts.update_inner_key_offset = conf.kvengine.update_inner_key_offset;
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
 
-        kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;
-
-        let flow_control = &conf.storage.flow_control;
-        kv_opts.flow_control.enable = flow_control.enable;
-        kv_opts.flow_control.soft_region_mem_limit = flow_control.soft_region_mem_limit.0;
-        kv_opts.flow_control.hard_region_mem_limit = flow_control.hard_region_mem_limit.0;
-        kv_opts.flow_control.soft_region_l0table_size_limit = flow_control
-            .soft_region_l0table_size_limit
-            .map_or(kv_opts.base_size * 4, |x| x.0);
-        kv_opts.flow_control.hard_region_l0table_size_limit = flow_control
-            .hard_region_l0table_size_limit
-            .map_or(kv_opts.base_size * 16, |x| x.0);
-        kv_opts.flow_control.max_region_speed_limit = flow_control.max_region_speed_limit.0;
-        kv_opts.flow_control.min_region_speed_limit = flow_control.min_region_speed_limit.0;
+        kv_opts.flow_control.enable = conf.storage.flow_control.enable;
+        kv_opts.flow_control.soft_region_mem_limit =
+            conf.storage.flow_control.soft_region_mem_limit.0;
+        kv_opts.flow_control.hard_region_mem_limit =
+            conf.storage.flow_control.hard_region_mem_limit.0;
+        kv_opts.flow_control.max_region_speed_limit =
+            conf.storage.flow_control.max_region_speed_limit.0;
+        kv_opts.flow_control.min_region_speed_limit =
+            conf.storage.flow_control.min_region_speed_limit.0;
 
         kv_opts.ia = conf.kvengine.ia.clone();
         kv_opts.ia.dynamic_capacity = true; // Always enable dynamic capacity.
@@ -1136,15 +1408,18 @@ impl TikvServer {
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
-        kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
 
         kv_opts.low_space_threshold = conf
             .storage
             .low_space_threshold
-            .as_disks_size(&kv_opts.local_dirs)
-            .ctx("get_disks_stats")?;
+            .as_disk_size(&kv_opts.local_dir)
+            .unwrap_or_else(|err| {
+                warn!("get disk size of local dir failed: {:?}", err; "path" => ?kv_opts.local_dir);
+                0
+            });
+        kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
@@ -1154,10 +1429,6 @@ impl TikvServer {
             sender: sender.clone(),
         });
 
-        let mut opt_ks_gc_sp_cache = None;
-        if conf.gc.enable_safe_point_v2 {
-            opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
-        }
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
@@ -1168,7 +1439,6 @@ impl TikvServer {
             meta_change_listener,
             rate_limiter,
             store_limiter,
-            opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
         )?;
@@ -1186,33 +1456,19 @@ impl TikvServer {
     ) -> Engines {
         Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
-        let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let black_list_regions = panic_regions
             .into_iter()
             .filter(|(_, count)| *count > 1)
             .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        let rf_engine = Self::init_raft_engine(conf, Some(dfs.clone())).unwrap();
-        let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
-            &rf_engine,
-            &panic_region_ids,
-            conf.kvengine.table_auto_blacklist_threshold,
-            conf.kvengine.keyspace_auto_blacklist_threshold,
-        );
-        warn!(
-            "auto blacklisted table_ids: {:?}, keyspace_ids: {:?}, by black_list_regons: {:?}",
-            black_list_tables, black_list_keyspaces, black_list_regions
-        );
+            .collect();
+        let rf_engine = Self::init_raft_engine(conf).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let mut meta_iter = recoverer.clone();
         if let Some(mut black_list) = load_black_list(conf) {
             black_list.add_regions(black_list_regions);
-            black_list.add_tables(black_list_tables);
-            black_list.add_keyspaces(black_list_keyspaces);
             meta_iter.set_black_list(black_list);
         } else if !black_list_regions.is_empty() {
-            let black_list =
-                BlackList::new(black_list_keyspaces, black_list_tables, black_list_regions);
+            let black_list = BlackList::new(vec![], black_list_regions);
             meta_iter.set_black_list(black_list);
         }
         // TODO: This feature is risky when multiple stores are shut down improperly
@@ -1249,11 +1505,8 @@ impl TikvServer {
             return;
         }
         let data_path = PathBuf::from(data_dir);
-        match fs2::statvfs(&data_path) {
-            Ok(stats) => {
-                let cap = stats.total_space();
-                info!("capacity of data dir: {}, available: {}", cap, stats.available_space();
-                    "path" => data_path.display());
+        match disk::get_capacity(&data_path) {
+            Ok(cap) => {
                 if cap < K8S_MIN_DISK_CAPACITY {
                     fatal!(
                         "insufficient disk space for k8s deploy, at least {} bytes required, but got {} bytes",
@@ -1287,54 +1540,7 @@ impl TikvServer {
         panic_regions
     }
 
-    fn escalate_blacklist_level(
-        rf_engine: &RfEngine,
-        panic_regions: &[u64],
-        table_auto_blacklist_threshold: u64,
-        keyspace_auto_blacklist_threshold: u64,
-    ) -> (
-        Vec<(u32, i64)>, // blacklisted table ids
-        Vec<u32>,        // blacklisted keyspace ids
-    ) {
-        let region_to_peers = rf_engine.get_region_peer_map();
-        // table_ids blacklisted count by region.
-        let mut table_ids = HashMap::new();
-        for region_id in panic_regions {
-            if let Some(peer_id) = region_to_peers.get(region_id) {
-                if let Some(cs) = load_raft_engine_meta(rf_engine, *peer_id) {
-                    if !cs.has_snapshot() {
-                        continue;
-                    }
-                    if let Some((keyspace_id, table_id)) = api_version::ApiV2::get_keyspace_table_id(
-                        cs.get_snapshot().get_outer_start(),
-                    ) {
-                        table_ids
-                            .entry((keyspace_id, table_id))
-                            .or_insert(0)
-                            .add_assign(1);
-                    }
-                }
-            }
-        }
-        // keyspace_ids blacklisted count by table.
-        let mut keyspace_ids = HashMap::new();
-        let blacklisted_table_ids = table_ids
-            .iter()
-            .filter(|(_, &count)| count >= table_auto_blacklist_threshold)
-            .map(|((keyspace_id, table_id), _)| (*keyspace_id, *table_id))
-            .collect::<Vec<_>>();
-        for (keyspace_id, _) in &blacklisted_table_ids {
-            keyspace_ids.entry(*keyspace_id).or_insert(0).add_assign(1);
-        }
-        let blacklisted_keyspace_ids = keyspace_ids
-            .iter()
-            .filter(|(_, &count)| count >= keyspace_auto_blacklist_threshold)
-            .map(|(keyspace_id, _)| *keyspace_id)
-            .collect::<Vec<_>>();
-        (blacklisted_table_ids, blacklisted_keyspace_ids)
-    }
-
-    fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
+    pub fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
         let soft_limit = config
             .storage
             .flow_control
@@ -1368,28 +1574,9 @@ impl TikvServer {
             min_speed_limit: CLOUD_MIN_THROTTLE_SPEED,
         };
         info!("init_flow_control"; "options" => ?options);
-        let limiter = Arc::new(StoreLimiter::new_with_metric(
-            options,
-            SCHED_WRITE_FLOW_GAUGE.clone(),
-        ));
+        let limiter = Arc::new(StoreLimiter::new(options, SCHED_WRITE_FLOW_GAUGE.clone()));
         let flow_controller = FlowController::Cloud(limiter.clone());
         (flow_controller, limiter)
-    }
-
-    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
-        let mut resource_controller = ResourceController::new(config.resource_control.clone());
-        let read_limiter = ReadLimiter::new(config.resource_control.clone());
-        resource_controller.set_read_limiter(read_limiter.clone());
-        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
-        resource_controller.register_subscriber(
-            ResourceType::Cpu {
-                cpu_type: CpuType::UnifiedReadPool,
-            },
-            Box::new(read_subscriber.clone()),
-        );
-        resource_controller
-            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
-        resource_controller
     }
 }
 
@@ -1397,7 +1584,6 @@ impl TikvServer {
 #[serde(default)]
 struct BlackListConfig {
     keyspace_ids: Vec<u32>,
-    table_ids: Vec<(u32 /* keyspace_id */, i64 /* table_id */)>,
     region_ids: Vec<u64>,
 }
 
@@ -1423,55 +1609,12 @@ fn load_black_list(conf: &TikvConfig) -> Option<BlackList> {
     black_list_conf
         .keyspace_ids
         .extend_from_slice(&recovery_black_list);
-
-    // Load additional keyspace list from blacklist file.
-    black_list_conf
-        .keyspace_ids
-        .extend(load_keyspace_list(conf, BLACKLIST_KEYSPACE_FILE));
     black_list_conf.keyspace_ids.sort();
     black_list_conf.keyspace_ids.dedup();
-    // Load additional keyspace list from whitelist file, and remove the keyspace
-    // ids in blacklist.
-    // NOTE: The keyspace ids in whitelist has higher priority than the keyspace ids
-    // in blacklist.
-    let whitelist_keyspace_ids = load_keyspace_list(conf, WHITELIST_KEYSPACE_FILE);
-    black_list_conf
-        .keyspace_ids
-        .retain(|id| !whitelist_keyspace_ids.contains(id));
-
-    info!(
-        "load_black_list, keyspace_id count: {}, region_id count: {}, keyspace_ids: {:?} region_ids: {:?}",
-        black_list_conf.keyspace_ids.len(),
-        black_list_conf.region_ids.len(),
-        black_list_conf.keyspace_ids,
-        black_list_conf.region_ids
-    );
     Some(BlackList::new(
         black_list_conf.keyspace_ids,
-        black_list_conf.table_ids,
         black_list_conf.region_ids,
     ))
-}
-
-fn load_keyspace_list(conf: &TikvConfig, file_name: &str) -> Vec<u32> {
-    let path = PathBuf::from(&conf.storage.data_dir).join(file_name);
-    if !path.exists() {
-        return vec![];
-    }
-    if let Ok(data) = fs::read(&path) {
-        return match serde_json::from_slice::<Vec<u32>>(&data) {
-            Ok(keyspace_ids) => keyspace_ids,
-            Err(err) => {
-                error!(
-                    "failed to load additional keyspace list file {:?} {:?}",
-                    path.display(),
-                    err
-                );
-                vec![]
-            }
-        };
-    }
-    vec![]
 }
 
 fn _get_store_regions(

@@ -40,10 +40,12 @@ pub enum Error {
     PitrTsError(u64, u64, u64),
     #[error("PD error {0}")]
     PdError(pd_client::Error),
-    #[error("PD control error {0}")]
-    PdCtlError(#[from] pd_client::pd_control::Error),
     #[error("Split regions error {0}")]
     SpitRegionsError(pd_client::Error),
+    #[error("Scatter regions error {0}")]
+    ScatterRegionsError(pd_client::Error),
+    #[error("Scatter regions timeout {remaining:?}")]
+    ScatterTimeout { remaining: Vec<u64> },
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
     #[error("TiKV error {0}")]
@@ -64,8 +66,6 @@ pub enum Error {
     HttpError(http::StatusCode, String),
     #[error("HTTP error {0}:{1:?}")]
     HttpPbError(http::StatusCode, kvproto::errorpb::Error),
-    #[error("Security client error {0}")]
-    SecurityClientError(#[from] security::HttpClientError),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Restore other keyspace from/to default keyspace")]
@@ -84,8 +84,8 @@ pub enum Error {
     MvccError(#[from] tikv::storage::mvcc::Error),
     #[error("Backup error {0}")]
     BackupError(String),
-    #[error("Backup error on stores {0:?}")]
-    BackupErrorOnStores(Vec<Error>, Vec<kvproto::metapb::Store>),
+    #[error("Backup error on stores")]
+    BackupErrorOnStores(Vec<kvproto::metapb::Store>),
     #[error("No snapshot available error {0}")]
     NoSnapshotAvailableError(String),
     #[error("WAL chunk integrity error {0}")]
@@ -98,10 +98,14 @@ pub enum Error {
     RfengineHttpRequestError(HttpRequestError),
     #[error("Fetch RfEngine WAL chunk service error {0}")]
     RfengineHttpSvrError(String),
-    #[error("RfEngine DFS worker unhealthy {0}")]
-    RfengineDfsWorkerUnhealthy(String),
     #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} overwritten")]
     RfengineWalEpochOverwritten { epoch_id: u32 },
+    #[error("Incompatible dataset: {0}")]
+    Incompatible(String),
+    #[error("Stopped")]
+    Stopped,
+    #[error("Dropped")]
+    Dropped,
 }
 
 #[derive(Debug, thiserror::Error)]

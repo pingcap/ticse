@@ -3,10 +3,14 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use kvengine::{read, Item, SnapAccess, UserMeta, ValueCacheValue};
+use kvengine::{read, Item, SnapAccess, UserMeta};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
-use txn_types::{is_short_value, Key, Lock, OldValue, TimeStamp, TsSet, Value, Write, WriteType};
+use tikv_util::txn_debug;
+use txn_types::{
+    is_short_value, Key, Lock, LockType, OldValue, TimeStamp, TsSet, Value, Write, WriteType,
+    SHORT_VALUE_MAX_LEN,
+};
 
 use crate::storage::{
     mvcc,
@@ -18,7 +22,6 @@ use crate::storage::{
 pub struct CloudStore<S: Snapshot> {
     marker: PhantomData<S>,
     snapshot: kvengine::SnapAccess,
-    value_cache: Option<kvengine::ValueCache>,
     start_ts: u64,
     bypass_locks: TsSet,
     fill_cache: bool,
@@ -34,24 +37,54 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
     #[maybe_async]
     async fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::get entry";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id()
+        );
+
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
             self.start_ts,
             &self.bypass_locks,
             statistics,
-            self.value_cache.as_ref(),
         )
         .await?;
-        if item.value_len() > 0 {
-            Ok(Some(item.get_value().to_vec()))
+
+        let result = if item.value_len() > 0 {
+            Some(item.get_value().to_vec())
         } else {
-            Ok(None)
-        }
+            None
+        };
+
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::get result";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?result.as_ref().map(|v| log_wrappers::Value::value(v))
+        );
+
+        Ok(result)
     }
 
     #[maybe_async]
     async fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
+        txn_debug!(
+            trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get entry";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id()
+        );
+
         let stat = &mut self.stats;
         let item = Self::get_inner(
             user_key,
@@ -59,14 +92,25 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.start_ts,
             &self.bypass_locks,
             stat,
-            self.value_cache.as_ref(),
         )
         .await?;
-        if item.value_len() > 0 {
-            Ok(Some(item.get_value().to_vec()))
+
+        let result = if item.value_len() > 0 {
+            Some(item.get_value().to_vec())
         } else {
-            Ok(None)
-        }
+            None
+        };
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::incremental_get result";
+            "key" => log_wrappers::Value::key(user_key.as_encoded()),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?result.as_ref().map(|v| log_wrappers::Value::value(v))
+        );
+
+        Ok(result)
     }
 
     fn incremental_get_take_statistics(&mut self) -> Statistics {
@@ -83,6 +127,15 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::batch_get entry";
+            "keys_count" => keys.len(),
+            "keys" => ?keys,
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id()
+        );
+
         let mut res_vec = Vec::with_capacity(keys.len());
         for key in keys {
             let mut stats = Statistics::default();
@@ -90,6 +143,22 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             res_vec.push(res);
             statistics.push(stats);
         }
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::batch_get result";
+            "keys_count" => keys.len(),
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "result" => ?res_vec.iter().map(|r| {
+                match r {
+                    Ok(Some(value)) => Ok(log_wrappers::Value::value(value)),
+                    Ok(None) => Ok(log_wrappers::Value::value(b"")),
+                    Err(e) => Err(e)
+                }
+            }).collect::<Vec<_>>()
+        );
+
         Ok(res_vec)
     }
 
@@ -102,6 +171,16 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStore::scanner entry";
+            "desc" => desc,
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snapshot.get_keyspace_id(),
+            "region_id" => self.snapshot.get_id(),
+            "lower_bound" => ?lower_bound,
+            "upper_bound" => ?upper_bound
+        );
+
         self.scanner_inner(desc, lower_bound, upper_bound, false)
             .await
     }
@@ -120,16 +199,41 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 }
 
 impl<S: Snapshot> CloudStore<S> {
+    #[inline]
     pub fn new(snapshot: S, start_ts: u64, bypass_locks: TsSet, fill_cache: bool) -> Self {
+        Self::new_with_kvengine_snap(
+            snapshot.get_kvengine_snap().unwrap().clone(),
+            start_ts,
+            bypass_locks,
+            fill_cache,
+        )
+    }
+
+    #[inline]
+    pub fn new_with_kvengine_snap(
+        kvengine_snap: SnapAccess,
+        start_ts: u64,
+        bypass_locks: TsSet,
+        fill_cache: bool,
+    ) -> Self {
         Self {
             marker: PhantomData,
-            snapshot: snapshot.get_kvengine_snap().unwrap().clone(),
-            value_cache: snapshot.get_value_cache().cloned(),
+            snapshot: kvengine_snap,
             start_ts,
             bypass_locks,
             fill_cache,
             stats: Statistics::default(),
         }
+    }
+
+    #[inline]
+    pub fn is_fill_cache(&self) -> bool {
+        self.fill_cache
+    }
+
+    #[inline]
+    pub fn get_by_pass_locks(&self) -> TsSet {
+        self.bypass_locks.clone()
     }
 
     #[maybe_async::both]
@@ -139,22 +243,16 @@ impl<S: Snapshot> CloudStore<S> {
         start_ts: u64,
         bypass_locks: &TsSet,
         statistics: &mut Statistics,
-        value_cache: Option<&'a kvengine::ValueCache>,
     ) -> mvcc::Result<Item<'a>> {
         tikv_util::set_current_region(snap.get_id());
 
         let raw_key = user_key.to_raw()?;
-        let item = snap.get(
-            LOCK_CF,
-            &raw_key,
-            snap.get_mem_table_snap_version().into_inner(),
-        );
+        let item = snap.get(LOCK_CF, &raw_key, snap.get_mem_table_version());
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
         statistics.lock.processed_keys += 1;
-        let has_lock = item.value_len() > 0;
-        if has_lock {
+        if item.value_len() > 0 {
             let lock = Lock::parse(item.get_value()).unwrap();
             Lock::check_ts_conflict(
                 Cow::Borrowed(&lock),
@@ -175,31 +273,7 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
-        let item = if let Some(cache) = value_cache {
-            if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
-                return Ok(Item::from_cached_value(&val));
-            }
-            // We use the u64::MAX to get first to fill the cache, if version is newer,
-            // use start_ts to get again. If the we use start_ts first to get the value,
-            // we do not know if the value can be cached, because the value may be updated
-            // after the start_ts.
-            let mut item = snap.get(WRITE_CF, &raw_key, u64::MAX).await;
-            if item.version > start_ts {
-                item = snap.get(WRITE_CF, &raw_key, start_ts).await;
-            } else if item.user_meta_len() > 0 && !has_lock {
-                let um = UserMeta::from_slice(item.user_meta());
-                let val = ValueCacheValue::new(
-                    Bytes::copy_from_slice(item.get_value()),
-                    um.start_ts,
-                    item.version,
-                    snap.get_mem_table_snap_version(),
-                );
-                cache.set(snap, &raw_key, val);
-            }
-            item
-        } else {
-            snap.get(WRITE_CF, &raw_key, start_ts).await
-        };
+        let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
@@ -323,6 +397,320 @@ fn range_error(
     }))
 }
 
+/// DeltaScanner scans a key range and yields all MVCC versions of each key
+/// after (but excluded) `start_ts` with representing:
+/// - committed versions (from Write CF) as `TxnEntry::Commit` (including
+///   deletes),
+/// - uncommitted prewrite locks (from Lock CF) as `TxnEntry::Prewrite`.
+pub struct CloudDeltaScanner {
+    lock_iter: kvengine::read::Iterator,
+    iter: kvengine::read::Iterator,
+    start_ts: u64,
+    pub stats: Statistics,
+    lower_bound: Bytes,
+    upper_bound: Bytes,
+    filter_by_ts: bool,
+
+    is_started: bool,
+    current_raw_key: Vec<u8>,
+    snap: SnapAccess,
+}
+
+pub enum DeltaEntry {
+    Version {
+        user_meta: UserMeta,
+        value: Vec<u8>,
+        encoded_key: Key,
+        old_value: OldValue,
+    },
+    Lock {
+        lock: Lock,
+        raw_key: Vec<u8>,
+        old_value: OldValue,
+    },
+}
+
+impl std::fmt::Debug for DeltaEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version {
+                user_meta,
+                value,
+                encoded_key,
+                old_value,
+            } => f
+                .debug_struct("Version")
+                .field("user_meta", user_meta)
+                .field("value", &format_args!("<{} byte(s)>", value.len()))
+                .field("encoded_key", encoded_key)
+                .field("old_value", old_value)
+                .finish(),
+            Self::Lock {
+                lock,
+                raw_key,
+                old_value,
+            } => f
+                .debug_struct("Lock")
+                .field("lock", lock)
+                .field("raw_key", &log_wrappers::Value::key(raw_key))
+                .field("old_value", old_value)
+                .finish(),
+        }
+    }
+}
+
+impl DeltaEntry {
+    fn into_txn_entry(self) -> TxnEntry {
+        match self {
+            DeltaEntry::Version {
+                user_meta,
+                value,
+                encoded_key,
+                old_value,
+            } => {
+                let write_key = encoded_key.clone().append_ts(user_meta.commit_ts.into());
+                let write_ty = if value.is_empty() {
+                    WriteType::Delete
+                } else {
+                    WriteType::Put
+                };
+                let default_key = encoded_key.append_ts(user_meta.start_ts.into());
+                if value.len() < SHORT_VALUE_MAX_LEN {
+                    let write_record = Write::new(write_ty, user_meta.start_ts.into(), Some(value));
+                    TxnEntry::Commit {
+                        default: (vec![], vec![]),
+                        write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
+                        old_value,
+                    }
+                } else {
+                    let write_record = Write::new(write_ty, user_meta.start_ts.into(), None);
+                    let default_value = value;
+                    TxnEntry::Commit {
+                        default: (default_key.into_encoded(), default_value),
+                        write: (write_key.into_encoded(), write_record.as_ref().to_bytes()),
+                        old_value,
+                    }
+                }
+            }
+            DeltaEntry::Lock {
+                mut lock,
+                raw_key,
+                old_value,
+            } => {
+                assert!(
+                    lock.short_value.is_some() || lock.lock_type == LockType::Delete,
+                    "lock value in cloud engine without short value; lock = {:?}, key = {}",
+                    lock,
+                    log_wrappers::Value::key(&raw_key)
+                );
+                let encoded_key = Key::from_raw(&raw_key).into_encoded();
+                if lock.short_value.as_ref().map(|v| v.len()).unwrap_or(0) > SHORT_VALUE_MAX_LEN {
+                    let val = lock.short_value.take().unwrap();
+                    let default_key = Key::from_raw(&raw_key).append_ts(lock.ts);
+                    return TxnEntry::Prewrite {
+                        default: (default_key.into_encoded(), val),
+                        lock: (encoded_key, lock.to_bytes()),
+                        old_value,
+                    };
+                }
+
+                TxnEntry::Prewrite {
+                    default: (vec![], vec![]),
+                    lock: (encoded_key, lock.to_bytes()),
+                    old_value,
+                }
+            }
+        }
+    }
+}
+
+impl CloudDeltaScanner {
+    #[maybe_async::both]
+    pub async fn new(
+        snap: SnapAccess,
+        start_ts: u64,
+        lower_bound: Option<Key>,
+        upper_bound: Option<Key>,
+        filter_by_ts: bool,
+    ) -> Self {
+        let stats = Statistics::default();
+        let lock_iter = snap.new_iterator(LOCK_CF, false, false, None, false);
+        let iter = if filter_by_ts {
+            snap.new_delta_iterator(false, start_ts)
+        } else {
+            snap.new_iterator(WRITE_CF, false, true, None, false)
+        };
+        let (lower_bound, upper_bound) =
+            verify_range(&snap, lower_bound, upper_bound).unwrap_or((Bytes::new(), Bytes::new()));
+        Self {
+            lock_iter,
+            start_ts,
+            iter,
+            lower_bound,
+            upper_bound,
+            stats,
+            filter_by_ts,
+            is_started: false,
+            current_raw_key: vec![],
+            snap,
+        }
+    }
+
+    #[maybe_async::both]
+    pub async fn init(&mut self) -> Result<()> {
+        if self
+            .lock_iter
+            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+        {
+            self.stats.lock.seek += 1;
+        }
+        if self
+            .iter
+            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+        {
+            self.stats.write.seek += 1;
+        }
+        self.is_started = true;
+        if self.iter.valid() {
+            self.current_raw_key = self.iter.key().to_vec();
+        }
+        Ok(())
+    }
+
+    #[maybe_async::both]
+    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> OldValue {
+        let item = self.snap.get(WRITE_CF, key, before_ts - 1).await;
+        let v = item.get_value();
+        if v.is_empty() {
+            OldValue::None
+        } else {
+            OldValue::value(v.to_vec())
+        }
+    }
+
+    #[maybe_async::both]
+    pub async fn next_inner(&mut self) -> Result<Option<DeltaEntry>> {
+        if !self.is_started {
+            self.init().await?;
+        }
+
+        loop {
+            // As we assume the lock cf's kv count should be relatively small, we use
+            // `get_old_value` instead of reusing the write cf's iterator to
+            // simplify the code.
+            if self.lock_iter.valid() {
+                let raw_key_len = self.lock_iter.key().len();
+                let val_len = self.lock_iter.val().len();
+                if self.current_raw_key.is_empty() // Write iter reachs the end...
+                    // or it exceeds the lock iter. (We should yield Prewrite records before Commits.)
+                    || self.lock_iter.key() <= self.current_raw_key.as_slice()
+                {
+                    let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
+                    // ignore pessimistic or SELECT FOR UPDATE lock.
+                    if lock.lock_type == LockType::Pessimistic || lock.lock_type == LockType::Lock {
+                        self.lock_iter.next().await;
+                        continue;
+                    }
+
+                    let lock_ts = std::cmp::max(lock.ts, lock.for_update_ts);
+                    let entry = DeltaEntry::Lock {
+                        lock,
+                        raw_key: self.lock_iter.key().to_vec(),
+                        // NOTE: maybe read it from the `WRITE_CF` state.
+                        // if `lock.key == write.key` => old value is `write.val`
+                        old_value: self
+                            .get_old_value(self.lock_iter.key(), lock_ts.into_inner())
+                            .await,
+                    };
+
+                    self.lock_iter.next().await;
+                    self.stats.lock.next += 1;
+                    self.stats.lock.flow_stats.read_keys += 1;
+                    self.stats.lock.flow_stats.read_bytes += raw_key_len + val_len;
+                    self.stats.lock.processed_keys += 1;
+
+                    return Ok(Some(entry));
+                }
+            }
+
+            if self.iter.valid() {
+                let iter_key = self.iter.key();
+                let key_len = iter_key.len();
+                let key = Key::from_raw(iter_key);
+                let user_meta = UserMeta::from_slice(self.iter.user_meta());
+
+                if user_meta.commit_ts <= self.start_ts {
+                    debug!("delta scanner get a commit record less than start_ts";
+                        "key" => log_wrappers::Value::key(key.as_encoded()),
+                        "user_meta" => ?user_meta,
+                        "start_ts" => ?self.start_ts,
+                    );
+                    self.iter.next().await;
+                    if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                        self.current_raw_key.truncate(0);
+                        if self.iter.valid() {
+                            self.current_raw_key.extend_from_slice(self.iter.key());
+                        }
+                    }
+                    continue;
+                }
+
+                let val = self.iter.val();
+                let val_len = val.len();
+                let val_vec = val.to_vec();
+
+                self.iter.next().await;
+                self.stats.write.next += 1;
+                self.stats.write.flow_stats.read_keys += 1;
+                self.stats.write.flow_stats.read_bytes += key_len + val_len;
+                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                    let old_value = if self.filter_by_ts {
+                        self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
+                            .await
+                    } else {
+                        OldValue::None
+                    };
+                    self.stats.write.processed_keys += 1;
+                    self.current_raw_key.truncate(0);
+                    if self.iter.valid() {
+                        self.current_raw_key.extend_from_slice(self.iter.key());
+                    }
+                    old_value
+                } else {
+                    // Here we are in the previous version.
+                    let prev = self.iter.val();
+                    if prev.is_empty() {
+                        OldValue::None
+                    } else {
+                        OldValue::value(prev.to_vec())
+                    }
+                };
+                self.stats.processed_size += key_len + val_len;
+
+                let entry = DeltaEntry::Version {
+                    user_meta,
+                    value: val_vec,
+                    encoded_key: key,
+                    old_value,
+                };
+                return Ok(Some(entry));
+            }
+
+            return Ok(None);
+        }
+    }
+}
+
+impl super::TxnEntryScanner for CloudDeltaScanner {
+    fn next_entry(&mut self) -> Result<Option<TxnEntry>> {
+        Ok(self.next_inner()?.map(DeltaEntry::into_txn_entry))
+    }
+
+    fn take_statistics(&mut self) -> Statistics {
+        std::mem::take(&mut self.stats)
+    }
+}
+
 pub struct CloudStoreScanner {
     snap: SnapAccess,
     lock_iter: kvengine::read::Iterator,
@@ -433,10 +821,22 @@ impl CloudStoreScanner {
 impl super::Scanner for CloudStoreScanner {
     #[maybe_async]
     async fn next(&mut self) -> Result<Option<(Key, Value)>> {
-        Ok(self
+        let result = self
             .next_inner()
             .await?
-            .map(|(key, _user_meta, val)| (key, val)))
+            .map(|(key, _user_meta, val)| (key, val));
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStoreScanner::next";
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
+            "region_id" => self.snap.get_id(),
+            "result" => ?result.as_ref().map(|(key, value)| {
+                (key, log_wrappers::Value::value(value))
+            })
+        );
+
+        Ok(result)
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {

@@ -63,7 +63,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub key_ranges: Vec<KeyRange>,
     pub is_backward: bool,
     pub is_key_only: bool,
-    pub accept_prefix_next_point: bool,
+    pub accept_point_range: bool,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -74,7 +74,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             mut key_ranges,
             is_backward,
             is_key_only,
-            accept_prefix_next_point,
+            accept_point_range,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
@@ -88,7 +88,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 storage,
                 ranges: key_ranges
                     .into_iter()
-                    .map(|r| Range::from_pb_range(r, accept_prefix_next_point))
+                    .map(|r| Range::from_pb_range(r, accept_point_range))
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
@@ -171,6 +171,23 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     #[inline]
     fn schema(&self) -> &[FieldType] {
         self.imp.schema()
+    }
+
+    #[inline]
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        Err(other_err!(
+            "The intermediate schema is not found until root executor, index: {}",
+            index
+        ))
+    }
+
+    #[inline]
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        _results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        // Do nothing.
+        Ok(())
     }
 
     #[inline]

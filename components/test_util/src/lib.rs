@@ -15,8 +15,10 @@ mod security;
 
 use std::{
     env,
+    net::TcpListener,
     sync::atomic::{AtomicU16, Ordering},
     thread,
+    time::Duration,
 };
 
 use rand::Rng;
@@ -34,10 +36,14 @@ pub fn setup_for_ci() {
     // We use backtrace in tests to record suspicious problems. And loading
     // backtrace the first time can take several seconds. Spawning a thread and
     // load it ahead of time to avoid causing timeout.
-    thread::Builder::new()
-        .name(tikv_util::thd_name!("backtrace-loader"))
-        .spawn_wrapper(::backtrace::Backtrace::new)
-        .unwrap();
+    // thread::Builder::new()
+    //     .name(tikv_util::thd_name!("backtrace-loader"))
+    //     .spawn_wrapper(::backtrace::Backtrace::new)
+    //     .unwrap();
+
+    if env::var("LOG_FILE").is_ok() {
+        logging::init_log_for_test();
+    }
 
     if env::var("CI").is_ok() {
         // HACK! Use `epollex` as the polling engine for gRPC when running CI tests on
@@ -49,10 +55,6 @@ pub fn setup_for_ci() {
             if env::var("GRPC_POLL_STRATEGY").is_err() {
                 env::set_var("GRPC_POLL_STRATEGY", "epollex");
             }
-        }
-
-        if env::var("LOG_FILE").is_ok() {
-            logging::init_log_for_test();
         }
     }
 
@@ -92,7 +94,11 @@ pub fn alloc_port() -> u16 {
     loop {
         let next = if p >= MIN_LOCAL_PORT { 10240 } else { p + 1 };
         match INITIAL_PORT.compare_exchange_weak(p, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return next,
+            Ok(_) => {
+                if TcpListener::bind(("127.0.0.1", next)).is_ok() {
+                    return next;
+                }
+            }
             Err(e) => p = e,
         }
     }
@@ -115,5 +121,23 @@ pub fn temp_dir(prefix: impl Into<Option<&'static str>>, prefer_mem: bool) -> te
             builder.tempdir_in(dir).unwrap()
         }
         _ => builder.tempdir().unwrap(),
+    }
+}
+
+#[track_caller]
+pub fn eventually(tick: Duration, total: Duration, mut check: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        if check() {
+            return;
+        }
+        if start.elapsed() < total {
+            std::thread::sleep(tick);
+            continue;
+        }
+        panic!(
+            "failed to pass the check after {:?} elapsed",
+            start.elapsed()
+        );
     }
 }

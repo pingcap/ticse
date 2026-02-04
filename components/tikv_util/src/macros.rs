@@ -26,6 +26,27 @@ macro_rules! box_try {
     }};
 }
 
+#[macro_export]
+macro_rules! box_join_err {
+    ($expr:expr) => {{
+        match $expr {
+            Ok(r) => Ok(r),
+            Err(e) if e.is_panic() => panic!("task panic: {}", e),
+            Err(e) => Err($crate::box_err!(e)),
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! box_try_join {
+    ($expr:expr) => {{
+        match $crate::box_join_err!($expr) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        }
+    }};
+}
+
 /// Logs slow operations by `warn!`.
 /// The final log level depends on the given `cost` and `slow_log_threshold`
 #[macro_export]
@@ -163,9 +184,129 @@ macro_rules! impl_display_as_debug {
     };
 }
 
+/// Transaction debug logging with category-based control.
+///
+/// This macro logs transaction-related debug information with category
+/// filtering based on trace_control_flags from the request context. Logs are
+/// output to INFO level if:
+/// - The category is enabled via trace_control_flags, AND
+/// - Either immediate_log flag is set OR global txn_info_logging is enabled
+///
+/// Otherwise logs go to DEBUG level and may be filtered out.
+///
+/// This macro supports only slog-style structured logging.
+///
+/// slog style: txn_debug!(trace_event::types::Category::ReqResp, "message";
+/// "key1" => value1, "key2" => ?value2)
+#[macro_export]
+macro_rules! txn_debug {
+    // slog-style: trace_ctx, category, message; key-value pairs
+    (trace_ctx: $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+        {
+            let __trace_ctx = $trace_ctx;
+            let __control_flags = __trace_ctx.control_flags();
+            if __trace_ctx.category_enabled($category) {
+                if __trace_ctx.immediate_log_enabled() {
+                    info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
+                } else {
+                    debug!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
+                }
+                $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
+            }
+        }
+    };
+
+    // slog-style: category, message; key-value pairs
+    ($category:expr, $msg:expr; $($args:tt)*) => {
+        txn_debug!(trace_ctx: tracker::get_tls_trace_ctx(), $category, $msg; $($args)*);
+    };
+}
+
+/// Logs operational information at INFO level.
+/// Controlled by log.txn-info-logging config or per-request immediate_log flag.
+/// Only supports slog-style syntax: message; key-value pairs
+#[macro_export]
+macro_rules! txn_info {
+    (trace_ctx: $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+        {
+            let __trace_ctx = $trace_ctx;
+            let __control_flags = __trace_ctx.control_flags();
+            if __trace_ctx.immediate_log_enabled() || $crate::logger::txn_info_logging_enabled() {
+                info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
+            }
+            if __trace_ctx.category_enabled($category) {
+                $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
+            }
+        }
+    };
+    ($category:expr, $msg:expr; $($args:tt)*) => {
+        txn_info!(trace_ctx: tracker::get_tls_trace_ctx(), $category, $msg; $($args)*);
+    };
+}
+
+#[macro_export]
+macro_rules! txn_log_helper {
+    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+        {
+            let __r = trace_event::flight_recorder::get_global_flight_recorder();
+            if let Some(__r) = __r.as_ref() {
+                let mut __events = Vec::with_capacity($crate::txn_log_helper!(count_fields $($args)*,));
+                $crate::txn_log_helper!(push_events __events; $($args)*,);
+                __r.record(trace_event::types::Event {
+                    category: $category,
+                    name: $msg,
+                    trace_ctx: $trace_ctx,
+                    time: std::time::SystemTime::now(),
+                    fields: __events,
+                });
+            }
+        }
+    };
+
+    // Recursively calculate the number of fields.
+    (count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
+        1 + $crate::txn_log_helper!(count_fields $($rem)*)
+    };
+    (count_fields $(,)?) => { 0 };
+
+    // Recursively make EventField out from the fields.
+    (push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new($name, &($value)));
+        $crate::txn_log_helper!(push_events $events; $($rem)*);
+    };
+    (push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
+        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
+        $crate::txn_log_helper!(push_events $events; $($rem)*);
+    };
+    (push_events $events:ident; $(,)?) => {}
+}
+
+/// Macro to consume Arc runtimes and call shutdown_background() if the Arc
+/// is uniquely owned. Usage:
+/// shutdown_runtimes!(arc_rt1, arc_rt2, ...);
+#[macro_export]
+macro_rules! shutdown_runtimes {
+    ($($rt:expr),+ $(,)?) => {
+        $(
+            if let Some(rt) = std::sync::Arc::into_inner($rt) {
+                rt.shutdown_background();
+            }
+        )+
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+
+    use trace_event::{
+        flight_recorder::{
+            get_global_flight_recorder, set_global_flight_recorder,
+            DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY,
+        },
+        types::{Category, ControlFlags, TraceContext, TraceId},
+    };
+
     #[test]
     fn test_box_error() {
         let file_name = file!();
@@ -191,5 +332,58 @@ mod tests {
             panic!("first panic");
         });
         res.unwrap_err();
+    }
+
+    #[test]
+    fn test_txn_debug_recording_events() {
+        tracker::set_tls_trace_ctx(TraceContext::from_proto(
+            b"id1",
+            ControlFlags::ENABLE_CATEGORY_REQ_RESP.bits(),
+        ));
+
+        set_global_flight_recorder(10);
+        txn_debug!(Category::ReqResp, "test event";
+            "k1" => 1u64,
+            "k2" => "v2",
+            "k3" => ?vec![1, 2, 3]
+        );
+
+        let mut collected_event = None;
+        {
+            let r = get_global_flight_recorder();
+            r.as_ref().unwrap().for_each_event_by_trace_id(
+                &Some(TraceId::from(b"id1".as_slice())),
+                |e| {
+                    collected_event = Some(e.clone());
+                },
+            );
+        }
+        let collected_event = collected_event.unwrap();
+        assert_eq!(
+            collected_event
+                .trace_ctx
+                .trace_id
+                .as_ref()
+                .unwrap()
+                .0
+                .as_ref(),
+            b"id1"
+        );
+        assert_eq!(
+            collected_event.trace_ctx.control_flags,
+            ControlFlags::ENABLE_CATEGORY_REQ_RESP
+        );
+        assert_eq!(collected_event.category, Category::ReqResp);
+        assert_eq!(collected_event.name, "test event");
+
+        assert_eq!(collected_event.fields.len(), 3);
+        assert_eq!(collected_event.fields[0].name(), "k1");
+        assert_eq!(collected_event.fields[0].value().to_string(), "1");
+        assert_eq!(collected_event.fields[1].name(), "k2");
+        assert_eq!(collected_event.fields[1].value().to_string(), "v2");
+        assert_eq!(collected_event.fields[2].name(), "k3");
+        assert_eq!(collected_event.fields[2].value().to_string(), "[1, 2, 3]");
+
+        set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
     }
 }

@@ -1,87 +1,93 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Write, sync::Arc, thread, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use api_version::ApiV2;
-use chrono::Utc;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
-use log_wrappers::Value as LogValue;
 use native_br::backup;
-use pd_client::{PdClient, RpcClient};
+use pd_client::{pd_control::PdScheduleConfig, PdClient, RpcClient};
 use replication_worker::{KeyspacesResp, LocalProvider};
-use security::{HttpClient, SecurityManager};
+use security::{HttpClient, SecurityConfig, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
-    must_wait, must_wait_result, oss::prepare_dfs, sync_diff_inspector::*, ticdc::*,
-    tidb::ConnParams, TryWaiter,
+    must_wait,
+    oss::prepare_dfs,
+    tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL},
+    ServerClusterBuilder,
 };
+use test_pd_client::PdWrapper;
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
-    info, logger,
-    time::Instant,
+    info,
 };
 
-use crate::{test_tidb::*, *};
-
-const TEST_DURATION: Duration = Duration::from_secs(120);
-const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
-
-const KEYSPACE_ID: u32 = 1;
-const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
-// The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
-// sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
-const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+use crate::{alloc_node_id_vec, generate_random_string};
 
 #[test]
-fn test_random_replication() {
-    init_logger();
-    // Log level is controlled by "RUST_LOG". The log level here should not be
-    // higher than "RUST_LOG".
-    // TODO: auto adjust log level according to "RUST_LOG".
-    logger::set_log_level(slog::Level::Debug);
-    let prepare_time = Instant::now_coarse();
+fn test_replication_worker() {
+    test_util::init_log_for_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(4)
-        .thread_name("test_random_rep")
+        .worker_threads(1)
+        .thread_name("test_replication_worker")
         .build()
         .unwrap();
     let _guard = runtime.enter();
 
-    let mut switches = Switches::from_env();
-    // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
-    // if the snapshot is earlier than GC safe point.
-    switches.tidb_gc_lifetime = "600s".into();
-    info!("switches: {:?}", switches);
-
-    // Start local provider in advance.
-    let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
-    let rep_dir = rep_dir.path();
-    let rep_dir_copy = rep_dir.to_path_buf();
-    let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000);
-        local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
-        local_provider
-    });
-
-    let (_temp_dir, _oss, dfs_conf) = prepare_dfs("oss_");
-    let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
-    let mut cluster = prepare_cluster(
-        &dfs_conf,
-        &security_conf,
-        NODES_COUNT,
-        INITIAL_KEYSPACE_COUNT,
-        &switches,
-        &tc,
+    let (base_dir, _oss, dfs_conf) = prepare_dfs("test_merged_engine");
+    let pd_schedule_config = PdScheduleConfig::default();
+    let pd_bin = std::env::var("PD_BIN").expect("env PD_BIN is not set");
+    let pd_bin_path = PathBuf::from(&pd_bin);
+    let tidb_bin = std::env::var("TIDB_BIN").expect("env TIDB_BIN is not set");
+    let tidb_bin_path = PathBuf::from(&tidb_bin);
+    let tc = TidbCluster::new(
+        PdServerMode::Normal,
+        pd_bin_path.clone(),
+        2379,
+        pd_schedule_config,
+        tidb_bin_path.clone(),
+        4000,
+        5000,
+        pd_bin_path.clone(), // use pd bin path to bypass tiflash binary check.
+        1,
+        &Default::default(),
+        true,
     );
-    let keyspace_manager = cluster.keyspace_manager().clone();
-
-    let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
+    block_on(tc.start_pd(1, Duration::from_secs(5)));
+    let security_conf = SecurityConfig::default();
+    let pd = PdWrapper::new_real(tc.pd.endpoints(), &security_conf, PD_CLIENT_UPDATE_INTERVAL);
+    let node_ids = alloc_node_id_vec(4);
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_conf.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.rfengine.target_file_size = ReadableSize::kb(64);
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
+    })
+    .pd(pd)
+    .build();
+    let pd_ctl = cluster.get_pd_control().unwrap();
+    must_wait(
+        || {
+            let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+            info!("Current region count: {}", region_count);
+            region_count == 9
+        },
+        30,
+        || "wait for region merge".into(),
+    );
+    let mut tidb_opts = StartTidbOptions::default();
+    tidb_opts.enable_system_tidb = true;
+    block_on(tc.start_tidb(1, Duration::from_secs(300), "info", tidb_opts));
+    let params = tc.tidb.conn_params(1);
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&params.host)
+        .port(params.port)
+        .username(&params.user)
+        .database("test");
+    let pool = block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts)).unwrap();
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
@@ -100,47 +106,16 @@ fn test_random_replication() {
     )
     .expect("backup::backup_cluster");
 
-    // Prepare workloads.
-    info!("prepare workloads");
-    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
-    let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
-    let db_names = collect_db_names(&switches);
+    let rep_dir = base_dir
+        .path()
+        .join("replication_worker")
+        .to_str()
+        .unwrap()
+        .to_string();
+    fs::create_dir_all(&rep_dir).unwrap();
 
-    info!("create table");
-    let pool = runtime.block_on(connect_tidb_opts(
-        &tc,
-        &keyspace_manager,
-        KEYSPACE_ID,
-        ConnectTidbOptions::log_statements(),
-    ));
-    let table_name = "rep_table";
-    let create_table = format!(
-        "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"
-    );
-    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
-    let create_dummy_table = "create table `test`.`dummy_table` (id int primary key)";
-    // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool)).unwrap();
-
-    let select_table_id = format!(
-        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
-    );
-    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
-    let table_id: i64 = row.get("tidb_table_id");
-    info!("table id of `{}`: {}", table_name, table_id);
-    let val_fn = generate_random_string("rep".to_string());
-
-    info!("prepare table");
-    for i in 1..=5 {
-        let val = String::from_utf8(val_fn(1000)).unwrap();
-        let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-    }
-
-    // Start replication worker.
-    info!("start replication worker");
     let mut worker_conf = cloud_worker::Config::default();
-    worker_conf.data_dir = rep_dir.to_str().unwrap().to_string();
+    worker_conf.data_dir = rep_dir.clone();
     worker_conf.addr = "127.0.0.1:5998".to_string();
     worker_conf.pd.endpoints = tc.pd.endpoints();
     worker_conf.security = security_conf.clone();
@@ -151,9 +126,7 @@ fn test_random_replication() {
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
-    rep_config.merged_engine.block_cache_size = ReadableSize::mb(64).into();
-    rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
-    rep_config.merged_engine.raft_write_batch_size = ReadableSize::kb(256);
+    rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
 
     let pd_client = cluster.get_pure_pd_client();
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
@@ -163,7 +136,8 @@ fn test_random_replication() {
         .get_security_mgr()
         .http_client(hyper::Client::builder())
         .unwrap();
-    let mut local_provider = runtime.block_on(local_provider_task).unwrap();
+    let mut local_provider = LocalProvider::new(1, PathBuf::from(rep_dir.clone()), 6000);
+    local_provider.start();
     let pd_url = local_provider.pd_client_url();
     let worker_base_url = format!("http://{}/cdc", worker_addr);
     let cdc_addr = local_provider.cdc_server_addr();
@@ -172,219 +146,135 @@ fn test_random_replication() {
     let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
     dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
 
-    // Verify keyspace is added.
+    // verify keyspace is added
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert_eq!(keyspaces.keyspace_ids.len(), 1);
 
-    // Prepare downstream TiDB.
-    let opts_downstream = sqlx::mysql::MySqlConnectOptions::new()
-        .host("127.0.0.1")
-        .port(9001)
-        .username("root")
-        .database("test");
-    let pool_downstream =
-        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts_downstream)).unwrap();
-    // Insert `tikv_gc_safe_point`. Otherwise, "SET tidb_snapshot" will meet the
-    // error: "can not get 'tikv_gc_safe_point'".
-    // See https://github.com/pingcap/tidb/issues/8887.
-    let insert_tikv_gc_safepoint = format!(
-        "INSERT INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
-        Utc::now().format("%Y%m%d-%H:%M:%S")
-    );
-    runtime
-        .block_on(sqlx::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
-        .unwrap();
-    // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool_downstream)).unwrap();
-
-    // Add task.
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
     let start_ts = backup_ts;
     let changefeed_id = "rep-task";
     let add_task_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
-    let task_params = ChangefeedParams {
-        changefeed_id: changefeed_id.into(),
-        sink_uri,
-        start_ts: Some(start_ts),
-        replica_config: ChangefeedReplicaConfig {
-            enable_sync_point: true,
-            sync_point_interval: "30s".into(),
-            ..Default::default()
-        },
-    };
-    let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
-    info!("add task resp: {}", resp);
+    let add_task_body = format!(
+        r#"{{"changefeed_id":"{changefeed_id}","sink_uri":"{sink_uri}","start_ts":{start_ts}}}"#
+    );
+    dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
 
-    // Get task list has rep-task.
+    // get task list has rep-task.
     let get_task_list_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
     let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
-    info!("get task resp: {}", resp);
     assert!(resp.contains(changefeed_id));
 
-    // Start sync_diff_worker.
-    let upstream = get_tidb_conn_params(&tc, &keyspace_manager, KEYSPACE_ID);
-    let downstream = ConnParams {
-        host: "127.0.0.1".into(),
-        port: 9001,
-        user: "root".into(),
-        password: "".into(),
-    };
-    let mut check_tables = vec!["test.*".into()];
-    check_tables.extend(db_names.iter().map(|db| format!("{db}.*")));
-    info!("check tables: {:?}", check_tables);
-    let sync_differ = SyncDiffer::new(
-        rep_dir.join("sync_diff"),
-        upstream,
-        downstream,
-        check_tables,
-        SYNC_DIFF_COMPARE_INTERVAL,
-    );
+    let table_name = "rep_table";
+    let create_table =
+        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
+    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
 
-    // Start workload.
-    info!("start workloads");
-    let start_time = Instant::now();
-    let running = Running::new_start();
-    let async_handles = start_workloads(
-        &tc,
-        pd_client.clone(),
-        &keyspace_manager,
-        &switches,
-        &runtime,
-        &tables,
-        running.clone(),
+    let select_table_id = format!(
+        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
     );
+    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
+    let table_id: i64 = row.get("tidb_table_id");
+    let val_fn = generate_random_string("rep".to_string());
 
-    for i in 6..=10 {
+    for i in 1..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
 
-    // Pause the changefeed.
-    info!("pause changefeed");
+    // pause the changefeed
     let pause_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id=1");
     dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
 
-    // Restart the rep-pd and wait for the rep-pd region has leader.
-    info!("restart rep-pd");
+    // restart the rep-pd and wait for the rep-pd region has leader.
     local_provider.restart_local_pd().unwrap();
-    let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
+    let rep_pd_cli = new_rep_pd_clent(local_provider.pd_client_url());
     must_wait(
         || {
-            let region = match rep_pd_cli.get_region_info(&[]) {
-                Ok(region) => region,
-                Err(e) => {
-                    // Should be caused by region role during split.
-                    warn!("rep-pd get region failed: {:?}", e);
-                    return false;
-                }
-            };
+            let region = rep_pd_cli.get_region_info(&[]).unwrap();
             info!("rep-pd region: {:?}", region);
             region.leader.is_some()
         },
-        30,
+        10,
         || "wait for rep-pd region leader".into(),
     );
 
-    // Resume the changefeed.
-    info!("resume changefeed");
-    let resume_ts = client.get_ts().into_inner();
-    runtime.block_on(sync_differ.skip_until(resume_ts));
+    // resume the changefeed
     let resume_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
-    must_wait_result(
-        || {
-            // TiCDC may return error when PD is just up.
-            dispatch_http(
-                &worker_client,
-                &resume_task_url,
-                "POST",
-                // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
-                r#"{}"#.to_string(),
-            )
-        },
-        30,
-        || "wait for resume changefeed".into(),
-    );
+    dispatch_http(
+        &worker_client,
+        resume_task_url,
+        "POST",
+        // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
+        r#"{}"#.to_string(),
+    )
+    .unwrap();
 
-    let pd_client = cluster.get_pd_client_ext();
-    let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
+    let pd_client = cluster.get_pure_pd_client();
     let row_key_5 = encode_pd_table_key(table_id, 5);
-    block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
-        .unwrap();
+    let origin_region_id = pd_client.get_region(&row_key_5).unwrap().id;
+    block_on(pd_client.split_regions(vec![row_key_5.clone()])).unwrap();
+    let pd_ctl = cluster.get_pd_control().unwrap();
+    must_wait(
+        || {
+            let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+            info!("wait for region split, region count {}", region_count);
+            region_count == 10
+        },
+        10,
+        || "wait for region split".into(),
+    );
     let row_key_1 = encode_pd_table_key(table_id, 1);
+    let new_region_id = pd_client.get_region(&row_key_1).unwrap().id;
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     info!(
-        "try to merge region";
-        "source" => LogValue::key(&row_key_5),
-        "target" => LogValue::key(&row_key_1)
+        "try to merge region {} to {}",
+        origin_region_id, new_region_id
     );
-    block_on(pd_ctl.merge_regions_by_key(&row_key_5, &row_key_1, Duration::from_secs(30))).unwrap();
-
-    info!("shutdown replication worker");
+    block_on(pd_ctl.merge_regions(origin_region_id, new_region_id)).unwrap();
+    must_wait(
+        || {
+            let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+            info!("region count {} after merge", region_count);
+            region_count == 9
+        },
+        10,
+        || "wait for region merge".into(),
+    );
     worker.shutdown();
 
-    // Write some data to make the wal rotate more than 4 times.
-    info!("update workload");
+    // write some data to make the wal rotate more than 4 times.
     let update_count = 20;
     for _ in 0..update_count {
         let sql = format!("update `{table_name}` set col_i = col_i + 1");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
     }
 
-    // Restart the replication worker.
-    info!("restart replication worker");
+    // restart the replication worker.
     worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
-
-    info!("delete workload");
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
-
-    if !async_handles.is_empty() {
-        while start_time.saturating_elapsed() < TEST_DURATION {
-            // Restart nodes.
-            random_node_restart(&mut cluster, |_, _| {}, false);
-        }
-
-        // Finish workloads.
-        runtime.block_on(async {
-            info!("test finished, stop workloads");
-            running.stop();
-            for handle in async_handles {
-                handle.await.unwrap();
-            }
-        });
-    }
-
-    // Verify.
-    let verify_ts = client.get_ts().into_inner();
-    TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
-        .interval(1)
-        .must_wait(
-            || {
-                let Some(summary) = runtime.block_on(sync_differ.compare()) else {
-                    return false;
-                };
-                info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
-                assert!(summary.success);
-                summary.upstream_snapshot.unwrap_or_default() >= verify_ts
-            },
-            || "wait for sync timeout".into(),
-        );
+    let opts2 = sqlx::mysql::MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(9001)
+        .username("root")
+        .database("test");
+    let pool_downstream =
+        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts2)).unwrap();
     let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
@@ -394,22 +284,18 @@ fn test_random_replication() {
         assert_eq!(id + 1 + update_count, col_i);
     }
     assert_eq!(result.len(), 5);
-
-    // Remove task.
-    info!("remove task");
     let remove_task_url = format!(
         "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id=1",
         worker_base_url
     );
     dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
 
-    // Get task list doesn't have rep-task.
+    // get task list doesn't have rep-task.
     let get_task_list_rul = format!("{}/keyspace?keyspace_id=1", worker_base_url);
     let resp = dispatch_http(&worker_client, get_task_list_rul, "GET", "".to_string()).unwrap();
     assert!(!resp.contains(changefeed_id));
 
-    // Remove keyspace.
-    info!("remove keyspace");
+    // remove keyspace
     let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id=1");
     dispatch_http(
         &worker_client,
@@ -419,58 +305,33 @@ fn test_random_replication() {
     )
     .unwrap();
 
-    // Verify keyspace is removed.
+    // verify keyspace is removed
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert!(keyspaces.keyspace_ids.is_empty());
 
-    info!("stop components");
-    runtime.block_on(sync_differ.stop());
     worker.shutdown();
     local_provider.destroy().unwrap();
-    runtime.block_on(async {
-        check_and_stop_components(&tc).await;
-        stop_schedulers(pd_ctl).await;
-
-        info!("verify cluster");
-        verify_cluster(&mut cluster, &switches, &tables).await;
-    });
-
+    tc.tidb.stop_all();
     cluster.stop();
-    let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();
-
-    // Statistics.
-    let stats = WorkloadStats::collect();
-    let stdout = std::io::stdout();
-    writeln!(
-        stdout.lock(),
-        "{} TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
-        test_id(),
-        prepare_time.saturating_elapsed(),
-        start_time.saturating_elapsed(),
-        region_number,
-        stats,
-    )
-    .unwrap();
-    stdout.lock().flush().unwrap();
 }
 
-fn new_rep_pd_client(pd_url: String) -> Arc<dyn PdClient> {
+fn new_rep_pd_clent(pd_url: String) -> Arc<dyn PdClient> {
     let sec_mgr = Arc::new(SecurityManager::default());
     Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
 }
 
-fn dispatch_http<S: AsRef<str>>(
+fn dispatch_http(
     client: &HttpClient,
-    url: S,
+    url: String,
     method: &str,
     body: String,
-) -> std::result::Result<String, String> {
+) -> Result<String, String> {
     let req = http::Request::builder()
         .method(method)
-        .uri(url.as_ref())
+        .uri(url)
         .body(body.into())
         .unwrap();
     let resp =

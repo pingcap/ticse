@@ -15,13 +15,11 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::{mapref::entry::Entry, DashMap};
+use fail::fail_point;
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
-    box_err,
-    config::ReadableDuration,
-    time::Instant,
-    worker_pool::{WorkerPool, WorkerPoolHandle},
+    box_err, config::ReadableDuration, sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
@@ -31,12 +29,12 @@ use crate::{
     error::IoContext,
     table,
     table::{
-        file::{FdCache, InMemFile, LocalFile},
-        get_local_dir,
+        file::{InMemFile, LocalFile},
         sstable::BlockCache,
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
+    util::{WorkerPool, WorkerPoolHandle},
     Error, Result,
 };
 
@@ -49,27 +47,25 @@ pub struct TxnChunkManager {
 
 impl TxnChunkManager {
     pub fn new(
-        local_paths: Vec<PathBuf>,
+        local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
         cache: BlockCache,
-        fd_cache: Option<FdCache>,
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let txn_chunks = Arc::new(DashMap::new());
-        if local_paths.is_empty() {
+        if local_path.is_none() {
             worker_pool
                 .handle()
                 .spawn(run_gc_worker(txn_chunks.clone(), config));
         }
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
-                local_paths,
+                local_path,
                 dfs,
                 txn_chunks,
                 cache,
-                fd_cache,
                 worker_pool,
             }),
         };
@@ -105,12 +101,13 @@ impl Default for TxnChunkManagerConfig {
 }
 
 pub fn with_pool_size(pool_size: usize) -> WorkerPool {
-    WorkerPool::from(
+    WorkerPool::Pool(
         tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
             .worker_threads(1) // for gc worker.
             .max_blocking_threads(pool_size)
             .enable_all()
+            .with_sys_hooks()
             .build()
             .unwrap(),
     )
@@ -120,12 +117,10 @@ pub fn with_pool_size(pool_size: usize) -> WorkerPool {
 // TODO: unify the process of file-based & memory-based to eliminate duplicated
 // codes.
 pub struct TxnChunkManagerCore {
-    local_paths: Vec<PathBuf>,
+    local_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     txn_chunks: Arc<DashMap<u64, TxnChunkEntry>>,
     cache: BlockCache,
-    // fd_cache is None in tikv-worker
-    fd_cache: Option<FdCache>,
     worker_pool: WorkerPool,
 }
 
@@ -178,7 +173,7 @@ impl Default for TxnChunkEntry {
 
 impl TxnChunkManagerCore {
     fn init(&self) -> Result<()> {
-        for local_path in &self.local_paths {
+        if let Some(local_path) = self.local_path.as_ref() {
             if !local_path.exists() {
                 fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
             }
@@ -238,13 +233,14 @@ impl TxnChunkManagerCore {
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
 
-        let txn_chunk = if let Some(local_path) = self.get_local_path(txn_chunk_id) {
-            let txn_file_tmp_path = local_path.join(Self::tmp_file_name(txn_chunk_id));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
+        let txn_chunk = if self.local_path.is_some() {
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
-            fs::rename(&txn_file_tmp_path, &local_file_path)
-                .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
+            self.write_and_rename_tmp_to_txn_file(
+                txn_chunk_id,
+                file_data.chunk(),
+                "txn_chunk_mgr.prepare.write_tmp",
+                "txn_chunk.prepare.rename",
+            )?;
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
         } else {
             let file = InMemFile::new(txn_chunk_id, file_data);
@@ -320,14 +316,15 @@ impl TxnChunkManagerCore {
         let file_data = file_data.map_err(|err| -> Error {
             box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
         })?;
-        let txn_chunk = if let Some(local_dir) = self.get_local_path(chunk_id) {
+        let txn_chunk = if self.local_path.is_some() {
             let local_file_path = self.local_file_path(chunk_id).unwrap();
             if !local_file_path.exists() {
-                let txn_file_tmp_path = local_dir.join(Self::tmp_file_name(chunk_id));
-                fs::write(&txn_file_tmp_path, file_data.chunk())
-                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
-                fs::rename(&txn_file_tmp_path, &local_file_path)
-                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
+                self.write_and_rename_tmp_to_txn_file(
+                    chunk_id,
+                    file_data.chunk(),
+                    "txn_chunk_mgr.recv_chunk.write_tmp",
+                    "txn_chunk_mgr.recv_chunk.rename",
+                )?;
             }
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
         } else {
@@ -344,29 +341,30 @@ impl TxnChunkManagerCore {
         path: PathBuf,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
-        let file = LocalFile::open(txn_chunk_id, path, self.fd_cache.clone(), false)?;
+        let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
         let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
         Ok(txn_chunk)
     }
 
     pub fn write_local_chunk(&self, chunk_id: u64, file_data: Bytes) -> Result<()> {
-        if self.local_paths.is_empty() {
-            return Err(Error::Other(box_err!("local_dirs is empty")));
+        if self.local_path.is_none() {
+            return Err(Error::Other(box_err!("local_path is None")));
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         if !local_file_path.exists() {
-            let txn_file_tmp_path = local_file_path.with_file_name(Self::tmp_file_name(chunk_id));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(chunk_id, "write_local_chunk")?;
-            fs::rename(&txn_file_tmp_path, &local_file_path)
-                .table_ctx(chunk_id, "rename_local_chunk")?;
+            self.write_and_rename_tmp_to_txn_file(
+                chunk_id,
+                file_data.chunk(),
+                "write_local_chunk",
+                "rename_local_chunk",
+            )?;
         }
         Ok(())
     }
 
     pub fn read_local_chunk(&self, chunk_id: u64) -> Result<Bytes> {
-        if self.local_paths.is_empty() {
-            return Err(Error::Other(box_err!("local_dirs is empty")));
+        if self.local_path.is_none() {
+            return Err(Error::Other(box_err!("local_path is None")));
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         let data = fs::read(local_file_path).table_ctx(chunk_id, "read_local_chunk")?;
@@ -404,9 +402,6 @@ impl TxnChunkManagerCore {
 
     fn remove_chunk_file(&self, txn_chunk_id: u64) -> Result<()> {
         if let Some(path) = self.local_file_path(txn_chunk_id) {
-            if let Some(cache) = self.fd_cache.as_ref() {
-                cache.remove(txn_chunk_id)
-            }
             let res = fs::remove_file(&path);
             match &res {
                 Ok(()) => info!("remove chunk file"; "id" => txn_chunk_id, "path" => ?path),
@@ -467,15 +462,29 @@ impl TxnChunkManagerCore {
     }
 
     fn local_file_path(&self, txn_chunk_id: u64) -> Option<PathBuf> {
-        let local_dir = self.get_local_path(txn_chunk_id)?;
-        Some(local_dir.join(format!("{:016x}.txn", txn_chunk_id)))
+        Some(
+            self.local_path
+                .as_ref()?
+                .join(format!("{:016x}.txn", txn_chunk_id)),
+        )
     }
 
-    fn get_local_path(&self, txn_chunk_id: u64) -> Option<&PathBuf> {
-        if self.local_paths.is_empty() {
-            return None;
-        }
-        Some(get_local_dir(&self.local_paths, txn_chunk_id))
+    fn write_and_rename_tmp_to_txn_file(
+        &self,
+        chunk_id: u64,
+        file_data: &[u8],
+        write_ctx: &'static str,
+        rename_ctx: &'static str,
+    ) -> Result<()> {
+        let local_path = self.local_path.as_ref().unwrap();
+        let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
+        fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
+
+        fail_point!("before_rename_tmp_to_txn");
+
+        let local_file_path = self.local_file_path(chunk_id).unwrap();
+        fs::rename(&txn_file_tmp_path, local_file_path).table_ctx(chunk_id, rename_ctx)?;
+        Ok(())
     }
 
     // `encryption_key` is required only when `is_prepared` is false.
@@ -624,17 +633,13 @@ mod tests {
     #[case::in_mem(None)]
     fn test_txn_chunk_manager(#[case] tmp_dir: Option<TempDir>) {
         ::test_util::init_log_for_test();
-        let local_paths = tmp_dir
-            .as_ref()
-            .map(|dir| vec![dir.path().to_path_buf()])
-            .unwrap_or_default();
+        let local_path = tmp_dir.as_ref().map(|dir| dir.path().to_path_buf());
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 4 * 1024);
         let txn_chunk_manager = TxnChunkManager::new(
-            local_paths.clone(),
+            local_path.clone(),
             dfs.clone(),
             cache.clone(),
-            None,
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
@@ -661,14 +666,13 @@ mod tests {
         drop(txn_chunk_manager);
 
         let txn_chunk_manager = TxnChunkManager::new(
-            local_paths.clone(),
+            local_path.clone(),
             dfs,
             cache,
-            None,
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
-        if !local_paths.is_empty() {
+        if local_path.is_some() {
             // After process restart, the remained txn chunks are all loaded.
             assert!(txn_chunk_manager.get(1).is_none());
             assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
@@ -686,10 +690,9 @@ mod tests {
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         let cache = BlockCache::new(BlockCacheType::None, 0, 0);
         let mgr = TxnChunkManager::new(
-            vec![local_path.to_path_buf()],
+            Some(local_path.to_path_buf()),
             dfs,
             cache,
-            None,
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
@@ -725,7 +728,7 @@ mod tests {
     }
 
     fn make_txn_chunk(chunk_id: u64) -> Vec<u8> {
-        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
         for i in 0..100 {
             let key = format!("{:02}/{:02}", chunk_id, i);
             chunk_builder.add_entry(

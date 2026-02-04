@@ -12,7 +12,7 @@ use kvengine::{dfs, dfs::DFSConfig, table::ZSTD_COMPRESSION};
 use load_data::task::{LoadDataConfig, LoadDataContext};
 use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
-use schema::schema::StorageClassSpec;
+use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
     keyspace::{make_row_key, ClusterKeyspaceClient, KeyspaceManager},
@@ -46,9 +46,16 @@ pub(crate) fn spawn_load_data(
                 .build()
                 .unwrap(),
         );
-        let dfs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf));
+        let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+            dfs_conf.prefix,
+            dfs_conf.s3_endpoint,
+            dfs_conf.s3_key_id,
+            dfs_conf.s3_secret_key,
+            dfs_conf.s3_region,
+            dfs_conf.s3_bucket,
+        ));
         let master_key = runtime.block_on(security_config.new_master_key());
-
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let start_time = Instant::now();
         let mut last_time = start_time;
         while start_time.saturating_elapsed() < timeout {
@@ -56,7 +63,7 @@ pub(crate) fn spawn_load_data(
             let table_id = keyspace_manager
                 .get_keyspace_meta(keyspace_id)
                 .unwrap()
-                .new_table(false, false, StorageClassSpec::default());
+                .new_table(false, false, StorageClass::default());
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             let success = do_load_data(
@@ -69,6 +76,7 @@ pub(crate) fn spawn_load_data(
                 &keyspace_manager,
                 &mut rng,
                 master_key.clone(),
+                encryption_key_manager.clone(),
                 load_data_config.clone(),
                 task_timeout,
             );
@@ -96,6 +104,7 @@ fn do_load_data(
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
     master_key: MasterKey,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     config: LoadDataConfig,
     task_timeout: Duration,
 ) -> bool /* success */ {
@@ -141,6 +150,7 @@ fn do_load_data(
         pd: pd_client.clone(),
         runtime: runtime.clone(),
         master_key,
+        encryption_key_manager,
     };
     let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(

@@ -45,19 +45,17 @@ impl CommandExt for FlashbackToVersion {
 
     fn gen_lock(&self) -> latch::Lock {
         match &self.state {
-            FlashbackToVersionState::RollbackLock { key_locks, .. } => latch::Lock::new(
-                self.ctx.keyspace_id,
-                key_locks.iter().map(|(key, _)| key),
-                None,
-            ),
+            FlashbackToVersionState::RollbackLock { key_locks, .. } => {
+                latch::Lock::new(self.ctx.keyspace_id, key_locks.iter().map(|(key, _)| key))
+            }
             FlashbackToVersionState::Prewrite { key_to_lock } => {
-                latch::Lock::new(self.ctx.keyspace_id, [key_to_lock], None)
+                latch::Lock::new(self.ctx.keyspace_id, [key_to_lock])
             }
             FlashbackToVersionState::FlashbackWrite { keys, .. } => {
-                latch::Lock::new(self.ctx.keyspace_id, keys.iter(), None)
+                latch::Lock::new(self.ctx.keyspace_id, keys.iter())
             }
             FlashbackToVersionState::Commit { key_to_commit } => {
-                latch::Lock::new(self.ctx.keyspace_id, [key_to_commit], None)
+                latch::Lock::new(self.ctx.keyspace_id, [key_to_commit])
             }
         }
     }
@@ -176,6 +174,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for FlashbackToVe
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            known_txn_status: vec![],
         })
     }
 }

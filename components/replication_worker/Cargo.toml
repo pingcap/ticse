@@ -4,17 +4,13 @@ version = "0.1.0"
 edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
-[features]
-testexport = ["toml"]
-
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"
 bytes = "1.0"
 cdc = { workspace = true }
 chrono = "0.4"
-cloud_server = { workspace = true }
-collections = { workspace = true }
+cloud_encryption = { workspace = true }
 dashmap = "5"
 futures = "0.3"
 grpcio = { workspace = true }
@@ -25,11 +21,9 @@ k8s-openapi = { version = "0.18.0", features = ["v1_26"] }
 kube = { version = "0.84.0", features = ["runtime", "derive", "ws"] }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
-log_wrappers = { workspace = true }
 merged_engine = { workspace = true }
 native_br = { workspace = true }
 nix = "0.24"
-parking_lot = "0.12"
 pd_client = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }
@@ -53,5 +47,4 @@ tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { version = "1.12", features = ["full"] }
-toml = { version = "0.5", optional = true }
 txn_types = { workspace = true }

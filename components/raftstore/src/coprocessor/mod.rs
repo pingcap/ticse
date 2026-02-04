@@ -16,7 +16,6 @@ use kvproto::{
     raft_cmdpb::{AdminRequest, AdminResponse, RaftCmdRequest, RaftCmdResponse, Request},
     raft_serverpb::RaftApplyState,
 };
-use pd_client::BucketMeta;
 use raft::{eraftpb, StateRole};
 
 pub mod config;
@@ -301,12 +300,12 @@ pub enum RegionChangeReason {
     RestoreShard,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RegionChangeEvent {
     Create,
     Update(RegionChangeReason),
     Destroy,
-    UpdateBuckets(Arc<BucketMeta>),
+    UpdateBuckets(usize),
 }
 
 pub trait RegionChangeObserver: Coprocessor {

@@ -161,13 +161,13 @@ impl ::protobuf::Message for ChangeSet {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -227,7 +227,7 @@ impl ::protobuf::Clear for ChangeSet {
 
 impl ::protobuf::PbPrint for ChangeSet {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", buf);
@@ -241,7 +241,7 @@ impl ::protobuf::PbPrint for ChangeSet {
 impl ::std::fmt::Debug for ChangeSet {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.peers, "peers", &mut s);
         write!(f, "{}", s)
@@ -249,7 +249,7 @@ impl ::std::fmt::Debug for ChangeSet {
 }
 
 impl ::protobuf::reflect::ProtobufValue for ChangeSet {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -490,13 +490,13 @@ impl ::protobuf::Message for PeerMeta {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -574,7 +574,7 @@ impl ::protobuf::Clear for PeerMeta {
 
 impl ::protobuf::PbPrint for PeerMeta {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", buf);
@@ -591,7 +591,7 @@ impl ::protobuf::PbPrint for PeerMeta {
 impl ::std::fmt::Debug for PeerMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.region_id, "region_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.truncated_index, "truncated_index", &mut s);
@@ -602,7 +602,7 @@ impl ::std::fmt::Debug for PeerMeta {
 }
 
 impl ::protobuf::reflect::ProtobufValue for PeerMeta {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -742,13 +742,13 @@ impl ::protobuf::Message for PeerState {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -808,7 +808,7 @@ impl ::protobuf::Clear for PeerState {
 
 impl ::protobuf::PbPrint for PeerState {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.key, "key", buf);
@@ -822,7 +822,7 @@ impl ::protobuf::PbPrint for PeerState {
 impl ::std::fmt::Debug for PeerState {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.key, "key", &mut s);
         ::protobuf::PbPrint::fmt(&self.value, "value", &mut s);
         write!(f, "{}", s)
@@ -830,7 +830,7 @@ impl ::std::fmt::Debug for PeerState {
 }
 
 impl ::protobuf::reflect::ProtobufValue for PeerState {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -840,6 +840,8 @@ pub struct RaftLogFile {
     // message fields
     pub first_index: u64,
     pub last_index: u64,
+    pub last_term: u32,
+    pub epoch_id: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -885,6 +887,36 @@ impl RaftLogFile {
     pub fn set_last_index(&mut self, v: u64) {
         self.last_index = v;
     }
+
+    // uint32 last_term = 3;
+
+
+    pub fn get_last_term(&self) -> u32 {
+        self.last_term
+    }
+    pub fn clear_last_term(&mut self) {
+        self.last_term = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_last_term(&mut self, v: u32) {
+        self.last_term = v;
+    }
+
+    // uint32 epoch_id = 4;
+
+
+    pub fn get_epoch_id(&self) -> u32 {
+        self.epoch_id
+    }
+    pub fn clear_epoch_id(&mut self) {
+        self.epoch_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_epoch_id(&mut self, v: u32) {
+        self.epoch_id = v;
+    }
 }
 
 impl ::protobuf::Message for RaftLogFile {
@@ -910,6 +942,20 @@ impl ::protobuf::Message for RaftLogFile {
                     let tmp = is.read_uint64()?;
                     self.last_index = tmp;
                 },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.last_term = tmp;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.epoch_id = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -928,6 +974,12 @@ impl ::protobuf::Message for RaftLogFile {
         if self.last_index != 0 {
             my_size += ::protobuf::rt::value_size(2, self.last_index, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.last_term != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.last_term, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.epoch_id != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.epoch_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -939,6 +991,12 @@ impl ::protobuf::Message for RaftLogFile {
         }
         if self.last_index != 0 {
             os.write_uint64(2, self.last_index)?;
+        }
+        if self.last_term != 0 {
+            os.write_uint32(3, self.last_term)?;
+        }
+        if self.epoch_id != 0 {
+            os.write_uint32(4, self.epoch_id)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -956,13 +1014,13 @@ impl ::protobuf::Message for RaftLogFile {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -992,6 +1050,16 @@ impl ::protobuf::Message for RaftLogFile {
                     |m: &RaftLogFile| { &m.last_index },
                     |m: &mut RaftLogFile| { &mut m.last_index },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "last_term",
+                    |m: &RaftLogFile| { &m.last_term },
+                    |m: &mut RaftLogFile| { &mut m.last_term },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "epoch_id",
+                    |m: &RaftLogFile| { &m.epoch_id },
+                    |m: &mut RaftLogFile| { &mut m.epoch_id },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftLogFile>(
                     "RaftLogFile",
                     fields,
@@ -1016,17 +1084,21 @@ impl ::protobuf::Clear for RaftLogFile {
     fn clear(&mut self) {
         self.first_index = 0;
         self.last_index = 0;
+        self.last_term = 0;
+        self.epoch_id = 0;
         self.unknown_fields.clear();
     }
 }
 
 impl ::protobuf::PbPrint for RaftLogFile {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.first_index, "first_index", buf);
         ::protobuf::PbPrint::fmt(&self.last_index, "last_index", buf);
+        ::protobuf::PbPrint::fmt(&self.last_term, "last_term", buf);
+        ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1036,15 +1108,17 @@ impl ::protobuf::PbPrint for RaftLogFile {
 impl ::std::fmt::Debug for RaftLogFile {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.first_index, "first_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.last_index, "last_index", &mut s);
+        ::protobuf::PbPrint::fmt(&self.last_term, "last_term", &mut s);
+        ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for RaftLogFile {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -1382,13 +1456,13 @@ impl ::protobuf::Message for StoreBackupMeta {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -1484,7 +1558,7 @@ impl ::protobuf::Clear for StoreBackupMeta {
 
 impl ::protobuf::PbPrint for StoreBackupMeta {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", buf);
@@ -1504,7 +1578,7 @@ impl ::protobuf::PbPrint for StoreBackupMeta {
 impl ::std::fmt::Debug for StoreBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.manifest, "manifest", &mut s);
         ::protobuf::PbPrint::fmt(&self.wal_chunks, "wal_chunks", &mut s);
@@ -1518,7 +1592,7 @@ impl ::std::fmt::Debug for StoreBackupMeta {
 }
 
 impl ::protobuf::reflect::ProtobufValue for StoreBackupMeta {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -1615,13 +1689,13 @@ impl ::protobuf::Message for BackupSize {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -1675,7 +1749,7 @@ impl ::protobuf::Clear for BackupSize {
 
 impl ::protobuf::PbPrint for BackupSize {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.size, "size", buf);
@@ -1688,14 +1762,14 @@ impl ::protobuf::PbPrint for BackupSize {
 impl ::std::fmt::Debug for BackupSize {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.size, "size", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for BackupSize {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -1850,13 +1924,13 @@ impl ::protobuf::Message for WalChunk {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -1922,7 +1996,7 @@ impl ::protobuf::Clear for WalChunk {
 
 impl ::protobuf::PbPrint for WalChunk {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", buf);
@@ -1937,7 +2011,7 @@ impl ::protobuf::PbPrint for WalChunk {
 impl ::std::fmt::Debug for WalChunk {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", &mut s);
         ::protobuf::PbPrint::fmt(&self.start_off, "start_off", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_off, "end_off", &mut s);
@@ -1946,7 +2020,7 @@ impl ::std::fmt::Debug for WalChunk {
 }
 
 impl ::protobuf::reflect::ProtobufValue for WalChunk {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -2291,13 +2365,13 @@ impl ::protobuf::Message for ClusterBackupMeta {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -2399,7 +2473,7 @@ impl ::protobuf::Clear for ClusterBackupMeta {
 
 impl ::protobuf::PbPrint for ClusterBackupMeta {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.stores, "stores", buf);
@@ -2420,7 +2494,7 @@ impl ::protobuf::PbPrint for ClusterBackupMeta {
 impl ::std::fmt::Debug for ClusterBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.stores, "stores", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
@@ -2435,7 +2509,7 @@ impl ::std::fmt::Debug for ClusterBackupMeta {
 }
 
 impl ::protobuf::reflect::ProtobufValue for ClusterBackupMeta {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -2648,13 +2722,13 @@ impl ::protobuf::Message for RaftLogBackupFile {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -2732,7 +2806,7 @@ impl ::protobuf::Clear for RaftLogBackupFile {
 
 impl ::protobuf::PbPrint for RaftLogBackupFile {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", buf);
@@ -2749,7 +2823,7 @@ impl ::protobuf::PbPrint for RaftLogBackupFile {
 impl ::std::fmt::Debug for RaftLogBackupFile {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.peer_id, "peer_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.first_index, "first_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.last_index, "last_index", &mut s);
@@ -2760,7 +2834,7 @@ impl ::std::fmt::Debug for RaftLogBackupFile {
 }
 
 impl ::protobuf::reflect::ProtobufValue for RaftLogBackupFile {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -2900,13 +2974,13 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -2966,7 +3040,7 @@ impl ::protobuf::Clear for KeySpaceBackupMeta {
 
 impl ::protobuf::PbPrint for KeySpaceBackupMeta {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
@@ -2980,7 +3054,7 @@ impl ::protobuf::PbPrint for KeySpaceBackupMeta {
 impl ::std::fmt::Debug for KeySpaceBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.files, "files", &mut s);
         write!(f, "{}", s)
@@ -2988,7 +3062,7 @@ impl ::std::fmt::Debug for KeySpaceBackupMeta {
 }
 
 impl ::protobuf::reflect::ProtobufValue for KeySpaceBackupMeta {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -3114,13 +3188,13 @@ impl ::protobuf::Message for RaftLogMetaHeader {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -3180,7 +3254,7 @@ impl ::protobuf::Clear for RaftLogMetaHeader {
 
 impl ::protobuf::PbPrint for RaftLogMetaHeader {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
@@ -3194,7 +3268,7 @@ impl ::protobuf::PbPrint for RaftLogMetaHeader {
 impl ::std::fmt::Debug for RaftLogMetaHeader {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
         ::protobuf::PbPrint::fmt(&self.compression_type, "compression_type", &mut s);
         write!(f, "{}", s)
@@ -3202,7 +3276,7 @@ impl ::std::fmt::Debug for RaftLogMetaHeader {
 }
 
 impl ::protobuf::reflect::ProtobufValue for RaftLogMetaHeader {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -3352,13 +3426,13 @@ impl ::protobuf::Message for StoreRaftLogBackupMeta {
         &mut self.unknown_fields
     }
 
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
     }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
     }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
         self
     }
 
@@ -3418,7 +3492,7 @@ impl ::protobuf::Clear for StoreRaftLogBackupMeta {
 
 impl ::protobuf::PbPrint for StoreRaftLogBackupMeta {
     #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.header, "header", buf);
@@ -3432,7 +3506,7 @@ impl ::protobuf::PbPrint for StoreRaftLogBackupMeta {
 impl ::std::fmt::Debug for StoreRaftLogBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
+        let mut s = ::std::string::String::new();
         ::protobuf::PbPrint::fmt(&self.header, "header", &mut s);
         ::protobuf::PbPrint::fmt(&self.raft_logs, "raft_logs", &mut s);
         write!(f, "{}", s)
@@ -3440,7 +3514,7 @@ impl ::std::fmt::Debug for StoreRaftLogBackupMeta {
 }
 
 impl ::protobuf::reflect::ProtobufValue for StoreRaftLogBackupMeta {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
@@ -3453,42 +3527,43 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     runcated_index\x18\x03\x20\x01(\x04B\0\x12!\n\x06states\x18\x04\x20\x03(\
     \x0b2\x0f.rfpb.PeerStateB\0\x12\"\n\x05files\x18\x05\x20\x03(\x0b2\x11.r\
     fpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\x03key\x18\x01\x20\x01(\
-    \x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\0:\0\"<\n\x0bRaftLogFil\
+    \x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\0:\0\"e\n\x0bRaftLogFil\
     e\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\0\x12\x14\n\nlast_index\
-    \x18\x02\x20\x01(\x04B\0:\0\"\xe8\x02\n\x0fStoreBackupMeta\x12\x12\n\x08\
-    store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manifest\x18\x02\x20\x01(\x0b\
-    2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfp\
-    b.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\x18\x04\x20\x01(\x04B\0\
-    \x12\x0f\n\x05epoch\x18\x05\x20\x01(\rB\0\x12\x10\n\x06offset\x18\x06\
-    \x20\x01(\x04B\0\x12E\n\rkeyspace_size\x18\x07\x20\x03(\x0b2,.rfpb.Store\
-    BackupMeta.keyspace_size_MapEntryB\0\x12#\n\x19has_missing_commit_record\
-    \x18\x08\x20\x01(\x08B\0\x1aF\n\x16keyspace_size_MapEntry\x12\t\n\x03key\
-    \x18\x01(\r\x12\x1d\n\x05value\x18\x02(\x0b2\x10.rfpb.BackupSize:\x028\
-    \x01:\0\"\x1e\n\nBackupSize\x12\x0e\n\x04size\x18\x01\x20\x01(\x04B\0:\0\
-    \"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\tst\
-    art_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\
-    \x04B\0:\0\"\xdb\x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\
-    \x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\
-    \x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08a\
-    lloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\
-    \x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupM\
-    eta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\
-    \x03B\0\x12\x18\n\x0eis_lightweight\x18\x08\x20\x01(\x08B\0\x12\x17\n\rt\
-    olerated_err\x18\t\x20\x01(\rB\0\x1a4\n\x16keyspace_meta_MapEntry\x12\t\
-    \n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\
-    \x11RaftLogBackupFile\x12\x11\n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\
-    \x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\
-    \x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\x12\
-    \x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupMeta\
-    \x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\x02\
-    \x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\"D\n\x11RaftLogMetaHeade\
-    r\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_\
-    type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\
-    \n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\
-    \traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs\
-    _MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\
-    \n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\
-    \x06proto3\
+    \x18\x02\x20\x01(\x04B\0\x12\x13\n\tlast_term\x18\x03\x20\x01(\rB\0\x12\
+    \x12\n\x08epoch_id\x18\x04\x20\x01(\rB\0:\0\"\xe8\x02\n\x0fStoreBackupMe\
+    ta\x12\x12\n\x08store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manifest\x18\
+    \x02\x20\x01(\x0b2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\
+    \x03(\x0b2\x0e.rfpb.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\x18\x04\
+    \x20\x01(\x04B\0\x12\x0f\n\x05epoch\x18\x05\x20\x01(\rB\0\x12\x10\n\x06o\
+    ffset\x18\x06\x20\x01(\x04B\0\x12E\n\rkeyspace_size\x18\x07\x20\x03(\x0b\
+    2,.rfpb.StoreBackupMeta.keyspace_size_MapEntryB\0\x12#\n\x19has_missing_\
+    commit_record\x18\x08\x20\x01(\x08B\0\x1aF\n\x16keyspace_size_MapEntry\
+    \x12\t\n\x03key\x18\x01(\r\x12\x1d\n\x05value\x18\x02(\x0b2\x10.rfpb.Bac\
+    kupSize:\x028\x01:\0\"\x1e\n\nBackupSize\x12\x0e\n\x04size\x18\x01\x20\
+    \x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\
+    \0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\
+    \x03\x20\x01(\x04B\0:\0\"\xdb\x02\n\x11ClusterBackupMeta\x12'\n\x06store\
+    s\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_i\
+    d\x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\
+    \x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\
+    \x05\x20\x01(\x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.C\
+    lusterBackupMeta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\
+    \x07\x20\x01(\x03B\0\x12\x18\n\x0eis_lightweight\x18\x08\x20\x01(\x08B\0\
+    \x12\x17\n\rtolerated_err\x18\t\x20\x01(\rB\0\x1a4\n\x16keyspace_meta_Ma\
+    pEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\
+    \x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07peer_id\x18\x01\x20\x01(\
+    \x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\0\x12\x14\n\nlast\
+    _index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\x18\x04\x20\x01(\x04\
+    B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBack\
+    upMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12(\n\x05files\
+    \x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\"D\n\x11RaftLogM\
+    etaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10comp\
+    ression_type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupM\
+    eta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\
+    \x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.ra\
+    ft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\
+    \r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\
+    \0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

@@ -18,7 +18,7 @@ type TraitsResult<T> = std::result::Result<T, engine_traits::Error>;
 
 impl CfNamesExt for Engine {
     fn cf_names(&self) -> Vec<&str> {
-        vec!["write", "lock", "extra"]
+        CF_NAMES.to_vec()
     }
 }
 
@@ -414,7 +414,7 @@ impl MiscExt for Engine {
     }
 
     fn path(&self) -> &str {
-        panic!()
+        self.opts.local_dir.to_str().unwrap()
     }
 
     fn sync_wal(&self) -> TraitsResult<()> {

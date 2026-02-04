@@ -7,7 +7,7 @@ use futures::{executor::block_on, future::try_join_all};
 use kvengine::ia::util::IaConfig;
 use kvproto::kvrpcpb;
 use rstest::rstest;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use test_cloud_server::{
     alloc_node_id_vec,
     client::{
@@ -15,7 +15,6 @@ use test_cloud_server::{
         MutateOptions, TxnMutations, TxnWriteMethod,
     },
     keyspace::{make_row_key, CreateKeyspaceOptions},
-    try_wait_result_async,
     util::Mutation,
     MajorCompactionTarget, ServerClusterBuilder, ServerClusterExt, TryWaiter,
 };
@@ -60,7 +59,7 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     ))
     .unwrap();
     client
-        .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
+        .kv_prewrite_with_retry(key.clone(), None, txn_muts.clone(), start_ts)
         .unwrap();
     let commit_ts = client.get_ts();
 
@@ -215,7 +214,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
     .unwrap();
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
+        .kv_prewrite_with_retry(key.clone(), None, txn_muts.clone(), start_ts)
         .unwrap();
     let commit_ts = client.get_ts();
     client
@@ -224,7 +223,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
 
     // Another write:
     let err = client
-        .kv_prewrite(key.clone(), None, txn_muts.clone(), ts0)
+        .kv_prewrite_with_retry(key.clone(), None, txn_muts.clone(), ts0)
         .unwrap_err();
     assert_matches!(err, ClientError::WriteConflict { .. });
 
@@ -332,7 +331,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         ))
         .unwrap();
         let err = client
-            .kv_prewrite(key.clone(), None, txn_muts, client.get_ts())
+            .kv_prewrite_with_retry(key.clone(), None, txn_muts, client.get_ts())
             .unwrap_err();
         assert_matches!(err, ClientError::AlreadyExist { .. });
     }
@@ -350,7 +349,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         .unwrap();
         let start_ts = client.get_ts();
         client
-            .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(key.clone(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
             .kv_commit(txn_muts.clone(), start_ts, client.get_ts(), false)
@@ -444,7 +443,6 @@ fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: b
     let keys = key_ids.iter().map(|&k| gen_key(k)).collect::<Vec<_>>();
 
     let mut client = cluster.new_client();
-    client.set_req_timeout(Duration::from_secs(15));
 
     let task = async {
         let txn_client = cluster.new_txn_client().await;
@@ -472,21 +470,9 @@ fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: b
         assert_matches!(err, ClientError::KeyErrors(errs) if errs.iter().all(|e| e.has_locked()));
 
         if use_cleanup {
-            // Retry as `lock_keys` would timeout before TTL expired.
-            try_wait_result_async(
-                || {
-                    let txn_client = txn_client.clone();
-                    let keys = keys.clone();
-                    Box::pin(async move {
-                        let mut tx1 = txn_client.begin_pessimistic().await.unwrap();
-                        tx1.lock_keys(keys).await?;
-                        tx1.rollback().await
-                    })
-                },
-                20, // TTL 20s
-            )
-            .await
-            .unwrap();
+            let mut tx1 = txn_client.begin_pessimistic().await.unwrap();
+            tx1.lock_keys(keys).await.unwrap();
+            tx1.rollback().await.unwrap();
 
             tx.rollback().await.unwrap();
         } else {
@@ -521,6 +507,7 @@ fn prepare_cluster(
     init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);
@@ -539,11 +526,11 @@ fn prepare_cluster(
 
     let ks_opts = CreateKeyspaceOptions {
         table_count: 1,
-        storage_class_spec_fn: Box::new(move |_| {
+        storage_class_fn: Box::new(move |_| {
             if enable_ia {
-                StorageClass::Ia.into()
+                StorageClass::Ia
             } else {
-                StorageClassSpec::default()
+                StorageClass::default()
             }
         }),
         ..Default::default()
@@ -579,11 +566,11 @@ fn prepare_cluster(
         .interval_dur(Duration::from_millis(500))
         .must_wait(
             || {
-                let Some(shard) = cluster.get_latest_shard_by_key(&table_key) else {
+                let Some(shard) = cluster.get_active_shard_by_key(&table_key) else {
                     return false;
                 };
                 let stats = shard.get_stats();
-                let compacted = !stats.write_cf_level_n_is_empty();
+                let compacted = stats.is_major_compacted();
                 if !compacted && last_retry_time.saturating_elapsed() >= Duration::from_secs(5) {
                     info!("retry major compaction, stats {:?}", stats);
                     cluster.request_major_compaction(
@@ -600,7 +587,7 @@ fn prepare_cluster(
             },
             || {
                 let stats = cluster
-                    .get_latest_shard_by_key(&table_key)
+                    .get_active_shard_by_key(&table_key)
                     .map(|x| x.get_stats());
                 format!("wait for compacted & async timeout: {:?}", stats)
             },
@@ -619,7 +606,7 @@ fn prepare_cluster(
     info!(
         "shard: {:?}",
         cluster
-            .get_latest_shard_by_key(&table_key)
+            .get_active_shard_by_key(&table_key)
             .map(|x| x.get_stats())
     );
     (cluster, keyspace_id, table_id)
@@ -638,7 +625,7 @@ fn make_put(key: Bytes, value: Bytes) -> Mutation {
         op: kvrpcpb::Op::Put,
         key,
         value,
-        ..Default::default()
+        assertion: kvrpcpb::Assertion::None,
     }
 }
 
@@ -647,7 +634,7 @@ fn make_insert(key: Bytes, value: Bytes) -> Mutation {
         op: kvrpcpb::Op::Insert,
         key,
         value,
-        ..Default::default()
+        assertion: kvrpcpb::Assertion::None,
     }
 }
 

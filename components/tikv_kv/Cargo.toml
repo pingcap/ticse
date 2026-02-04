@@ -40,6 +40,7 @@ into_other = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
+lazy_static = "1.4"
 log_wrappers = { workspace = true }
 pd_client = { workspace = true }
 prometheus = { version = "0.13", features = ["nightly"] }
@@ -53,6 +54,7 @@ slog_derive = "0.2"
 tempfile = "3.0"
 thiserror = "1.0"
 tikv_util = { workspace = true }
+trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 

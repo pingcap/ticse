@@ -144,6 +144,7 @@ pub struct LoadDataContext {
     pub pd: Arc<dyn PdClient>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Default)]
@@ -163,7 +164,6 @@ pub struct LoadTaskScheduler {
     pub states: Arc<RwLock<LoadTaskStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
-    pub io_runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl LoadTaskScheduler {

@@ -6,12 +6,9 @@ use test_cloud_server::{
     util::Mutation,
     ServerCluster,
 };
-use tikv_util::info;
 use txn_types::{LockType, WriteType};
 
-use super::helper::{
-    must_locked_with_properties, must_not_written, must_unlocked, must_written_with_properties,
-};
+use super::helper::{must_locked_with_properties, must_unlocked, must_written_with_properties};
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
@@ -20,6 +17,8 @@ fn test_commit_ok() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(b"xkey").unwrap();
+    client.split_keyspace(keyspace_id);
 
     let k1 = i_to_key(1);
     let v1 = i_to_val(1);
@@ -35,24 +34,24 @@ fn test_commit_ok() {
             key: k1.to_vec().into(),
             value: v1.to_vec().into(),
             op: kvrpcpb::Op::Put,
-            ..Default::default()
+            assertion: kvrpcpb::Assertion::None,
         },
         Mutation {
             key: k2.to_vec().into(),
             value: vec![].into(), // Lock has no value usually
             op: kvrpcpb::Op::Lock,
-            ..Default::default()
+            assertion: kvrpcpb::Assertion::None,
         },
         Mutation {
             key: k3.to_vec().into(),
             value: vec![].into(),
             op: kvrpcpb::Op::Del,
-            ..Default::default()
+            assertion: kvrpcpb::Assertion::None,
         },
     ];
 
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             primary_key.to_vec().into(),
             None, // Let client figure out secondaries
             TxnMutations::from_normal(mutations.clone()),
@@ -82,7 +81,7 @@ fn test_commit_ok() {
     must_unlocked(&mut client, &k2);
     must_unlocked(&mut client, &k3);
     must_written_with_properties(&mut client, &k1, start_ts, commit_ts, WriteType::Put);
-    must_not_written(&mut client, &k2, commit_ts);
+    must_written_with_properties(&mut client, &k2, start_ts, commit_ts, WriteType::Lock);
     must_written_with_properties(&mut client, &k3, start_ts, commit_ts, WriteType::Delete);
 
     // Idempotency check: Commit again should succeed
@@ -97,8 +96,7 @@ fn test_commit_ok() {
 
     // Re-Check writes to ensure commit didn't change anything
     must_written_with_properties(&mut client, &k1, start_ts, commit_ts, WriteType::Put);
-    // LOCK type is not written to write CF anymore.
-    must_not_written(&mut client, &k2, commit_ts);
+    must_written_with_properties(&mut client, &k2, start_ts, commit_ts, WriteType::Lock);
     must_written_with_properties(&mut client, &k3, start_ts, commit_ts, WriteType::Delete);
 
     client.verify_data_with_ref_store();
@@ -111,6 +109,8 @@ fn test_commit_err() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(b"xkey").unwrap();
+    client.split_keyspace(keyspace_id);
 
     let k = i_to_key(1);
     let v = i_to_val(1);
@@ -118,15 +118,15 @@ fn test_commit_err() {
 
     let ts1 = client.get_ts();
     let ts2 = client.get_ts();
-    info!("ts1: {}", ts1);
-    info!("ts2: {}", ts2);
+    println!("ts1: {}", ts1);
+    println!("ts2: {}", ts2);
 
     // 1. Not prewrite yet
     let commit_muts_k = TxnMutations::from_normal(vec![Mutation {
         key: k.to_vec().into(),
         value: vec![].into(),
         op: kvrpcpb::Op::Put,
-        ..Default::default()
+        assertion: kvrpcpb::Assertion::None,
     }]);
     let err = client
         .kv_commit(commit_muts_k.clone(), ts1, ts2, false)
@@ -150,10 +150,10 @@ fn test_commit_err() {
         key: k.to_vec().into(),
         value: v.to_vec().into(),
         op: kvrpcpb::Op::Put,
-        ..Default::default()
+        assertion: kvrpcpb::Assertion::None,
     }];
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             primary_key.to_vec().into(),
             None,
             TxnMutations::from_normal(prewrite_muts.clone()),
@@ -199,8 +199,13 @@ fn test_commit_err() {
         .expect("rollback failed");
 
     must_unlocked(&mut client, &k); // Lock should be gone
-    // rollback is not written to write CF
-    must_not_written(&mut client, &k, start_ts_ok);
+    must_written_with_properties(
+        &mut client,
+        &k,
+        start_ts_ok,
+        start_ts_ok,
+        WriteType::Rollback,
+    );
 
     let commit_ts_after_rollback = client.get_ts();
     let err_after_rollback = client
@@ -228,7 +233,13 @@ fn test_commit_err() {
 
     // Verify final state (should be unlocked and no write record)
     must_unlocked(&mut client, &k);
-    must_not_written(&mut client, &k, start_ts_ok);
+    must_written_with_properties(
+        &mut client,
+        &k,
+        start_ts_ok,
+        start_ts_ok,
+        WriteType::Rollback,
+    );
     client.verify_data_with_ref_store();
     cluster.stop();
 }

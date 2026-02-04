@@ -13,7 +13,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::metapb::Store;
-use pd_client::{util::get_all_stores_except_tiflash, PdClient};
+use pd_client::PdClient;
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -27,8 +27,9 @@ use tikv_util::{
 
 use crate::{
     common::{
-        create_pd_client, generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
-        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
+        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, SharedError},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
@@ -70,7 +71,7 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
     Full,
     Incremental,
@@ -85,6 +86,9 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
     } else {
         name
     };
+    // If `name` is absolute path here, the result simply be `name`.
+    // Which is almost impossible to be expected.
+    let name = name.trim_matches('/');
     // Use `Path` to handle path separators.
     Path::new(&prefix)
         .join("backup")
@@ -92,6 +96,13 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
         .to_str()
         .unwrap()
         .to_string()
+}
+
+/// Generate full path `<prefix>/packed_backup/<name>`.
+pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
+    let rel_prefix = prefix.trim_matches('/');
+    let rel_name = name.trim_matches('/');
+    format!("{rel_prefix}/packed_backup/{rel_name}")
 }
 
 pub fn execute_incremental_backup(
@@ -223,7 +234,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    match block_on(pd_client.get_min_tso()) {
+    match pd_client.get_min_tso() {
         Ok(ts) => Ok(ts.into_inner()),
         Err(e) => {
             if pd_client::grpc_error_is_unimplemented(&e) {
@@ -268,6 +279,7 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
+    let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -279,7 +291,14 @@ pub fn backup_cluster_with_ts(
         .unwrap();
 
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new_from_config(dfs_conf);
+    let s3fs = S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    );
     let mut cluster_backup_meta = match backup_type {
         BackupType::Full => ClusterBackupMeta::new(),
         BackupType::Incremental => {
@@ -351,7 +370,7 @@ pub fn backup_cluster_with_ts(
                 if next_delay.is_err() {
                     return Err(err);
                 }
-                if let Error::BackupErrorOnStores(_, missing_stores) = err {
+                if let Error::BackupErrorOnStores(missing_stores) = err {
                     stores = missing_stores;
                 }
                 std::thread::sleep(next_delay.unwrap());
@@ -360,7 +379,14 @@ pub fn backup_cluster_with_ts(
     };
 
     let alloc_id = pd_client.alloc_id()?;
-    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
+    let gc_status = runtime.block_on(pd_client.get_all_keyspaces_gc_states())?;
+
+    let safe_ts = gc_status
+        .keyspace_gc_states
+        .values()
+        .map(|v| v.txn_safe_point.into_inner())
+        .max()
+        .unwrap_or(backup_ts);
     if safe_ts > backup_ts {
         return Err(Error::TsError(safe_ts, backup_ts));
     }
@@ -395,6 +421,7 @@ pub fn backup_cluster_with_ts(
         cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
+    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
     Ok((backup_key, cluster_backup_meta))
 }
 
@@ -436,7 +463,6 @@ async fn backup_stores(
     }
 
     let mut error_stores = vec![];
-    let mut errors = vec![];
     while let Some(res) = tasks.join_next().await {
         let (store, res) =
             res.map_err(|e| Error::BackupError(format!("backup stores: join task failed: {e:?}")))?;
@@ -447,7 +473,6 @@ async fn backup_stores(
             Err(err) => {
                 warn!("backup store failed"; "store" => store.id, "err" => ?err);
                 error_stores.push(store);
-                errors.push(err);
             }
         }
     }
@@ -466,12 +491,11 @@ async fn backup_stores(
     } else {
         let store_ids = error_stores.iter().map(|s| s.id).collect::<Vec<_>>();
         if error_stores.len() <= config.tolerate_err {
-            info!("backup stores: tolerated error: {}", error_stores.len();
-                "error_stores" => ?store_ids, "errors" => ?errors);
+            info!("backup stores: tolerated error: {}", error_stores.len(); "error_stores" => ?store_ids);
             Ok(error_stores.len())
         } else {
-            warn!("backup stores: not intact"; "error_stores" => ?store_ids, "errors" => ?errors);
-            Err(Error::BackupErrorOnStores(errors, error_stores))
+            warn!("backup stores: not intact"; "error_stores" => ?store_ids);
+            Err(Error::BackupErrorOnStores(error_stores))
         }
     }
 }
@@ -483,7 +507,6 @@ async fn backup_store(
     timeout: Duration,
 ) -> Result<StoreBackupMeta> {
     fail_point!("native_br::backup_store");
-
     let uri = security_mgr
         .build_uri(format!("{}/rfengine/backup", &store.status_address))
         .unwrap();
@@ -498,14 +521,8 @@ async fn backup_store(
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             Ok(store_backup_meta)
         }
-        Err(Error::HttpError(_, err_msg))
-            if err_msg.contains(rfengine::RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG) =>
-        {
-            Err(Error::RfengineDfsWorkerUnhealthy(err_msg))
-        }
         Err(e) => Err(e),
     };
-
     fail_point!("native_br::backup_store::ret");
     res
 }
@@ -852,7 +869,7 @@ impl IncrementalBackupFile {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    use kvengine::dfs::{DFSConnOptions, Dfs};
+    use kvengine::dfs::Dfs;
     use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
     use test_cloud_server::oss::ObjectStorageService;
@@ -1006,7 +1023,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
-            DFSConnOptions::default(),
         );
         let pd_client = TestPdClient::new(1, false);
 

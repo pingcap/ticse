@@ -12,24 +12,24 @@ use crate::{
     max_ts_by_cf,
     table::{
         blobtable::BlobRef, file::File, table::Result, BoundedDataSet, ChecksumType, DataBound,
-        Error, InnerKey, SnapVersion, Value, NO_COMPRESSION,
+        Error, InnerKey, Value, NO_COMPRESSION,
     },
     util::new_l0_create_pb,
-    NUM_CFS, WRITE_CF,
+    LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
 
 #[derive(Default, Clone)]
 pub struct L0Footer {
-    snap_version: SnapVersion,
+    version: u64,
     num_cfs: u32,
     magic: u32,
 }
 
 impl L0Footer {
     pub fn unmarshal(&mut self, bin: &[u8]) {
-        self.snap_version = LittleEndian::read_u64(bin).into();
+        self.version = LittleEndian::read_u64(bin);
         self.num_cfs = LittleEndian::read_u32(&bin[8..]);
         self.magic = LittleEndian::read_u32(&bin[12..]);
     }
@@ -39,6 +39,48 @@ impl L0Footer {
     }
 }
 
+// The L0Table format is as follows:
+// +-------------------------+
+// |         L0 File         |
+// |                         |
+// |  +-------------------+  |
+// |  |     SSTable 1     |  | <--- Data from Builder 1 (CF 1)
+// |  | +---------------+ |  |
+// |  | |    Block 1    | |  |
+// |  | +---------------+ |  |
+// |  | |    Block 2    | |  |
+// |  | +---------------+ |  |
+// |  | |     ...       | |  |
+// |  | +---------------+ |  |
+// |  | |    Index      | |  |
+// |  | +---------------+ |  |
+// |  | |    Footer     | |  |
+// |  | +---------------+ |  |
+// |  +-------------------+  |
+// |  |     SSTable 2     |  | <--- Data from Builder 2 (CF 2)
+// |  |                   |  |
+// |  |                   |  |
+// |  +-------------------+  |
+// |  |     SSTable 3     |  | <--- Data from Builder 3 (CF 3)
+// |  |                   |  |
+// |  |                   |  |
+// |  +-------------------+  |
+// |                         |
+// |          ...            |
+// |                         |
+// |  +-------------------+  |
+// |  |      Footer       |  | <--- L0 Table Footer
+// |  | +-------------+ | |  |
+// |  | |    Offsets    | |  | <--- Offsets of SSTables
+// |  | +-------------+ | |  |
+// |  | |    Version    | |  | <--- Version number
+// |  | +-------------+ | |  |
+// |  | |  Num of CFS   | |  | <--- Number of column families
+// |  | +-------------+ | |  |
+// |  | | MAGIC_NUMBER  | |  | <--- Magic number for validation
+// |  | +-------------+ | |  |
+// |  +-----------------+ |  |
+// +-------------------------+
 #[derive(Clone)]
 pub struct L0Table {
     core: Arc<L0TableCore>,
@@ -53,14 +95,14 @@ impl Deref for L0Table {
 }
 
 impl L0Table {
-    /// Would return `None` only when `write_cf_only` is `true`.
+    /// Would return `None` only when `ignore_lock` is `true`.
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        write_cf_only: bool,
+        ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let core = L0TableCore::new(file, cache, write_cf_only, encryption_key)?;
+        let core = L0TableCore::new(file, cache, ignore_lock, encryption_key)?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -87,7 +129,7 @@ impl L0TableCore {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        write_cf_only: bool,
+        ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
@@ -114,7 +156,7 @@ impl L0TableCore {
             if i + 1 < NUM_CFS {
                 end_off = cf_offs[i + 1] as u64;
             }
-            if start_off == end_off || write_cf_only && i != WRITE_CF {
+            if start_off == end_off || ignore_lock && i == LOCK_CF {
                 continue;
             }
             let tbl = sstable::SsTable::new_l0_cf(
@@ -133,9 +175,9 @@ impl L0TableCore {
         }
 
         if cfs.iter().all(|t| t.is_none()) {
-            // All CFs are empty only when `write_cf_only` is `true` and `WRITE_CF` is
-            // empty.
-            debug_assert!(write_cf_only);
+            // All CFs are empty only when `ignore_lock` is `true` and only `LOCK_CF` has
+            // data.
+            debug_assert!(ignore_lock);
             return Ok(None);
         }
 
@@ -165,7 +207,7 @@ impl L0TableCore {
         let mut footer = L0Footer::default();
         footer.num_cfs = NUM_CFS as u32;
         footer.magic = MAGIC_NUMBER_SPLIT_L0;
-        footer.snap_version = tbl.snap_version;
+        footer.version = tbl.l0_version;
         let smallest = tbl.clone_smallest();
         let biggest = tbl.clone_biggest();
         let max_ts = tbl.max_ts;
@@ -260,8 +302,8 @@ impl L0TableCore {
         InnerKey::from_inner_buf(self.biggest.chunk())
     }
 
-    pub fn snap_version(&self) -> SnapVersion {
-        self.footer.snap_version
+    pub fn version(&self) -> u64 {
+        self.footer.version
     }
 
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
@@ -298,9 +340,15 @@ impl BoundedDataSet for L0TableCore {
     }
 }
 
+// Used to build L0Table from key value pairs.
+//
+// For detailed table format specification, refer to the comment above
+// `L0Table`.
 pub struct L0Builder {
+    // A vector of builders used to construct the L0 table.
+    // Each builder is responsible for adding key-value pairs and managing their respective states.
     builders: Vec<Builder>,
-    version: SnapVersion,
+    version: u64,
     count: usize,
     fid: u64,
 }
@@ -309,7 +357,7 @@ impl L0Builder {
     pub fn new(
         fid: u64,
         block_size: usize,
-        version: SnapVersion,
+        version: u64,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
@@ -339,9 +387,10 @@ impl L0Builder {
         key: InnerKey<'_>,
         val: &Value,
         external_link: Option<BlobRef>,
-    ) {
-        self.builders[cf].add(key, val, external_link);
+    ) -> Result<()> {
+        self.builders[cf].add(key, val, external_link)?;
         self.count += 1;
+        Ok(())
     }
 
     pub fn finish(&mut self) -> (L0Create, Bytes) {
@@ -361,7 +410,7 @@ impl L0Builder {
         for offset in offsets {
             buf.put_u32_le(offset);
         }
-        buf.put_u64_le(self.version.into_inner());
+        buf.put_u64_le(self.version);
         buf.put_u32_le(NUM_CFS as u32);
         buf.put_u32_le(MAGIC_NUMBER);
         let (smallest, biggest) = self.smallest_biggest();
@@ -401,5 +450,84 @@ impl L0Builder {
 
     pub fn get_fid(&self) -> u64 {
         self.fid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_l0_builder_basic() {
+        // Test the creation of a new L0Builder instance
+        let mut builder = L0Builder::new(1, 1024, 1, ChecksumType::Crc32c, None);
+        assert_eq!(builder.get_fid(), 1); // Ensure the fid is set correctly
+        assert!(builder.is_empty()); // Ensure the builder is empty upon creation
+
+        // Test adding a key-value pair to the L0Builder
+        let key = InnerKey::from_inner_buf(b"test_key");
+        let value = Value::new_with_version(b"test_value", 1);
+        builder.add(0, key, &value, None).unwrap();
+        assert!(!builder.is_empty()); // Ensure the builder is not empty after adding an entry
+
+        // Test finishing the L0Builder and creating an L0Table
+        let (l0_create, bytes) = builder.finish();
+
+        // Ensure the created L0Table has the expected properties
+        assert_eq!(l0_create.get_id(), 1); // Check the ID of the created L0Table
+        assert!(!bytes.is_empty()); // Ensure the byte array is not empty
+
+        // Test is_empty on a new builder
+        let mut builder2 = L0Builder::new(2, 1024, 1, ChecksumType::Crc32c, None);
+        assert!(builder2.is_empty()); // Ensure new builder is empty
+
+        // Test is_empty after adding an entry
+        let key = InnerKey::from_inner_buf(b"test_key2");
+        let value = Value::new_with_version(b"test_value2", 1);
+        builder2.add(0, key, &value, None).unwrap();
+        assert!(!builder2.is_empty()); // Ensure the builder is not empty after adding an entry
+    }
+
+    #[test]
+    fn test_l0_footer_default() {
+        // Test the default values of L0Footer.
+        let footer = L0Footer::default();
+        assert_eq!(footer.version, 0); // Ensure the default version is 0.
+        assert_eq!(footer.num_cfs, 0); // Ensure the default number of column families is 0.
+        assert_eq!(footer.magic, 0); // Ensure the default magic number is 0.
+    }
+
+    #[test]
+    fn test_l0_footer_unmarshal() {
+        // Test the unmarshal method of L0Footer.
+        let mut footer = L0Footer::default();
+        let data: [u8; 16] = [
+            1, 0, 0, 0, 0, 0, 0, 0, // version = 1
+            2, 0, 0, 0, // num_cfs = 2
+            0xEF, 0xBE, 0xAD, 0xDE, // magic = 0xDEADBEEF in little endian
+        ];
+        footer.unmarshal(&data);
+
+        assert_eq!(footer.version, 1); // Check that version is set correctly.
+        assert_eq!(footer.num_cfs, 2); // Check that num_cfs is set correctly.
+        assert_eq!(footer.magic, 0xDEADBEEF); // Check that magic number is set correctly.
+    }
+
+    #[test]
+    fn test_l0_footer_is_match() {
+        // Test the is_match method of L0Footer.
+        let mut footer = L0Footer::default();
+
+        // Test with a valid magic number.
+        footer.magic = MAGIC_NUMBER;
+        assert!(footer.is_match()); // Ensure it matches with MAGIC_NUMBER.
+
+        // Test with another valid magic number.
+        footer.magic = MAGIC_NUMBER_SPLIT_L0;
+        assert!(footer.is_match()); // Ensure it matches with MAGIC_NUMBER_SPLIT_L0.
+
+        // Test with an invalid magic number.
+        footer.magic = 0x12345678;
+        assert!(!footer.is_match()); // Ensure it does not match with an invalid magic number.
     }
 }

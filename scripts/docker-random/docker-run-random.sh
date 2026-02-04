@@ -122,28 +122,15 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--async-commit-ratio" "$2")
 		shift
 		;;
-	--no-check-backup-ts)
-		RUN_ARGS+=("--no-check-backup-ts")
-		;;
-	--oss-chaos-ratio)
-		RUN_ARGS+=("--oss-chaos-ratio" "$2")
-		shift
+	--txn-check-backup-ts)
+		RUN_ARGS+=("--txn-check-backup-ts")
 		;;
 	--upgrade-test-duration)
 		RUN_ARGS+=("--upgrade-test-duration" "$2")
 		shift
 		;;
-	--disable-kv-engine-meta-diff)
-		RUN_ARGS+=("--disable-kv-engine-meta-diff")
-		;;
-	--disable-value-cache)
-		RUN_ARGS+=("--disable-value-cache")
-		;;
-	--enable-tiflash-write-node)
-		RUN_ARGS+=("--enable-tiflash-write-node")
-		;;
-	--tidb-next-gen)
-		RUN_ARGS+=("--tidb-next-gen")
+	--disable-ia-for-old-version)
+		RUN_ARGS+=("--disable-ia-for-old-version")
 		;;
 	--help)
 		show_help
@@ -167,7 +154,7 @@ if [ "$REBUILD_IMAGE" -eq 1 ]; then
 fi
 
 IMAGE="amazonlinux:2023.5.20241001.1"
-if [[ "$TESTNAME" =~ ^with_tidb|replication$ ]]; then
+if [ "$TESTNAME" = "with_tidb" ]; then
 	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg TIDB_VERSION="$TIDB_VERSION" - <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
@@ -209,5 +196,5 @@ for ((i = 0; i < "$CONCURRENCY"; i++)); do
 		$TMP_VOLUME \
 		$LOG_VOLUME \
 		"$IMAGE" \
-		/bin/bash /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
+		/bin/sh /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
 done

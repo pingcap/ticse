@@ -23,39 +23,32 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    thread,
     thread::{sleep, JoinHandle},
     time::Duration,
 };
 
 use api_version::ApiV2;
-use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use codec::number::NumberEncoder;
 use futures::executor::block_on;
-use http::{Request, StatusCode};
+use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
-    table::{
-        file::InMemFile,
-        schema_file::{build_schema_file, SchemaFile},
-    },
+    table::columnar::build_schema_file,
 };
 use kvproto::metapb::Store;
-use native_br::{common::send_request_to_store_with_retry, error::Error::HttpError};
 use pd_client::PdClient;
 use rand::prelude::*;
-use security::{GetSecurityManager, SecurityConfig, SecurityManager};
+use security::SecurityConfig;
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
-    oss::ObjectStorageService,
     scheduler::Scheduler,
     tidb::TidbCluster,
     try_wait_result,
-    util::broadcast_schema_file_request_and_check,
+    util::broadcast_schema_file_request,
     ServerCluster,
 };
 use test_pd_client::TestPdClient;
@@ -83,7 +76,6 @@ lazy_static::lazy_static! {
     pub static ref BACKUP_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_TOLERATED_ERR_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    pub static ref BROKEN_BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -95,12 +87,10 @@ lazy_static::lazy_static! {
     pub static ref JEPSEN_BANK_TXN_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref UNIQUE_WORKLOAD_TXN_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref UNIQUE_WORKLOAD_CONFLICT_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    pub static ref UNIQUE_TABLE_DDL_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref COLUMNAR_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref COLUMNAR_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    pub static ref ALTER_TABLE_NON_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref ALTER_TABLE_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    pub static ref ALTER_TABLE_AUTO_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref ALTER_TABLE_NON_IA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref ASYNC_SHARD_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
@@ -108,7 +98,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const WRITE_CONCURRENCY: usize = 4;
 pub const TXN_FILE_WRITE_CONCURRENCY: usize = 2;
 
-const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
 
 const KEYSPACE_CLEANUP_LOCKS_CONCURRENCY: usize = 4;
 const KEYSPACE_CLEANUP_LOCKS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,7 +254,6 @@ pub(crate) fn spawn_major_compact(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
-        let security_mgr = pd_client.get_security_mgr();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -285,13 +274,9 @@ pub(crate) fn spawn_major_compact(
 
                 let mut handles = Vec::with_capacity(stores.len());
                 for store in stores {
-                    let security_mgr = security_mgr.clone();
-                    handles.push(runtime.spawn(request_major_compact_on_store(
-                        security_mgr,
-                        store.clone(),
-                        keyspace_id,
-                        false,
-                    )));
+                    handles.push(
+                        runtime.spawn(request_major_compact_on_store(store.clone(), keyspace_id)),
+                    );
                 }
                 for handle in handles {
                     runtime.block_on(handle).unwrap().unwrap();
@@ -305,49 +290,54 @@ pub(crate) fn spawn_major_compact(
     })
 }
 
-pub(crate) async fn request_major_compact_on_store(
-    security_mgr: Arc<SecurityManager>,
-    store: Store,
-    keyspace_id: u32,
-    columnar: bool,
-) -> Result<()> {
-    let uri = security_mgr
-        .build_uri(format!(
-            "{}/major-compact?major_compact=true&keyspace_id={}&columnar={}",
-            &store.status_address, keyspace_id, columnar
-        ))
-        .unwrap();
-    let req = || Request::post(&uri).body(Body::empty()).unwrap();
-    match send_request_to_store_with_retry(
-        req,
-        &store,
-        security_mgr.as_ref(),
-        REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
-    )
-    .await
-    {
-        Ok(resp) => {
-            let msg = String::from_utf8_lossy(&resp);
-            info!(
-                "{} request_major_compact_on_store success: {}",
-                keyspace_id,
-                msg.as_ref()
-            );
-            Ok(())
+pub(crate) async fn request_major_compact_on_store(store: Store, keyspace_id: u32) -> Result<()> {
+    let uri = Uri::from_str(&format!(
+        "http://{}/major-compact?major_compact=true&keyspace_id={}",
+        &store.status_address, keyspace_id
+    ))
+    .unwrap();
+    let client = hyper::Client::new();
+    let mut last_err: Option<Error> = None;
+    let mut retry = 0;
+    let start_time = Instant::now();
+    while start_time.saturating_elapsed() < REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT {
+        retry += 1;
+        let req = Request::post(&uri).body(Body::empty()).unwrap();
+        match client.request(req).await {
+            // Treat 404 as success.
+            Ok(resp) if (resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND) => {
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                let msg = String::from_utf8_lossy(&body);
+                info!(
+                    "request_major_compact_on_store success, keyspace {}: {}",
+                    keyspace_id,
+                    msg.as_ref()
+                );
+                return Ok(());
+            }
+            Ok(resp) => {
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                let msg = String::from_utf8_lossy(&body);
+                // Return error only when there is bad request argument.
+                panic!(
+                    "request_major_compact_on_store failed: {}, retry {}",
+                    msg.as_ref(),
+                    retry
+                );
+            }
+            Err(err) => {
+                last_err = Some(box_err!(
+                    "request_major_compact_on_store failed: {:?}, retry {}",
+                    err,
+                    retry
+                ));
+                warn!("{:?}", last_err.as_ref().unwrap());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
         }
-        Err(HttpError(status, msg)) if status == StatusCode::NOT_FOUND => {
-            info!(
-                "{} request_major_compact_on_store: region not found", keyspace_id;
-                "msg" => msg
-            );
-            Ok(())
-        }
-        Err(err) => Err(box_err!(
-            "{} request_major_compact_on_store failed: {:?}",
-            keyspace_id,
-            err
-        )),
     }
+    Err(last_err.unwrap())
 }
 
 pub(crate) fn spawn_keyspace_write(
@@ -422,36 +412,6 @@ pub(crate) fn spawn_keyspace_write(
     })
 }
 
-pub(crate) fn spawn_oss_chaos(
-    oss: &ObjectStorageService,
-    interval: Duration,
-    timeout: Duration,
-) -> JoinHandle<()> {
-    let write_limiter = oss.write_limiter();
-    let origin_rate = write_limiter.get_io_rate_limit();
-    let rates = [
-        origin_rate / 10,
-        origin_rate / 4,
-        origin_rate / 2,
-        origin_rate,
-        origin_rate * 2,
-    ];
-    std::thread::spawn(move || {
-        let mut rng = thread_rng();
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            let interval_secs = (1..=interval.as_secs()).choose(&mut rng).unwrap();
-            thread::sleep(Duration::from_secs(interval_secs));
-
-            let rate = *rates.choose(&mut rng).unwrap();
-            write_limiter.set_io_rate_limit(rate);
-            info!("spawn_oss_chao: set write rate {} bytes/sec", rate);
-        }
-
-        write_limiter.set_io_rate_limit(origin_rate);
-    })
-}
-
 pub fn spawn_create_keyspace(
     pd_client: Arc<TestPdClient>,
     keyspace_manager: KeyspaceManager,
@@ -518,23 +478,21 @@ async fn create_new_keyspace(
     let stores = pd_client.get_all_stores(true).unwrap();
     if !keyspace_meta.schemas().is_empty() {
         let schema_version = 10;
-        let schema_data: Bytes =
-            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0).into();
+        let schema_data =
+            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0);
         let schema_file_id = pd_client.alloc_id().unwrap();
         fs.create(
             schema_file_id,
-            schema_data.clone(),
+            schema_data.into(),
             dfs::Options::default().with_type(FileType::Schema),
         )
         .await
         .unwrap();
-        let schema_file =
-            SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
         // Setup schema file to stores.
-        broadcast_schema_file_request_and_check(
+        broadcast_schema_file_request(
             &stores,
             new_keyspace,
-            &schema_file,
+            schema_file_id,
             Duration::from_secs(30),
         )
         .await;
@@ -572,7 +530,12 @@ async fn must_split_region_for_keyspace(
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
     if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig { enabled: true };
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("random".into()),
+            vendor: Some("test".into()),
+            ..Default::default()
+        };
         pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     }
     let split_keys = keys
@@ -590,11 +553,8 @@ async fn must_split_region_for_keyspace(
     );
 }
 
-pub(crate) fn random_node_restart<F>(
-    cluster: &mut ServerCluster,
-    update_conf: F,
-    always_force_stop: bool,
-) where
+pub(crate) fn random_node_restart<F>(cluster: &mut ServerCluster, update_conf: F)
+where
     F: Fn(u16, &mut TikvConfig),
 {
     let mut rng = rand::thread_rng();
@@ -606,7 +566,7 @@ pub(crate) fn random_node_restart<F>(
     let nodes = cluster.get_nodes();
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
-    let force_stop = always_force_stop || rng.gen();
+    let force_stop = rng.gen();
     cluster.restart_node(
         node_id,
         Duration::from_secs(sleep_sec),
@@ -746,8 +706,4 @@ pub(crate) fn init_logger() {
         ..Default::default()
     };
     cloud_server::setup::initial_logger(&tikv_config);
-}
-
-pub(crate) fn test_id() -> String {
-    std::env::var("TEST_ID").unwrap_or_default()
 }

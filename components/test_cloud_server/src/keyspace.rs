@@ -14,14 +14,14 @@ use dashmap::{
     mapref::{entry::Entry, one::Ref},
     DashMap,
 };
-use kvengine::table::schema_file::Schema;
+use kvengine::table::columnar::Schema;
 use kvproto::kvrpcpb::Op;
 use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
     Rng,
 };
-use schema::schema::StorageClassSpec;
+use schema::schema::StorageClass;
 use tikv_client::TimestampExt;
 use tikv_util::info;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -265,10 +265,60 @@ impl KeyspaceManagerCore {
     }
 }
 
+impl test_pd_client::KeyspaceInfoProvider for KeyspaceManager {
+    fn get_all_keyspaces(&self) -> collections::HashMap<u32, test_pd_client::KeyspaceInfo> {
+        let mut res = self
+            .core
+            .keyspaces
+            .iter()
+            .map(|item| {
+                (
+                    *item.key(),
+                    test_pd_client::KeyspaceInfo {
+                        id: item.value().keyspace_id,
+                        name: item.value().name.clone(),
+                        keyspace_level_gc_enabled: item.value().keyspace_id
+                            != txn_types::NULL_KEYSPACE_ID,
+                        is_active: true,
+                    },
+                )
+            })
+            .collect::<collections::HashMap<_, _>>();
+        res.entry(txn_types::NULL_KEYSPACE_ID)
+            .or_insert_with(|| test_pd_client::KeyspaceInfo {
+                id: txn_types::NULL_KEYSPACE_ID,
+                name: "".into(),
+                keyspace_level_gc_enabled: false,
+                is_active: true,
+            });
+        res
+    }
+
+    fn get_keyspace_info(&self, keyspace_id: u32) -> Option<test_pd_client::KeyspaceInfo> {
+        if keyspace_id == txn_types::NULL_KEYSPACE_ID {
+            return Some(test_pd_client::KeyspaceInfo {
+                id: txn_types::NULL_KEYSPACE_ID,
+                name: "".into(),
+                keyspace_level_gc_enabled: false,
+                is_active: true,
+            });
+        }
+        self.core
+            .keyspaces
+            .get(&keyspace_id)
+            .map(|v| test_pd_client::KeyspaceInfo {
+                id: v.keyspace_id,
+                name: v.name.clone(),
+                keyspace_level_gc_enabled: true,
+                is_active: true,
+            })
+    }
+}
+
 pub struct CreateKeyspaceOptions {
     pub table_count: usize,
     pub schema_enable_ratio: f64,
-    pub storage_class_spec_fn: Box<dyn Fn(i64) -> StorageClassSpec>,
+    pub storage_class_fn: Box<dyn Fn(i64) -> StorageClass>,
 }
 
 impl Default for CreateKeyspaceOptions {
@@ -276,7 +326,7 @@ impl Default for CreateKeyspaceOptions {
         Self {
             table_count: 0,
             schema_enable_ratio: 0.0,
-            storage_class_spec_fn: Box::new(|_| StorageClassSpec::default()),
+            storage_class_fn: Box::new(|_| StorageClass::default()),
         }
     }
 }
@@ -355,19 +405,19 @@ impl KeyspaceMeta {
                 keyspace_id,
                 true,
                 is_schema_enabled,
-                StorageClassSpec::default(),
+                StorageClass::default(),
             );
             let table_id = table.id();
-            let sc_spec = (options.storage_class_spec_fn)(table_id);
-            table.set_storage_class_spec(sc_spec.clone());
+            let storage_class = (options.storage_class_fn)(table_id);
+            table.set_storage_class(storage_class);
             info!("keyspace manager: create table"; "keyspace" => keyspace_id, "meta" => ?table);
             tables.insert(table_id, table);
 
-            if is_schema_enabled || sc_spec.is_specified() {
+            if is_schema_enabled || storage_class.is_specified() {
                 tables_schema_opts.push(TableSchemaOptions {
                     table_id,
                     with_columns: is_schema_enabled,
-                    storage_class_spec: sc_spec,
+                    storage_class,
                 });
             }
         }
@@ -413,13 +463,13 @@ impl KeyspaceMeta {
         &self,
         is_available: bool,
         is_schema_enabled: bool,
-        storage_class_spec: StorageClassSpec,
+        storage_class: StorageClass,
     ) -> i64 {
         let table = TableMeta::new(
             self.keyspace_id,
             is_available,
             is_schema_enabled,
-            storage_class_spec,
+            storage_class,
         );
         let table_id = table.id();
         self.tables.insert(table.id(), table);

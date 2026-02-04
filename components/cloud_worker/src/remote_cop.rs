@@ -14,6 +14,7 @@ use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
+use tidb_query_common::storage::StubAccessor;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{info, thd_name, time::Instant, warn};
 
@@ -116,7 +117,7 @@ impl Tikv for CopService {
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
-        let snap_ctx = self.ctx.get_snap_ctx(None);
+        let snap_ctx = self.ctx.get_snap_ctx(false, None);
         let quota_limiter = self.ctx.quota_limiter.clone();
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
@@ -149,6 +150,8 @@ impl Tikv for CopService {
                 max_resp_size,
                 quota_limiter.clone(),
                 snapshot,
+                // Currently not support
+                StubAccessor::none(),
             )
             .await;
             drop(mem_limiter_guard);

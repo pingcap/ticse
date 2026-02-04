@@ -31,7 +31,10 @@ use std::{
     error,
     num::NonZeroU64,
     ptr, result,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -48,19 +51,25 @@ use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
+    metapb::{Peer, RegionEpoch},
     raft_cmdpb,
 };
+use lazy_static::lazy_static;
 use pd_client::BucketMeta;
-use raftstore::store::{PessimisticLockPair, TxnExt};
+use raftstore::{
+    store::{PessimisticLockPair, TxnExt},
+    SeekRegionCallback,
+};
 use thiserror::Error;
 use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 use tracker::with_tls_tracker;
+pub use tracker::TrackerToken;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
 
 pub use self::{
     btree_engine::{BTreeEngine, BTreeEngineIterator, BTreeEngineSnapshot},
     cursor::{Cursor, CursorBuilder},
-    mock_engine::{ExpectedWrite, MockEngineBuilder},
+    mock_engine::{ExpectedWrite, MockEngine, MockEngineBuilder},
     raft_extension::{FakeExtension, RaftExtension},
     rocksdb_engine::{RocksEngine, RocksSnapshot},
     stats::{
@@ -68,6 +77,43 @@ pub use self::{
         StatisticsSummary, RAW_VALUE_TOMBSTONE,
     },
 };
+
+// Global probe for old_value testing: enables capture + collects results for
+// inspection
+pub static PROBE_OLD_VALUES_IN_TEST: AtomicBool = AtomicBool::new(false);
+
+lazy_static! {
+    static ref OLD_VALUES_PROBE_CACHE: Arc<Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::default()));
+}
+
+// Probe utilities for tests
+pub fn get_captured_old_value(key: &[u8]) -> Option<Option<Vec<u8>>> {
+    OLD_VALUES_PROBE_CACHE.lock().unwrap().get(key).cloned()
+}
+
+pub fn clear_old_values_probe_cache() {
+    OLD_VALUES_PROBE_CACHE.lock().unwrap().clear();
+}
+
+pub fn populate_old_values_probe_cache(
+    old_values: &txn_types::OldValues,
+    _mutation_keys: &[Vec<u8>],
+) {
+    if !PROBE_OLD_VALUES_IN_TEST.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut cache = OLD_VALUES_PROBE_CACHE.lock().unwrap();
+
+    // Populate from actual captured old_values
+    for (key, (old_value, _mutation_type)) in old_values.iter() {
+        if let Ok(raw_key) = key.to_raw() {
+            let old_value_bytes = old_value.clone().finalized();
+            cache.insert(raw_key, old_value_bytes);
+        }
+    }
+}
 
 pub const SEEK_BOUND: u64 = 8;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -228,6 +274,12 @@ pub struct WriteData {
     pub backup_ts_checked: Option<TrackedBackupTs>,
 }
 
+impl From<Vec<Modify>> for WriteData {
+    fn from(modifies: Vec<Modify>) -> Self {
+        Self::from_modifies(modifies)
+    }
+}
+
 impl WriteData {
     pub fn new(
         modifies: Vec<Modify>,
@@ -307,6 +359,14 @@ impl WriteEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraRegionOverride {
+    pub region_id: u64,
+    pub region_epoch: RegionEpoch,
+    pub peer: Peer,
+    pub check_term: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnapContext<'a> {
     pub pb_ctx: &'a Context,
@@ -319,6 +379,15 @@ pub struct SnapContext<'a> {
     pub key_ranges: Vec<KeyRange>,
     // Marks that this read is a FlashbackToVersionReadPhase.
     pub for_flashback: bool,
+    // secondary_region_override overrides some context fields in the `pb_ctx` for the secondary
+    // regions.
+    // The "extra region" means the regions that are not the source region
+    // in a request.
+    // For example, if a cop-task contains a `IndexLookUp` executor which needs to
+    // access look up the primary rows,
+    // it will set this field to get the extra region snapshot
+    // in lookup phase.
+    pub extra_region_override: Option<ExtraRegionOverride>,
 }
 
 /// Engine defines the common behaviour for a storage engine type.
@@ -372,6 +441,7 @@ pub trait Engine: Send + Clone + 'static {
         batch: WriteData,
         subscribed: u8,
         on_applied: Option<OnAppliedCb>,
+        tracker_token: Option<TrackerToken>,
     ) -> Self::WriteRes;
 
     fn write(&self, ctx: &Context, batch: WriteData) -> Result<()> {
@@ -459,6 +529,17 @@ pub trait Engine: Send + Clone + 'static {
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         None
     }
+
+    /// seek the regions from the specified key
+    /// The argument `from` should be the comparable format, you should use
+    /// `Key::from_raw` encode the raw key.
+    ///
+    /// Kv engine only uses this because currently only kv engine is used in the
+    /// production env for the next-gen tikv.
+    /// TODO: make seek_region only available for kv engine.
+    fn seek_region(&self, _from: &[u8], _callback: SeekRegionCallback) -> Result<()> {
+        Err(box_err!("not supported"))
+    }
 }
 
 /// A Snapshot is a consistent view of the underlying engine at a given point in
@@ -505,10 +586,6 @@ pub trait Snapshot: Sync + Send + Clone {
         None
     }
 
-    fn get_value_cache(&self) -> Option<&kvengine::ValueCache> {
-        None
-    }
-
     /// Specific for KVEngine.
     fn is_sync(&self) -> bool {
         true
@@ -534,6 +611,9 @@ pub trait SnapshotExt {
     }
 
     fn get_txn_extra_op(&self) -> TxnExtraOp {
+        if crate::PROBE_OLD_VALUES_IN_TEST.load(Ordering::Relaxed) {
+            return TxnExtraOp::ReadOldValue;
+        }
         TxnExtraOp::Noop
     }
 
@@ -734,7 +814,7 @@ pub fn write<E: Engine>(
     batch: WriteData,
     on_applied: Option<OnAppliedCb>,
 ) -> impl std::future::Future<Output = Option<Result<()>>> {
-    let mut res = engine.async_write(ctx, batch, WriteEvent::BASIC_EVENT, on_applied);
+    let mut res = engine.async_write(ctx, batch, WriteEvent::BASIC_EVENT, on_applied, None);
     async move {
         loop {
             match res.next().await {

@@ -5,18 +5,19 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
+    time::{Duration, Instant as StdInstant},
 };
 
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
+use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, set_shard_property, util::PropertiesHelper, FilePrepareType, ShardMeta,
-    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+    encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
+    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -42,7 +43,7 @@ use raft_proto::{
 };
 use raftstore::{
     coprocessor,
-    coprocessor::{RegionChangeEvent, RegionChangeReason, RoleChange},
+    coprocessor::{RegionChangeReason, RoleChange},
     store::{
         local_metrics::*,
         metrics::*,
@@ -50,7 +51,7 @@ use raftstore::{
             admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
             ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
-        TxnExt,
+        RegionReadProgress, TxnExt,
     },
 };
 use rfengine::KV_ENGINE_META_KEY;
@@ -58,24 +59,30 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
-    time::{duration_to_sec, monotonic_raw_now, InstantExt},
+    time::{duration_to_sec, monotonic_raw_now, Instant, InstantExt},
     warn,
     worker::Scheduler,
     Either,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{errors::*, RaftRouter};
+use crate::{
+    errors::*,
+    store::metrics::{RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE},
+    RaftRouter,
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
-pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
+pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
-
-pub(crate) const SLOW_LOG_DURATION: Duration = Duration::from_millis(30);
+const REGION_READ_PROGRESS_CAP: usize = 128;
+pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -91,6 +98,12 @@ pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
     cb.invoke_with_response(resp);
 }
 
+pub fn notify_stale_req_with_msg(term: u64, msg: String, cb: Callback) {
+    let mut resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    resp.mut_header().mut_error().set_message(msg);
+    cb.invoke_with_response(resp);
+}
+
 pub(crate) fn notify_req_region_removed(region_id: u64, cb: Callback) {
     let region_not_found = Error::RegionNotFound(region_id, None);
     let resp = cmd_resp::new_error(region_not_found);
@@ -103,6 +116,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -225,7 +247,7 @@ impl ProposalContext {
 
 /// `ConsistencyState` is used for consistency check.
 pub struct ConsistencyState {
-    pub last_check_time: Instant,
+    pub last_check_time: StdInstant,
     // (computed_result_or_to_be_verified, index, hash)
     pub index: u64,
     pub context: Vec<u8>,
@@ -240,8 +262,6 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_columnar_size: u64,
-    pub approximate_columnar_kv_size: u64,
 }
 
 pub struct ProposedAdminCmd {
@@ -389,7 +409,7 @@ impl CmdEpochChecker {
 
 impl Drop for CmdEpochChecker {
     fn drop(&mut self) {
-        if tikv_util::thread_group::is_shutdown(true) {
+        if tikv_util::thread_group::is_shutdown(!cfg!(test)) {
             for mut state in self.proposed_admin_cmd.drain(..) {
                 state.cbs.clear();
             }
@@ -433,15 +453,40 @@ pub(crate) struct Peer {
     pub(crate) peer: metapb::Peer,
     /// The Raft state machine of this Peer.
     pub(crate) raft_group: raft::RawNode<PeerStorage>,
+    /// The online configurable Raft configurations
+    raft_max_inflight_msgs: usize,
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
-    pub(crate) peer_heartbeats: HashMap<u64, Instant>,
+    pub(crate) peer_heartbeats: HashMap<u64, StdInstant>,
 
     pub(crate) proposals: ProposalQueue,
     pub(crate) pending_reads: ReadIndexQueue,
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
+
+    // =====================================================================
+    // Configurations for "early-apply" feature.
+    // =====================================================================
+    pub max_apply_unpersisted_log_limit: u64,
+    /// A flag used to track whether `max_apply_unpersisted_log_limit` is set
+    /// to the Peer in raft-rs. We need this flag to handle the metrics
+    /// `RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE` correctly because raft-rs can
+    /// reset `max_apply_unpersisted_log_limit` to 0 when it demotes from
+    /// leader.
+    enable_apply_unpersisted_log_state: bool,
+    /// The minimum raft index after which apply unpersisted raft log can be
+    /// enabled. We force disable apply unpersisted raft log in following 2
+    /// situation:
+    /// 1) Raft term changes. In this case, the min index is set to the current
+    ///    last index. This is to let apply unpersisted log only happen within
+    ///    the same term so it's easier to if any applied but not persisted logs
+    ///    has changed in which case we should just panic to avoid data
+    ///    inconsistency.
+    /// 2) Propose PrepareMerge. In this case, the min index is set to that raft
+    ///    log's index. This is to make online unsafe recovery easier when
+    ///    region state is PrepareMerge.
+    pub min_safe_index_for_unpersisted_apply: u64,
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
@@ -451,6 +496,12 @@ pub(crate) struct Peer {
     pub(crate) last_committed_split_idx: u64,
     /// The index of last sent snapshot
     last_sent_snapshot_idx: u64,
+    /// Track snapshots we have sent but not yet acknowledged by the follower.
+    /// peer_id -> (snapshot_index, sent_at).
+    pending_snapshot_acks: HashMap<u64, (u64, Instant)>,
+    /// Timeout duration to wait for snapshot ack from follower.
+    wait_snapshot_ack_timeout: Duration,
+
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
@@ -475,14 +526,14 @@ pub(crate) struct Peer {
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
-    pub peers_start_pending_time: Vec<(u64, Instant)>,
+    pub peers_start_pending_time: Vec<(u64, StdInstant)>,
 
     /// A inaccurate cache about which peer is marked as down.
     pub(crate) down_peer_ids: Vec<u64>,
 
     pub(crate) need_campaign: bool,
 
-    leader_missing_time: Option<Instant>,
+    leader_missing_time: Option<StdInstant>,
     leader_lease: Lease,
 
     pub(crate) peer_stat: PeerStat,
@@ -517,7 +568,20 @@ pub(crate) struct Peer {
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
-    pub(crate) last_active_time: tikv_util::time::Instant,
+    // TODO: finished the implementation of read_progress
+    pub read_progress: Arc<RegionReadProgress>,
+    pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
+
+    /// Used for checking whether the peer is busy on apply.
+    /// * `None` => the peer has no pending logs for apply or already finishes
+    ///   applying.
+    /// * `Some(false)` => initial state, not be recorded.
+    /// * `Some(true)` => busy on apply, and already recorded.
+    pub busy_on_apply: Option<bool>,
+    /// The index of last commited idx in the leader. It's used to check whether
+    /// this peer has raft log gaps and whether should be marked busy on
+    /// apply.
+    pub last_leader_committed_idx: Option<u64>,
 }
 
 impl Peer {
@@ -527,30 +591,38 @@ impl Peer {
         engines: Engines,
         region: &metapb::Region,
         peer: metapb::Peer,
+        read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
-        if peer.get_id() == raft::INVALID_ID {
+        let peer_id = peer.get_id();
+        if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
 
-        let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id)?;
+        let ps = PeerStorage::new(
+            engines,
+            region.clone(),
+            peer.get_id(),
+            store_id,
+            read_scheduler,
+        )?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
-        let last = ps.last_index();
+        let last_index = ps.last_index();
         let last_term = ps.last_term();
-        let commit = ps.commit_index();
+        let committed_index = ps.commit_index();
 
         let applied_index = ps.applied_index();
         info!(
-            "{} new peer storage first:{} truncated:{} trunc_term:{} last:{}, last_term:{}, applied: {}, commit: {}",
+            "{} new peer storage first:{} truncated:{} trunc_term:{} last_index:{}, last_term:{}, applied_index: {}, committed_index: {}",
             ps.tag(),
             first,
             truncated,
             truncated_term,
-            last,
+            last_index,
             last_term,
             applied_index,
-            commit,
+            committed_index,
         );
 
         let raft_cfg = raft::Config {
@@ -566,6 +638,9 @@ impl Peer {
             skip_bcast_commit: true,
             pre_vote: cfg.prevote,
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
+            // always disable applying unpersisted log at initialization,
+            // will enable it after applying to the current last_index.
+            max_apply_unpersisted_log_limit: 0,
             ..Default::default()
         };
 
@@ -573,10 +648,12 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
+        let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
         let mut peer = Peer {
             peer,
             region_id: region.get_id(),
             raft_group,
+            raft_max_inflight_msgs: cfg.raft_max_inflight_msgs,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
             pending_apply_results: Default::default(),
@@ -587,11 +664,16 @@ impl Peer {
             pending_remove: false,
             delay_destroy: false,
             delay_destroy_merged_target: None,
-            leader_missing_time: Some(Instant::now()),
+            leader_missing_time: Some(StdInstant::now()),
+            max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
+            enable_apply_unpersisted_log_state: false,
+            min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
+            pending_snapshot_acks: HashMap::default(),
+            wait_snapshot_ack_timeout,
             preprocessed_index: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
@@ -613,7 +695,15 @@ impl Peer {
             check_stale_peers: vec![],
             encryption_key,
             encryption_buf: vec![],
-            last_active_time: tikv_util::time::Instant::now_coarse(),
+            read_progress: Arc::new(RegionReadProgress::new(
+                region,
+                applied_index,
+                REGION_READ_PROGRESS_CAP,
+                peer_id,
+            )),
+            txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
+            busy_on_apply: Some(false),
+            last_leader_committed_idx: None,
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -696,7 +786,7 @@ impl Peer {
         raft_wb: &mut rfengine::WriteBatch,
         merged_target: Option<Region>,
     ) -> Result<()> {
-        let t = Instant::now();
+        let t = StdInstant::now();
 
         let mut region = self.get_preprocessed_region().clone();
         info!(
@@ -738,6 +828,17 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
+        PdRunner::set_storage_size_metric(
+            self.region_id,
+            rfengine::get_region_keyspace_id_u32(self.region()),
+            None,
+            false,
+            self.get_store()
+                .engines
+                .kv
+                .get_shard(self.region().get_id()),
+        );
+
         info!(
             "peer destroy itself";
             "tag" => self.tag(),
@@ -765,6 +866,7 @@ impl Peer {
     pub fn set_region(
         &mut self,
         host: &coprocessor::CoprocessorHost<kvengine::Engine>,
+        reader: &mut ReadDelegate,
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
@@ -779,7 +881,15 @@ impl Peer {
         ) {
             self.mut_store().preprocessed_region = None;
         }
-        self.mut_store().set_region(region);
+        self.mut_store().set_region(region.clone());
+        let progress = ReadProgress::region(region);
+        // Always update read delegate's region to avoid stale region info after a
+        // follower becoming a leader.
+        self.maybe_update_read_progress(reader, progress);
+
+        // Update leader info
+        self.read_progress
+            .update_leader_info(self.leader_id(), self.term(), self.region());
 
         if !self.pending_remove {
             host.on_region_changed(
@@ -885,12 +995,6 @@ impl Peer {
 
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
-        let start = tikv_util::time::Instant::now_coarse();
-        let trans = if ctx.worker_type == WorkerType::Idle {
-            &mut ctx.global.trans_idle
-        } else {
-            &mut ctx.global.trans
-        };
         for msg in msgs {
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
@@ -899,6 +1003,8 @@ impl Peer {
                     self.last_sent_snapshot_idx = snap_index;
                 }
                 let to_peer_id = msg.get_to_peer().get_id();
+                self.pending_snapshot_acks
+                    .insert(to_peer_id, (snap_index, Instant::now_coarse()));
                 let pr = self.raft_group.raft.prs().get(to_peer_id).unwrap();
                 let store = self.get_store();
                 let truncated_idx = store.truncated_index();
@@ -951,7 +1057,7 @@ impl Peer {
                 "msg_index" => msg.get_message().get_index(),
             );
 
-            if let Err(e) = trans.send(msg) {
+            if let Err(e) = ctx.global.trans.send(msg) {
                 // We use metrics to observe failure on production.
                 debug!(
                     "failed to send msg to other peer";
@@ -965,25 +1071,14 @@ impl Peer {
                 // unreachable store
                 self.raft_group.report_unreachable(to_peer_id);
                 if msg_type == eraftpb::MessageType::MsgSnapshot {
+                    self.pending_snapshot_acks.remove(&to_peer_id);
                     self.raft_group
                         .report_snapshot(to_peer_id, SnapshotStatus::Failure);
                 }
                 ctx.raft_metrics.send_message.add(msg_type, false);
             } else {
-                if msg_type == MessageType::MsgSnapshot {
-                    self.raft_group
-                        .report_snapshot(to_peer_id, SnapshotStatus::Finish);
-                }
                 ctx.raft_metrics.send_message.add(msg_type, true);
             }
-        }
-        let duration = start.saturating_elapsed();
-        if duration > SLOW_LOG_DURATION {
-            warn!(
-                "{} send raft messages takes too long {:?}",
-                self.tag(),
-                duration,
-            );
         }
     }
 
@@ -1047,8 +1142,9 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
+        self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
-            self.peer_heartbeats.insert(m.get_from(), Instant::now());
+            self.peer_heartbeats.insert(m.get_from(), StdInstant::now());
             // As the leader we know we are not missing.
             self.leader_missing_time.take();
         } else if m.get_from() == self.leader_id() {
@@ -1086,8 +1182,113 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
+        if self.pending_snapshot_acks.is_empty()
+            || !self.is_leader()
+            || m.get_msg_type() != MessageType::MsgAppendResponse
+        {
+            return;
+        }
+        let from = m.get_from();
+        let Some(&(snap_index, _)) = self.pending_snapshot_acks.get(&from) else {
+            return;
+        };
+        if (m.get_term(), m.get_index()) < (self.term(), snap_index) {
+            // stale message
+            return;
+        }
+        let status = if m.get_reject() {
+            SnapshotStatus::Failure
+        } else {
+            SnapshotStatus::Finish
+        };
+        self.pending_snapshot_acks.remove(&from);
+        self.raft_group.report_snapshot(from, status);
+        info!("{} snapshot {:?} from peer {}", self.tag(), status, from);
+    }
+
+    /// Report snapshot failure if follower never acknowledges within timeout.
+    pub(crate) fn check_snapshot_ack_timeout(&mut self) {
+        if self.pending_snapshot_acks.is_empty() {
+            return;
+        }
+        let now = Instant::now_coarse();
+        let expired_peers: Vec<u64> = self
+            .pending_snapshot_acks
+            .iter()
+            .filter_map(|(&peer_id, &(_, sent_at))| {
+                (now.saturating_duration_since(sent_at) > self.wait_snapshot_ack_timeout)
+                    .then_some(peer_id)
+            })
+            .collect();
+        for peer_id in expired_peers {
+            self.pending_snapshot_acks.remove(&peer_id);
+            self.raft_group
+                .report_snapshot(peer_id, SnapshotStatus::Failure);
+            info!("{} snapshot timeout for peer {}", self.tag(), peer_id);
+        }
     }
 
     /// Checks and updates `peer_heartbeats` for the peer.
@@ -1107,7 +1308,7 @@ impl Peer {
         for peer in region.get_peers() {
             self.peer_heartbeats
                 .entry(peer.get_id())
-                .or_insert_with(Instant::now);
+                .or_insert_with(StdInstant::now);
         }
     }
 
@@ -1168,7 +1369,7 @@ impl Peer {
                         .iter()
                         .any(|&(pid, _)| pid == id)
                     {
-                        let now = Instant::now();
+                        let now = StdInstant::now();
                         self.peers_start_pending_time.push((id, now));
                         debug!(
                             "peer start pending";
@@ -1247,13 +1448,13 @@ impl Peer {
         // longer than it should be.
         match self.leader_missing_time {
             None => {
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::Valid
             }
             Some(instant) if instant.saturating_elapsed() >= cfg.max_leader_missing_duration.0 => {
                 // Resets the `leader_missing_time` to avoid sending the same tasks to
                 // PD worker continuously during the leader missing timeout.
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::ToValidate
             }
             Some(instant)
@@ -1314,11 +1515,9 @@ impl Peer {
     }
 
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
-        let keyspace_id =
-            api_version::ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key());
         if let Err(e) = pd_scheduler.schedule(PdTask::RoleChanged {
             region_id: self.region_id,
-            keyspace_id,
+            keyspace_id: rfengine::get_region_keyspace_id_u32(self.region()),
             role,
         }) {
             error!(
@@ -1329,7 +1528,6 @@ impl Peer {
     }
 
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
-        let start = tikv_util::time::Instant::now_coarse();
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
             match ss.raft_state {
@@ -1369,11 +1567,25 @@ impl Peer {
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
+                    PdRunner::set_storage_size_metric(
+                        self.region_id,
+                        rfengine::get_region_keyspace_id_u32(self.region()),
+                        None,
+                        false,
+                        self.get_store()
+                            .engines
+                            .kv
+                            .get_shard(self.region().get_id()),
+                    );
                 }
                 _ => {}
             }
+            if ss.raft_state != StateRole::Leader {
+                self.pending_snapshot_acks.clear();
+            }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
+            self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
             ctx.global.coprocessor_host.on_role_change(
@@ -1390,16 +1602,29 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
+        } else if let Some(hs) = ready.hs() {
+            if hs.get_term() != self.get_store().raft_state.term {
+                self.on_leader_changed(self.leader_id(), hs.get_term());
+            }
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
-        let duration = start.saturating_elapsed();
-        if duration > SLOW_LOG_DURATION {
-            warn!(
-                "{} on_role_changed takes too long {:?}",
-                self.tag(),
-                duration,
-            );
-        }
+    }
+
+    fn on_leader_changed(&mut self, leader_id: u64, term: u64) {
+        debug!(
+            "update leader info";
+            "region_id" => self.region_id,
+            "leader_id" => leader_id,
+            "term" => term,
+            "peer_id" => self.peer_id(),
+        );
+
+        self.read_progress
+            .update_leader_info(leader_id, term, self.region());
+
+        // TODO: Set last_index as the min_index may not be correct on follower,
+        // need to further consider a better solution.
+        self.disable_apply_unpersisted_log(self.raft_group.raft.raft_log.last_index());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -1447,8 +1672,7 @@ impl Peer {
                 return;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
-            let origin_bucket_size = ctx.cfg.region_bucket_size.0;
-            let mut bucket_size = origin_bucket_size;
+            let mut bucket_size = ctx.cfg.region_bucket_size.0;
             if shard.has_vector_index() {
                 // increase the bucket size to better serve vector index.
                 bucket_size *= 2;
@@ -1456,9 +1680,7 @@ impl Peer {
             let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
-            if let Some(keys) =
-                shard.get_evenly_split_keys(expected_bucket_count as usize, origin_bucket_size)
-            {
+            if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                 bucket_keys.extend(
                     keys.into_iter()
                         .map(|k| Key::from_raw(k.chunk()).into_encoded()),
@@ -1483,30 +1705,20 @@ impl Peer {
             bucket_meta.version = self.bucket_version;
             bucket_meta.incr_version(self.term());
             info!(
-                "{} update buckets version {}, keys {}, estimated_size {}",
+                "{} update buckets version {}, keys {}",
                 self.tag(),
                 bucket_meta.version,
-                bucket_meta.keys.len(),
-                estimated_size
+                bucket_meta.keys.len()
             );
             let stats = new_bucket_write_stats(&bucket_meta);
-            let bucket_meta = Arc::new(bucket_meta);
-            let bucket_stat = BucketStat::new(bucket_meta.clone(), stats);
+            let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
-            let readers = ctx.global.readers.pin();
-            readers.update(self.region_id, |old| {
-                let mut new_reader = old.clone_for_update();
-                new_reader.update(ReadProgress::RegionBuckets(
+            if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
+                reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),
                 ));
-                Arc::new(new_reader)
-            });
-            ctx.global.coprocessor_host.on_region_changed(
-                self.region(),
-                RegionChangeEvent::UpdateBuckets(bucket_meta),
-                self.get_role(),
-            );
+            }
         }
     }
 
@@ -1532,8 +1744,6 @@ impl Peer {
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys: self.peer_stat.approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
-            approximate_columnar_size: self.peer_stat.approximate_columnar_size,
-            approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
             replication_status: None,
             bucket_stat,
         });
@@ -1599,7 +1809,6 @@ impl Peer {
             // follower, which can lead to full message queue under high load.
             return;
         }
-        let handle_start = tikv_util::time::Instant::now_coarse();
         if !self.raft_group.has_ready() {
             return;
         }
@@ -1623,15 +1832,39 @@ impl Peer {
             }
         }
         let mut ready = self.raft_group.ready();
-        let ready_stats = ReadyStats::new(&ready);
+        if ready.entries().len() + ready.committed_entries().len() > 0 {
+            let ready_debug = ReadyDebug(&ready);
+            debug!("{} handle ready {}", self.tag(), ready_debug);
+        }
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
 
         // TODO(x) on leader commit index change.
 
-        if ready_stats.messages > 0 {
+        if !ready.messages().is_empty() {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1639,6 +1872,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1669,6 +1921,8 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
                 self.heartbeat_pd(ctx)
@@ -1678,14 +1932,6 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        if ctx.worker_type == WorkerType::Idle {
-            // avoid persist ready message to wake up idle peer.
-            self.send_raft_messages(ctx, persist_messages);
-            let ready_number = ready.number();
-            self.raft_group.advance_append_async(ready);
-            self.on_persist_ready(ctx, ready_number);
-            return;
-        }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
@@ -1693,42 +1939,7 @@ impl Peer {
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
-        self.raft_group.advance_append_async(ready);
-        let handle_end = tikv_util::time::Instant::now_coarse();
-        let handle_duration = handle_end.saturating_duration_since(handle_start);
-        if handle_duration > SLOW_LOG_DURATION {
-            warn!(
-                "{} raft ready takes too long, ready:{:?}, handle_takes:{:?}",
-                self.tag(),
-                ready_stats,
-                handle_duration,
-            );
-        }
-    }
-
-    pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
-        // If peer is set `pending_remove`, no need to update persist index.
-        if !self.pending_remove {
-            self.raft_group.on_persist_ready(ready_number);
-        }
-
-        let store = self.mut_store();
-        let is_snapshot_ready = store
-            .restored_snapshot
-            .as_ref()
-            .map(|(_, number)| *number == ready_number)
-            .unwrap_or_default();
-        if is_snapshot_ready {
-            let change_set = store.restored_snapshot.take().unwrap().0;
-            let reg = MsgRegistration::new(self);
-            ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-                cs: change_set,
-                encryption_key: self.encryption_key.clone(),
-                reload_snap: None,
-                prepare_type: FilePrepareType::Local, // reset by snapshot
-            });
-        }
+        self.raft_group.advance_append_async(ready)
     }
 
     pub(crate) fn handle_raft_committed_entries(
@@ -1752,7 +1963,6 @@ impl Peer {
             "{} is applying snapshot when it is ready to handle committed entries",
             tag
         );
-        let start = tikv_util::time::Instant::now_coarse();
         // Leader needs to update lease.
         let mut lease_to_be_updated = self.is_leader();
         for entry in committed_entries.iter().rev() {
@@ -1786,13 +1996,6 @@ impl Peer {
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
-        let duration = start.saturating_elapsed();
-        if duration > SLOW_LOG_DURATION {
-            warn!(
-                "{} handle committed entries takes too long {:?}",
-                tag, duration
-            );
-        }
     }
 
     fn build_apply_msg(
@@ -1838,13 +2041,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -1981,8 +2187,44 @@ impl<'a> PreprocessRef<'a> {
                     ingest_file_id,
                 });
             }
+
+            let encode_key = |key: &[u8]| {
+                let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
+                Key::from_raw(&outer_key).into_encoded()
+            };
+            for file in cs.get_ingest_files().get_table_creates() {
+                debug!(
+                    "check ingest file";
+                    "keyspace_id" => ?shard_meta.range,
+                    "region_start_key" => ?self.region.get_start_key(),
+                    "region_end_key" => ?self.region.get_end_key(),
+                    "smallest" => ?encode_key(file.get_smallest()),
+                    "biggest" => ?encode_key(file.get_biggest()),
+                );
+                check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
+                check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
+            }
+        } else if cs.has_compaction() || cs.has_major_compaction() {
+            // Check if compaction output overlaps with existing files
+            // Handles both non-major (L0/L1Plus) and major compaction
+            if let Some((existed_file_id, output_file_id)) =
+                shard_meta.check_overlap_for_compaction(&cs)
+            {
+                rejected = true;
+                warn!(
+                    "compaction output overlaps with existing file";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "output_file_id" => output_file_id,
+                );
+                err = Some(Error::CompactionOverlap {
+                    region_id,
+                    existed_file_id,
+                    output_file_id,
+                });
+            }
         }
-        if let Some(kv) = ctx.kv.as_ref() {
+        if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
@@ -2013,29 +2255,25 @@ impl<'a> PreprocessRef<'a> {
             } else {
                 None
             };
-        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
-        if ctx.cfg.enable_kv_engine_meta_diff {
-            write_engine_meta_diff(
-                ctx.raft,
-                ctx.raft_wb,
-                peer_id,
-                shard_meta,
-                Some(&cs),
-                ctx.cfg.kv_engine_meta_diff_rewrite_percent,
-            );
-        } else {
-            write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
-        }
+        let shard_use_ia = shard_meta.use_ia();
+        ctx.raft_wb.set_state(
+            peer_id,
+            region_id,
+            KV_ENGINE_META_KEY,
+            &shard_meta.marshal(),
+        );
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
+
+        let encryption_key = self.encryption_key.clone();
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
+            encryption_key,
             reload_snap,
-            prepare_type,
+            shard_use_ia,
         });
         Ok(())
     }
@@ -2077,9 +2315,11 @@ impl<'a> PreprocessRef<'a> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv {
-            let master_key = en.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
         }
 
@@ -2103,6 +2343,16 @@ impl<'a> PreprocessRef<'a> {
         req: &RaftCmdRequest,
     ) -> Result<()> {
         let tag = self.tag();
+        let debug_split_meta = std::env::var("STRESS_DEBUG_SPLIT_META").is_ok();
+        if debug_split_meta {
+            info!(
+                "preprocess_pending_splits start";
+                "tag" => tag,
+                "region_id" => self.region_id(),
+                "entry_index" => entry.index,
+                "ver" => self.get_preprocessed_region().get_region_epoch().get_version(),
+            );
+        }
         if let Err(err) = check_region_epoch(req, self.get_preprocessed_region(), false) {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
@@ -2167,35 +2417,80 @@ impl<'a> PreprocessRef<'a> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
-        let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
+        let new_metas = shard_meta.apply_split(
+            &split,
+            entry.index,
+            RAFT_INIT_LOG_INDEX,
+            ctx.cfg.enable_inner_key_offset,
+        );
         let mut cs = shard_meta.to_change_set();
         cs.set_split(split);
         cs.set_sequence(entry.index);
         ctx.apply_msgs.msgs.push(ApplyMsg::PendingSplit(cs));
         for (new_meta, new_region) in new_metas.iter().zip(regions.iter()) {
             let new_peer_id = get_peer_id_by_store_id(new_region, self.peer.store_id).unwrap();
+            if debug_split_meta {
+                info!(
+                    "split_meta new_region";
+                    "tag" => tag,
+                    "new_region_id" => new_region.get_id(),
+                    "new_peer_id" => new_peer_id,
+                    "ver" => new_region.get_region_epoch().get_version(),
+                    "start" => log_wrappers::hex_encode_upper(new_region.get_start_key()),
+                    "end" => log_wrappers::hex_encode_upper(new_region.get_end_key()),
+                );
+            }
             if new_meta.id == self.region_id() {
                 self.update_meta_on_version_change(ctx, new_meta, new_region, None);
             } else {
                 // The peer has been created or destroyed.
-                if load_last_peer_state(ctx.raft, new_peer_id).is_some()
-                    || ctx.destroying.contains(&new_region.id)
+                let existing_state = load_last_peer_state(ctx.raft, new_peer_id);
+                let destroying = ctx.destroying.contains(&new_region.id);
+                let wb_has_meta = ctx
+                    .raft_wb
+                    .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
+                    .is_some();
+                if debug_split_meta {
+                    info!(
+                        "split_meta precheck";
+                        "tag" => tag,
+                        "new_region_id" => new_region.get_id(),
+                        "existing_state" => existing_state.as_ref().map(|s| format!("{:?}", s.get_state())),
+                        "destroying" => destroying,
+                        "wb_has_meta" => wb_has_meta,
+                    );
+                }
+                if existing_state.is_some()
+                    || destroying
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
-                    || ctx
-                        .raft_wb
-                        .get_state(new_peer_id, KV_ENGINE_META_KEY)
-                        .is_some()
+                    || wb_has_meta
                 {
                     info!(
                         "{} avoid write region meta for region {:?}",
                         self.tag(),
                         new_region,
                     );
+                    if debug_split_meta {
+                        info!(
+                            "split_meta skip_write";
+                            "tag" => tag,
+                            "new_region_id" => new_region.get_id(),
+                        );
+                    }
                     continue;
+                }
+                if debug_split_meta {
+                    info!(
+                        "split_meta write";
+                        "tag" => tag,
+                        "new_region_id" => new_region.get_id(),
+                        "new_peer_id" => new_peer_id,
+                    );
                 }
                 write_peer_state(
                     ctx.raft_wb,
@@ -2238,7 +2533,6 @@ impl<'a> PreprocessRef<'a> {
             peer_state,
             merge_state,
         );
-        // NOTE: We write the whole meta here in case of corner case.
         write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
@@ -2256,11 +2550,20 @@ impl<'a> PreprocessRef<'a> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv {
-            let master_key = en.get_master_key();
-            let encryption_key = new_meta
-                .get_property(ENCRYPTION_KEY)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                &new_meta.get_properties_pb(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
+        }
+        let region_id = self.region_id();
+        if let Some(k) = self.encryption_key {
+            info!(
+                "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {}",
+                region_id,
+                k.get_key_id()
+            );
         }
     }
 
@@ -2312,12 +2615,8 @@ impl<'a> PreprocessRef<'a> {
         // proposed before proposing conf change, but it make things complicated.
         // Another way is make conf change also check region version, but this is not
         // backward compatible.
-        // Change conf version only when there are multiple peers, to meet the
-        // requirement of merged engine which has no conf change.
-        if region.get_peers().len() > 1 {
-            let conf_version = region.get_region_epoch().get_conf_ver() + 1;
-            region.mut_region_epoch().set_conf_ver(conf_version);
-        }
+        let conf_version = region.get_region_epoch().get_conf_ver() + 1;
+        region.mut_region_epoch().set_conf_ver(conf_version);
         let mut merge_state = MergeState::default();
         merge_state.set_target(prepare_merge.get_target().to_owned());
         merge_state.set_commit(entry.index);
@@ -2405,16 +2704,16 @@ impl<'a> PreprocessRef<'a> {
 
         // Get storage class after `new_meta.commit_merge`. As storage class would be
         // changed in there.
-        let source_sc_spec = source_meta.get_storage_class_spec();
-        let target_sc_spec = new_meta.get_storage_class_spec();
-        if source_sc_spec != target_sc_spec {
+        let source_sc = source_meta.get_storage_class();
+        let target_sc = new_meta.get_storage_class();
+        if source_sc != target_sc {
             set_shard_property(
                 STORAGE_CLASS_KEY,
                 source.mut_snapshot().mut_properties(),
-                target_sc_spec.marshal(),
+                target_sc.marshal(),
             );
             warn!("{} preprocess commit merge: storage class mismatch", self.tag();
-                "source_spec" => ?source_sc_spec, "target_spec" => ?target_sc_spec, "source" => ?source);
+                "source_sc" => ?source_sc, "target_sc" => ?target_sc, "source" => ?source);
         }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {
@@ -2429,7 +2728,7 @@ impl<'a> PreprocessRef<'a> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
     ) {
-        let (cmd, _) = parse_conf_change_cmd(entry, self.tag());
+        let (cmd, _) = parse_conf_change_cmd(entry, &self.tag());
         if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
             warn!("preprocess pending conf change failed {:?}", err);
             return;
@@ -2499,9 +2798,17 @@ impl<'a> PreprocessRef<'a> {
         }
         let kv = ctx.kv.unwrap();
         let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
+        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
+        (|| {
+            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
+                all_chunks_exist = false;
+            })
+        })();
+        if all_chunks_exist {
             return Ok(());
         }
+
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
@@ -2591,15 +2898,10 @@ impl Peer {
                     .coprocessor_host
                     .on_applied_current_term(StateRole::Leader, self.region());
             }
-            if !self.pending_remove {
-                let readers = ctx.global.readers.pin();
-                readers.update(self.region_id, move |old| {
-                    let mut new_reader = old.clone_for_update();
-                    let progress = ReadProgress::applied_index_term(applied_index_term);
-                    new_reader.update(progress);
-                    Arc::new(new_reader)
-                });
-            }
+            let progress = ReadProgress::applied_index_term(applied_index_term);
+            let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
+            self.maybe_update_read_progress(reader.value_mut(), progress);
+            self.maybe_update_apply_unpersisted_log_state(applied_index);
         }
     }
 
@@ -2616,7 +2918,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -2672,7 +2981,8 @@ impl Peer {
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
                 req.requests[0].set_read_index(*read_index);
-                let read_cmd = RaftCommand::new(req, cb);
+                // TODO: Pass a proper trace context here.
+                let read_cmd = RaftCommand::new(req, TraceContext::default(), cb);
                 info!(
                     "re-propose read index request because the response is lost";
                     "tag" => self.tag(),
@@ -2707,7 +3017,6 @@ impl Peer {
     }
 
     fn apply_reads(&mut self, ctx: &mut RaftContext, ready: &Ready) {
-        let read_start = tikv_util::time::Instant::now_coarse();
         let mut propose_time = None;
         let states = ready.read_states().iter().map(|state| {
             let read_index_ctx = ReadIndexContext::parse(state.request_ctx.as_slice()).unwrap();
@@ -2740,6 +3049,7 @@ impl Peer {
             // all uncommitted reads will be dropped silently in raft.
             self.pending_reads.clear_uncommitted_on_role_change(term);
         }
+
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
             // and if it is in `Suspect` phase, the actual timestamp is useless.
@@ -2747,14 +3057,6 @@ impl Peer {
                 return;
             }
             self.maybe_renew_leader_lease(propose_time, ctx, None);
-        }
-        let read_duration = read_start.saturating_elapsed();
-        if read_duration > SLOW_LOG_DURATION {
-            warn!(
-                "{} apply_reads takes too long {:?}",
-                self.tag(),
-                read_duration
-            );
         }
     }
 
@@ -2833,21 +3135,14 @@ impl Peer {
                 .maybe_new_remote_lease(term)
                 .map(ReadProgress::leader_lease)
         };
-        if (progress.is_some() || read_progress.is_some()) && !self.pending_remove {
-            let readers = ctx.global.readers.pin();
-            let mut new_reader = readers
-                .get(&self.region_id)
-                .cloned()
-                .unwrap()
-                .clone_for_update();
+        if progress.is_some() || read_progress.is_some() {
+            let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
             if let Some(progress) = progress {
-                new_reader.update(progress);
+                self.maybe_update_read_progress(reader.value_mut(), progress);
             }
             if let Some(read_progress) = read_progress {
-                new_reader.update(read_progress);
+                self.maybe_update_read_progress(reader.value_mut(), read_progress);
             }
-            let arc_new_reader = Arc::new(new_reader);
-            readers.update(self.region_id, |_| arc_new_reader.clone());
         }
     }
 
@@ -2866,9 +3161,22 @@ impl Peer {
 
         // TODO(x) update commit group
         meta.region_map.put(region);
-        let readers = meta.readers.pin();
-        readers.insert(self.region_id, ReadDelegate::from_peer(self));
+        meta.readers
+            .insert(self.region_id, ReadDelegate::from_peer(self));
         true
+    }
+
+    fn maybe_update_read_progress(&self, reader: &mut ReadDelegate, progress: ReadProgress) {
+        if self.pending_remove {
+            return;
+        }
+        debug!(
+            "update read progress";
+            "tag" => self.tag(),
+            "peer_id" => self.peer.get_id(),
+            "progress" => ?progress,
+        );
+        reader.update(progress);
     }
 
     /// Propose a request.
@@ -2877,6 +3185,7 @@ impl Peer {
     pub fn propose(
         &mut self,
         ctx: &mut RaftContext,
+        trace_ctx: TraceContext,
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
@@ -2946,6 +3255,7 @@ impl Peer {
                     index: idx,
                     term: self.term(),
                     cb,
+                    trace_ctx,
                     propose_time: None,
                     must_pass_epoch_check: has_applied_to_current_term,
                 };
@@ -2954,6 +3264,9 @@ impl Peer {
                         .post_propose(cmd_type, idx, self.term());
                 }
                 self.push_proposal(ctx, p);
+                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+                    self.disable_apply_unpersisted_log(idx);
+                }
                 true
             }
         }
@@ -3113,15 +3426,11 @@ impl Peer {
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
-            let pending_conf_index = self.raft_group.raft.pending_conf_index;
-            let applied_index = self.get_store().applied_index();
             info!(
                 "reject transfer leader due to pending conf change";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "peer" => ?peer,
-                "pending_conf_index" => pending_conf_index,
-                "applied_index" => applied_index,
             );
             return false;
         }
@@ -3370,6 +3679,8 @@ impl Peer {
                     index,
                     term: self.term(),
                     cb: Callback::None,
+                    // TODO: Pass a proper trace context here.
+                    trace_ctx: TraceContext::default(),
                     propose_time: Some(now),
                     must_pass_epoch_check: false,
                 };
@@ -3467,13 +3778,7 @@ impl Peer {
             match req.get_admin_request().get_cmd_type() {
                 AdminCmdType::Split | AdminCmdType::BatchSplit => {
                     if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
-                        let pending_conf_index = self.raft_group.raft.pending_conf_index;
-                        let applied_index = self.get_store().applied_index();
-                        info!("there is a pending conf change, try later";
-                            "region" => self.tag(),
-                            "pending_conf_index" => pending_conf_index,
-                            "applied_index" => applied_index,
-                        );
+                        info!("there is a pending conf change, try later"; "region" => self.tag());
                         return Err(box_err!(PENDING_CONF_CHANGE_ERR_MSG));
                     }
                     ctx.insert(ProposalContext::PRE_PROCESS);
@@ -3510,7 +3815,7 @@ impl Peer {
                 }
             } else if req.has_custom_request() {
                 let custom_log = CustomRaftLog::new_from_data(req.get_custom_request().get_data());
-                if custom_log.get_type() != TYPE_ENGINE_META {
+                if custom_log.get_type() != CustomRaftLogType::EngineMeta {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
@@ -3563,10 +3868,17 @@ impl Peer {
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;
+
+            let timer = tikv_util::time::Instant::now_coarse();
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
-            data.put_u32(encryption_key.current_ver);
+            data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .encrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             data
         } else {
             req.write_to_bytes()?
@@ -3677,14 +3989,10 @@ impl Peer {
         }
 
         if self.raft_group.raft.has_pending_conf() {
-            let pending_conf_index = self.raft_group.raft.pending_conf_index;
-            let applied_index = self.raft_group.raft.raft_log.applied;
             info!(
                 "there is a pending conf change, try later";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
-                "pending_conf_index" => pending_conf_index,
-                "applied_index" => applied_index,
             );
             return Err(box_err!(
                 "{} there is a pending conf change, try later",
@@ -3786,8 +4094,10 @@ impl Peer {
         let mut resp = ctx.execute(&req, &Arc::new(region), read_index, None);
         if let Some(snap) = resp.snapshot.as_mut() {
             snap.txn_ext = Some(self.txn_ext.clone());
+            snap.txn_extra_op = self.txn_extra_op.load();
             snap.bucket_meta = self.buckets.as_ref().map(|b| b.meta.clone());
         }
+        resp.txn_extra_op = self.txn_extra_op.load();
         cmd_resp::bind_term(&mut resp.response, self.term());
         resp
     }
@@ -3833,6 +4143,117 @@ impl Peer {
         if self.check_stale_conf_ver < check_conf_ver {
             self.check_stale_conf_ver = check_conf_ver;
             self.check_stale_peers = check_peers;
+        }
+    }
+
+    pub fn update_last_leader_committed_idx(&mut self, committed_index: u64) {
+        if self.is_leader() {
+            // Ignore.
+            return;
+        }
+
+        let local_committed_index = self.get_store().commit_index();
+        if committed_index < local_committed_index {
+            debug!(
+                "stale committed index";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        } else {
+            self.last_leader_committed_idx = Some(committed_index);
+            debug!(
+                "update last committed index from leader";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        }
+    }
+
+    pub fn needs_update_last_leader_committed_idx(&self) -> bool {
+        self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
+    }
+
+    #[inline]
+    pub fn maybe_update_apply_unpersisted_log_state(&mut self, applied_index: u64) {
+        if self.min_safe_index_for_unpersisted_apply > 0
+            && self.min_safe_index_for_unpersisted_apply <= applied_index
+        {
+            if self.max_apply_unpersisted_log_limit > 0
+                && self
+                    .raft_group
+                    .raft
+                    .raft_log
+                    .max_apply_unpersisted_log_limit
+                    == 0
+            {
+                STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.inc();
+                self.enable_apply_unpersisted_log_state = true;
+            }
+            self.raft_group
+                .raft
+                .set_max_apply_unpersisted_log_limit(self.max_apply_unpersisted_log_limit);
+            self.min_safe_index_for_unpersisted_apply = 0;
+        }
+    }
+
+    #[inline]
+    pub fn disable_apply_unpersisted_log(&mut self, min_enable_index: u64) {
+        self.min_safe_index_for_unpersisted_apply =
+            std::cmp::max(self.min_safe_index_for_unpersisted_apply, min_enable_index);
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            > 0
+        {
+            self.raft_group.raft.set_max_apply_unpersisted_log_limit(0);
+        }
+        // NOTE: `max_apply_unpersisted_log_limit` can be reset in raft-rs when leader
+        // demote to follower, in this case, we should still decrease the
+        // metrics counter.
+        if self.enable_apply_unpersisted_log_state {
+            self.enable_apply_unpersisted_log_state = false;
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
+        }
+    }
+
+    #[allow(unused)]
+    // TODO: support dynamic configuration changes.
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
+        if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
+            let peers: Vec<_> = self.region().get_peers().into();
+            for p in peers {
+                if p != self.peer {
+                    self.raft_group
+                        .raft
+                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                }
+            }
+            self.raft_max_inflight_msgs = raft_max_inflight_msgs;
+        }
+        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            != self.max_apply_unpersisted_log_limit
+        {
+            if self.max_apply_unpersisted_log_limit == 0 {
+                self.disable_apply_unpersisted_log(0);
+            } else if self.is_leader() {
+                // Currently only enable unpersisted apply on leader.
+                self.maybe_update_apply_unpersisted_log_state(
+                    self.raft_group.raft.raft_log.applied,
+                );
+            }
         }
     }
 }
@@ -3922,10 +4343,7 @@ impl ReadExecutor for RaftContext {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.global.engines.kv.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                return Ok(RegionSnapshot::from_snapshot(
-                    snap,
-                    self.global.engines.kv.get_value_cache(),
-                ));
+                return Ok(RegionSnapshot::from_snapshot(snap, None));
             }
         }
         Err(Error::StaleCommand)
@@ -3989,35 +4407,22 @@ pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     Some(cmd)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ReadyStats {
-    pub messages: usize,
-    pub committed_entries: usize,
-    pub entries: usize,
-    pub read_states: usize,
-    pub has_ss: bool,
-    pub has_hs: bool,
-    pub has_snapshot: bool,
-}
+pub struct ReadyDebug<'a>(pub &'a Ready);
 
-impl ReadyStats {
-    pub fn new(ready: &Ready) -> Self {
-        let messages = ready.messages().len();
-        let committed_entries = ready.committed_entries().len();
-        let entries = ready.entries().len();
-        let read_states = ready.read_states().len();
-        let has_ss = ready.ss().is_some();
-        let has_hs = ready.hs().is_some();
-        let has_snapshot = !ready.snapshot().is_empty();
-        ReadyStats {
-            committed_entries,
-            messages,
+impl std::fmt::Display for ReadyDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ready = self.0;
+        let committed: Vec<u64> = ready.committed_entries().iter().map(|e| e.index).collect();
+        let entries: Vec<u64> = ready.entries().iter().map(|e| e.index).collect();
+        write!(
+            f,
+            "ready {}, ss: {:?}, hs: {:?}, committed: {:?}, entries: {:?}",
+            ready.number(),
+            ready.ss(),
+            ready.hs(),
+            committed,
             entries,
-            read_states,
-            has_ss,
-            has_hs,
-            has_snapshot,
-        }
+        )
     }
 }
 
@@ -4131,7 +4536,7 @@ impl<'a> PreprocessRef<'a> {
         self.peer.get_id()
     }
 
-    pub fn tag(&self) -> PeerTag {
+    fn tag(&self) -> PeerTag {
         PeerTag::new(self.store_id(), RegionIdVer::from_region(self.region))
     }
 
@@ -4204,7 +4609,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 

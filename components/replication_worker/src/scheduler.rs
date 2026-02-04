@@ -7,7 +7,7 @@ use http::{HeaderMap, HeaderValue};
 use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
-use tikv_util::{box_err, future::paired_future_callback, info};
+use tikv_util::{future::paired_future_callback, info};
 
 use crate::{CdcMsg, Error};
 
@@ -83,7 +83,7 @@ pub async fn handle_cdc_request(
     } else {
         Ok(Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body("replication worker is disabled".into())
+            .body(Body::empty())
             .unwrap())
     }
 }
@@ -167,7 +167,7 @@ impl ReplicationScheduler {
         keyspace_id: u32,
         path: &str,
     ) -> Result<Response<Body>> {
-        if let Some(changefeed_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
+        if let Some(change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             let cdc_addr = self.get_cdc_addr(keyspace_id);
             if cdc_addr.is_none() {
                 return Ok(Self::error_response(
@@ -179,7 +179,7 @@ impl ReplicationScheduler {
             let cdc_addr = cdc_addr.unwrap();
             let remove_cdc_task_uri = format!(
                 "{}://{}/api/v2/changefeeds/{}",
-                &self.scheme, &cdc_addr, changefeed_id
+                &self.scheme, &cdc_addr, change_id
             );
 
             let req = http::Request::delete(remove_cdc_task_uri)
@@ -189,7 +189,7 @@ impl ReplicationScheduler {
             let (cb, fut) = paired_future_callback();
             self.schedule(CdcMsg::RemoveTask {
                 keyspace_id,
-                changefeed_id: changefeed_id.to_string(),
+                change_feed_id: change_id.to_string(),
                 cb,
             });
             let res = fut.await.unwrap();
@@ -414,12 +414,12 @@ pub(crate) async fn get_cdc_status(
         };
         let resp_data = hyper::body::to_bytes(resp.into_body()).await?;
         let status = serde_json::from_slice::<CdcStatus>(&resp_data)
-            .map_err(|e| -> Error { box_err!("Failed to parse CDC status: {}", e) })?;
+            .map_err(|e| Error::OtherError(format!("Failed to parse CDC status: {}", e)))?;
         if status.liveness == 0 {
             return Ok(());
         }
     }
-    Err(box_err!("CDC status check timed out"))
+    Err(Error::OtherError("CDC status check timed out".to_string()))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 //! Storage configuration.
 
-use std::{cmp::max, error::Error};
+use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
@@ -35,8 +35,20 @@ const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 100;
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 
-pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
-pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+/// Percentage of total system memory used to derive the default soft & hard
+/// limits for flow-control store memory usage when no explicit limit is
+/// provided.
+pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
+
+// In tests, we've observed 1.2M entries in the TxnStatusCache. We
+// conservatively set the limit to 5M entries in total.
+// As TxnStatusCache have 128 slots by default. We round it to 5.12M.
+// This consumes at most around 300MB memory theoretically, but usually it's
+// much less as it's hard to see the capacity being used up.
+const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
+
+const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -59,6 +71,10 @@ pub struct Config {
     #[online_config(skip)]
     pub scheduler_pending_write_threshold: ReadableSize,
     #[online_config(skip)]
+    pub use_separated_scheduler_pool: bool,
+    #[online_config(skip)]
+    pub scheduler_use_tokio: bool,
+    #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
     #[online_config(skip)]
@@ -75,14 +91,22 @@ pub struct Config {
     pub enable_ttl: bool,
     #[online_config(skip)]
     pub background_error_recovery_window: ReadableDuration,
+    // Deprecated for nextgen.
     /// Interval to check TTL for all SSTs,
     pub ttl_check_poll_interval: ReadableDuration,
+    #[online_config(skip)]
+    pub txn_status_cache_capacity: usize,
+    // TODO: next-gen's flow-control parameters (for kvengine) does not
+    // support online config currently.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
+    // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
     #[online_config(submodule)]
     pub io_rate_limit: IoRateLimitConfig,
+    #[online_config(submodule)]
+    pub max_ts: MaxTsConfig,
 }
 
 impl Default for Config {
@@ -97,6 +121,8 @@ impl Default for Config {
             scheduler_low_priority_worker_pool_size: None,
             scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
+            use_separated_scheduler_pool: true,
+            scheduler_use_tokio: true,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -105,10 +131,12 @@ impl Default for Config {
             api_version: 1,
             enable_ttl: false,
             ttl_check_poll_interval: ReadableDuration::hours(12),
+            txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
+            max_ts: MaxTsConfig::default(),
         }
     }
 }
@@ -151,6 +179,8 @@ impl Config {
         }
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
+
+        self.max_ts.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
             || self.scheduler_background_worker_pool_size > max_pool_size
@@ -197,6 +227,8 @@ impl Config {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FlowControlConfig {
+    // do not support online config currently for next-gen.
+    #[online_config(skip)]
     pub enable: bool,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
@@ -218,12 +250,6 @@ pub struct FlowControlConfig {
     pub soft_region_mem_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_region_mem_limit: ReadableSize,
-    // Region level flow controls for L0 table size, defaults to 4 x LSM base_size.
-    #[online_config(skip)]
-    pub soft_region_l0table_size_limit: Option<ReadableSize>,
-    // Region level flow controls for L0 table size, defaults to 16 x LSM base_size.
-    #[online_config(skip)]
-    pub hard_region_l0table_size_limit: Option<ReadableSize>,
     // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
     // per second.
     #[online_config(skip)]
@@ -237,7 +263,7 @@ pub struct FlowControlConfig {
 impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
-            enable: false,
+            enable: true,
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -246,8 +272,6 @@ impl Default for FlowControlConfig {
             hard_store_mem_limit: None,
             soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
             hard_region_mem_limit: ReadableSize::mb(DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB),
-            soft_region_l0table_size_limit: None,
-            hard_region_l0table_size_limit: None,
             max_region_speed_limit: ReadableSize::mb(DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC),
             min_region_speed_limit: ReadableSize::mb(DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC),
         }
@@ -294,6 +318,8 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
+    // the capacity for kvengine does not support OnlineConfig currently.
+    #[online_config(skip)]
     pub capacity: Option<ReadableSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
@@ -307,9 +333,10 @@ pub struct BlockCacheConfig {
 
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
+        let total_mem = SysQuota::memory_limit_in_bytes();
         BlockCacheConfig {
             shared: true,
-            capacity: None,
+            capacity: Some(ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)),
             num_shard_bits: 6,
             strict_capacity_limit: false,
             high_pri_pool_ratio: 0.8,
@@ -409,7 +436,7 @@ impl Default for IoRateLimitConfig {
         IoRateLimitConfig {
             max_bytes_per_sec: ReadableSize::mb(0),
             mode: IoRateLimitMode::WriteOnly,
-            strict: false,
+            strict: true,
             foreground_read_priority: IoPriority::High,
             foreground_write_priority: IoPriority::High,
             flush_priority: IoPriority::High,
@@ -471,6 +498,54 @@ impl IoRateLimitConfig {
                 "storage.io-rate-limit.mode other than write-only is not supported.".into(),
             );
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct MaxTsConfig {
+    /// Maximum max_ts deviation allowed from PD TSO
+    pub max_drift: ReadableDuration,
+    /// How often to refresh the max_ts limit from PD
+    #[online_config(skip)]
+    pub cache_sync_interval: ReadableDuration,
+    pub action_on_invalid_update: String,
+}
+
+impl Default for MaxTsConfig {
+    fn default() -> Self {
+        Self {
+            max_drift: ReadableDuration::secs(60),
+            cache_sync_interval: ReadableDuration::secs(15),
+            action_on_invalid_update: DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE.to_owned(),
+        }
+    }
+}
+
+impl MaxTsConfig {
+    fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.max_drift <= self.cache_sync_interval {
+            let msg = format!(
+                "storage.max-ts.max-drift {:?} is smaller than or equal to storage.max-ts.cache-sync-interval {:?}",
+                self.max_drift, self.cache_sync_interval,
+            );
+            error!("{}", msg);
+            return Err(msg.into());
+        }
+
+        if let Err(e) = concurrency_manager::ActionOnInvalidMaxTs::try_from(
+            self.action_on_invalid_update.as_str(),
+        ) {
+            error!(
+                "storage.max-ts.action-on-invalid-update is set to an invalid value {}, \
+                change to action panic",
+                self.action_on_invalid_update,
+            );
+            return Err(e.into());
+        }
+
         Ok(())
     }
 }

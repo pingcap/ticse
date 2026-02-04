@@ -74,12 +74,15 @@ pub struct MvccTxn {
     // reading requests should be able to read the locks from the engine.
     // So these guards can be released after finishing writing.
     pub(crate) guards: Vec<KeyHandleGuard>,
-    // The `commit_ts` of current transaction will be checked with this `backup_ts`.
+    // The `commit_ts` or `min_commit_ts` of current transaction will be checked with this
+    // `backup_ts`.
     pub(crate) backup_ts: Option<TrackedBackupTs>,
-    // Used to indicate that the `backup_ts` has been checked (with `commit_ts`).
+    // Used to indicate that the `backup_ts` has been checked (with `commit_ts` or
+    // `min_commit_ts`).
     pub(crate) backup_ts_checked: bool,
-    // Used to indicate whether it is an async commit transaction. `None` if not set.
-    // Currently, it's only used for check `commit_ts` with `backup_ts`.
+    // Used to indicate whether it is an async commit transaction, which should be treated as
+    // committed once the last prewrite finished. `None` if not set. Currently, it's only used
+    // for check `commit_ts` with `backup_ts`.
     pub(crate) use_async_commit: Option<bool>,
 }
 
@@ -557,8 +560,10 @@ pub(crate) mod tests {
 
         // Rollback lock
         must_rollback(&mut engine, k, 15, false);
-        // Rollbacks of optimistic transactions needn't be protected
-        must_get_rollback_protected(&mut engine, k, 15, false);
+        // Rollbacks of optimistic transactions need to be protected
+        // TODO: Re-check how the test can be better written after refinement of
+        // `must_rollback`'s       semantics.
+        must_get_rollback_protected(&mut engine, k, 15, true);
     }
 
     #[test]
@@ -907,16 +912,20 @@ pub(crate) mod tests {
     #[test]
     fn test_collapse_prev_rollback() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
-        let (key, value) = (b"key", b"value");
+        let (key, pk, value) = (b"key", b"pk", b"value");
+
+        // Worked around the problem that `must_rollback` always protects primary lock
+        // by setting different PK.
+        // TODO: Cover primary when working on https://github.com/tikv/tikv/issues/16625
 
         // Add a Rollback whose start ts is 1.
-        must_prewrite_put(&mut engine, key, value, key, 1);
+        must_prewrite_put(&mut engine, key, value, pk, 1);
         must_rollback(&mut engine, key, 1, false);
         must_get_rollback_ts(&mut engine, key, 1);
 
         // Add a Rollback whose start ts is 2, the previous Rollback whose
         // start ts is 1 will be collapsed.
-        must_prewrite_put(&mut engine, key, value, key, 2);
+        must_prewrite_put(&mut engine, key, value, pk, 2);
         must_rollback(&mut engine, key, 2, false);
         must_get_none(&mut engine, key, 2);
         must_get_rollback_ts(&mut engine, key, 2);

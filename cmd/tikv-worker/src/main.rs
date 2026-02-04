@@ -32,6 +32,7 @@ fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
+    tikv_util::metrics::warn_if_kernel_metrics_disabled();
     tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")
@@ -234,7 +235,6 @@ fn main() {
     tikv::log_tikv_info("TiKV worker", build_timestamp);
 
     info!("config is {:?}", &config);
-    config.memory.init();
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
     info!("TiKV worker exit");
 }

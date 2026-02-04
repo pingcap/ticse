@@ -4,10 +4,9 @@ use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
-use http::{Method, StatusCode};
+use http::Method;
 use kvproto::metapb;
-use regex::Regex;
-use security::{HttpClientError, RestfulClient, SecurityManager};
+use security::{RestfulClient, SecurityManager};
 use serde::{Deserialize, Deserializer};
 use slog_global::debug;
 use tikv_util::{
@@ -18,56 +17,7 @@ use tikv_util::{
 
 use crate::Config;
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Http(HttpClientError),
-    #[error("Not found: {0}")]
-    NotFound(String),
-    #[error("PD server error: [{module}]{msg}")]
-    PdError { module: String, msg: String },
-    #[error("PD server error: {0}")]
-    PdOtherError(String),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error("Timeout error: {0}")]
-    Timeout(String),
-    #[error("Other error: {0}")]
-    Other(#[from] Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl From<HttpClientError> for Error {
-    fn from(err: HttpClientError) -> Self {
-        match err {
-            HttpClientError::Http(status, msg) => {
-                let msg = msg.trim_matches(&[' ', '\n', '\r', '"']);
-                if status == StatusCode::NOT_FOUND {
-                    Self::NotFound(msg.to_string())
-                } else if let Some(pd_err) = extract_pd_server_err(msg) {
-                    pd_err
-                } else {
-                    Self::PdOtherError(msg.to_string())
-                }
-            }
-            err => Self::Http(err),
-        }
-    }
-}
-
-fn extract_pd_server_err(msg: &str) -> Option<Error> {
-    // e.g. [PD:operator:ErrAddOperator]failed to add operator, maybe already have
-    // one
-    lazy_static::lazy_static! {
-        static ref RE: Regex =
-            Regex::new(r"^\[(?P<module>.+)\](?P<msg>.+)$").unwrap();
-    }
-    RE.captures(msg).map(|caps| Error::PdError {
-        module: caps["module"].to_string(),
-        msg: caps["msg"].to_string(),
-    })
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 const PD_CONFIG_PATH: &str = "pd/api/v1/config";
 const PD_REGIONS_STORE_PATH: &str = "pd/api/v1/regions/store";
@@ -81,10 +31,34 @@ const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
 const PD_OPERATORS_PATH: &str = "pd/api/v1/operators";
 const PD_STORES_PATH: &str = "pd/api/v1/stores";
 const PD_STORE_PATH: &str = "pd/api/v1/store";
+const PD_REGION_RULE_PATH: &str = "pd/api/v1/config/region-label/rule";
+const PD_REGION_RULE_ID_PATH: &str = "pd/api/v1/config/region-label/rules/ids";
 
 const EVICT_LEADER_SCHEDULER: &str = "evict-leader-scheduler";
 
 const TIFLASH_GROUP: &str = "tiflash";
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct RegionLabel {
+    pub key: String,
+    pub value: String,
+    pub ttl: String,
+}
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct KeyRangeRule {
+    pub start_key: String,
+    pub end_key: String,
+}
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct LabelRule {
+    pub id: String,
+    pub labels: Vec<RegionLabel>,
+    pub rule_type: String,
+    pub data: Vec<KeyRangeRule>,
+}
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -117,25 +91,44 @@ pub struct PdControl {
     client: RestfulClient,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeyspaceMetas {
+    pub keyspaces: Vec<KeyspaceMeta>,
+    pub next_page_token: String,
+}
+
 impl PdControl {
     pub fn new(config: Config, security_mgr: Arc<SecurityManager>) -> Result<Self> {
-        let mut client = RestfulClient::new("pd_control", config.endpoints, security_mgr)?;
-        // Some server errors are not retryable. Judge by PdControl itself.
-        client.set_retry_on_server_error(false);
+        let client = RestfulClient::new("pd_control", config.endpoints, security_mgr)?;
         Ok(Self { client })
     }
 
-    pub fn set_timeout(&mut self, timeout: Duration) {
-        self.client.set_timeout(timeout / 2, timeout);
+    pub async fn set_region_label_rule(&self, rule: &LabelRule) -> Result<()> {
+        let _: String = self.client.post(PD_REGION_RULE_PATH, rule).await?;
+        Ok(())
+    }
+
+    pub async fn get_region_label_rule(&self, rule_ids: Vec<String>) -> Result<Vec<LabelRule>> {
+        let body = Bytes::from(serde_json::to_vec(&rule_ids)?);
+        let resp = self
+            .client
+            .request(PD_REGION_RULE_ID_PATH, Method::GET, Some(body))
+            .await?;
+        let rules: Vec<LabelRule> = serde_json::from_slice(&resp)?;
+        Ok(rules)
+    }
+
+    pub fn set_retry_timeout(&mut self, timeout: Duration) {
+        self.client.set_retry_timeout(timeout);
     }
 
     pub async fn get_config(&self) -> Result<PdConfigFromApi> {
-        self.client.get(PD_CONFIG_PATH).await.map_err(Into::into)
+        self.client.get(PD_CONFIG_PATH).await
     }
 
     pub async fn get_store_regions(&self, store_id: u64) -> Result<RegionsInfo> {
         let query = format!("{}/{}", PD_REGIONS_STORE_PATH, store_id);
-        self.client.get(query).await.map_err(Into::into)
+        self.client.get(query).await
     }
 
     pub async fn get_keyspace_by_name(&self, keyspace_name: &str) -> Result<KeyspaceMeta> {
@@ -149,21 +142,18 @@ impl PdControl {
         });
 
         let query = format!("{PD_KEYSPACE_PATH}/{}", keyspace_name);
-        self.client.get(query).await.map_err(Into::into)
+        self.client.get(query).await
     }
 
     pub async fn create_keyspace(&self, params: CreateKeyspaceParams) -> Result<KeyspaceMeta> {
-        self.client
-            .post(PD_KEYSPACE_PATH, &params)
-            .await
-            .map_err(Into::into)
+        self.client.post(PD_KEYSPACE_PATH, &params).await
     }
 
     pub async fn get_tiflash_placement_rule_group(&self) -> Result<Option<RuleGroup>> {
         fail::fail_point!("pd_ctl::mock_no_tiflash_placement_rule_group", |_| Ok(None));
 
         let path = format!("{PD_PLACEMENT_RULE_GROUP_PATH}/{TIFLASH_GROUP}");
-        self.client.get(path).await.map_err(Into::into)
+        self.client.get(path).await
     }
 
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
@@ -227,7 +217,7 @@ impl PdControl {
         };
         let query = format!("{PD_SCHEDULERS_PATH}?status={status_str}&timestamp=1");
         match status {
-            Some(SchedulerStatus::Paused) => self.client.get(query).await.map_err(Into::into),
+            Some(SchedulerStatus::Paused) => self.client.get(query).await,
             Some(SchedulerStatus::Disabled) | None => {
                 let scheduler_names: Vec<String> = self.client.get(query).await?;
                 Ok(scheduler_names
@@ -260,7 +250,7 @@ impl PdControl {
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
     pub async fn get_operators(&self) -> Result<Vec<Operator>> {
         let query = format!("{PD_OPERATORS_PATH}?object=1");
-        self.client.get(query).await.map_err(Into::into)
+        self.client.get(query).await
     }
 
     pub async fn cancel_operator_by_region(&self, region_id: u64) -> Result<()> {
@@ -285,10 +275,7 @@ impl PdControl {
     }
 
     pub async fn get_store(&self, store_id: u64) -> Result<StoreInfo> {
-        self.client
-            .get(format!("{PD_STORE_PATH}/{store_id}"))
-            .await
-            .map_err(Into::into)
+        self.client.get(format!("{PD_STORE_PATH}/{store_id}")).await
     }
 
     pub async fn find_store_by_status_address(
@@ -325,69 +312,31 @@ impl PdControl {
             sleep_async(Duration::from_millis(500)).await;
         }
     }
-}
 
-#[cfg(feature = "testexport")]
-impl PdControl {
-    fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
-        matches!(err, HttpClientError::Timeout(_) | HttpClientError::Hyper(_))
-    }
-
-    pub async fn merge_regions_by_key(
+    /// List all keyspaces in PD.
+    pub async fn list_keyspaces(
         &self,
-        encoded_source_key: &[u8],
-        encoded_target_key: &[u8],
-        timeout: Duration,
-    ) -> Result<()> {
-        use log_wrappers::Value as LogValue;
-        use tikv_util::warn;
-
-        let is_error_retryable = |err: &Error| match err {
-            Error::Http(e) => Self::is_http_client_error_retryable(e),
-            Error::PdError { .. } => {
-                // Retry all PD errors for now. Some of them may not be retryable.
-                true
+        limit: Option<usize>,
+        next_page_token: Option<String>,
+    ) -> Result<KeyspaceMetas> {
+        let query_params = {
+            let query = String::new();
+            let mut encode = url::form_urlencoded::Serializer::new(query);
+            if let Some(token) = next_page_token {
+                encode.append_pair("next_page_token", &token);
             }
-            _ => false,
+            if let Some(l) = limit {
+                encode.append_pair("limit", &l.to_string());
+            }
+            encode.finish()
         };
-
-        let start = Instant::now_coarse();
-        while start.saturating_elapsed() < timeout {
-            let Some(source_region) = self.get_region(encoded_source_key).await? else {
-                warn!("source region not found"; "key" => LogValue::key(encoded_source_key));
-                sleep_async(Duration::from_millis(200)).await;
-                continue;
-            };
-            let Some(target_region) = self.get_region(encoded_target_key).await? else {
-                warn!("target region not found"; "key" => LogValue::key(encoded_target_key));
-                sleep_async(Duration::from_millis(200)).await;
-                continue;
-            };
-
-            if source_region.id == target_region.id {
-                return Ok(());
-            }
-
-            if let Err(err) = self.merge_regions(source_region.id, target_region.id).await {
-                if is_error_retryable(&err) {
-                    warn!("merge_regions_by_key: retry for error: {:?}", err);
-                    sleep_async(Duration::from_millis(200)).await;
-                    continue;
-                }
-                return Err(err);
-            }
-            sleep_async(Duration::from_millis(500)).await;
-        }
-        let msg = format!(
-            "merge regions timeout: {} -> {}",
-            LogValue::key(encoded_source_key),
-            LogValue::key(encoded_target_key)
-        );
-        Err(Error::Timeout(msg))
+        self.client
+            .get(format!("{PD_KEYSPACE_PATH}?{}", query_params))
+            .await
     }
 }
 
-#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default)]
 pub struct KeyspaceMeta {
     pub id: u32,
@@ -733,19 +682,53 @@ mod tests {
         assert_eq!(op.kind(), vec![OpKind::OpAdmin, OpKind::OpReplica]);
     }
 
-    #[test]
-    fn test_extract_pd_server_err() {
-        let msg = "[PD:operator:ErrAddOperator]failed to add operator, maybe already have one";
-        let err = extract_pd_server_err(msg).unwrap();
-        match err {
-            Error::PdError { module, msg } => {
-                assert_eq!(module, "PD:operator:ErrAddOperator");
-                assert_eq!(msg, "failed to add operator, maybe already have one");
-            }
-            _ => panic!("expected PdError"),
-        }
+    #[tokio::test]
+    #[ignore = "this requires a PD server running on localhost:2379"]
+    async fn test_list_keyspaces() {
+        let ctl = PdControl::new(Default::default(), Default::default()).unwrap();
 
-        let msg = "some other error message";
-        assert!(extract_pd_server_err(msg).is_none());
+        let current_keyspaces = ctl.list_keyspaces(Some(10), None).await.unwrap().keyspaces;
+        let keyspaces = if current_keyspaces.len() < 10 {
+            let keyspaces = (0..10).map(|_| {
+                ctl.create_keyspace(CreateKeyspaceParams {
+                    name: format!("ks-{}", rand::random::<u64>()),
+                    ..Default::default()
+                })
+            });
+            futures::future::try_join_all(keyspaces).await.unwrap()
+        } else {
+            current_keyspaces
+        };
+
+        let first_page = ctl.list_keyspaces(Some(5), None).await.unwrap();
+        assert!(!first_page.keyspaces.is_empty());
+        assert_eq!(first_page.keyspaces.len(), 5, "{:?}", first_page);
+        assert!(!first_page.next_page_token.is_empty());
+
+        let second_page = ctl
+            .list_keyspaces(Some(100), Some(first_page.next_page_token))
+            .await
+            .unwrap();
+        assert!(!second_page.keyspaces.is_empty());
+        assert!(second_page.keyspaces.len() > 5);
+        assert!(second_page.next_page_token.is_empty());
+        // Check that all keyspaces are listed.
+
+        let mut all_keyspaces = first_page.keyspaces;
+        all_keyspaces.extend(second_page.keyspaces);
+        assert!(
+            keyspaces
+                .iter()
+                .all(|k| { all_keyspaces.iter().any(|ks| ks.name == k.name) })
+        );
+
+        let whole_page = ctl.list_keyspaces(None, None).await.unwrap();
+        assert!(!whole_page.keyspaces.is_empty());
+        assert!(whole_page.keyspaces.len() > keyspaces.len());
+        assert!(
+            keyspaces
+                .iter()
+                .all(|k| { whole_page.keyspaces.iter().any(|ks| ks.name == k.name) })
+        );
     }
 }

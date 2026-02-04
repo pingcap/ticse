@@ -14,7 +14,7 @@
 use std::{
     cmp,
     collections::HashMap,
-    convert::TryFrom,
+    convert::{TryFrom, TryInto},
     env, fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -28,9 +28,13 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use backup_stream::{
+    config::BackupStreamConfigManager,
+    metadata::{ConnectionConfig, LazyEtcdClient},
+    observer::BackupStreamObserver,
+};
 use causal_ts::CausalTsProviderImpl;
-use cdc::{CdcConfigManager, MemoryQuota};
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER};
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
 use engine_rocks::{
     from_rocks_compression_type,
@@ -51,9 +55,9 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
 use kvproto::{
-    brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
-    debugpb::create_debug, import_sstpb::create_import_sst, kvrpcpb::ApiVersion,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    brpb::create_backup, deadlock::create_deadlock, debugpb::create_debug,
+    import_sstpb::create_import_sst, kvrpcpb::ApiVersion, logbackuppb::create_log_backup,
+    recoverdatapb::create_recover_data, resource_usage_agent::create_resource_metering_pub_sub,
 };
 use pd_client::{PdClient, RpcClient};
 use raft_log_engine::RaftLogEngine;
@@ -76,9 +80,11 @@ use raftstore::{
     RaftRouterCompactedEventSender,
 };
 use security::SecurityManager;
+use snap_recovery::RecoveryService;
 use tikv::{
     config::{ConfigController, DbConfigManger, DbType, LogConfigManager, TikvConfig},
     coprocessor::{self, MEMTRACE_ROOT as MEMTRACE_COPROCESSOR},
+    coprocessor_v2,
     import::{ImportSstService, SstImporter},
     read_pool::{build_yatp_read_pool, ReadPool, ReadPoolConfigManager},
     server::{
@@ -96,7 +102,6 @@ use tikv::{
     },
     storage::{
         self,
-        config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{EngineFlowController, FlowController},
         Engine,
@@ -157,6 +162,7 @@ fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(config: TikvConfig) {
     tikv.register_services();
     tikv.init_metrics_flusher(fetcher, engines_info);
     tikv.init_storage_stats_task(engines);
+    tikv.init_max_ts_updater();
     tikv.run_server(server_config);
     tikv.run_status_server();
     tikv.init_quota_tuning_task(tikv.quota_limiter.clone());
@@ -231,6 +237,7 @@ struct TikvServer<ER: RaftEngine> {
     quota_limiter: Arc<QuotaLimiter>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for rawkv apiv2
     tablet_factory: Option<Arc<dyn TabletFactory<RocksEngine> + Send + Sync>>,
+    br_snap_recovery_mode: bool, // use for br snapshot recovery
 }
 
 struct TikvEngines<EK: KvEngine, ER: RaftEngine> {
@@ -244,9 +251,10 @@ struct Servers<EK: KvEngine, ER: RaftEngine> {
     server: LocalServer<EK, ER>,
     node: Node<RpcClient, EK, ER>,
     importer: Arc<SstImporter>,
-    cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
-    cdc_memory_quota: MemoryQuota,
+    // cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
+    // cdc_memory_quota: MemoryQuota,
     rsmeter_pubsub_service: resource_metering::PubSubService,
+    backup_stream_scheduler: Option<tikv_util::worker::Scheduler<backup_stream::Task>>,
 }
 
 type LocalServer<EK, ER> = Server<resolve::PdStoreAddrResolver, LocalRaftKv<EK, ER>>;
@@ -273,6 +281,30 @@ where
         );
         let pd_client =
             Self::connect_to_pd_cluster(&mut config, env.clone(), Arc::clone(&security_mgr));
+        // check if TiKV need to run in snapshot recovery mode
+        let is_recovering_marked = match pd_client.is_recovering_marked() {
+            Err(e) => {
+                warn!(
+                    "failed to get recovery mode from PD";
+                    "error" => ?e,
+                );
+                false
+            }
+            Ok(marked) => marked,
+        };
+
+        if is_recovering_marked {
+            // Run a TiKV server in recovery modeß
+            info!("TiKV running in Snapshot Recovery Mode");
+            snap_recovery::init_cluster::enter_snap_recovery_mode(&mut config);
+            // connect_to_pd_cluster retreived the cluster id from pd
+            let cluster_id = config.server.cluster_id;
+            snap_recovery::init_cluster::start_recovery(
+                config.clone(),
+                cluster_id,
+                pd_client.clone(),
+            );
+        }
 
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
@@ -281,7 +313,9 @@ where
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let (router, system) = fsm::create_raft_batch_system(&config.raft_store);
+        let (router, system) = fsm::create_raft_batch_system(
+            &TikvConfig::compatible_adjust_to_raftstore(&config.raft_store),
+        );
 
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new("background")
@@ -296,7 +330,20 @@ where
 
         // Initialize concurrency manager
         let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
-        let concurrency_manager = ConcurrencyManager::new(latest_ts);
+        let concurrency_manager = ConcurrencyManager::new_with_config(
+            latest_ts,
+            (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
+            config
+                .storage
+                .max_ts
+                .action_on_invalid_update
+                .as_str()
+                .try_into()
+                .unwrap(),
+            Some(pd_client.clone()),
+            config.storage.max_ts.max_drift.0,
+            config.storage.check_backup_ts,
+        );
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
@@ -313,7 +360,7 @@ where
         let mut causal_ts_provider = None;
         if let ApiVersion::V2 = F::TAG {
             let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
+                pd_client.clone() as Arc<dyn PdClient>,
                 config.causal_ts.renew_interval.0,
                 config.causal_ts.alloc_ahead_buffer.0,
                 config.causal_ts.renew_batch_min_size,
@@ -357,6 +404,7 @@ where
             quota_limiter,
             causal_ts_provider,
             tablet_factory: None,
+            br_snap_recovery_mode: is_recovering_marked,
         }
     }
 
@@ -603,6 +651,7 @@ where
                 ),
             ),
             engines.kv.clone(),
+            Some(self.region_info_accessor.clone()),
             self.region_info_accessor.region_leaders(),
         );
 
@@ -642,7 +691,6 @@ where
         )));
         let mut gc_worker = self.init_gc_worker();
         let mut ttl_checker = Box::new(LazyWorker::new("ttl-checker"));
-        let ttl_scheduler = ttl_checker.scheduler();
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
@@ -656,15 +704,16 @@ where
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
 
         // Create cdc.
-        let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-        let cdc_scheduler = cdc_worker.scheduler();
-        let txn_extra_scheduler = cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone());
+        // let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
+        // let cdc_scheduler = cdc_worker.scheduler();
+        // let txn_extra_scheduler =
+        // cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone());
 
-        self.engines
-            .as_mut()
-            .unwrap()
-            .engine
-            .set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+        // self.engines
+        //     .as_mut()
+        //     .unwrap()
+        //     .engine
+        //     .set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
@@ -704,11 +753,12 @@ where
             Builder::new_multi_thread()
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
-                .after_start_wrapper(move || {
-                    tikv_alloc::add_thread_memory_accessor();
-                    tikv_util::thread_group::set_properties(props.clone());
-                })
-                .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)
+                .with_sys_and_custom_hooks(
+                    move || {
+                        tikv_util::thread_group::set_properties(props.clone());
+                    },
+                    || {},
+                )
                 .build()
                 .unwrap(),
         );
@@ -756,7 +806,8 @@ where
         let storage = create_raft_storage::<_, _, _, F, _>(
             engines.engine.clone(),
             &self.config.storage,
-            storage_read_pool_handle,
+            storage_read_pool_handle.clone(),
+            tikv::storage::txn::SchedulerPool::Merged(storage_read_pool_handle),
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
@@ -768,16 +819,6 @@ where
             self.causal_ts_provider.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
-        cfg_controller.register(
-            tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
-                self.tablet_factory.as_ref().unwrap().clone(),
-                self.config.storage.block_cache.shared,
-                ttl_scheduler,
-                flow_controller,
-                storage.get_scheduler(),
-            )),
-        );
 
         let (resolver, state) = resolve::new_resolver(
             self.pd_client.clone(),
@@ -824,48 +865,44 @@ where
             cop_read_pools.handle()
         };
 
-        let mut unified_read_pool_scale_receiver = None;
         if self.config.readpool.is_unified_pool_enabled() {
-            let (unified_read_pool_scale_notifier, rx) = mpsc::sync_channel(10);
             cfg_controller.register(
                 tikv::config::Module::Readpool,
                 Box::new(ReadPoolConfigManager::new(
                     unified_read_pool.as_ref().unwrap().handle(),
-                    unified_read_pool_scale_notifier,
                     &self.background_worker,
                     self.config.readpool.unified.max_thread_count,
                     self.config.readpool.unified.auto_adjust_pool_size,
                 )),
             );
-            unified_read_pool_scale_receiver = Some(rx);
         }
 
         // Register cdc.
-        let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone());
-        cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-        // Register cdc config manager.
-        cfg_controller.register(
-            tikv::config::Module::Cdc,
-            Box::new(CdcConfigManager(cdc_worker.scheduler())),
-        );
+        // let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(),
+        // cdc_memory_quota.clone()); cdc_ob.register_to(self.coprocessor_host.
+        // as_mut().unwrap()); // Register cdc config manager.
+        // cfg_controller.register(
+        //     tikv::config::Module::Cdc,
+        //     Box::new(CdcConfigManager(cdc_worker.scheduler())),
+        // );
 
         // Create resolved ts worker
-        let rts_worker = if self.config.resolved_ts.enable {
-            let worker = Box::new(LazyWorker::new("resolved-ts"));
-            // Register the resolved ts observer
-            let resolved_ts_ob = resolved_ts::Observer::new(worker.scheduler());
-            resolved_ts_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register config manager for resolved ts worker
-            cfg_controller.register(
-                tikv::config::Module::ResolvedTs,
-                Box::new(resolved_ts::ResolvedTsConfigManager::new(
-                    worker.scheduler(),
-                )),
-            );
-            Some(worker)
-        } else {
-            None
-        };
+        // let rts_worker = if self.config.resolved_ts.enable {
+        //     let worker = Box::new(LazyWorker::new("resolved-ts"));
+        //     // Register the resolved ts observer
+        //     let resolved_ts_ob = resolved_ts::Observer::new(worker.scheduler());
+        //     resolved_ts_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+        //     // Register config manager for resolved ts worker
+        //     cfg_controller.register(
+        //         tikv::config::Module::ResolvedTs,
+        //         Box::new(resolved_ts::ResolvedTsConfigManager::new(
+        //             worker.scheduler(),
+        //         )),
+        //     );
+        //     Some(worker)
+        // } else {
+        //     None
+        // };
 
         let check_leader_runner = CheckLeaderRunner::new(
             engines.store_meta.clone(),
@@ -881,11 +918,14 @@ where
             .raft_store
             .validate(
                 self.config.coprocessor.region_split_size,
+                self.config.coprocessor.region_split_keys,
                 self.config.coprocessor.enable_region_bucket,
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
+        let raft_store = Arc::new(VersionTrack::new(
+            TikvConfig::compatible_adjust_to_raftstore(&self.config.raft_store),
+        ));
         let health_service = HealthService::default();
         let mut node = Node::new(
             self.system.take().unwrap(),
@@ -902,21 +942,26 @@ where
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
 
         self.snap_mgr = Some(snap_mgr.clone());
+
+        let copr = coprocessor::Endpoint::new(
+            &server_config.value(),
+            cop_read_pool_handle,
+            self.concurrency_manager.clone(),
+            resource_tag_factory,
+            Arc::clone(&self.quota_limiter),
+            None,
+            self.security_mgr.clone(),
+        );
+        let copr_cfg_mgr = copr.config_manager();
+
         // Create server
         let server = Server::new(
             node.id(),
             &server_config,
             &self.security_mgr,
             storage,
-            coprocessor::Endpoint::new(
-                &server_config.value(),
-                cop_read_pool_handle,
-                self.concurrency_manager.clone(),
-                resource_tag_factory,
-                Arc::clone(&self.quota_limiter),
-                None,
-                self.security_mgr.clone(),
-            ),
+            copr,
+            coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.resolver.clone().unwrap(),
             snap_mgr.clone(),
             gc_worker.clone(),
@@ -930,11 +975,58 @@ where
         cfg_controller.register(
             tikv::config::Module::Server,
             Box::new(ServerConfigManager::new(
-                server.get_snap_worker_scheduler(),
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                copr_cfg_mgr,
             )),
         );
+
+        // Start backup stream
+        let backup_stream_scheduler = if self.config.backup_stream.enable {
+            // Create backup stream.
+            let mut backup_stream_worker = Box::new(LazyWorker::new("backup-stream"));
+            let backup_stream_scheduler = backup_stream_worker.scheduler();
+
+            // Register backup-stream observer.
+            let backup_stream_ob = BackupStreamObserver::new(backup_stream_scheduler.clone());
+            backup_stream_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register config manager.
+            cfg_controller.register(
+                tikv::config::Module::BackupStream,
+                Box::new(BackupStreamConfigManager(backup_stream_worker.scheduler())),
+            );
+
+            let etcd_cli = LazyEtcdClient::new(
+                self.config.pd.endpoints.as_slice(),
+                ConnectionConfig {
+                    keep_alive_interval: self.config.server.grpc_keepalive_time.0,
+                    keep_alive_timeout: self.config.server.grpc_keepalive_timeout.0,
+                    tls: self
+                        .security_mgr
+                        .client_suite()
+                        .map_err(|err| {
+                            warn!("Failed to load client TLS suite, ignoring TLS config."; "err" => %err);
+                        })
+                        .ok(),
+                },
+            );
+            let backup_stream_endpoint = backup_stream::Endpoint::new(
+                node.id(),
+                etcd_cli,
+                self.config.backup_stream.clone(),
+                backup_stream_scheduler.clone(),
+                backup_stream_ob,
+                self.region_info_accessor.clone(),
+                self.router.clone(),
+                self.pd_client.clone(),
+                self.concurrency_manager.clone(),
+            );
+            backup_stream_worker.start(backup_stream_endpoint);
+            self.to_stop.push(backup_stream_worker);
+            Some(backup_stream_scheduler)
+        } else {
+            None
+        };
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -982,7 +1074,7 @@ where
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
-            unified_read_pool_scale_receiver,
+            None,
         );
 
         // `ConsistencyCheckObserver` must be registered before `Node::start`.
@@ -1043,41 +1135,41 @@ where
         }
 
         // Start CDC.
-        let cdc_memory_quota = MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _);
-        let cdc_endpoint = cdc::Endpoint::new(
-            self.config.server.cluster_id,
-            &self.config.cdc,
-            self.config.storage.api_version(),
-            self.pd_client.clone(),
-            cdc_scheduler.clone(),
-            self.router.clone(),
-            self.engines.as_ref().unwrap().engines.kv.clone(),
-            cdc_ob,
-            engines.store_meta.clone(),
-            self.concurrency_manager.clone(),
-            server.env(),
-            self.security_mgr.clone(),
-            cdc_memory_quota.clone(),
-            self.causal_ts_provider.clone(),
-        );
-        cdc_worker.start_with_timer(cdc_endpoint);
-        self.to_stop.push(cdc_worker);
+        // let cdc_memory_quota = MemoryQuota::new(self.config.cdc.sink_memory_quota.0
+        // as _); let cdc_endpoint = cdc::Endpoint::new(
+        //     self.config.server.cluster_id,
+        //     &self.config.cdc,
+        //     self.config.storage.api_version(),
+        //     self.pd_client.clone(),
+        //     cdc_scheduler.clone(),
+        //     self.router.clone(),
+        //     self.engines.as_ref().unwrap().engines.kv.clone(),
+        //     cdc_ob,
+        //     engines.store_meta.clone(),
+        //     self.concurrency_manager.clone(),
+        //     server.env(),
+        //     self.security_mgr.clone(),
+        //     cdc_memory_quota.clone(),
+        //     self.causal_ts_provider.clone(),
+        // );
+        // cdc_worker.start_with_timer(cdc_endpoint);
+        // self.to_stop.push(cdc_worker);
 
         // Start resolved ts
-        if let Some(mut rts_worker) = rts_worker {
-            let rts_endpoint = resolved_ts::Endpoint::new(
-                &self.config.resolved_ts,
-                rts_worker.scheduler(),
-                self.router.clone(),
-                engines.store_meta.clone(),
-                self.pd_client.clone(),
-                self.concurrency_manager.clone(),
-                server.env(),
-                self.security_mgr.clone(),
-            );
-            rts_worker.start_with_timer(rts_endpoint);
-            self.to_stop.push(rts_worker);
-        }
+        // if let Some(mut rts_worker) = rts_worker {
+        //     let rts_endpoint = resolved_ts::Endpoint::new(
+        //         &self.config.resolved_ts,
+        //         rts_worker.scheduler(),
+        //         self.router.clone(),
+        //         engines.store_meta.clone(),
+        //         self.pd_client.clone(),
+        //         self.concurrency_manager.clone(),
+        //         server.env(),
+        //         self.security_mgr.clone(),
+        //     );
+        //     rts_worker.start_with_timer(rts_endpoint);
+        //     self.to_stop.push(rts_worker);
+        // }
 
         cfg_controller.register(
             tikv::config::Module::Raftstore,
@@ -1092,12 +1184,34 @@ where
             server,
             node,
             importer,
-            cdc_scheduler,
-            cdc_memory_quota,
+            // cdc_scheduler,
+            // cdc_memory_quota,
             rsmeter_pubsub_service,
+            backup_stream_scheduler,
         });
 
         server_config
+    }
+
+    fn init_max_ts_updater(&self) {
+        let cm = self.concurrency_manager.clone();
+        let pd_client = self.pd_client.clone();
+
+        let max_ts_sync_interval = self.config.storage.max_ts.cache_sync_interval.into();
+        self.background_worker
+            .spawn_interval_async_task(max_ts_sync_interval, move || {
+                let cm = cm.clone();
+                let pd_client = pd_client.clone();
+
+                async move {
+                    let pd_tso = pd_client.get_tso().await;
+                    if let Ok(ts) = pd_tso {
+                        cm.set_max_ts_limit(ts);
+                    } else {
+                        warn!("failed to get tso from pd in background, the max_ts validity check could be skipped");
+                    }
+                }
+            });
     }
 
     fn register_services(&mut self) {
@@ -1197,17 +1311,17 @@ where
         );
         backup_worker.start(backup_endpoint);
 
-        let cdc_service = cdc::Service::new(
-            servers.cdc_scheduler.clone(),
-            servers.cdc_memory_quota.clone(),
-        );
-        if servers
-            .server
-            .register_service(create_change_data(cdc_service))
-            .is_some()
-        {
-            fatal!("failed to register cdc service");
-        }
+        // let cdc_service = cdc::Service::new(
+        //     servers.cdc_scheduler.clone(),
+        //     servers.cdc_memory_quota.clone(),
+        // );
+        // if servers
+        //     .server
+        //     .register_service(create_change_data(cdc_service))
+        //     .is_some()
+        // {
+        //     fatal!("failed to register cdc service");
+        // }
         if servers
             .server
             .register_service(create_resource_metering_pub_sub(
@@ -1216,6 +1330,31 @@ where
             .is_some()
         {
             warn!("failed to register resource metering pubsub service");
+        }
+
+        if let Some(sched) = servers.backup_stream_scheduler.take() {
+            let pitr_service = backup_stream::Service::new(sched);
+            if servers
+                .server
+                .register_service(create_log_backup(pitr_service))
+                .is_some()
+            {
+                fatal!("failed to register log backup service");
+            }
+        }
+
+        // the present tikv in recovery mode, start recovery service
+        if self.br_snap_recovery_mode {
+            let recovery_service =
+                RecoveryService::new(engines.engines.clone(), self.router.clone());
+
+            if servers
+                .server
+                .register_service(create_recover_data(recovery_service))
+                .is_some()
+            {
+                fatal!("failed to register recovery service");
+            }
         }
     }
 

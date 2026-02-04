@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::FileExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -16,18 +16,15 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
-use quick_cache::sync::{Cache, GuardResult};
-use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableDuration},
-    sys::SysQuota,
-};
+use quick_cache::sync::Cache;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use crate::{
     ia::{
         manager::{IaManagerOptions, QueueOptions},
         types::SegmentHandle,
     },
-    table::{file::LocalFile, get_local_dir, Error, Result},
+    table::{file::LocalFile, Error, Result},
     IoContext,
 };
 
@@ -37,7 +34,7 @@ pub const TEMPORARY_FILE_SUFFIX: &str = "tmp";
 #[async_trait]
 pub trait LocalStore: Send + Sync {
     /// Return the path of store. Will be `None` when it's in memory.
-    fn main_paths(&self) -> &[PathBuf];
+    fn path(&self) -> Option<&Path>;
 
     fn init(&self) -> Result<()>;
 
@@ -57,9 +54,9 @@ pub trait LocalStore: Send + Sync {
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>>;
 }
 
-pub fn new_local_store(paths: Vec<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
-    if !paths.is_empty() {
-        Arc::new(LocalFileStore::new(paths, fd_cache_capacity)) as _
+pub fn new_local_store(path: Option<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
+    if let Some(path) = path {
+        Arc::new(LocalFileStore::new(path, fd_cache_capacity)) as _
     } else {
         Arc::new(LocalMemoryStore::default()) as _
     }
@@ -92,29 +89,27 @@ macro_rules! try_some {
 }
 
 pub struct LocalFileStore {
-    dirs: Vec<PathBuf>,
+    dir: PathBuf,
     fd_cache: Arc<Cache<String, Arc<std::fs::File>>>,
 }
 
 impl LocalFileStore {
-    pub fn new(dirs: Vec<PathBuf>, fd_cache_capacity: usize) -> Self {
+    pub fn new(dir: PathBuf, fd_cache_capacity: usize) -> Self {
         let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
-        Self { dirs, fd_cache }
+        Self { dir, fd_cache }
     }
 
     fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
-        let dir = get_local_dir(&self.dirs, file_id);
-        let f = match self.fd_cache.get_value_or_guard(key, None) {
-            GuardResult::Value(file) => file,
-            GuardResult::Guard(placeholder) => {
-                let path = dir.join(key);
-                debug!("FileDataStore.open_file cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
-                let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
-                let arc_f = Arc::new(f);
-                let _ = placeholder.insert(arc_f.clone());
-                arc_f
-            }
-            GuardResult::Timeout => unreachable!(),
+        let f = if let Some(f) = self.fd_cache.get(key) {
+            debug!("FileDataStore.open_file cache hit"; "file_id" => file_id, "key" => key);
+            f.clone()
+        } else {
+            let path = self.dir.join(key);
+            debug!("FileDataStore.open_file cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+            let arc_f = Arc::new(f);
+            self.fd_cache.insert(key.to_owned(), arc_f.clone());
+            arc_f
         };
         Ok(Some(f))
     }
@@ -122,36 +117,28 @@ impl LocalFileStore {
 
 #[async_trait]
 impl LocalStore for LocalFileStore {
-    fn main_paths(&self) -> &[PathBuf] {
-        &self.dirs
+    fn path(&self) -> Option<&Path> {
+        Some(&self.dir)
     }
 
     fn init(&self) -> Result<()> {
-        for dir in &self.dirs {
-            fs::create_dir_all(dir).table_ctx(0, format!("create_dir.{:?}", dir))?;
-        }
-        Ok(())
+        fs::create_dir_all(&self.dir).table_ctx(0, format!("create_dir.{:?}", self.dir))
     }
 
     fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        let entries = fs::read_dir(&self.dir).table_ctx(0, format!("read_dir.{:?}", self.dir))?;
         let mut map = HashMap::new();
-        for dir in &self.dirs {
-            if !dir.is_dir() {
-                return Err(Error::Io(format!("not a directory: {:?}", dir)));
-            }
-            let entries = fs::read_dir(dir).table_ctx(0, format!("read_dir.{:?}", dir))?;
-            for entry in entries {
-                let entry = entry.table_ctx(0, "entry")?;
-                let path = entry.path();
-                if path.is_file() {
-                    let key = path.file_name().unwrap().to_string_lossy().into_owned();
-                    let suffix = path
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    map.entry(suffix).or_insert_with(Vec::new).push(key);
-                }
+        for entry in entries {
+            let entry = entry.table_ctx(0, "entry")?;
+            let path = entry.path();
+            if path.is_file() {
+                let key = path.file_name().unwrap().to_string_lossy().into_owned();
+                let suffix = path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                map.entry(suffix).or_insert_with(Vec::new).push(key);
             }
         }
         Ok(map)
@@ -168,8 +155,7 @@ impl LocalStore for LocalFileStore {
             TMP_ID.fetch_add(1, Relaxed),
             TEMPORARY_FILE_SUFFIX
         );
-        let dir = get_local_dir(&self.dirs, file_id);
-        let tmp_path = dir.join(tmp_filename);
+        let tmp_path = self.dir.join(tmp_filename);
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
         f.write_all(&data)
@@ -177,7 +163,7 @@ impl LocalStore for LocalFileStore {
         f.sync_data()
             .table_ctx(file_id, format!("sync_tmp.{key}"))?;
 
-        let path = dir.join(key);
+        let path = self.dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
@@ -198,8 +184,7 @@ impl LocalStore for LocalFileStore {
     }
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
-        let dir = get_local_dir(&self.dirs, file_id);
-        let path = dir.join(key);
+        let path = self.dir.join(key);
         self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
@@ -207,8 +192,7 @@ impl LocalStore for LocalFileStore {
 
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>> {
         let f = try_some!(self.open_file(file_id, key)?);
-        let dir = get_local_dir(&self.dirs, file_id);
-        let path = dir.join(key);
+        let path = self.dir.join(key);
         let local_file = LocalFile::from_file(file_id, path, f)?;
         Ok(Some(local_file.into()))
     }
@@ -240,8 +224,8 @@ impl LocalMemoryStore {
 
 #[async_trait]
 impl LocalStore for LocalMemoryStore {
-    fn main_paths(&self) -> &[PathBuf] {
-        &[]
+    fn path(&self) -> Option<&Path> {
+        None
     }
 
     fn init(&self) -> Result<()> {
@@ -289,18 +273,14 @@ impl LocalStore for LocalMemoryStore {
 
 const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
-const IA_DFS_CONCURRENCY_DEF: usize = 512;
-const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 192;
+const IA_DFS_CONCURRENCY_DEF: usize = 64;
+const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 20;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
-
-const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(3);
-
-const AUTO_IA_CHECK_INTERVAL_DEF: Duration = Duration::from_secs(60 * 60); // 1 hour
 
 pub enum IaCapacity {
     Manual {
@@ -311,7 +291,7 @@ pub enum IaCapacity {
     /// Small queue in memory & main queue in disk.
     MemoryAndDiskCap(
         AbsoluteOrPercentSize, // mem_cap
-        Vec<PathBuf>,          // local_dirs
+        PathBuf,
         AbsoluteOrPercentSize, // disk_cap
     ),
 }
@@ -334,26 +314,20 @@ impl IaCapacity {
             }
             IaCapacity::MemoryCap(cap) => {
                 let mem_cap = cap.as_memory_size() as i64;
-                options.small_queue.paths = vec![];
+                options.small_queue.path = None;
                 options.small_queue.cap = mem_cap / MAIN_QUEUE_CAPACITY_FACTOR;
-                options.main_queue.paths = vec![];
+                options.main_queue.path = None;
                 options.main_queue.cap = mem_cap - options.small_queue.cap;
             }
-            IaCapacity::MemoryAndDiskCap(mem_cap, local_dirs, disk_cap) => {
+            IaCapacity::MemoryAndDiskCap(mem_cap, local_dir, disk_cap) => {
                 let mem_cap = mem_cap.as_memory_size();
-                options.small_queue.paths = vec![];
+                options.small_queue.path = None;
                 options.small_queue.cap = mem_cap as i64;
-                for local_dir in &local_dirs {
-                    if !local_dir.exists() {
-                        fs::create_dir_all(local_dir).map_err(|err| {
-                            Error::Io(format!("create dir {:?} failed: {err:?}", local_dir))
-                        })?;
-                    }
-                }
+
                 let disk_cap = disk_cap
-                    .as_disks_size(&local_dirs)
-                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
-                options.main_queue.paths = local_dirs;
+                    .as_disk_size(&local_dir)
+                    .map_err(|err| Error::Io(format!("get disk capacity failed: {err:?}")))?;
+                options.main_queue.path = Some(local_dir);
                 options.main_queue.cap = disk_cap as i64;
             }
         }
@@ -367,17 +341,15 @@ impl IaCapacity {
                 small_queue,
                 main_queue,
             } => {
-                for path in &mut small_queue.paths {
+                if let Some(ref mut path) = small_queue.path {
                     *path = parent.join(&path);
                 }
-                for path in &mut main_queue.paths {
+                if let Some(ref mut path) = main_queue.path {
                     *path = parent.join(&path);
                 }
             }
-            IaCapacity::MemoryAndDiskCap(_, dirs, _) => {
-                for dir in dirs {
-                    *dir = parent.join(&dir);
-                }
+            IaCapacity::MemoryAndDiskCap(_, dir, _) => {
+                *dir = parent.join(&dir);
             }
             IaCapacity::MemoryCap(..) => {}
         }
@@ -395,10 +367,6 @@ pub struct IaManagerOptionsBuilder {
     table_meta_mtime_interval: Option<Duration>,
     dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
-
-    disable_sync_read: bool,
-    sync_read_concurrency: Option<usize>,
-    sync_read_timeout: Option<Duration>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -443,19 +411,6 @@ impl IaManagerOptionsBuilder {
         self
     }
 
-    pub fn sync_read(mut self, disable: bool, concurrency: usize, timeout: Duration) -> Self {
-        self.disable_sync_read = disable;
-        self.sync_read_concurrency = Some(concurrency);
-        self.sync_read_timeout = Some(timeout);
-        self
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn disable_sync_read(mut self) -> Self {
-        self.disable_sync_read = true;
-        self
-    }
-
     pub fn build(mut self) -> Result<IaManagerOptions> {
         let segment_size = self.segment_size.unwrap_or(IA_SEGMENT_SIZE_DEF);
         let freq_update_interval = self
@@ -484,11 +439,6 @@ impl IaManagerOptionsBuilder {
             table_meta_mtime_interval,
             dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio,
-            disable_sync_read: self.disable_sync_read,
-            sync_read_concurrency: self
-                .sync_read_concurrency
-                .unwrap_or_else(|| SysQuota::cpu_cores_quota() as usize / 2),
-            sync_read_timeout: self.sync_read_timeout.unwrap_or(SYNC_READ_TIMEOUT),
         };
         let cap = self.capacity.take().unwrap_or_default();
         cap.build_options(&mut options)?;
@@ -513,10 +463,7 @@ pub struct IaConfig {
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
 
-    pub disable_sync_read: bool,
-    pub sync_read_timeout: ReadableDuration,
     pub force_ia: bool,
-    pub auto_ia_check_interval: ReadableDuration,
 }
 
 impl Default for IaConfig {
@@ -532,22 +479,14 @@ impl Default for IaConfig {
             table_meta_mtime_interval: ReadableDuration(IA_TABLE_META_MTIME_INTERVAL_DEF),
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
-            disable_sync_read: false,
-            sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
-            auto_ia_check_interval: ReadableDuration(AUTO_IA_CHECK_INTERVAL_DEF),
         }
     }
 }
 
 impl IaConfig {
-    pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
-        let sync_read_concurrency = if self.disable_sync_read {
-            0
-        } else {
-            SysQuota::cpu_cores_quota() as usize / 2
-        };
+    pub fn to_manager_options(&self, data_path: PathBuf) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_path, self.disk_cap);
         IaManagerOptionsBuilder::default()
             .capacity(cap)
             .segment_size(self.segment_size)
@@ -557,11 +496,6 @@ impl IaConfig {
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
-            .sync_read(
-                self.disable_sync_read,
-                sync_read_concurrency,
-                self.sync_read_timeout.0,
-            )
             .build()
     }
 
@@ -584,12 +518,12 @@ pub mod test_util {
     };
 
     #[cfg(feature = "debug-trace-ia-segments")]
-    fn dump_segment_action_history(ident: FileSegmentIdent) -> Vec<SegmentAction> {
+    fn dump_segment_action_history(ident: &FileSegmentIdent) -> Vec<SegmentAction> {
         crate::ia::debug::dump_segment_action_history(ident)
     }
 
     #[cfg(not(feature = "debug-trace-ia-segments"))]
-    fn dump_segment_action_history(_ident: FileSegmentIdent) -> &'static str {
+    fn dump_segment_action_history(_ident: &FileSegmentIdent) -> &'static str {
         "(disabled)"
     }
 
@@ -606,7 +540,7 @@ pub mod test_util {
         let mut main_cached_size = 0;
         let mut mismatch_segments = vec![];
         for (ident, segment, queue_item) in segments {
-            let history = dump_segment_action_history(*ident);
+            let history = dump_segment_action_history(ident);
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
                 "queue_item" => ?queue_item, "history" => ?history);
 
@@ -637,7 +571,7 @@ pub mod test_util {
                         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1993#issuecomment-2567583092.
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
                                 "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
-                        mismatch_segments.push(ident);
+                        mismatch_segments.push(ident.clone());
                     }
                     (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
                         panic!(
@@ -708,7 +642,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let ia_cap = IaCapacity::MemoryAndDiskCap(
             AbsoluteOrPercentSize::Percent(10.0),
-            vec![temp_dir.path().to_path_buf()],
+            temp_dir.path().to_path_buf(),
             AbsoluteOrPercentSize::Percent(10.0),
         );
         ia_cap.build_options(&mut options).unwrap();

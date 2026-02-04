@@ -26,15 +26,11 @@ pub struct ShowTxnLogArgs {
     #[clap(long)]
     pub backup_name: String,
     #[clap(long)]
-    pub start_ts: Option<u64>,
+    pub start_ts: u64,
     #[clap(long)]
-    pub commit_ts: Option<u64>,
+    pub commit_ts: u64,
     #[clap(long)]
     pub data_dir: String,
-    #[clap(long)]
-    pub key_prefix: Option<String>,
-    #[clap(long)]
-    pub store_id: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -45,6 +41,8 @@ pub struct ShowTxnLogConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub data_dir: String,
+    pub backup_name: String,
+    pub timestamp: u64,
 }
 
 impl ShowTxnLogConfig {
@@ -58,6 +56,12 @@ impl ShowTxnLogConfig {
         if !args.pd.is_empty() {
             config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
         }
+        if !args.backup_name.is_empty() {
+            config.backup_name = args.backup_name.clone();
+        }
+        if args.start_ts != 0 {
+            config.timestamp = args.start_ts;
+        }
         config.dfs.override_from_env();
         config.security.override_from_env();
         if config.data_dir.is_empty() {
@@ -70,32 +74,18 @@ impl ShowTxnLogConfig {
 pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
     let config = ShowTxnLogConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let s3fs = Arc::new(S3Fs::new_from_config(config.dfs));
-    let mut cluster_backup = get_cluster_backup_meta(&s3fs, args.backup_name.clone());
+    let s3fs = Arc::new(S3Fs::new(
+        config.dfs.prefix.clone(),
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    ));
+    let cluster_backup = get_cluster_backup_meta(&s3fs, args.backup_name.clone());
     let restore_conf = RestoreConfig {
         security: config.security.clone(),
         ..Default::default()
-    };
-    if let Some(store_id) = args.store_id {
-        let mut stores = cluster_backup.take_stores().into_vec();
-        stores.retain(|store| store.get_store_id() == store_id);
-        cluster_backup.set_stores(stores.into());
-    }
-    let filter: Box<dyn LogFilter> = if let Some(key_prefix) = args.key_prefix {
-        if let Ok(key_prefix) = hex::decode(key_prefix) {
-            Box::new(KeyRangeFilter {
-                key_prefix: key_prefix.to_vec(),
-            })
-        } else {
-            panic!("key_prefix must be hex encoded");
-        }
-    } else if let Some(start_ts) = args.start_ts {
-        Box::new(TxnFilter {
-            start_ts,
-            commit_ts: args.commit_ts.unwrap_or_default(),
-        })
-    } else {
-        panic!("key_prefix or start_ts must be specified");
     };
     let cluster = BackupCluster::new(
         &cluster_backup,
@@ -109,6 +99,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
         true,
         None,
         false,
+        None,
     )
     .unwrap();
     let mut txn_logs = vec![];
@@ -131,9 +122,15 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
                     last_index + 1,
                     None,
                     &mut entries,
+                    None,
                 )
                 .unwrap();
-            txn_logs.extend_from_slice(&parse_txn_log(peer_tag, filter.as_ref(), &entries));
+            txn_logs.extend_from_slice(&parse_txn_log(
+                &peer_tag,
+                args.start_ts,
+                args.commit_ts,
+                &entries,
+            ));
         }
     }
     for log in txn_logs {
@@ -141,32 +138,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
     }
 }
 
-trait LogFilter {
-    fn filter(&self, key: &[u8], ts: u64) -> bool;
-}
-
-struct TxnFilter {
-    start_ts: u64,
-    commit_ts: u64,
-}
-
-impl LogFilter for TxnFilter {
-    fn filter(&self, _key: &[u8], ts: u64) -> bool {
-        ts == self.start_ts || ts == self.commit_ts
-    }
-}
-
-struct KeyRangeFilter {
-    key_prefix: Vec<u8>,
-}
-
-impl LogFilter for KeyRangeFilter {
-    fn filter(&self, key: &[u8], _ts: u64) -> bool {
-        key.starts_with(&self.key_prefix)
-    }
-}
-
-fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec<String> {
+fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]) -> Vec<String> {
     let mut txn_logs = vec![];
     for e in entries {
         if e.data.is_empty() || e.entry_type != EntryType::EntryNormal {
@@ -176,10 +148,10 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
         let req = rfstore::store::parse_raft_cmd(tag, e, None, &mut buf);
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
-                rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                rlog::CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                     let mut lock = Lock::parse(v).unwrap();
                     lock.short_value.take();
-                    if filter.filter(k, lock.ts.into_inner()) {
+                    if lock.ts.into_inner() == start_ts {
                         txn_logs.push(format!(
                             "{} prewrite log_idx:{} key:{} lock:{:?}",
                             tag,
@@ -189,9 +161,9 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                         ));
                     }
                 }),
-                rlog::TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                rlog::CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
                     let lock = Lock::parse(v).unwrap();
-                    if filter.filter(k, lock.ts.into_inner()) {
+                    if lock.ts.into_inner() == start_ts {
                         txn_logs.push(format!(
                             "{} pessimistic_lock log_idx:{} key:{} lock:{:?}",
                             tag,
@@ -201,60 +173,56 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                         ));
                     }
                 }),
-                rlog::TYPE_COMMIT => cl.iterate_commit(|k, cm_ts| {
-                    if filter.filter(k, cm_ts) {
+                rlog::CustomRaftLogType::Commit => cl.iterate_commit(|k, cm_ts| {
+                    if cm_ts == commit_ts {
                         txn_logs.push(format!(
-                            "{} commit log_idx:{} key:{} ts:{}",
+                            "{} commit log_idx:{} key:{}",
                             tag,
                             e.index,
-                            log_wrappers::hex_encode_upper(k),
-                            cm_ts
+                            log_wrappers::hex_encode_upper(k)
                         ));
                     }
                 }),
-                rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, st_ts, del_lock| {
-                    if filter.filter(k, st_ts) {
+                rlog::CustomRaftLogType::Rollback => cl.iterate_rollback(|k, st_ts, del_lock| {
+                    if st_ts == start_ts {
                         txn_logs.push(format!(
-                            "{} rollback log_idx:{} key:{} del_lock:{} ts:{}",
+                            "{} rollback log_idx:{} key:{} del_lock:{}",
                             tag,
                             e.index,
                             log_wrappers::hex_encode_upper(k),
-                            del_lock,
-                            st_ts
+                            del_lock
                         ));
                     }
                 }),
-                rlog::TYPE_RESOLVE_LOCK => {
+                rlog::CustomRaftLogType::ResolveLock => {
                     cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                        rlog::TYPE_COMMIT => {
-                            if filter.filter(k, ts) {
+                        rlog::CustomRaftLogType::Commit => {
+                            if ts == commit_ts {
                                 txn_logs.push(format!(
-                                    "{} resolve_lock commit log_idx:{} key:{} _del_lock:{}, ts:{}",
+                                    "{} resolve_lock commit log_idx:{} key:{} _del_lock:{}",
                                     tag,
                                     e.index,
                                     log_wrappers::hex_encode_upper(k),
-                                    del_lock,
-                                    ts
+                                    del_lock
                                 ));
                             }
                         }
-                        rlog::TYPE_ROLLBACK => {
-                            if filter.filter(k, ts) {
+                        rlog::CustomRaftLogType::Rollback => {
+                            if ts == start_ts {
                                 txn_logs.push(format!(
-                                    "{} resolve_lock rollback log_idx:{} key:{}, ts:{}",
+                                    "{} resolve_lock rollback log_idx:{} key:{}",
                                     tag,
                                     e.index,
                                     log_wrappers::hex_encode_upper(k),
-                                    ts
                                 ));
                             }
                         }
                         _ => {}
                     })
                 }
-                rlog::TYPE_TXN_FILE_REF => {
+                rlog::CustomRaftLogType::TxnFileRef => {
                     let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                    if filter.filter(&[], txn_file_ref.start_ts) {
+                    if txn_file_ref.start_ts == start_ts {
                         txn_logs.push(format!(
                             "{} txn_file_ref log_idx:{} txn_file_ref:{:?}",
                             tag, e.index, txn_file_ref

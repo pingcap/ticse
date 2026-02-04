@@ -27,9 +27,6 @@ enum TrackerState {
     /// The tracker is notified that the snapshot needed by the task is ready.
     SnapshotRetrieved(Instant),
 
-    /// The tracker is notified that the task needs to slow down.
-    SlowDown(Instant),
-
     /// The tracker is notified that all items just began.
     AllItemsBegan,
 
@@ -59,7 +56,6 @@ pub struct Tracker<E: Engine> {
     snapshot_wait_time: Duration, // Wait time spent on waiting for a snapshot
     handler_build_time: Duration, /* Time spent on building the handler (not included in total
                                    * wait time) */
-    slow_down_time: Duration, // Time spent on slowing down.
     req_lifetime: Duration,
 
     // Suspend time between processing two items
@@ -73,7 +69,7 @@ pub struct Tracker<E: Engine> {
     total_process_time: Duration,
     total_storage_stats: Statistics,
     slow_log_threshold: Duration,
-    scan_process_time_ms: u64,
+    scan_process_time_ns: u64,
 
     pub buckets: Option<Arc<BucketMeta>>,
 
@@ -96,14 +92,13 @@ impl<E: Engine> Tracker<E> {
             schedule_wait_time: Duration::default(),
             snapshot_wait_time: Duration::default(),
             handler_build_time: Duration::default(),
-            slow_down_time: Duration::default(),
             req_lifetime: Duration::default(),
             item_process_time: Duration::default(),
             item_suspend_time: Duration::default(),
             total_suspend_time: Duration::default(),
             total_process_time: Duration::default(),
             total_storage_stats: Statistics::default(),
-            scan_process_time_ms: 0,
+            scan_process_time_ns: 0,
             slow_log_threshold,
             req_ctx,
             buckets: None,
@@ -133,20 +128,10 @@ impl<E: Engine> Tracker<E> {
         }
     }
 
-    pub fn on_slow_down(&mut self) {
+    pub fn on_begin_all_items(&mut self) {
         if let TrackerState::SnapshotRetrieved(at) = self.current_stage {
             let now = Instant::now();
             self.handler_build_time = now - at;
-            self.current_stage = TrackerState::SlowDown(now);
-        } else {
-            unreachable!()
-        }
-    }
-
-    pub fn on_begin_all_items(&mut self) {
-        if let TrackerState::SlowDown(at) = self.current_stage {
-            let now = Instant::now();
-            self.slow_down_time = now - at;
             self.current_stage = TrackerState::AllItemsBegan;
         } else {
             unreachable!()
@@ -190,7 +175,7 @@ impl<E: Engine> Tracker<E> {
     }
 
     pub fn collect_scan_process_time(&mut self, exec_summary: ExecSummary) {
-        self.scan_process_time_ms = (exec_summary.time_processed_ns / 1000000) as u64;
+        self.scan_process_time_ns = exec_summary.time_processed_ns as u64;
     }
 
     /// Get current item's ExecDetail according to previous collected metrics.
@@ -198,7 +183,7 @@ impl<E: Engine> Tracker<E> {
     /// WARN: TRY BEST NOT TO USE THIS FUNCTION.
     pub fn get_item_exec_details(&self) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
         if let TrackerState::ItemFinished(_) = self.current_stage {
-            self.exec_details(self.item_process_time)
+            self.exec_details(self.item_process_time, self.item_suspend_time)
         } else {
             unreachable!()
         }
@@ -209,20 +194,24 @@ impl<E: Engine> Tracker<E> {
     pub fn get_exec_details(&self) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
         if let TrackerState::ItemFinished(_) = self.current_stage {
             // TODO: Separate process time and suspend time
-            self.exec_details(self.total_process_time + self.total_suspend_time)
+            self.exec_details(self.total_process_time, self.total_suspend_time)
         } else {
             unreachable!()
         }
     }
 
-    fn exec_details(&self, measure: Duration) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
+    fn exec_details(
+        &self,
+        process_time: Duration,
+        suspend_time: Duration,
+    ) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
         // For compatibility, ExecDetails field is still filled.
         let mut exec_details = kvrpcpb::ExecDetails::default();
 
         let mut td = kvrpcpb::TimeDetail::default();
-        td.set_process_wall_time_ms(time::duration_to_ms(measure));
+        td.set_process_wall_time_ms(time::duration_to_ms(process_time));
         td.set_wait_wall_time_ms(time::duration_to_ms(self.wait_time));
-        td.set_kv_read_wall_time_ms(self.scan_process_time_ms);
+        td.set_kv_read_wall_time_ms(self.scan_process_time_ns / 1_000_000);
         exec_details.set_time_detail(td.clone());
 
         let detail = self.total_storage_stats.scan_detail();
@@ -230,6 +219,12 @@ impl<E: Engine> Tracker<E> {
 
         let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
         exec_details_v2.set_time_detail(td);
+        let mut td_v2 = kvrpcpb::TimeDetailV2::default();
+        td_v2.set_process_wall_time_ns(time::duration_to_ns(process_time));
+        td_v2.set_process_suspend_wall_time_ns(suspend_time.as_nanos() as u64);
+        td_v2.set_wait_wall_time_ns(time::duration_to_ns(self.wait_time));
+        td_v2.set_kv_read_wall_time_ns(self.scan_process_time_ns);
+        exec_details_v2.set_time_detail_v2(td_v2);
 
         let mut detail_v2 = ScanDetailV2::default();
         detail_v2.set_processed_versions(self.total_storage_stats.write.processed_keys as u64);
@@ -273,7 +268,6 @@ impl<E: Engine> Tracker<E> {
                 req_tag
                     .merge_from_bytes(&tracker.req_info.resource_group_tag)
                     .unwrap_or_default();
-
                 info!(#"slow_log", "slow-query";
                     "connection_id" => source_stmt.get_connection_id(),
                     "session_alias" => source_stmt.get_session_alias(),
@@ -285,7 +279,6 @@ impl<E: Engine> Tracker<E> {
                     "wait_time.schedule" => ?self.schedule_wait_time,
                     "wait_time.snapshot" => ?self.snapshot_wait_time,
                     "handler_build_time" => ?self.handler_build_time,
-                    "slow_down_time" => ?self.slow_down_time,
                     "total_process_time" => ?self.total_process_time,
                     "total_suspend_time" => ?self.total_suspend_time,
                     "txn_start_ts" => self.req_ctx.txn_start_ts,
@@ -429,9 +422,6 @@ impl<E: Engine> Drop for Tracker<E> {
             self.on_snapshot_finished();
         }
         if let TrackerState::SnapshotRetrieved(_) = self.current_stage {
-            self.on_slow_down();
-        }
-        if let TrackerState::SlowDown(_) = self.current_stage {
             self.on_begin_all_items();
         }
         if let TrackerState::ItemBegan(_) = self.current_stage {
@@ -454,15 +444,15 @@ mod tests {
     use pd_client::BucketMeta;
     use tikv_kv::RocksEngine;
 
-    use super::{PerfLevel, ReqContext, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
-    use crate::storage::Statistics;
+    use super::{PerfLevel, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
+    use crate::{coprocessor::ReqContextInner, storage::Statistics};
 
     #[test]
     fn test_track() {
         let mut context = kvrpcpb::Context::default();
         context.set_region_id(1);
 
-        let mut req_ctx = ReqContext::new(
+        let mut req_ctx_inner = ReqContextInner::new(
             ReqTag::test,
             context,
             vec![],
@@ -472,14 +462,14 @@ mod tests {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
-            None,
         );
-        req_ctx.lower_bound = vec![
+        req_ctx_inner.lower_bound = vec![
             116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 67,
         ];
-        req_ctx.upper_bound = vec![
+        req_ctx_inner.upper_bound = vec![
             116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 167,
         ];
+        let req_ctx = req_ctx_inner.into();
         let mut track: Tracker<RocksEngine> = Tracker::new(req_ctx, Duration::default());
         let mut bucket = BucketMeta::default();
         bucket.region_id = 1;

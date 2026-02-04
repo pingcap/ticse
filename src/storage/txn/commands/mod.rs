@@ -74,7 +74,10 @@ use crate::storage::{
     },
     metrics,
     mvcc::{Lock as MvccLock, ReleasedLock, SnapshotReader},
-    txn::{commands::txn_file::TxnFileCommand, latch, ProcessResult, Result},
+    txn::{
+        commands::txn_file::TxnFileCommand, latch, txn_status_cache::TxnStatusCache, ProcessResult,
+        Result,
+    },
     types::{
         MvccInfo, PessimisticLockParameters, PessimisticLockResults, PrewriteResult,
         SecondaryLocksStatus, StorageCallbackType, TxnStatus,
@@ -169,12 +172,24 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
             None
         };
         if for_update_ts == 0 {
+            // Disallow skip_constraint_check for optimistic transactions
+            let mut skip_constraint_check = req.get_skip_constraint_check();
+            if skip_constraint_check {
+                warn!(
+                    "skip_constraint_check is not allowed for optimistic transactions; \
+                     start_ts={}",
+                    req.get_start_version()
+                );
+                // Override the flag to false for optimistic transactions
+                skip_constraint_check = false;
+            }
+
             Prewrite::new(
                 req.take_mutations().into_iter().map(Into::into).collect(),
                 req.take_primary_lock(),
                 req.get_start_version().into(),
                 req.get_lock_ttl(),
-                req.get_skip_constraint_check(),
+                skip_constraint_check,
                 req.get_txn_size(),
                 req.get_min_commit_ts().into(),
                 req.get_max_commit_ts().into(),
@@ -468,6 +483,12 @@ pub struct WriteResult {
     pub released_locks: ReleasedLocks,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
+    /// The txn status that can be inferred by the successful writing. This will
+    /// be used to update the cache.
+    ///
+    /// Currently only commit_ts of committed transactions will be collected.
+    /// Rolled-back transactions may also be collected in the future.
+    pub known_txn_status: Vec<(TimeStamp, TimeStamp)>,
 }
 
 pub struct WriteResultLockInfo {
@@ -548,27 +569,12 @@ type LockWritesVals = (
 pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: &Key,
-    mut ts: TimeStamp,
+    ts: TimeStamp,
 ) -> Result<LockWritesVals> {
-    let mut writes = vec![];
     let mut values = vec![];
     let lock = reader.load_lock(key)?;
-    loop {
-        let opt = reader.seek_write(key, ts).await?;
-        match opt {
-            Some((commit_ts, write)) => {
-                writes.push((commit_ts, write));
-                if commit_ts.is_zero() {
-                    break;
-                }
-                ts = commit_ts.prev();
-            }
-            None => break,
-        };
-    }
-    if let Some(reader) = reader.cloud_reader.as_mut() {
-        writes.extend(reader.get_extras(key));
-    }
+    let mut writes = reader.cloud_reader.scan_write_for_key(key, ts)?;
+    writes.extend(reader.cloud_reader.get_extras(key));
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
     }
@@ -627,6 +633,7 @@ pub struct WriteContext<'a, L: LockManager> {
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
     pub raw_ext: Option<RawExt>, // use for apiv2
+    pub txn_status_cache: &'a TxnStatusCache,
 }
 
 pub struct ReaderWithStats<'a, S: Snapshot> {
@@ -912,6 +919,7 @@ pub mod test_util {
             statistics,
             async_apply_prewrite: false,
             raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
         let ret = cmd.cmd.process_write(snap, context)?;
         let res = match ret.pr {
@@ -1052,6 +1060,7 @@ pub mod test_util {
             statistics,
             async_apply_prewrite: false,
             raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
 
         let ret = cmd.cmd.process_write(snap, context)?;
@@ -1077,6 +1086,7 @@ pub mod test_util {
             statistics,
             async_apply_prewrite: false,
             raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
         };
 
         let ret = cmd.cmd.process_write(snap, context)?;

@@ -2,10 +2,7 @@
 
 use std::time::Duration;
 
-use test_cloud_server::{
-    client::{PrewriteExt, TxnMutations},
-    ServerCluster,
-};
+use test_cloud_server::{client::TxnMutations, ServerCluster};
 use txn_types::LockType;
 
 use super::helper::*;
@@ -17,6 +14,8 @@ fn test_verify_is_primary() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     let key = i_to_key(1);
     let primary = i_to_key(2);
@@ -43,25 +42,23 @@ fn test_verify_is_primary() {
 
     // Check txn status with verify_is_primary=true should fail with PrimaryMismatch
     let result = client.kv_check_txn_status(
-        &key, start_ts, start_ts, start_ts, true, false, false, false,
+        &key, start_ts, start_ts, start_ts, true, false, false, false, true,
     );
     assert!(result.unwrap().get_error().has_primary_mismatch());
 
-    let mut txn = client.begin_transaction(Some(start_ts));
     // Convert pessimistic lock to prewrite
     client
-        .kv_prewrite_ext(
+        .kv_prewrite_with_retry_opt(
             primary.to_vec().into(),
             Some(&vec![key.to_vec().into()]),
             TxnMutations::from_normal(vec![
                 new_put_mutation(primary.to_vec(), value.to_vec()),
                 new_put_mutation(key.to_vec(), value.to_vec()),
             ]),
-            &mut txn,
-            PrewriteExt {
-                for_update_ts: start_ts,
-                ..Default::default()
-            },
+            start_ts,
+            true,
+            3000,
+            start_ts,
         )
         .expect("pessimistic prewrite should succeed");
 
@@ -71,7 +68,7 @@ fn test_verify_is_primary() {
     // Check txn status with verify_is_primary=true should still fail with
     // PrimaryMismatch
     let result = client.kv_check_txn_status(
-        &key, start_ts, start_ts, start_ts, true, false, false, false,
+        &key, start_ts, start_ts, start_ts, true, false, false, false, true,
     );
     assert!(result.unwrap().get_error().has_primary_mismatch());
 

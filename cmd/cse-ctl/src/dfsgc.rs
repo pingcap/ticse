@@ -22,14 +22,13 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::{
-    common::create_pd_client,
+    common::{create_pd_client, get_all_stores_except_tiflash},
     error::{Error, Result},
 };
-use pd_client::{util::get_all_stores_except_tiflash, RpcClient};
+use pd_client::RpcClient;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
-
 /// DFS GC Rules:
 ///
 /// * For files with last modified time later than (now -
@@ -92,8 +91,7 @@ pub struct DfsGcArgs {
     pub start_time_safe_interval: ReadableDuration,
 
     /// File types whitelist, only files with these file types will be GCed.
-    /// Use `,` to separate multiple file types.
-    /// E.g. "sst,txn,blob,col,schema,vec".
+    /// Use `,` to separate multiple file types. E.g. "sst,txn".
     #[clap(long, value_delimiter = ',', default_value = "sst")]
     pub file_types_whitelist: Vec<String>,
 
@@ -109,19 +107,32 @@ pub struct DfsGcArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+
+    /// Move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    #[clap(long, default_value = "false")]
+    pub removed_files_to_ia: bool,
 }
 
 fn convert_file_types(file_types: &[String]) -> StdResult<Vec<FileType>, String> {
     file_types.iter().map(|s| s.as_str().try_into()).collect()
 }
 
-pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
+pub fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
     validate_config(&config);
 
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let s3fs = S3Fs::new_from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
+    s3fs.set_removed_files_to_ia(arg.removed_files_to_ia);
     let start_time_safe_interval =
         chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));

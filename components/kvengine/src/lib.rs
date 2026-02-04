@@ -7,7 +7,6 @@
 #![feature(assert_matches)]
 #![feature(cell_update)]
 #![feature(let_chains)]
-#![feature(async_fn_track_caller)]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]
@@ -41,7 +40,6 @@ pub mod split;
 pub mod stats;
 pub mod table;
 pub mod table_id;
-pub mod table_stats;
 pub mod txn_chunk_manager;
 pub mod util;
 pub mod write;
@@ -54,12 +52,14 @@ extern crate slog_global;
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_engine;
+
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 #[cfg(feature = "debug-trace-mem-table")]
 pub mod debug;
-mod value_cache;
 
 pub use apply::*;
 pub use compaction::*;
@@ -78,14 +78,22 @@ pub use shard::*;
 pub use split::*;
 pub use stats::*;
 pub use table::table::Iterator;
-pub use table_stats::*;
-pub use value_cache::*;
 pub use write::*;
 
 pub const NUM_CFS: usize = 3;
+// WRITE_CF, LOCK_CF, EXTRA_CF
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
+pub const CF_NAMES: [&str; NUM_CFS] = ["write", "lock", "extra"];
 const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
 
 pub const COLUMNAR_LEVELS: usize = 3;
 
 pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;
+
+pub const TEMP_FILE_SUFFIX: &str = ".tmp";
+pub const SST_FILE_SUFFIX: &str = ".sst";
+pub const TXN_FILE_SUFFIX: &str = ".txn";
+pub const COLUMNAR_FILE_SUFFIX: &str = ".col";
+pub const SCHEMA_FILE_SUFFIX: &str = ".schema";
+pub const VECTOR_INDEX_FILE_SUFFIX: &str = ".vec";
+pub const LOCK_FILE_SUFFIX: &str = "LOCK";

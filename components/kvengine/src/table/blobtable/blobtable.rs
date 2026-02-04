@@ -9,12 +9,9 @@ use kvenginepb::BlobCreate;
 use super::{builder::*, BlobRef};
 use crate::{
     error::IoContext,
-    ia::types::FileSegmentIdent,
     table::{
-        file::File,
-        sstable::{Index, PROP_KEY_ENCRYPTION_VER},
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Result, LZ4_COMPRESSION,
-        NO_COMPRESSION, ZSTD_COMPRESSION,
+        file::File, sstable::PROP_KEY_ENCRYPTION_VER, BoundedDataSet, ChecksumType, DataBound,
+        Error, InnerKey, Result, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     },
 };
 
@@ -36,7 +33,6 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
 pub struct BlobTable {
     file: Option<Arc<dyn File>>,
     preloaded_data: Option<Bytes>,
-    index: Index,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -49,8 +45,6 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
-        let index_data = file.read(footer.index_offset as u64, footer.index_len())?;
-        let index = Index::new_for_blob(index_data)?;
         let props_data = file.read(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -62,18 +56,17 @@ impl BlobTable {
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
-            if key == PROP_KEY_SMALLEST {
+            if key == PROP_KEY_SMALLEST.as_bytes() {
                 smallest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST {
+            } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER {
+            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = LittleEndian::read_u32(val);
             }
         }
         Ok(Self {
             file: Some(file),
             preloaded_data: None,
-            index,
             footer,
             smallest_key,
             biggest_key,
@@ -89,11 +82,6 @@ impl BlobTable {
         }
         let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
         footer.unmarshal(footer_data);
-
-        let index_data = bytes
-            .slice(footer.index_offset as usize..footer.index_offset as usize + footer.index_len());
-        let index = Index::new_for_blob(index_data)?;
-
         let mut props_data = &bytes[footer.properties_offset as usize
             ..footer.properties_offset as usize + footer.properties_len(size)];
         let mut smallest_key = Bytes::new();
@@ -102,18 +90,17 @@ impl BlobTable {
         while !props_data.is_empty() {
             let (key, val, remain) = parse_prop_data(props_data);
             props_data = remain;
-            if key == PROP_KEY_SMALLEST {
+            if key == PROP_KEY_SMALLEST.as_bytes() {
                 smallest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST {
+            } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER {
+            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = LittleEndian::read_u32(val);
             }
         }
         Ok(Self {
             file: None,
             preloaded_data: Some(bytes),
-            index,
             footer,
             smallest_key,
             biggest_key,
@@ -141,13 +128,10 @@ impl BlobTable {
 
         if let Some(encryption_key) = &encryption_key {
             decryption_buf.clear();
-            encryption_key.decrypt(
-                data_slice,
-                self.id(),
-                blob_ref.offset,
-                self.encryption_ver,
-                decryption_buf,
-            );
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
         if self.footer.compression_type != NO_COMPRESSION {
@@ -187,13 +171,15 @@ impl BlobTable {
         if let Some(encryption_key) = &encryption_key {
             if need_decrypt {
                 decryption_buf.clear();
+                let encryption_key = encryption_key
+                    .switch_if_header_mismatch(self.encryption_ver)
+                    .unwrap();
                 encryption_key.decrypt(
                     data_slice,
                     // Must use blob_ref.fid instead of self.id(), since self.file is not
                     // initialized by BlobTable::from_bytes() at preload.
                     blob_ref.fid,
                     blob_ref.offset,
-                    self.encryption_ver,
                     decryption_buf,
                 );
                 data_slice = decryption_buf;
@@ -258,8 +244,8 @@ impl BlobTable {
             .id()
     }
 
-    pub fn version(&self) -> u16 {
-        self.footer.blob_format_version
+    pub fn version(&self) -> u64 {
+        self.footer.version
     }
 
     pub fn smallest_key(&self) -> InnerKey<'_> {
@@ -280,12 +266,16 @@ impl BlobTable {
         (self.smallest_key(), self.biggest_key())
     }
 
-    pub fn total_blob_size(&self) -> u32 {
+    pub fn total_blob_size(&self) -> u64 {
         self.footer.total_blob_size
     }
 
     pub fn compression_tp(&self) -> u8 {
         self.footer.compression_type
+    }
+
+    pub fn compression_lvl(&self) -> i32 {
+        self.footer.compression_lvl
     }
 
     pub fn min_blob_size(&self) -> u32 {
@@ -296,51 +286,12 @@ impl BlobTable {
         BLOB_TABLE_FOOTER_SIZE
     }
 
-    pub fn meta_offset(&self) -> u32 {
-        self.footer.index_offset
-    }
-
-    pub fn index(&self) -> &Index {
-        &self.index
-    }
-
     pub fn to_blob_create(&self) -> BlobCreate {
         let mut blob_create = BlobCreate::new();
         blob_create.set_id(self.id());
         blob_create.set_smallest(self.smallest_key().to_vec());
         blob_create.set_biggest(self.biggest_key().to_vec());
-        blob_create.set_meta_offset(self.footer.index_offset);
         blob_create
-    }
-
-    pub fn is_sync(&self) -> bool {
-        if let Some(file) = &self.file {
-            file.is_sync()
-        } else {
-            true
-        }
-    }
-
-    pub fn get_remote_segments(
-        &self,
-        data_bound: DataBound<'_>,
-    ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() {
-            return Ok((vec![], 0));
-        }
-        let Some(file) = &self.file else {
-            return Ok((vec![], 0));
-        };
-
-        let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(data_bound);
-        let start_off = self.index.get_block_addr(first_block).curr_off as u64;
-        let end_off = if exclusive_last_block < self.index.num_blocks() {
-            self.index.get_block_addr(exclusive_last_block).curr_off as u64
-        } else {
-            self.meta_offset() as u64
-        };
-
-        file.get_remote_segments(&[(start_off, end_off)])
     }
 }
 
@@ -423,13 +374,14 @@ impl BlobPrefetcher {
         verify_blob_checksum(blob_table.footer.checksum_type, meta_slice, data_slice)?;
 
         if let Some(encryption_key) = &self.encryption_key {
-            let encryption_ver = blob_table.encryption_ver;
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(blob_table.encryption_ver)
+                .unwrap();
             self.decryption_buffer.clear();
             encryption_key.decrypt(
                 data_slice,
                 blob_table.id(),
                 blob_ref.offset,
-                encryption_ver,
                 &mut self.decryption_buffer,
             );
             data_slice = &self.decryption_buffer;
@@ -451,7 +403,7 @@ impl BlobPrefetcher {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use cloud_encryption::EncryptionKey;
+    use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
     use rstest::rstest;
     use test_util::init_log_for_test;
@@ -465,8 +417,6 @@ mod tests {
         file::InMemFile,
         Error, InnerKey, Value, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     };
-
-    const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
         let len = rng.gen_range(1..max_len);
@@ -492,14 +442,7 @@ mod tests {
         } else {
             None
         };
-        let mut builder = BlobTableBuilder::new(
-            1,
-            NO_COMPRESSION,
-            0,
-            0,
-            BLOB_BLOCK_SIZE,
-            encryption_key.clone(),
-        );
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, encryption_key.clone());
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 
@@ -528,7 +471,11 @@ mod tests {
     }
 
     fn new_test_encryption_key() -> EncryptionKey {
-        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+        EncryptionKey::new(
+            b"cipher".to_vec(),
+            b"plain".to_vec(),
+            KEY_TYPE_AES_256_CTR_LEGACY,
+        )
     }
 
     /// Test preloaded functionality with different compression and
@@ -539,21 +486,13 @@ mod tests {
     #[case::disable_encryption_no_compression(false, NO_COMPRESSION)]
     #[case::disable_encryption_compression(false, ZSTD_COMPRESSION)]
     fn test_preloaded(#[case] enable_encryption: bool, #[case] compression_type: u8) {
-        test_util::init_log_for_test();
         let encryption_key = if enable_encryption {
             Some(new_test_encryption_key())
         } else {
             None
         };
 
-        let mut builder = BlobTableBuilder::new(
-            1,
-            compression_type,
-            0,
-            0,
-            BLOB_BLOCK_SIZE,
-            encryption_key.clone(),
-        );
+        let mut builder = BlobTableBuilder::new(1, compression_type, 0, 0, encryption_key.clone());
 
         // Add test data
         let test_data = b"test_data".to_vec();
@@ -615,14 +554,7 @@ mod tests {
         } else {
             None
         };
-        let mut builder = BlobTableBuilder::new(
-            1,
-            NO_COMPRESSION,
-            0,
-            0,
-            BLOB_BLOCK_SIZE,
-            encryption_key.clone(),
-        );
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, encryption_key.clone());
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{:03}", i);
@@ -666,14 +598,8 @@ mod tests {
         let mut results = Vec::new();
 
         for &(compression_type, compression_level, desc) in &configs {
-            let mut builder = BlobTableBuilder::new(
-                1,
-                compression_type,
-                compression_level,
-                0,
-                BLOB_BLOCK_SIZE,
-                None,
-            );
+            let mut builder =
+                BlobTableBuilder::new(1, compression_type, compression_level, 0, None);
             let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
 
             let file = Arc::new(InMemFile::new(1, builder.finish()));
@@ -764,7 +690,6 @@ mod tests {
             compression_type,
             0,
             0,
-            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
             ChecksumType::Crc32,
         );
@@ -834,7 +759,7 @@ mod tests {
     #[test]
     fn test_blob_table_boundary_keys() {
         // Create a blob table with multiple entries in specific order
-        let mut builder = BlobTableBuilder::new(1, 0, 0, 0, BLOB_BLOCK_SIZE, None);
+        let mut builder = BlobTableBuilder::new(1, 0, 0, 0, None);
 
         // Adding keys in non-sorted order to test the boundary keys
         let small_key = InnerKey::from_inner_buf(b"aaa_small_key");
@@ -877,7 +802,6 @@ mod tests {
             ZSTD_COMPRESSION, // specific compression type
             3,                // compression level
             1024,             // min blob size
-            BLOB_BLOCK_SIZE,  // block size
             None,
             ChecksumType::Crc32,
         );
@@ -895,7 +819,7 @@ mod tests {
         assert_eq!(table.id(), 42, "id() should return correct file id");
         assert_eq!(
             table.version(),
-            BLOB_FORMAT_V1,
+            BLOB_FORMAT_V1 as u64,
             "version() should return correct version"
         );
         assert!(table.size() > 0, "size() should return non-zero value");
@@ -907,6 +831,11 @@ mod tests {
             table.compression_tp(),
             ZSTD_COMPRESSION,
             "compression_tp() should return correct type"
+        );
+        assert_eq!(
+            table.compression_lvl(),
+            3,
+            "compression_lvl() should return correct level"
         );
         assert_eq!(
             table.min_blob_size(),

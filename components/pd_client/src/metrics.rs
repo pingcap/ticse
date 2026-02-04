@@ -2,6 +2,21 @@
 
 use lazy_static::lazy_static;
 use prometheus::*;
+use prometheus_static_metric::*;
+
+make_static_metric! {
+    pub label_enum PDReconnectEventKind {
+        success,
+        failure,
+        no_need,
+        cancel,
+        try_connect,
+    }
+
+    pub struct PDReconnectEventCounterVec: IntCounter {
+        "type" => PDReconnectEventKind,
+    }
+}
 
 lazy_static! {
     pub static ref PD_REQUEST_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
@@ -22,12 +37,14 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref PD_RECONNECT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_pd_reconnect_total",
-        "Total number of PD reconnections.",
-        &["type"]
-    )
-    .unwrap();
+    pub static ref PD_RECONNECT_COUNTER_VEC: PDReconnectEventCounterVec =
+        register_static_int_counter_vec!(
+            PDReconnectEventCounterVec,
+            "tikv_pd_reconnect_total",
+            "Total number of PD reconnections.",
+            &["type"]
+        )
+        .unwrap();
     pub static ref PD_PENDING_HEARTBEAT_GAUGE: IntGauge = register_int_gauge!(
         "tikv_pd_pending_heartbeat_total",
         "Total number of pending region heartbeat"
@@ -47,7 +64,7 @@ lazy_static! {
     pub static ref STORE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_store_size_bytes",
         "Size of storage.",
-        &["type", "region_id", "keyspace_id"]
+        &["type", "region_id", "keyspace_name", "storage_class"]
     )
     .unwrap();
     pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
@@ -66,6 +83,11 @@ lazy_static! {
         "kv_engine_mem_size_bytes",
         "Sizes of memory used by engine",
         &["db", "type"]
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_MEM_QUOTA_GAUGE: Gauge = register_gauge!(
+        "kv_engine_mem_size_quota_bytes",
+        "Quota of memory usage of memtables in KvEngine"
     )
     .unwrap();
     pub static ref STORE_ENGINE_FLOW_VEC: IntCounterVec = register_int_counter_vec!(

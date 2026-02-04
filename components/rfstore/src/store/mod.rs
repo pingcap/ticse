@@ -4,9 +4,11 @@ pub mod apply;
 pub mod bootstrap;
 pub mod cmd_resp;
 pub mod config;
+pub mod config_manager;
 pub mod engine;
 pub mod ingest;
 pub mod io_limiter;
+pub mod memory;
 pub mod metrics;
 pub mod msg;
 pub mod pd_handler;
@@ -26,6 +28,9 @@ pub mod ticker;
 pub mod transport;
 pub mod util;
 pub mod worker;
+
+#[cfg(test)]
+mod tests;
 
 pub use apply::*;
 pub use bootstrap::*;

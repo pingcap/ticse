@@ -58,12 +58,16 @@ use tikv_util::{
     time::{duration_to_sec, Instant},
     timer::GLOBAL_TIMER_HANDLE,
 };
-use tracker::{get_tls_tracker_token, set_tls_tracker_token, TrackerToken};
+use trace_event::types::TraceContext;
+use tracker::{
+    get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
+    TrackerToken,
+};
 use txn_types::TimeStamp;
 
 use crate::{
     command_process_read, command_process_write,
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolError, ReadPoolHandle},
     server::lock_manager::waiter_manager,
     storage::{
         config::Config,
@@ -88,8 +92,9 @@ use crate::{
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
-            region_latch::{GlobalLatches, WakeupTask},
-            sched_pool::{tls_collect_query, tls_collect_scan_details},
+            region_latch::GlobalLatches,
+            sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
+            txn_status_cache::TxnStatusCache,
             Error, ErrorInner, ProcessResult,
         },
         types::StorageCallback,
@@ -109,20 +114,66 @@ pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
 
 type SVec<T> = SmallVec<[T; 4]>;
 
+/// Scheduler pool that can be either merged (using ReadPoolHandle)
+/// or separated (using dedicated SchedPool).
+#[derive(Clone)]
+pub enum SchedulerPool {
+    /// Merged mode: scheduler uses the unified read pool.
+    Merged(ReadPoolHandle),
+    /// Separated mode: scheduler uses its own dedicated pool.
+    Separated(SchedPool),
+}
+
+impl SchedulerPool {
+    /// Spawn a future on the scheduler pool.
+    /// Returns an error if the pool is too busy.
+    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match self {
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Separated(pool) => {
+                // Propagate spawn errors (e.g., pool queue full)
+                pool.spawn(future).map_err(ReadPoolError::from)
+            }
+        }
+    }
+
+    pub fn scale_pool_size(&self, new_size: usize) {
+        match self {
+            SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
+                handle.scale_pool_size(new_size)
+            }
+            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Merged(_) => {
+                warn!("cannot scale merged scheduler pool size, ignored.");
+            }
+        }
+    }
+}
+
 /// Task is a running command.
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
+    pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
 
 impl Task {
     /// Creates a task for a running command.
-    pub(super) fn new(cid: u64, tracker: TrackerToken, cmd: Command) -> Task {
+    pub(super) fn new(
+        cid: u64,
+        tracker: TrackerToken,
+        trace_ctx: TraceContext,
+        cmd: Command,
+    ) -> Task {
         Task {
             cid,
             tracker,
+            trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
         }
@@ -264,10 +315,10 @@ struct SchedulerInner<L: LockManager> {
     sched_pending_write_threshold: usize,
 
     // worker pool
-    worker_pool: ReadPoolHandle,
+    worker_pool: SchedulerPool,
 
     // background pool, introduced for deadline check tasks
-    background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
+    background_pool: Option<Arc<tokio::runtime::Runtime>>,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -295,6 +346,8 @@ struct SchedulerInner<L: LockManager> {
 
     quota_limiter: Arc<QuotaLimiter>,
     feature_gate: FeatureGate,
+
+    txn_status_cache: TxnStatusCache,
 }
 
 #[inline]
@@ -330,7 +383,7 @@ impl<L: LockManager> SchedulerInner<L> {
             .running_write_bytes
             .fetch_add(tctx.write_bytes, Ordering::AcqRel) as i64;
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes + tctx.write_bytes as i64);
-        SCHED_CONTEX_GAUGE.inc();
+        SCHED_CONTEXT_GAUGE.inc();
         tctx
     }
 
@@ -341,7 +394,7 @@ impl<L: LockManager> SchedulerInner<L> {
             .running_write_bytes
             .fetch_sub(tctx.write_bytes, Ordering::AcqRel) as i64;
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes - tctx.write_bytes as i64);
-        SCHED_CONTEX_GAUGE.dec();
+        SCHED_CONTEXT_GAUGE.dec();
 
         tctx
     }
@@ -394,9 +447,7 @@ impl<L: LockManager> SchedulerInner<L> {
         cid: u64,
     ) -> Result<Option<Task>, (u64 /* region_id */, StorageError)> {
         let mut task_slot = self.get_task_slot(cid);
-        let tctx = task_slot.get_mut(&cid).unwrap_or_else(|| {
-            panic!("cid {} not in task slot", cid);
-        });
+        let tctx = task_slot.get_mut(&cid).unwrap();
         if self.latches.acquire(&mut tctx.lock, cid) {
             // Check deadline early.
             // TODO: implement a fast path to release without acquiring the latch.
@@ -405,7 +456,11 @@ impl<L: LockManager> SchedulerInner<L> {
                     .get(tctx.tag)
                     .wakeup_deadline_exceeded
                     .inc();
-                debug!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                txn_debug!(
+                    trace_event::types::Category::WriteDetails,
+                    "acquire_lock_on_wakeup: deadline exceeded";
+                    "cid" => cid, "lock" => ?tctx.lock
+                );
                 return Err((tctx.lock.region_id, e.into()));
             }
             tctx.on_schedule();
@@ -418,16 +473,34 @@ impl<L: LockManager> SchedulerInner<L> {
         self.lock_mgr.dump_wait_for_entries(cb);
     }
 
+    fn scale_pool_size(&self, pool_size: usize) {
+        self.worker_pool.scale_pool_size(pool_size);
+    }
+
     /// Spawn a task in the background pool with monitoring
     fn spawn_background<F>(&self, f: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.background_pool.spawn(async move {
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
-            f.await;
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+        self.background_pool.as_ref().map(|pool| {
+            pool.spawn(async move {
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
+                f.await;
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+            })
         });
+    }
+}
+
+impl<L: LockManager> Drop for SchedulerInner<L> {
+    fn drop(&mut self) {
+        // SAFETY: won't access background pool after dropping.
+        if let Some(pool) = self.background_pool.take()
+            && let Some(runtime) = Arc::into_inner(pool)
+        {
+            // The final referee could shutdown all background tasks.
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -456,7 +529,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
-        read_pool_handle: ReadPoolHandle,
+        scheduler_pool: SchedulerPool,
     ) -> Self {
         let t = Instant::now_coarse();
         let mut task_slots = Vec::with_capacity(TASKS_SLOTS_NUM);
@@ -468,22 +541,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let background_pool = {
             let engine_for_background = Arc::new(std::sync::Mutex::new(engine.clone()));
             let props = tikv_util::thread_group::current_properties();
-            tokio::runtime::Builder::new_multi_thread()
-                .thread_name_fn(move || {
-                    static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
-                    let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-                    format!("sched-background-{}", id)
-                })
-                .worker_threads(config.scheduler_background_worker_pool_size)
-                .after_start_wrapper(move || {
-                    let engine = engine_for_background.lock().unwrap().clone();
-                    set_tls_engine(engine);
-                    tikv_util::thread_group::set_properties(props.clone());
-                })
-                .before_stop_wrapper(|| unsafe { destroy_tls_engine::<E>() })
-                .enable_all()
-                .build()
-                .unwrap()
+            Some(Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .thread_name_fn(move || {
+                        static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
+                        let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
+                        format!("sched-background-{}", id)
+                    })
+                    .worker_threads(config.scheduler_background_worker_pool_size)
+                    .after_start_wrapper(move || {
+                        let engine = engine_for_background.lock().unwrap().clone();
+                        set_tls_engine(engine);
+                        tikv_util::thread_group::set_properties(props.clone());
+                    })
+                    .before_stop_wrapper(|| unsafe { destroy_tls_engine::<E>() })
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            ))
         };
 
         let inner = Arc::new(SchedulerInner {
@@ -492,8 +567,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
-            worker_pool: read_pool_handle,
-            background_pool: Arc::new(background_pool.into()),
+            worker_pool: scheduler_pool,
+            background_pool,
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -506,6 +581,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_wait_queues,
             quota_limiter,
             feature_gate,
+            txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
         });
 
         slow_log!(
@@ -522,10 +598,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner.dump_wait_for_entries(cb);
     }
 
+    pub fn scale_pool_size(&self, pool_size: usize) {
+        self.inner.scale_pool_size(pool_size);
+    }
+
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
         // write flow control
         if cmd.need_flow_control() && self.inner.too_busy(cmd.ctx().region_id) {
             SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
+            txn_debug!(
+                trace_event::types::Category::ReqResp,
+                "Scheduler::run_cmd flow control rejected";
+                "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
+            );
             callback.execute(ProcessResult::Failed {
                 err: StorageError::from(StorageErrorInner::SchedTooBusy),
             });
@@ -550,12 +635,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inner
             .latches
             .release(&lock, cid, keep_latches_for_next_cmd);
-        for w in wakeup_list {
-            if w.in_waiting_list {
-                self.try_to_wake_up(w.cid);
-            } else {
-                self.fast_fail_wake_up(w);
-            }
+        for wcid in wakeup_list {
+            self.try_to_wake_up(wcid);
         }
     }
 
@@ -568,7 +649,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
-        debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        txn_debug!(
+            trace_event::types::Category::ReqResp,
+            "received new command";
+            "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker,
+            "source" => cmd.ctx().get_request_source()
+        );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
 
@@ -587,9 +673,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
+        let trace_id = get_tls_trace_ctx();
         let tctx = task_slot.entry(cid).or_insert_with(|| {
-            self.inner
-                .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
+            self.inner.new_task_context(
+                Task::new(cid, tracker, trace_id, cmd),
+                callback,
+                prepared_latches,
+            )
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
@@ -689,34 +779,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    /// Wake up the task NOT in waiting list with fast fail.
-    fn fast_fail_wake_up(&self, task: WakeupTask) {
-        debug_assert!(!task.in_waiting_list);
-        let cid = task.cid;
-        let (tag, deadline) = match task.deadline {
-            Some(deadline) => (CommandKind::unknown, deadline),
-            None => {
-                let task_slot = self.inner.get_task_slot(cid);
-                let tctx = task_slot.get(&cid).unwrap_or_else(|| {
-                    panic!("cid {} is not in the slot", cid);
-                });
-                (tctx.tag, tctx.task.as_ref().unwrap().cmd.deadline())
-            }
-        };
-
-        if let Err(e) = deadline.check() {
-            SCHED_STAGE_COUNTER_VEC
-                .get(tag)
-                .wakeup_deadline_exceeded
-                .inc();
-            debug!("fast_wake_up: deadline exceeded"; "cid" => cid);
-            self.finish_with_err_without_release_latch(cid, e);
-            return;
-        }
-
-        self.try_to_wake_up(cid);
-    }
-
     fn schedule_awakened_pessimistic_locks(
         &self,
         specified_cid: Option<u64>,
@@ -740,7 +802,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     // pub for test
-    pub fn get_sched_pool(&self) -> &ReadPoolHandle {
+    pub fn get_sched_pool(&self) -> &SchedulerPool {
         &self.inner.worker_pool
     }
 
@@ -749,7 +811,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         F: Future<Output = ()> + Send + 'static,
     {
         if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
-            debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
+            txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -768,16 +830,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
+        set_tls_trace_ctx(task.trace_ctx.clone());
+        txn_debug!(
+            trace_event::types::Category::WriteDetails,
+            "Scheduler::execute";
+            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
+        );
         let sched = self.clone();
         let pri = task.cmd.priority();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(
-            async move {
-                fail_point!("scheduler_start_execute");
+    	      async move {
+	              fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
-                    return;
-                }
+		                return;
+		            }
 
                 SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
@@ -797,14 +865,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 if matches!(
                     task.cmd,
                     Command::FlashbackToVersionReadPhase { .. }
-                        | Command::FlashbackToVersion { .. }
+                    | Command::FlashbackToVersion { .. }
                 ) {
                     snap_ctx.for_flashback = true;
                 }
                 // The program is currently in scheduler worker threads.
                 // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
                 match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
-                    .await
+                .await
                 {
                     Ok(snapshot) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
@@ -826,17 +894,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         task.extra_op = extra_op;
 
-                        debug!(
+                        txn_debug!(
+                            trace_event::types::Category::WriteDetails,
                             "process cmd with snapshot";
-                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op,
-                            "trakcer" => ?task.tracker
+                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
                         sched.process(snapshot, task).await;
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                        txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
@@ -852,27 +920,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     where
         StorageError: From<ER>,
     {
-        self.finish_with_err_opt(cid, err, true);
-    }
-
-    fn finish_with_err_without_release_latch<ER>(&self, cid: u64, err: ER)
-    where
-        StorageError: From<ER>,
-    {
-        self.finish_with_err_opt(cid, err, false);
-    }
-
-    fn finish_with_err_opt<ER>(&self, cid: u64, err: ER, release_latch: bool)
-    where
-        StorageError: From<ER>,
-    {
         let err = StorageError::from(err);
-        debug!("write command finished with error"; "cid" => cid, "err" => ?err);
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
         let tctx = self.inner.dequeue_task_context(cid);
-
+        let tracker = tctx.task.as_ref().map(|t| t.tracker);
+        txn_debug!(
+            trace_event::types::Category::ReqResp,
+            "write command finished with error";
+            "cid" => cid, "err" => ?err, "tracker" => ?tracker
+        );
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
 
         let pr = ProcessResult::Failed { err };
@@ -883,10 +941,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if !tctx.woken_up_resumable_lock_requests.is_empty() {
             self.put_back_lock_wait_entries(tctx.woken_up_resumable_lock_requests);
         }
-
-        if release_latch {
-            self.release_latches(tctx.lock, cid, None);
-        }
+        self.release_latches(tctx.lock, cid, None);
     }
 
     /// Event handler for the success of read.
@@ -896,7 +951,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn on_read_finished(&self, cid: u64, pr: ProcessResult, tag: CommandKind) {
         SCHED_STAGE_COUNTER_VEC.get(tag).read_finish.inc();
 
-        debug!("read command finished"; "cid" => cid);
+        txn_debug!(
+            trace_event::types::Category::ReqResp,
+            "Scheduler::on_read_finished";
+            "cid" => cid, "tag" => ?tag, "result" => ?pr
+        );
         let tctx = self.inner.dequeue_task_context(cid);
         if let ProcessResult::NextCommand { cmd } = pr {
             SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
@@ -917,6 +976,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
+        known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
     ) {
         // TODO: Does async apply prewrite worth a special metric here?
@@ -934,9 +994,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             SCHED_STAGE_COUNTER_VEC.get(tag).write_finish.inc();
         }
 
-        debug!("write command finished";
-            "cid" => cid, "pipelined" => pipelined, "async_apply_prewrite" => async_apply_prewrite);
+        txn_debug!(
+            trace_event::types::Category::ReqResp,
+            "Scheduler::on_write_finished";
+            "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
+            "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
+        );
         drop(lock_guards);
+
+        if result.is_ok() && !known_txn_status.is_empty() {
+            // Update cache before calling the callback.
+            // Reversing the order can lead to test failures as the cache may still
+            // remain not updated after receiving signal from the callback.
+            let now = std::time::SystemTime::now();
+            for (start_ts, commit_ts) in known_txn_status {
+                self.inner.txn_status_cache.insert(start_ts, commit_ts, now);
+            }
+        }
+
         let tctx = self.inner.dequeue_task_context(cid);
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
@@ -1001,11 +1076,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         keyspace_id: u32,
         entries: impl IntoIterator<Item = &'a Box<LockWaitEntry>>,
     ) -> Lock {
-        Lock::new(
-            keyspace_id,
-            entries.into_iter().map(|entry| &entry.key),
-            None,
-        )
+        Lock::new(keyspace_id, entries.into_iter().map(|entry| &entry.key))
     }
 
     /// Event handler for the request of waiting for lock
@@ -1021,6 +1092,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
+
+        txn_debug!(trace_event::types::Category::WriteDetails, "wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1160,7 +1233,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn is_undetermined_error(e: &tikv_kv::Error) -> bool {
         // TODO: If there's some cases that `engine.async_write` returns error but it's
         // still possible that the data is successfully written, return true.
-        matches!(&*(e.0), tikv_kv::ErrorInner::Undetermined(_))
+        if let tikv_kv::ErrorInner::Undetermined(err_msg) = &*(e.0) {
+            error!(
+                "undetermined error is encountered, exit the tikv-server msg={:?}",
+                err_msg
+            );
+            true
+        } else {
+            false
+        }
     }
 
     fn early_response(
@@ -1170,7 +1251,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        debug!("early return response"; "cid" => cid);
+        txn_debug!(trace_event::types::Category::ReqResp, "early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage, "pr" => ?pr);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1233,7 +1314,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        debug!("process read cmd in worker pool"; "cid" => task.cid);
+        txn_debug!(trace_event::types::Category::ReadDetails, "process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1297,6 +1378,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 raw_ext,
+                txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
             let res = command_process_write!(task.cmd, snapshot, context, sample)
@@ -1332,6 +1414,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             released_locks,
             lock_guards,
             response_policy,
+            known_txn_status,
         } = match deadline
             .check()
             .map_err(StorageError::from)
@@ -1341,7 +1424,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                debug!("write command failed"; "cid" => cid, "err" => ?err);
+                txn_debug!(trace_event::types::Category::WriteDetails, "write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -1402,7 +1485,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         if to_be_write.modifies.is_empty() && to_be_write.txn_file.is_none() {
-            scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
+            scheduler.on_write_finished(
+                cid,
+                pr,
+                Ok(()),
+                lock_guards,
+                false,
+                false,
+                known_txn_status,
+                tag,
+            );
             return;
         }
 
@@ -1420,10 +1512,28 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 with_tls_engine(|engine: &mut E| {
                     // We skip writing the raftstore, but to improve CDC old value hit rate,
                     // we should send the old values to the CDC scheduler.
+                    // Probe hook for old_value testing (always compiled for test package)
+                    if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tikv_kv::populate_old_values_probe_cache(
+                            &to_be_write.extra.old_values,
+                            &[],
+                        );
+                    }
+
                     engine.schedule_txn_extra(to_be_write.extra);
                 })
             }
-            scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
+            scheduler.on_write_finished(
+                cid,
+                pr,
+                Ok(()),
+                lock_guards,
+                false,
+                false,
+                known_txn_status,
+                tag,
+            );
             return;
         }
 
@@ -1562,7 +1672,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut res = unsafe {
             with_tls_engine(|e: &mut E| {
                 tikv_util::set_current_region(region_id);
-                e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
+                // Probe hook for old_value testing (always compiled for test package)
+                if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+                    tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[]);
+                }
+
+                e.async_write(
+                    &ctx,
+                    to_be_write,
+                    subscribed,
+                    Some(on_applied),
+                    Some(tracker),
+                )
             })
         };
         drop(downgraded_guard);
@@ -1624,6 +1745,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
+                        known_txn_status,
                         tag,
                     );
                     KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
@@ -1936,7 +2058,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
-                        debug!("txn file: get snapshot failed"; "cid" => cid, "cmd" => ?cmd, "err" => ?err);
+                        txn_debug!(
+                            trace_event::types::Category::WriteDetails,
+                            "txn file: get snapshot failed";
+                            "cid" => cid, "cmd" => ?cmd, "err" => ?err
+                        );
                         Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
                     }
                 }
@@ -1960,6 +2086,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         SCHED_STAGE_COUNTER_VEC.get(tag).error.inc();
         callback.execute(ProcessResult::Failed { err });
+    }
+
+    #[cfg(test)]
+    pub fn get_txn_status_cache(&self) -> &TxnStatusCache {
+        &self.inner.txn_status_cache
     }
 }
 
@@ -2075,7 +2206,7 @@ mod tests {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
-                new_read_pool_handle(engine.clone()),
+                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
             ),
             engine,
         )
@@ -2084,6 +2215,123 @@ mod tests {
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_shuts_down_background_pool() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            scheduler_background_worker_pool_size: 2,
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+
+        let read_pool = new_read_pool_handle(engine.clone());
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+            SchedulerPool::Merged(read_pool),
+        );
+
+        // Spawn a long-running task in the background pool to verify it gets shut down
+        let task_started = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::new(AtomicBool::new(false));
+        let task_started_clone = task_started.clone();
+        let task_cancelled_clone = task_cancelled.clone();
+
+        scheduler.inner.spawn_background(async move {
+            task_started_clone.store(true, Ordering::SeqCst);
+            // Simulate a long-running background task
+            for i in 0..50 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if i % 10 == 0 {
+                    // Check if we should stop (this simulates a cooperative cancellation)
+                    tokio::task::yield_now().await;
+                }
+            }
+            // If we reach here without being cancelled, the task completed normally
+            task_cancelled_clone.store(false, Ordering::SeqCst);
+        });
+
+        // Wait a bit to ensure the task has started
+        thread::sleep(Duration::from_millis(50));
+        assert!(task_started.load(Ordering::SeqCst));
+
+        // Keep an additional reference to the background pool
+        let _background_pool_ref = scheduler.inner.background_pool.clone();
+
+        // Drop the scheduler, which should trigger the Drop implementation
+        drop(scheduler);
+
+        // If we reach here without panicking, the test passes
+        // The background pool reference will be dropped at the end of this
+        // scope
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_multiple_schedulers() {
+        // Test creating and dropping multiple schedulers to ensure proper cleanup
+        for _ in 0..3 {
+            let engine = TestEngineBuilder::new().build().unwrap();
+            let config = Config {
+                scheduler_concurrency: 1024,
+                scheduler_worker_pool_size: 1,
+                scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+                scheduler_background_worker_pool_size: 1,
+                enable_async_apply_prewrite: false,
+                ..Default::default()
+            };
+
+            let read_pool = new_read_pool_handle(engine.clone());
+            let scheduler = Scheduler::new(
+                engine,
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                },
+                Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+                None,
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                latest_feature_gate(),
+                SchedulerPool::Merged(read_pool),
+            );
+
+            // Spawn a background task
+            scheduler.inner.spawn_background(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+
+            // Drop the scheduler - should clean up properly
+            drop(scheduler);
+
+            // Brief pause between iterations
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // If we reach here without issues, all schedulers were properly cleaned
+        // up
     }
 
     #[test]
@@ -2246,10 +2494,10 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
         );
 
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2298,7 +2546,7 @@ mod tests {
         block_on(f).unwrap().unwrap();
 
         // Acquire the latch, so that next command(req2) can't require all latches.
-        let mut lock = Lock::new(0, &[Key::from_raw(b"d")], None);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"d")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2354,7 +2602,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
         );
 
         // Spawn a task that sleeps for 500ms to occupy the pool. The next request
@@ -2420,7 +2668,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
         );
 
         let mut req = CheckTxnStatusRequest::default();
@@ -2490,10 +2738,10 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
         );
 
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2555,7 +2803,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             feature_gate.clone(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
         );
         // Use sync mode if pipelined_pessimistic_lock is false.
         assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);

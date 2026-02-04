@@ -9,11 +9,7 @@ use anyhow::Context;
 use collections::HashSet;
 use kvengine::IdVer;
 use rand::prelude::*;
-use schema::schema::{
-    StorageClass, StorageClassSpec, StorageClassTransitRule, StorageClassTransitionInfo,
-    STORAGE_CLASS_TIER_STANDARD,
-};
-use serde_derive::Serialize;
+use schema::schema::StorageClass;
 use sqlx::Executor;
 use test_cloud_server::{
     keyspace::{make_row_key, KeyspaceManager},
@@ -26,8 +22,7 @@ use tikv_util::{codec::bytes::decode_bytes, debug, error, info, time::Instant};
 use crate::{
     sql_util::retry_or_panic,
     test_tidb::{connect_tidb, query_tidb_table_schema},
-    Running, ALTER_TABLE_AUTO_IA_COUNTER, ALTER_TABLE_IA_COUNTER, ALTER_TABLE_NON_IA_COUNTER,
-    ASYNC_SHARD_COUNTER,
+    Running, ALTER_TABLE_IA_COUNTER, ALTER_TABLE_NON_IA_COUNTER, ASYNC_SHARD_COUNTER,
 };
 
 type Result<T> = anyhow::Result<T>;
@@ -47,22 +42,6 @@ pub(crate) async fn spawn_alter_storage_class(
         let table = tables.choose(&mut rng).unwrap();
         (interval, skip, table)
     };
-    let random_sc_spec = || {
-        let mut rng = thread_rng();
-        match rng.gen_range(0..=2) {
-            0 => StorageClass::Unspecified.into(),
-            1 => StorageClass::Ia.into(),
-            2 => StorageClassSpec {
-                default_tier: StorageClass::Unspecified,
-                transit_rules: vec![StorageClassTransitRule {
-                    tier: StorageClass::Ia,
-                    transit_after: Duration::from_secs(rng.gen_range(1..=10)),
-                }],
-            },
-            _ => unreachable!(),
-        }
-    };
-
     while running.get() {
         let (interval, skip, table) = random();
         tokio::time::sleep(interval).await;
@@ -70,72 +49,50 @@ pub(crate) async fn spawn_alter_storage_class(
             continue;
         }
 
-        let target_sc_spec = loop {
-            let target_sc_spec = random_sc_spec();
-            if target_sc_spec != table.storage_class_spec() {
-                break target_sc_spec;
-            }
+        let target_sc = if table.storage_class() != StorageClass::Ia {
+            StorageClass::Ia
+        } else if thread_rng().gen_bool(0.5) {
+            StorageClass::Standard
+        } else {
+            StorageClass::Unspecified
         };
-        info!("alter storage class"; "table" => ?table, "target" => ?target_sc_spec);
+        info!("alter storage class"; "table" => ?table, "target" => ?target_sc);
         retry_or_panic!(
-            alter_storage_class(&tc, &keyspace_manager, table, target_sc_spec.clone())
+            alter_storage_class(&tc, &keyspace_manager, table, target_sc)
                 .await
                 .context("alter_sc")
         );
-        if target_sc_spec.must_be_ia() {
+        if target_sc == StorageClass::Ia {
             ALTER_TABLE_IA_COUNTER.fetch_add(1, Ordering::Relaxed);
-        } else if target_sc_spec.can_be_ia() {
-            ALTER_TABLE_AUTO_IA_COUNTER.fetch_add(1, Ordering::Relaxed);
         } else {
             ALTER_TABLE_NON_IA_COUNTER.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-#[derive(Default, Serialize)]
-struct TidbEngineAttrStr {
-    storage_class: String,
-}
-
-#[derive(Default, Serialize)]
-struct TidbEngineAttr {
-    storage_class: TidbStorageClass,
-}
-
-#[derive(Default, Serialize)]
-struct TidbStorageClass {
-    tier: String,
-    transitions: Vec<StorageClassTransitionInfo>,
-}
-
 async fn alter_storage_class(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     table: &TableMeta,
-    sc_spec: StorageClassSpec,
+    storage_class: StorageClass,
 ) -> Result<()> {
     let pool = connect_tidb(tc, keyspace_manager, table.keyspace_id()).await;
     let mut conn = pool.acquire().await.context("acquire")?;
-    let engine_attr_str = match sc_spec.to_tidb() {
-        (None, None) => "".to_string(),
-        (tier, None) => serde_json::to_string(&TidbEngineAttrStr {
-            storage_class: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
-        })
-        .unwrap(),
-        (tier, Some(trans)) => serde_json::to_string(&TidbEngineAttr {
-            storage_class: TidbStorageClass {
-                tier: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
-                transitions: trans,
-            },
-        })
-        .unwrap(),
+    let storage_str = match storage_class {
+        StorageClass::Unspecified => "",
+        StorageClass::Standard => r#"{"storage_class": "STANDARD"}"#,
+        StorageClass::Ia => r#"{"storage_class": "IA"}"#,
+    };
+    let expect_sc = match storage_class {
+        StorageClass::Unspecified | StorageClass::Standard => StorageClass::Standard, /* TiDB will set STANDARD as default. */
+        StorageClass::Ia => StorageClass::Ia,
     };
 
     let alter_table = format!(
         "ALTER TABLE `{}`.`{}` ENGINE_ATTRIBUTE = '{}'",
         table.db_name(),
         table.table_name(),
-        engine_attr_str
+        storage_str
     );
     info!("alter table: {}", &alter_table);
     conn.execute(alter_table.as_str())
@@ -146,8 +103,8 @@ async fn alter_storage_class(
         .await
         .context("query_schema")?;
     assert_eq!(table.id(), schema.id);
-    assert_eq!(sc_spec, schema.storage_class_spec);
-    table.set_storage_class_spec(sc_spec);
+    assert_eq!(expect_sc, schema.storage_class);
+    table.set_storage_class(storage_class);
     Ok(())
 }
 
@@ -165,13 +122,7 @@ pub(crate) fn check_storage_class(
     while start_time.saturating_elapsed() < timeout {
         last_errs.clear();
         for table in tables {
-            // Get the final target storage class.
-            // All transitions should have `transit_after` less than test duration to make
-            // result determined.
-            let expect_sc = match table
-                .storage_class_spec()
-                .target_storage_class(Duration::MAX)
-            {
+            let expect_sc = match table.storage_class() {
                 StorageClass::Unspecified | StorageClass::Standard => StorageClass::Unspecified, /* CSE will convert STANDARD to UNSPECIFIED. */
                 StorageClass::Ia => StorageClass::Ia,
             };
@@ -190,9 +141,9 @@ pub(crate) fn check_storage_class(
 
                 let mut next_key: Option<Vec<u8>> = None;
                 let mut shard_id_ver: Option<IdVer> = None;
-                let ok = TryWaiter::timeout(1).interval_dur(Duration::from_millis(300)).try_wait(
+                let ok = TryWaiter::timeout(5).interval_dur(Duration::from_millis(500)).try_wait(
                     || {
-                        let Some(shard) = cluster.get_latest_shard_by_key(&key) else {
+                        let Some(shard) = cluster.get_active_shard_by_key(&key) else {
                             return false;
                         };
                         next_key = Some(shard.outer_end.to_vec());
@@ -204,8 +155,7 @@ pub(crate) fn check_storage_class(
                         }
 
                         let snap = shard.new_snap_access();
-                        let shard_sc = shard.get_storage_class_spec().target_storage_class(Duration::MAX);
-                        let ok = expect_sc == shard_sc;
+                        let ok = expect_sc == shard.get_storage_class();
                         let check_sync = || {
                             if expect_sync {
                                 snap.is_sync()
@@ -216,8 +166,7 @@ pub(crate) fn check_storage_class(
                         let ok = ok && check_sync();
                         info!("{} check storage class: ok: {}", id_ver, ok;
                             "table" => ?table, "snap" => ?snap.display(),
-                            "expect_sc" => ?expect_sc, "shard_sc" => ?shard_sc,
-                            "table_spec" => ?table.storage_class_spec(), "shard_spec" => ?shard.get_storage_class_spec(),
+                            "expect_sc" => ?expect_sc, "sc" => ?shard.get_storage_class(),
                             "expect_sync" => expect_sync, "sync" => snap.is_sync(), "write_cf_level_n_is_empty" => snap.write_cf_level_n_is_empty(),
                         );
                         if ok {
@@ -233,7 +182,7 @@ pub(crate) fn check_storage_class(
                 if !ok {
                     let snap = shard_id_ver.and_then(|id_ver| {
                         cluster
-                            .get_latest_shard(id_ver.id)
+                            .get_active_shard(id_ver.id)
                             .map(|x| x.new_snap_access().display())
                     });
                     let err_msg = format!(

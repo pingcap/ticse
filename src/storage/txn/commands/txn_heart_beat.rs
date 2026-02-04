@@ -100,6 +100,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            known_txn_status: vec![],
         })
     }
 }
@@ -115,7 +116,10 @@ pub mod tests {
         kv::TestEngineBuilder,
         lock_manager::MockLockManager,
         mvcc::tests::*,
-        txn::{commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*},
+        txn::{
+            commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*,
+            txn_status_cache::TxnStatusCache,
+        },
         Engine,
     };
 
@@ -148,6 +152,7 @@ pub mod tests {
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     raw_ext: None,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
                 },
             )
             .unwrap();
@@ -155,7 +160,9 @@ pub mod tests {
             txn_status: TxnStatus::Uncommitted { lock, .. },
         } = result.pr
         {
-            write(engine, &ctx, result.to_be_write.modifies);
+            let mut data = WriteData::from_modifies(result.to_be_write.modifies);
+            data.extra.req_type = ReqType::Heartbeat;
+            write(engine, &ctx, data);
             assert_eq!(lock.ttl, expect_ttl);
         } else {
             unreachable!();
@@ -191,6 +198,7 @@ pub mod tests {
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
                         raw_ext: None,
+                        txn_status_cache: &TxnStatusCache::new_for_test(),
                     },
                 )
                 .is_err()

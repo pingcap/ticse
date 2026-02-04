@@ -37,16 +37,8 @@ pub async fn check_txn_status_lock_exists(
     // Never rollback or push forward min_commit_ts in check_txn_status if it's
     // using async commit. Rollback of async-commit locks are done during
     // ResolveLock.
-    if lock.use_async_commit {
-        if force_sync_commit {
-            info!(
-                "fallback is set, check_txn_status treats it as a non-async-commit txn";
-                "start_ts" => reader.start_ts,
-                "primary_key" => ?primary_key,
-            );
-        } else {
-            return Ok((TxnStatus::uncommitted(lock, false), None));
-        }
+    if lock.use_async_commit && !force_sync_commit {
+        return Ok((TxnStatus::uncommitted(lock, false), None));
     }
 
     let is_pessimistic_txn = !lock.for_update_ts.is_zero();
@@ -184,8 +176,10 @@ pub async fn rollback_lock(
         txn.delete_value(key.clone(), lock.ts);
     }
 
-    // Only the primary key of a pessimistic transaction needs to be protected.
-    let protected: bool = is_pessimistic_txn && key.is_encoded_from(&lock.primary);
+    // (1) The primary key of any transaction needs to be protected.
+    // (2) If the lock belongs to a pipelined-DML transaction, it must be protected.
+    //     TODO: change this when Pipelined DML is picked to cloud-storage-engine.
+    let protected: bool = key.is_encoded_from(&lock.primary);
     if let Some(write) = make_rollback(reader.start_ts, protected, overlapped_write) {
         txn.put_write(key.clone(), reader.start_ts, write.as_ref().to_bytes());
     }

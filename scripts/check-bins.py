@@ -69,10 +69,10 @@ def check_sse(executable):
             if opcode_pattern.search(l):
                 matched = True
                 break
-    if not matched:
-        pr("error %s does not contain sse4.2\n" % executable)
-        print("fix this by building tikv with ROCKSDB_SYS_SSE=1")
-        sys.exit(1)
+        if not matched:
+            pr("error %s does not contain sse4.2\n" % executable)
+            print("fix this by building tikv with ROCKSDB_SYS_SSE=1")
+            sys.exit(1)
 
 def check_tests(features):
     if not is_jemalloc_enabled(features):

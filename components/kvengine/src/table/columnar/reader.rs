@@ -54,18 +54,16 @@ use crate::{
         columnar::{
             columnar::{
                 decompress_pack, get_fixed_size, Block, ColumnBuffer, ColumnMeta, ColumnarFile,
-                TableMeta,
+                Schema, TableMeta,
             },
             get_primary_key,
         },
         file::File,
-        schema_file::Schema,
         search, InnerKey,
     },
 };
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
-const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
 #[async_trait]
 pub trait ColumnarReader: Send {
@@ -159,10 +157,6 @@ impl ColumnarTableReader {
             columns_readers,
         }
     }
-
-    pub fn get_file(&self) -> Arc<dyn File> {
-        self.handle_reader.pack_loader.file.clone()
-    }
 }
 
 #[async_trait]
@@ -253,10 +247,8 @@ impl ColumnarReader for ColumnarTableReader {
                 }
                 total_read_row += read_row;
             } else {
-                let (handle_read_row, handle_is_skipped, _) = self
-                    .handle_reader
-                    .read(&mut block.handles, read_row)
-                    .await?;
+                let (handle_read_row, handle_is_skipped, _) =
+                    self.handle_reader.read(&mut block.handles, limit).await?;
                 assert_eq!(
                     read_row,
                     handle_read_row,
@@ -272,7 +264,7 @@ impl ColumnarReader for ColumnarTableReader {
                 assert!(!handle_is_skipped);
                 for (i, col) in self.columns_readers.iter_mut().enumerate() {
                     let (col_read_row, col_is_skipped, _) =
-                        col.read(&mut block.columns[i], read_row).await?;
+                        col.read(&mut block.columns[i], limit).await?;
                     assert_eq!(
                         read_row,
                         col_read_row,
@@ -292,23 +284,6 @@ impl ColumnarReader for ColumnarTableReader {
             }
         }
         Ok(total_read_row)
-    }
-
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        let file = self.get_file();
-        let mut ranges = vec![];
-        // handle segment
-        let (start_off, _) = self.handle_reader.col_meta.pack_offsets.get(0);
-        ranges.push((start_off as u64, start_off as u64 + 1));
-        // version segment
-        let (start_off, _) = self.version_reader.col_meta.pack_offsets.get(0);
-        ranges.push((start_off as u64, start_off as u64 + 1));
-        // column segments
-        for col in &self.columns_readers {
-            let (start_off, _) = col.col_meta.pack_offsets.get(0);
-            ranges.push((start_off as u64, start_off as u64 + 1));
-        }
-        file.get_remote_segments(&ranges)
     }
 }
 
@@ -336,7 +311,7 @@ impl ColumnarColumnReader {
         encryption_ver: u32,
         packs_filter: Option<Arc<FilterOpResults>>,
     ) -> ColumnarColumnReader {
-        let pack_loader = PackLoader::new(file, col_meta.clone(), encryption_key, encryption_ver);
+        let pack_loader = PackLoader::new(file, encryption_key, encryption_ver);
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
             parse_default_val(&col_meta.col_info)
@@ -505,10 +480,6 @@ impl ColumnarColumnReader {
 
 struct PackLoader {
     file: Arc<dyn File>,
-    col_meta: Arc<ColumnMeta>,
-    segment_ident: FileSegmentIdent,
-    segment_content: Vec<u8>,
-    segment_content_offset: u32,
     compressed_buf: Vec<u8>,
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
@@ -518,82 +489,16 @@ struct PackLoader {
 impl PackLoader {
     pub fn new(
         file: Arc<dyn File>,
-        col_meta: Arc<ColumnMeta>,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
     ) -> PackLoader {
         PackLoader {
             file,
-            col_meta,
-            segment_ident: FileSegmentIdent::new(0, 0, 0),
-            segment_content: vec![],
-            segment_content_offset: 0,
             encryption_key,
             encryption_ver,
             compressed_buf: vec![],
             uncompressed_buf: avec![],
         }
-    }
-
-    async fn read_from_segment_cache(
-        &mut self,
-        buf: Option<&mut [u8]>, // None means read to compressed_buf
-        pack_offset: u32,
-    ) -> crate::table::Result<()> {
-        let segment_ident = self.file.get_segment_ident(pack_offset as u64)?;
-        let data_len = if let Some(buf) = &buf {
-            buf.len()
-        } else {
-            self.compressed_buf.len()
-        };
-
-        // For large packs (>256KB), don't use cache, read directly
-        if data_len > PACK_CACHE_THRESHOLD {
-            // Read directly from file for large packs
-            if let Some(buf) = buf {
-                self.file.read_at_async(buf, pack_offset as u64).await?;
-            } else {
-                self.compressed_buf.resize(data_len, 0);
-                self.file
-                    .read_at_async(&mut self.compressed_buf, pack_offset as u64)
-                    .await?;
-            }
-            return Ok(());
-        }
-
-        // For smaller packs, check if it's in our current cache
-        let is_in_current_segment = segment_ident == self.segment_ident
-            && pack_offset >= self.segment_content_offset
-            && (pack_offset as usize + data_len)
-                <= (self.segment_content_offset as usize + self.segment_content.len());
-
-        if !is_in_current_segment {
-            let (pack_end_offset, _) = self.col_meta.pack_offsets.end_offset();
-            let read_size = std::cmp::min(
-                PACK_CACHE_THRESHOLD,
-                (pack_end_offset - pack_offset) as usize,
-            );
-            self.segment_content.resize(read_size, 0);
-            self.file
-                .read_at_async(&mut self.segment_content, pack_offset as u64)
-                .await?;
-            self.segment_content_offset = pack_offset;
-            self.segment_ident = segment_ident;
-        }
-
-        let start_off = pack_offset - self.segment_content_offset;
-        // Copy content from segment_content to buf
-        if let Some(buf) = buf {
-            buf.copy_from_slice(
-                &self.segment_content[start_off as usize..start_off as usize + data_len],
-            );
-        } else {
-            self.compressed_buf.copy_from_slice(
-                &self.segment_content[start_off as usize..start_off as usize + data_len],
-            );
-        }
-
-        Ok(())
     }
 
     pub async fn load_pack(
@@ -604,22 +509,24 @@ impl PackLoader {
         decryption_buf: &mut Vec<u8>,
     ) -> crate::table::Result<()> {
         let length = (pack_end_offset - pack_offset) as usize;
-        if let Some(encryption_key) = self.encryption_key.clone() {
+        if let Some(encryption_key) = &self.encryption_key {
             decryption_buf.resize(length, 0);
             if self.file.is_sync() {
                 // InMemFile should always be sync.
                 self.file.read_at(decryption_buf, pack_offset as u64)?;
             } else {
-                // Try to read from segment cache, if not found, load it.
-                self.read_from_segment_cache(Some(decryption_buf), pack_offset)
+                self.file
+                    .read_at_async(decryption_buf, pack_offset as u64)
                     .await?;
             }
             self.compressed_buf.clear();
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),
                 pack_offset,
-                self.encryption_ver,
                 &mut self.compressed_buf,
             );
         } else {
@@ -629,8 +536,9 @@ impl PackLoader {
                 self.file
                     .read_at(&mut self.compressed_buf, pack_offset as u64)?;
             } else {
-                // Try to read from segment cache, if not found, load it.
-                self.read_from_segment_cache(None, pack_offset).await?;
+                self.file
+                    .read_at_async(&mut self.compressed_buf, pack_offset as u64)
+                    .await?;
             }
         }
         decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
@@ -800,8 +708,14 @@ impl ColumnarMvccReader {
         for ident in idents {
             let mgr = ia_mgr.clone();
             let task = async move {
-                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
-                    .await
+                mgr.prefetch_segment(
+                    ident.clone(),
+                    FileType::Columnar,
+                    keyspace_id,
+                    deadline,
+                    None,
+                )
+                .await
             };
             tasks.push(tokio::spawn(task));
         }
@@ -1176,10 +1090,6 @@ impl ColumnarReaderBuffer {
         self.block.handles.get_int_handle_value(self.row_idx)
     }
 
-    pub fn inner_reader(&self) -> &dyn ColumnarReader {
-        self.reader.as_ref()
-    }
-
     pub fn reset(&mut self) {
         self.row_idx = 0;
         self.block.reset();
@@ -1357,7 +1267,6 @@ impl ColumnarReader for ColumnarMergeReader {
                 limit - read_row,
                 self.first_batch_end_row_idx - first.row_idx,
             );
-
             block.append(&first.block, first.row_idx, first.row_idx + remain);
             first.row_idx += remain;
             read_row += remain;
@@ -1378,17 +1287,6 @@ impl ColumnarReader for ColumnarMergeReader {
             }
         }
         Ok(read_row)
-    }
-
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        let mut col_idents = vec![];
-        let mut seg_count = 0;
-        for reader in &self.heap {
-            let (idents, count) = reader.inner_reader().get_remote_segments()?;
-            col_idents.extend(idents);
-            seg_count += count;
-        }
-        Ok((col_idents, seg_count))
     }
 }
 
@@ -1461,8 +1359,12 @@ impl ColumnarRowTableReader {
             .iter()
             .map(|col| parse_default_val(col))
             .collect();
-        let max_col_id = schema.max_col_id as i32;
-
+        let max_col_id = schema
+            .columns
+            .iter()
+            .map(|col| col.get_column_id())
+            .max()
+            .unwrap_or_default() as i32;
         ColumnarRowTableReader {
             schema,
             iter,
@@ -1497,43 +1399,15 @@ impl ColumnarRowTableReader {
                 return Err(table::Error::Other("invalid col id".to_string()));
             }
         }
-
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
-
             if datums_map.contains_key(&col_id) {
                 Self::push_col_buf_with_row_v1_datum(
                     col_buf,
                     col_info,
                     datums_map.get(&col_id).unwrap(),
                 );
-            } else if !self.is_int_handle && get_primary_key(col_info) {
-                // get value from common handle
-                let mut common_handle =
-                    block.handles.get_not_null_value(block.handles.length() - 1);
-                for &pk_col_id in &self.schema.pk_col_ids {
-                    let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
-                    if pk_col_id == col_id {
-                        if let Err(e) =
-                            Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
-                        {
-                            error!(
-                                "decode_row_columns_v1 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
-                                e,
-                                col_id,
-                                col_buf.col_id,
-                                col_info.get_tp(),
-                                offset,
-                                datum.len(),
-                                self.schema
-                            );
-                            return Err(table::Error::Other(e.to_string()));
-                        }
-                        break;
-                    }
-                    common_handle = remain;
-                }
             } else if let Some(default_val) = &self.default_vals[offset] {
                 col_buf.push_value(default_val);
             } else {
@@ -1553,7 +1427,6 @@ impl ColumnarRowTableReader {
                 return Err(table::Error::SchemaOutOfDate(err_info));
             }
         }
-
         let values = row_slice.values();
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
@@ -1949,23 +1822,6 @@ impl ColumnarReader for ColumnarConcatReader {
         }
         Ok(read_rows)
     }
-
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        let mut seg_idents = vec![];
-        let mut seg_count = 0;
-        for file in &self.files {
-            let reader = ColumnarTableReader::new(
-                file,
-                self.schema.clone(),
-                self.filter_op.clone(),
-                self.encryption_key.clone(),
-            );
-            let (idents, count) = reader.get_remote_segments()?;
-            seg_idents.extend(idents);
-            seg_count += count;
-        }
-        Ok((seg_idents, seg_count))
-    }
 }
 
 pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
@@ -1999,7 +1855,7 @@ pub mod tests {
     use proptest::{arbitrary::any, proptest};
     use rand::Rng;
     use rstest::rstest;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::StorageClass;
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
         codec::row::v2::encoder_for_test::{Column, RowEncoder},
@@ -2019,10 +1875,10 @@ pub mod tests {
                 },
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
+                SchemaBuf,
             },
             file::{File, InMemFile},
             memtable::{CfTable, WriteBatch},
-            schema_file::{SchemaBuf, SchemaBufBuilder},
         },
         UserMeta, WRITE_CF,
     };
@@ -2072,10 +1928,6 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
-        new_schema_with_nullable(table_id, common_handle, true)
-    }
-
-    pub fn new_schema_with_nullable(table_id: i64, common_handle: bool, nullable: bool) -> Schema {
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
@@ -2087,9 +1939,6 @@ pub mod tests {
         let mut col_2 = new_column_info(2);
         col_2.set_tp(FieldTypeTp::VarChar as i32);
         col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        if !nullable {
-            col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        }
         let columns = vec![col_1, col_2];
         Schema::new(SchemaBuf::new(
             table_id,
@@ -2097,9 +1946,8 @@ pub mod tests {
             version_column,
             columns,
             vec![],
-            0,
             vec![],
-            StorageClassSpec::default(),
+            StorageClass::default(),
             None,
         ))
     }
@@ -2153,7 +2001,11 @@ pub mod tests {
     }
 
     fn new_test_encryption_key() -> EncryptionKey {
-        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+        EncryptionKey::new(
+            b"cipher".to_vec(),
+            b"plain".to_vec(),
+            cloud_encryption::KEY_TYPE_AES_256_CTR_LEGACY,
+        )
     }
 
     pub fn build_table_with_encryption(
@@ -2168,7 +2020,7 @@ pub mod tests {
         let mut rng = rand::thread_rng();
         let mut file_builder = ColumnarFileBuilder::new(
             file_id,
-            Some(version.into()), // use version as snap_version for test
+            Some(version), // use version as l0_version for test
             encryption_key.clone(),
         );
         let cf_tbl = CfTable::new();
@@ -2300,7 +2152,7 @@ pub mod tests {
         for common_handle in [true, false] {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
-            let columnar_file = ColumnarFile::open(file, None).unwrap();
+            let columnar_file = ColumnarFile::open(file).unwrap();
             let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
@@ -2317,7 +2169,7 @@ pub mod tests {
     ) -> ColumnarMvccReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone(), None).unwrap();
+            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
@@ -2338,7 +2190,7 @@ pub mod tests {
     ) -> ColumnarCompactReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
-            let columnar_file = ColumnarFile::open(file.clone(), None).unwrap();
+            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
@@ -2508,7 +2360,7 @@ pub mod tests {
             let (file_3, ref_3) = build_table(3, &schema, 191, 240, 100);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
-            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone(), None).unwrap()).collect();
+            let col_files: Vec<ColumnarFile> = files.iter().map(|f| ColumnarFile::open(f.clone()).unwrap()).collect();
             for _ in 0..50 {
                 let mut rng = rand::thread_rng();
                 let start_handle = rng.gen_range(90i64..170i64);
@@ -2608,43 +2460,6 @@ pub mod tests {
             block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
             let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);
             verify_with_ref_rows(&block, &merged_refs);
-        }
-    }
-
-    #[test]
-    fn test_read_column_default_value() {
-        init_log_for_test();
-        let schema = new_schema(1, false);
-        let (file, ref_row) = build_table(1, &schema, 0, 100, 100);
-
-        let mut schema_buf_builder = SchemaBufBuilder::new(1);
-        let mut columns = schema.columns.clone();
-        let mut column_info = ColumnInfo::new();
-        column_info.set_tp(FieldTypeTp::Int24 as i32);
-        let default_val = [vec![UINT_FLAG], 666_u64.to_be_bytes().to_vec()].concat();
-        column_info.set_default_val(default_val);
-        column_info.set_column_id(100);
-        columns.push(column_info);
-        schema_buf_builder.columns(
-            schema.handle_column.clone(),
-            schema.version_column.clone(),
-            columns,
-            schema.pk_col_ids.clone(),
-            100,
-            schema.vector_indexes.clone(),
-        );
-        let new_schema = Schema::new(schema_buf_builder.build());
-        // Add a new column with default value to read.
-        let mut mvcc_reader = new_mvcc_reader(&new_schema, &[file], 110, None);
-        block_on(mvcc_reader.set_unbounded_handle_range()).unwrap();
-        let mut block = Block::new(&new_schema);
-        block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
-        let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);
-        verify_with_ref_rows(&block, &merged_refs);
-        let column = block.get_column(100);
-        assert_eq!(column.length(), block.handles.length());
-        for i in 0..block.handles.length() {
-            assert_eq!(column.get_value(i).unwrap(), 666_u64.to_le_bytes());
         }
     }
 

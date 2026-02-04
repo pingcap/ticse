@@ -4405,6 +4405,8 @@ where
             );
         }
 
+        fail::fail_point!("on_ready_prepare_merge");
+
         self.fsm.peer.pending_merge_state = Some(state);
         let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
 
@@ -5815,7 +5817,7 @@ where
         let buckets_count = region_buckets.meta.keys.len() - 1;
         self.ctx.coprocessor_host.on_region_changed(
             region,
-            RegionChangeEvent::UpdateBuckets(region_buckets.meta.clone()),
+            RegionChangeEvent::UpdateBuckets(buckets_count),
             self.fsm.peer.get_role(),
         );
         let old_region_buckets = self.fsm.peer.region_buckets.replace(region_buckets);

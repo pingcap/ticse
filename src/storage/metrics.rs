@@ -2,7 +2,7 @@
 
 //! Prometheus metrics for storage functionality.
 
-use std::{cell::RefCell, mem, sync::Arc, time::Duration};
+use std::{cell::RefCell, mem, sync::Arc};
 
 use collections::HashMap;
 use engine_traits::{PerfContext, PerfContextExt, PerfContextKind, PerfLevel};
@@ -22,7 +22,6 @@ use crate::{
 struct StorageLocalMetrics {
     local_scan_details: HashMap<CommandKind, Statistics>,
     local_read_stats: ReadStats,
-    last_collect_time: tikv_util::time::Instant,
 }
 
 thread_local! {
@@ -30,7 +29,6 @@ thread_local! {
         StorageLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats:ReadStats::default(),
-            last_collect_time: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -58,43 +56,6 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
             reporter.report_read_stats(read_stats);
         }
     });
-}
-
-const TLS_TAKE_READ_STATS_DURATION: Duration = Duration::from_secs(3);
-
-pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
-    TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.local_read_stats.is_empty() {
-            return None;
-        }
-        if m.last_collect_time.saturating_elapsed() > TLS_TAKE_READ_STATS_DURATION {
-            m.last_collect_time = tikv_util::time::Instant::now_coarse();
-        } else {
-            return None;
-        }
-        Some(mem::take(&mut m.local_read_stats))
-    })
-}
-
-pub fn tls_merge_read_stats(read_stats: ReadStats) {
-    TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        // We only merge region stats because the bucket stats is less useful and
-        // expensive to merge.
-        for (id, region_info) in read_stats.region_infos {
-            match m.local_read_stats.region_infos.entry(id) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let old = e.get_mut();
-                    old.flow.read_bytes += region_info.flow.read_bytes;
-                    old.flow.read_keys += region_info.flow.read_keys;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(region_info);
-                }
-            }
-        }
-    })
 }
 
 pub fn tls_collect_scan_details(cmd: CommandKind, stats: &Statistics) {
@@ -196,7 +157,6 @@ make_auto_flush_static_metric! {
         raw_atomic_store,
         raw_checksum,
         txn_file,
-        unknown,
     }
 
     pub label_enum CommandStageKind {
@@ -419,6 +379,13 @@ make_static_metric! {
             keys,
         },
     }
+
+    pub struct TxnStatusCacheSizeGauge: IntGauge {
+        "type" =>  {
+            used,
+            allocated,
+        }
+    }
 }
 
 lazy_static! {
@@ -445,8 +412,8 @@ lazy_static! {
         "Total number of writing kv."
     )
     .unwrap();
-    pub static ref SCHED_CONTEX_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_contex_total",
+    pub static ref SCHED_CONTEXT_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_scheduler_context_total",
         "Total number of pending commands."
     )
     .unwrap();
@@ -518,6 +485,31 @@ lazy_static! {
         "tikv_scheduler_pending_compaction_bytes",
         "The number of pending compaction bytes.",
         &["type"]
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY: Gauge = register_gauge!(
+        "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
+        "Mean time from task spawn to first poll (schedule wait time) for scheduler tokio pool"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_FIRST_POLL_COUNT: IntCounter = register_int_counter!(
+        "tikv_scheduler_tokio_pool_first_poll_total",
+        "Total number of tasks polled for first time in scheduler tokio pool"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_MEAN_IDLE_DURATION: Gauge = register_gauge!(
+        "tikv_scheduler_tokio_pool_mean_idle_duration_seconds",
+        "Mean time tasks spent idle waiting on external events (I/O) for scheduler tokio pool"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_MEAN_SCHEDULED_DURATION: Gauge = register_gauge!(
+        "tikv_scheduler_tokio_pool_mean_scheduled_duration_seconds",
+        "Mean time tasks spent waiting to be polled after being woken for scheduler tokio pool"
+    )
+    .unwrap();
+    pub static ref SCHED_TOKIO_POOL_MEAN_POLL_DURATION: Gauge = register_gauge!(
+        "tikv_scheduler_tokio_pool_mean_poll_duration_seconds",
+        "Mean time tasks spent executing (being polled) for scheduler tokio pool"
     )
     .unwrap();
     pub static ref SCHED_THROTTLE_TIME: Histogram =
@@ -661,9 +653,22 @@ lazy_static! {
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC: SchedTxnFileDurationVec =
         auto_flush_from!(SCHED_TXN_FILE_HISTOGRAM_VEC, SchedTxnFileDurationVec);
 
+    pub static ref SCHED_TXN_STATUS_CACHE_SIZE: TxnStatusCacheSizeGauge = register_static_int_gauge_vec!(
+        TxnStatusCacheSizeGauge,
+        "tikv_scheduler_txn_status_cache_size",
+        "Statistics of size and capacity of txn status cache (represented in count of entries)",
+        &["type"]
+    ).unwrap();
+
     pub static ref SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE: IntGauge = register_int_gauge!(
         "tikv_scheduler_background_pool_running_tasks",
         "Number of running tasks in the scheduler background pool"
+    )
+    .unwrap();
+
+    pub static ref SCHED_POOL_RUNNING_TASKS_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_scheduler_pool_running_tasks",
+        "Number of tasks being executed in the scheduler pool (excludes tasks not yet polled)"
     )
     .unwrap();
 }

@@ -7,7 +7,6 @@ use futures::executor::block_on;
 use kvengine::table::{ChecksumType, ZSTD_COMPRESSION};
 use load_data::task::{LoadDataConfig, LoadDataContext};
 use pd_client::PdClient;
-use rand::Rng;
 use test_cloud_server::{
     alloc_node_id_vec,
     client::RequestOptions,
@@ -31,11 +30,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 fn test_load_data() {
     test_util::init_log_for_test();
 
-    let low_space_fp = if rand::thread_rng().gen_bool(0.5) {
-        "engine_is_low_space" // leader is low space.
-    } else {
-        "is_store_low_space" // follower is low space.
-    };
+    let low_space_fp = "engine_is_low_space";
 
     let (temp_dir, _oss, dfs_conf) = prepare_dfs("test");
     let base_dir = temp_dir.path();
@@ -51,6 +46,7 @@ fn test_load_data() {
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
+        conf.raft_store.enable_inner_key_offset = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -75,6 +71,9 @@ fn test_load_data() {
 
     let dfs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf));
     let master_key = cluster.get_kvengine(node_ids[0]).get_master_key();
+    let encryption_key_manager = cluster
+        .get_kvengine(node_ids[0])
+        .get_encryption_key_manager();
     let load_data_dir = base_dir.join("load_data");
     fs::create_dir_all(&load_data_dir).unwrap();
     let start_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -85,6 +84,7 @@ fn test_load_data() {
         pd: pd_client,
         runtime,
         master_key,
+        encryption_key_manager,
     };
 
     let (scheduler, worker_handle) =

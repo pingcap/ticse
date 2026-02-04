@@ -126,7 +126,14 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
     }
     config.dfs.override_from_env();
 
-    let s3fs = S3Fs::new_from_config(config.dfs.clone());
+    let s3fs = S3Fs::new(
+        config.dfs.prefix.clone(),
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
 
     let cluster_backup = native_br::restore::get_cluster_backup_meta(&s3fs, args.name.clone());
 
@@ -207,6 +214,42 @@ pub fn show_backup_summary(
     println!("{}  lightweight: {}", indent, is_lightweight);
 }
 
+pub fn show_packed_backup_summary(
+    packed_backup_meta: &kvenginepb::PackedBackup,
+    backup_name: &str,
+    indent: usize,
+) -> bool {
+    let indent = " ".repeat(indent);
+    println!("{}[Packed Backup {}]", indent, backup_name);
+    println!("{}  cluster_id: {}", indent, packed_backup_meta.cluster_id);
+    println!("{}  backup_ts: {}", indent, packed_backup_meta.backup_ts);
+    println!("{}  safe_ts: {}", indent, packed_backup_meta.safe_ts);
+    println!(
+        "{}  resolved_ts: {}",
+        indent, packed_backup_meta.resolved_ts
+    );
+    println!(
+        "{}  keyspace_name: {}",
+        indent, packed_backup_meta.keyspace_name
+    );
+    println!(
+        "{}  keyspace_size: {}",
+        indent, packed_backup_meta.keyspace_size
+    );
+    if !packed_backup_meta.unpacked {
+        println!(
+            "{}  !!!! This backup CANNOT be recovered before you `unpack` it.",
+            indent
+        );
+        return false;
+    }
+    println!(
+        "{}  unpacked_from: {}",
+        indent, packed_backup_meta.unpacked_from
+    );
+    true
+}
+
 const START_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 #[derive(Args)]
@@ -231,7 +274,14 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
     }
     config.dfs.override_from_env();
 
-    let s3fs = S3Fs::new_from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix.clone(),
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
     let rt = s3fs.get_runtime();
 
     let start = if args.start.is_empty() {

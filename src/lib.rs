@@ -28,23 +28,23 @@
 #![feature(let_chains)]
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
+#![feature(associated_type_bounds)]
+#![feature(assert_matches)]
 
 #[macro_use(fail_point)]
 extern crate fail;
 #[macro_use]
-extern crate lazy_static;
+extern crate more_asserts;
 #[macro_use]
 extern crate serde_derive;
-#[macro_use]
-extern crate more_asserts;
+#[cfg(test)]
+extern crate test;
 #[macro_use]
 extern crate tikv_util;
 
-#[cfg(test)]
-extern crate test;
-
 pub mod config;
 pub mod coprocessor;
+pub mod coprocessor_v2;
 pub mod import;
 pub mod read_pool;
 pub mod server;
@@ -77,7 +77,7 @@ pub fn tikv_version_info(build_time: Option<&str>) -> String {
 
 /// return the build version of tikv-server
 pub fn tikv_build_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("TIKV_BUILD_GIT_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// Prints the tikv version information to the standard output.

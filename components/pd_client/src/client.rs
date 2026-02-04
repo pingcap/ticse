@@ -119,14 +119,15 @@ impl RpcClient {
                     let rpc_client = RpcClient {
                         cluster_id,
                         pd_client: Arc::new(Client::new(
-                            security_mgr,
+                            Arc::clone(&env),
+                            security_mgr.clone(),
                             client,
                             members,
                             target,
                             tso.unwrap(),
                             new_tso,
                             cfg.enable_forwarding,
-                            pd_connector,
+                            cfg.retry_interval.0,
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),
@@ -196,14 +197,14 @@ impl RpcClient {
                                     let closed_fut = cli.new_tso.rl().as_ref().unwrap().closed();
                                     closed_fut.await;
                                     // Reset the tso discover primary client, it's may be stale.
-                                    cli.pd_connector.reset_tso_discover().await;
+                                    pd_connector.reset_tso_discover().await;
                                     info!("New TSO stream is closed, reconnect to PD");
                                 }
                                 // Try to build the new tso. If build failure, just update the
                                 // client new_tso to None and wait for retry.
                                 // NOTE: the new tso will be unavailable until next retry if build
                                 // failure. It will use legacy tso instead.
-                                let new_tso = cli.pd_connector.build_new_tso().await;
+                                let new_tso = pd_connector.build_new_tso().await;
                                 let build_success = new_tso.is_some();
                                 cli.update_new_tso(new_tso);
                                 if build_success {
@@ -632,10 +633,6 @@ impl PdClient for RpcClient {
     }
 
     fn get_all_stores(&self, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
-        block_on(self.get_all_stores_async(exclude_tombstone))
-    }
-
-    fn get_all_stores_async(&self, exclude_tombstone: bool) -> PdFuture<Vec<metapb::Store>> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_all_stores"])
             .start_coarse_timer();
@@ -644,30 +641,12 @@ impl PdClient for RpcClient {
         req.set_header(self.header());
         req.set_exclude_tombstone_stores(exclude_tombstone);
 
-        let executor = move |client: &Client, req: pdpb::GetAllStoresRequest| {
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .get_all_stores_async_opt(&req, call_option_inner(&inner))
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "fail to request PD {} err {:?}",
-                            "get_all_stores_async_opt", e
-                        )
-                    })
-            };
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            client.get_all_stores_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
 
-            Box::pin(async move {
-                let mut resp = handler.await?;
-                check_resp_header(resp.get_header())?;
-                Ok(resp.take_stores().into())
-            }) as PdFuture<_>
-        };
-
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
+        Ok(resp.take_stores().into())
     }
 
     fn get_cluster_config(&self) -> Result<metapb::Cluster> {
@@ -807,6 +786,7 @@ impl PdClient for RpcClient {
         req.set_approximate_size(region_stat.approximate_size);
         req.set_approximate_keys(region_stat.approximate_keys);
         req.set_approximate_kv_size(region_stat.approximate_kv_size);
+        req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
         req.set_cpu_usage(region_stat.cpu_usage);
         if let Some(s) = replication_status {
             req.set_replication_status(s);
@@ -1107,6 +1087,40 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
+        let start_time = Instant::now();
+
+        let mut req = pdpb::GetAllKeyspacesGcStatesRequest::default();
+        req.set_header(self.header());
+
+        let executor = move |client: &Client, req: pdpb::GetAllKeyspacesGcStatesRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                inner
+                    .client_stub
+                    .get_all_keyspaces_gc_states_async_opt(&req, call_option_inner(&inner))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "fail to request PD {} err {:?}",
+                            "get_all_keyspaces_gc_states", e
+                        )
+                    })
+            };
+            Box::pin(async move {
+                let resp = handler.await?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["get_all_keyspaces_gc_states"])
+                    .observe(duration_to_sec(start_time.saturating_elapsed()));
+                check_resp_header(resp.get_header())?;
+                Ok(txn_types::ClusterGcStates::from_pb(resp, start_time))
+            }) as PdFuture<_>
+        };
+
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()
     }
@@ -1164,7 +1178,7 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+    fn get_min_tso(&self) -> Result<TimeStamp> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_min_tso"])
             .start_coarse_timer();
@@ -1172,31 +1186,16 @@ impl PdClient for RpcClient {
         let mut req: pdpb::GetMinTsRequest = pdpb::GetMinTsRequest::default();
         req.set_header(self.header());
 
-        let executor = move |client: &Client, req: pdpb::GetMinTsRequest| {
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .get_min_ts_async_opt(&req, call_option_inner(&inner))
-                    .unwrap_or_else(|e| {
-                        panic!("fail to request PD {} err {:?}", "get_min_ts_async_opt", e)
-                    })
-            };
-
-            Box::pin(async move {
-                let resp = handler.await?;
-                check_resp_header(resp.get_header())?;
-                let ts: TimeStamp = TimeStamp::compose(
-                    resp.get_timestamp().get_physical().try_into().unwrap(),
-                    resp.get_timestamp().get_logical().try_into().unwrap(),
-                );
-                Ok(ts)
-            }) as PdFuture<_>
-        };
-
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
+        let resp: pdpb::GetMinTsResponse =
+            sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+                client.get_min_ts_opt(&req, option)
+            })?;
+        check_resp_header(resp.get_header())?;
+        let ts: TimeStamp = TimeStamp::compose(
+            resp.get_timestamp().get_physical().try_into().unwrap(),
+            resp.get_timestamp().get_logical().try_into().unwrap(),
+        );
+        Ok(ts)
     }
 
     fn update_service_safe_point(
@@ -1369,9 +1368,12 @@ impl PdClient for RpcClient {
                 let inner = client.inner.rl();
                 inner
                     .client_stub
+                    // split region is a time-consuming operation, so we need to set a longer timeout
+                    // or we will get timeout error and retry send same request
+                    // and this request will never succeed
                     .split_regions_async_opt(
                         &req,
-                        call_option_inner(&inner).timeout(request_timeout),
+                        call_option_inner(&inner).timeout(request_timeout)
                     )
                     .unwrap_or_else(|e| {
                         panic!("fail to request PD {} err {:?}", "split regions", e)
@@ -1493,6 +1495,27 @@ impl PdClient for RpcClient {
         })?;
         check_resp_header(resp.get_header())?;
         Ok(resp.take_keyspace())
+    }
+
+    fn get_all_keyspaces(
+        &self,
+        start_id: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["get_all_keyspaces"])
+            .start_coarse_timer();
+        let mut req = keyspacepb::GetAllKeyspacesRequest::default();
+        req.set_header(self.header());
+        req.set_start_id(start_id.unwrap_or(0));
+        req.set_limit(limit.unwrap_or(u32::MAX));
+
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.get_all_keyspaces_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        Ok(resp.take_keyspaces().into_vec())
     }
 
     /// Get buckets stat by region_id.

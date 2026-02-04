@@ -13,6 +13,6 @@ pub use rocksdb::{
     DBBottommostLevelCompaction, DBCompactionFilter, DBCompactionStyle, DBCompressionType,
     DBEntryType, DBRateLimiterMode, DBRecoveryMode, DBStatisticsTickerType, DBTitanDBBlobRunMode,
     Env, EventListener, FlushOptions, IngestExternalFileOptions, LRUCacheOptions, MemoryAllocator,
-    PerfContext, PrepopulateBlockCache, Range, SliceTransform, TablePropertiesCollector,
-    TablePropertiesCollectorFactory,
+    PerfContext, PrepopulateBlockCache, Range, RateLimiter, SliceTransform,
+    TablePropertiesCollector, TablePropertiesCollectorFactory,
 };

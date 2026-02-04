@@ -1,8 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{env, error::Error, time::Duration};
-
-use tikv_util::config::ReadableDuration;
+use std::{env, error::Error};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -25,8 +23,6 @@ pub struct Config {
     pub zstd_compression_level: String,
 
     pub allow_fallback_local: bool,
-
-    pub conn_options: ConnOptions,
 }
 
 impl Default for Config {
@@ -41,7 +37,6 @@ impl Default for Config {
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
-            conn_options: ConnOptions::default(),
         }
     }
 }
@@ -79,43 +74,5 @@ impl Config {
         );
 
         Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
-    }
-}
-
-const MAX_RETRY_COUNT: u32 = 9;
-const RETRY_SLEEP_INTERVAL: Duration = Duration::from_millis(500);
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_BODY_TIMEOUT: Duration = Duration::from_secs(10);
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct ConnOptions {
-    pub max_retry_count: u32,
-    pub retry_sleep_interval: ReadableDuration,
-    pub conn_timeout: ReadableDuration,
-    pub dispatch_timeout: ReadableDuration,
-    // The timeout adds to dispatch timeout per MB of body size.
-    pub write_timeout_per_mb: ReadableDuration,
-    pub read_body_timeout: ReadableDuration,
-    pub keep_alive_duration: ReadableDuration,
-    pub pool_idle_timeout: ReadableDuration,
-}
-
-impl Default for ConnOptions {
-    fn default() -> Self {
-        Self {
-            max_retry_count: MAX_RETRY_COUNT,
-            retry_sleep_interval: ReadableDuration(RETRY_SLEEP_INTERVAL),
-            conn_timeout: ReadableDuration(CONNECTION_TIMEOUT),
-            dispatch_timeout: ReadableDuration(DISPATCH_TIMEOUT),
-            write_timeout_per_mb: ReadableDuration(Duration::from_millis(100)),
-            read_body_timeout: ReadableDuration(READ_BODY_TIMEOUT),
-            keep_alive_duration: ReadableDuration(KEEP_ALIVE_INTERVAL),
-            pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
-        }
     }
 }

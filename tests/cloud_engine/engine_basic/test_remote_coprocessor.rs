@@ -2,22 +2,29 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use anyhow::anyhow;
+use async_trait::async_trait;
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs::S3Fs,
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
-    table::sstable::{BlockCache, BlockCacheType},
+    table::{
+        sstable::{BlockCache, BlockCacheType},
+        table::Row,
+    },
+    table_id::encode_table_prefix_key,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     ShardStats, SnapAccess, WRITE_CF,
 };
 use kvproto::{
-    coprocessor::{self as coppb, Request},
+    coprocessor::{self as coppb, KeyRange, Request},
     kvrpcpb::{ApiVersion, Context},
+    metapb::Region,
 };
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
@@ -27,7 +34,7 @@ use tempfile::TempDir;
 use test_cloud_server::{
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{prepare_dfs, ObjectStorageService},
-    util::Mutation,
+    util::{request_major_compaction, Mutation},
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_coprocessor::{
@@ -35,11 +42,16 @@ use test_coprocessor::{
     TableBuilder, TYPE_LONG, TYPE_VAR_CHAR,
 };
 use test_pd_client::PdWrapper;
+use tidb_query_common::storage::{FindRegionResult, RegionStorageAccessor, StateRole};
 use tidb_query_datatype::{
     codec::{datum, table, Datum},
     expr::EvalContext,
+    FieldTypeTp,
 };
-use tikv::coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
+use tikv::{
+    coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
+    storage::CloudStore,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     deadline::Deadline,
@@ -48,8 +60,10 @@ use tikv_util::{
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
+use tipb_helper::ExprDefBuilder;
+use txn_types::{Key, TsSet};
 
-use crate::{alloc_node_id, alloc_node_id_vec, request_major_compaction, wait_for_keyspace_stats};
+use crate::{alloc_node_id, alloc_node_id_vec, wait_for_keyspace_stats};
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
@@ -134,7 +148,7 @@ fn test_basic(#[case] enable_ia: bool) {
     let select_key_ranges = vec![dag_test.get_key_range(10, 15)];
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
 
-    snapshot.print_to_info(dag_test.get_txn_chunk_manager());
+    snapshot.print_to_info();
 }
 
 #[rstest]
@@ -2008,8 +2022,8 @@ fn test_memory_limiter() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    // About 160000 bytes, and 74000 bytes if compacted.
-    dag_test.set_memory_limiter_cap(50000);
+    // About 160000 bytes.
+    dag_test.set_memory_limiter_cap(100000);
     let err = dag_test
         .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
         .unwrap_err();
@@ -2017,6 +2031,162 @@ fn test_memory_limiter() {
 
     dag_test.set_memory_limiter_cap(200000);
     dag_test.execute(snapshot, quota_limiter, req).unwrap();
+}
+
+#[test]
+fn test_deadline() {
+    test_util::init_log_for_test();
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(10000);
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
+
+    let mut req = {
+        DagSelect::from(&product)
+            .output_offsets(Some(vec![0, 1, 2]))
+            .key_ranges(vec![dag_test.get_key_range_all()])
+            .start_ts(dag_test.get_ts())
+            .build()
+    };
+    // set a long max execution duration to avoid being affected by other deadline
+    // mechanism.
+    req.mut_context().set_max_execution_duration_ms(60 * 1000);
+
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
+
+    dag_test.max_handle_duration = Duration::from_millis(1);
+    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+        Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
+        Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
+    }
+
+    dag_test.max_handle_duration = Duration::from_secs(1);
+    match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(_) => {}
+        Err(e) => panic!("unexpected error: {:?}", e),
+    }
+}
+
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_lookup_select(#[case] enable_ia: bool) {
+    let product = ProductTable::new();
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:4"), 3),
+        (3, Some("name:2"), 5),
+        (4, Some("name:3"), 1),
+        (5, Some("name:7"), 6),
+        (15, Some("name:1"), 4),
+    ];
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
+    let encode_key = |id| {
+        let raw_key = add_txn_prefix(&table::encode_row_key(product.id, id));
+        Key::from_raw(&raw_key).into_encoded()
+    };
+    endpoint.set_extra_region_ranges(vec![{
+        // only handle [2, 4] can be found in the local region.
+        let mut range = KeyRange::new();
+        range.set_start(encode_key(2));
+        range.set_end(encode_key(15));
+        range
+    }]);
+
+    let req = DagSelect::from_index(&product, &product["name"])
+        .start_ts(endpoint.get_ts())
+        .index_lookup(&product, vec![2])
+        // where id < 5
+        .where_expr({
+            let mut cond =
+                ExprDefBuilder::scalar_func(ScalarFuncSig::LtInt, FieldTypeTp::LongLong).build();
+            cond.mut_children().push(
+                ExprDefBuilder::column_ref(
+                    offset_for_column(&product.columns_info(), product["id"].id) as usize,
+                    FieldTypeTp::Long,
+                )
+                    .build(),
+            );
+            cond.mut_children()
+                .push(ExprDefBuilder::constant_int(5).build());
+            cond
+        })
+        // select id, name, count * 100
+        .projection(vec![
+        ExprDefBuilder::column_ref(
+            offset_for_column(&product.columns_info(), product["id"].id) as usize,
+            FieldTypeTp::Long,
+        ).build(),
+        ExprDefBuilder::column_ref(
+            offset_for_column(&product.columns_info(), product["name"].id) as usize,
+            FieldTypeTp::Long,
+        ).build(),
+        {
+            let mut expr =
+                ExprDefBuilder::scalar_func(ScalarFuncSig::MultiplyInt, FieldTypeTp::LongLong).build();
+            expr.mut_children().push(
+                ExprDefBuilder::column_ref(
+                    offset_for_column(&product.columns_info(), product["count"].id) as usize,
+                    FieldTypeTp::Long,
+                )
+                    .build(),
+            );
+            expr.mut_children().push(
+                ExprDefBuilder::constant_int(100).build(),
+            );
+            expr
+        },
+    ])
+        .build();
+
+    let mut resp = endpoint.select_all(req, Some(product["name"].index));
+    // check the primary row results that can be found locally.
+    let chunks = resp.take_chunks().to_vec();
+    let rows: Vec<_> = DagChunkSpliter::new(chunks, 3).collect();
+    assert_eq!(
+        vec![
+            vec![
+                Datum::I64(2),
+                Datum::Bytes(b"name:4".to_vec()),
+                Datum::I64(300),
+            ],
+            vec![
+                Datum::I64(3),
+                Datum::Bytes(b"name:2".to_vec()),
+                Datum::I64(500),
+            ],
+            vec![
+                Datum::I64(4),
+                Datum::Bytes(b"name:3".to_vec()),
+                Datum::I64(100),
+            ]
+        ],
+        rows
+    );
+
+    // check the index results that cannot perform index-lookup locally.
+    let mut intermediate_outputs = resp.take_intermediate_outputs();
+    assert_eq!(1, intermediate_outputs.len());
+    let intermediate_chunks = intermediate_outputs[0].take_chunks().to_vec();
+    let intermediate_rows: Vec<_> = DagChunkSpliter::new(intermediate_chunks, 3).collect();
+    assert_eq!(
+        vec![
+            vec![
+                Datum::Bytes(b"name:0".to_vec()),
+                Datum::I64(2),
+                Datum::I64(1)
+            ],
+            vec![
+                Datum::Bytes(b"name:1".to_vec()),
+                Datum::I64(4),
+                Datum::I64(15)
+            ],
+        ],
+        intermediate_rows
+    );
 }
 
 pub(crate) struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
@@ -2152,7 +2322,7 @@ impl<'a> Insert<'a> {
         ))
         .unwrap();
         self.client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .expect("kv_prewrite");
         txn_muts
     }
@@ -2229,7 +2399,7 @@ impl<'a> Delete<'a> {
             total_mutations.extend(mutations.to_owned());
             let txn_muts = TxnMutations::from_normal(mutations.clone());
             self.client
-                .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
+                .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts, start_ts)
                 .expect("kv_prewrite");
         }
 
@@ -2255,25 +2425,24 @@ pub struct DagTestSnapshot {
 }
 
 impl DagTestSnapshot {
-    fn print_to_info(&self, txn_chunk_manager: &TxnChunkManager) {
-        let mem_tbls = block_on(SnapAccess::construct_memtables(
-            0,
-            0,
-            &self.memtable_rows,
-            txn_chunk_manager,
-            None,
-        ))
-        .unwrap();
-        let rows_count = mem_tbls
-            .iter()
-            .map(|tbl| tbl.get_cf(WRITE_CF).size())
-            .sum::<usize>();
+    fn print_to_info(&self) {
+        let rows: Vec<Row> = bincode::deserialize(&self.memtable_rows[4..]).unwrap();
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&self.cs).unwrap();
         info!(
             "changeset: {:?}, ctx: {:?}, rows.len: {}",
-            self.cs, self.ctx, rows_count
+            self.cs,
+            self.ctx,
+            rows.len()
         );
+        for row in rows {
+            info!(
+                "{:?} : {:?} => {:?}",
+                row.key,
+                row.user_meta,
+                std::str::from_utf8(&row.value).unwrap()
+            );
+        }
     }
 }
 
@@ -2403,8 +2572,10 @@ pub(crate) struct DagTest<'a> {
     cluster: ServerCluster,
     pub client: ClusterClient,
     pub ctx: DagTestContext,
+    pub extra_region_ranges: Vec<KeyRange>,
     snap_ctx: SnapCtx,
     mem_limiter: MemoryLimiter,
+    pub max_handle_duration: Duration,
 }
 
 impl<'a> DagTest<'a> {
@@ -2417,6 +2588,7 @@ impl<'a> DagTest<'a> {
         let pd = PdWrapper::new_test(1, &security_conf, None);
         let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, conf| {
             conf.dfs = dfs_cfg.clone();
+            conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_conf.clone();
             conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
             conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
@@ -2434,10 +2606,9 @@ impl<'a> DagTest<'a> {
         let block_cache =
             BlockCache::new(BlockCacheType::Quick, 64 * BLOCK_SIZE as u64, BLOCK_SIZE);
         let txn_chunk_manager = TxnChunkManager::new(
-            vec![],
+            None,
             cluster.get_dfs().unwrap(),
             block_cache.clone(),
-            None,
             with_pool_size(2),
             TxnChunkManagerConfig {
                 gc_interval: ReadableDuration::secs(1),
@@ -2448,14 +2619,12 @@ impl<'a> DagTest<'a> {
             dfs: cluster.get_dfs().unwrap(),
             master_key,
             block_cache,
-            vector_index_cache: None,
-            columnar_file_cache: None,
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024 * 1024),
+            encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 
@@ -2466,6 +2635,8 @@ impl<'a> DagTest<'a> {
             ctx,
             snap_ctx,
             mem_limiter,
+            extra_region_ranges: vec![],
+            max_handle_duration: Duration::from_secs(1),
         }
     }
 
@@ -2494,8 +2665,12 @@ impl<'a> DagTest<'a> {
         RowCache::new(self.table)
     }
 
-    pub fn get_txn_chunk_manager(&self) -> &TxnChunkManager {
-        &self.snap_ctx.txn_chunk_manager
+    pub fn get_table_range_all(&self) -> coppb::KeyRange {
+        let mut key_range = KeyRange::new();
+        key_range.set_start(encode_table_prefix_key(self.table.id).to_vec());
+        key_range.set_end(encode_table_prefix_key(self.table.id + 1).to_vec());
+        encode_key_range(&mut key_range);
+        key_range
     }
 
     pub fn get_key_range_all(&self) -> coppb::KeyRange {
@@ -2622,11 +2797,19 @@ impl<'a> DagTest<'a> {
         req: Request,
         index_id: Option<i64>,
     ) -> kvproto::coprocessor::Response {
-        let select_key_range = if let Some(index_id) = index_id {
+        let mut select_key_range = if let Some(index_id) = index_id {
             self.get_index_key_range_all(index_id)
         } else {
             self.get_key_range_all()
         };
+
+        if !self.extra_region_ranges.is_empty() {
+            // If `extra_region_ranges` is not empty, we may access some other parts of data
+            // in this table such as index-lookup.
+            // We need to load whole table data here.
+            select_key_range = self.get_table_range_all();
+        }
+
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
         match self.execute(snapshot, quota_limiter, req) {
@@ -2678,14 +2861,20 @@ impl<'a> DagTest<'a> {
             }
 
             let snap = RegionSnapshot::from_snapshot(snap_access, None);
+            let accessor = Some(MockRegionStorageAccessor::new(
+                snap.clone(),
+                self.extra_region_ranges.clone(),
+                req.start_ts,
+            ));
 
-            let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+            let res = tikv::coprocessor::parse_request_and_handle_remote_cop(
                 req,
                 None,
-                std::time::Duration::new(1, 0),
+                self.max_handle_duration,
                 u64::MAX,
                 quota_limiter,
                 snap,
+                accessor,
             )
             .await;
             drop(mem_limiter_guard);
@@ -2719,7 +2908,7 @@ impl<'a> DagTest<'a> {
             let path = self.ctx.temp_dir.path();
             let cap = IaCapacity::MemoryAndDiskCap(
                 (100 * IA_SEGMENT_SIZE as u64).into(),
-                vec![path.join("seg")],
+                path.join("seg"),
                 (1000 * IA_SEGMENT_SIZE as u64).into(),
             );
             let opts = IaManagerOptionsBuilder::default()
@@ -2731,13 +2920,12 @@ impl<'a> DagTest<'a> {
             let ia_mgr = IaManager::new(
                 opts,
                 Arc::new(self.ctx.s3fs.clone()),
-                None,
                 self.ctx.rt.handle().clone().into(),
             )
             .unwrap();
             let meta_path = path.join("meta");
             std::fs::create_dir_all(&meta_path).unwrap();
-            IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path]))
+            IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
         } else {
             IaCtx::Disabled
         };
@@ -2789,6 +2977,10 @@ impl<'a> DagTest<'a> {
     fn set_memory_limiter_cap(&mut self, cap: u64) {
         self.mem_limiter.set_cap(cap);
     }
+
+    fn set_extra_region_ranges(&mut self, ranges: Vec<KeyRange>) {
+        self.extra_region_ranges = ranges;
+    }
 }
 
 impl Drop for DagTest<'_> {
@@ -2826,4 +3018,93 @@ fn add_txn_prefix(key: &[u8]) -> Vec<u8> {
 fn encode_key_range(key_range: &mut coppb::KeyRange) {
     key_range.set_start(add_txn_prefix(key_range.get_start()));
     key_range.set_end(add_txn_prefix(key_range.get_end()));
+}
+
+#[derive(Clone)]
+struct MockRegionStorageAccessor {
+    snap: RegionSnapshot,
+    regions: Vec<Region>,
+    start_ts: u64,
+}
+
+impl MockRegionStorageAccessor {
+    pub fn new(snap: RegionSnapshot, mut ranges: Vec<KeyRange>, start_ts: u64) -> Self {
+        ranges.sort_by(|a, b| a.start.cmp(&b.start));
+        Self {
+            snap,
+            regions: ranges
+                .iter()
+                .map(|r| {
+                    let mut region = Region::default();
+                    region.set_start_key(r.get_start().to_owned());
+                    region.set_end_key(r.get_end().to_owned());
+                    region
+                })
+                .collect(),
+            start_ts,
+        }
+    }
+
+    fn get_mock_region(&self, key: &[u8]) -> FindRegionResult {
+        let mut next_region_start = None;
+        for i in 0..self.regions.len() {
+            let region = &self.regions[i];
+            if key >= region.get_start_key()
+                && (region.get_end_key().is_empty() || key < region.get_end_key())
+            {
+                return FindRegionResult::Found {
+                    region: region.clone(),
+                    role: StateRole::Leader,
+                };
+            }
+
+            if key <= region.get_start_key() {
+                next_region_start = Some(region.get_start_key().to_vec());
+                break;
+            }
+        }
+
+        FindRegionResult::NotFound { next_region_start }
+    }
+}
+
+#[async_trait]
+impl RegionStorageAccessor for MockRegionStorageAccessor {
+    type Storage = CloudStore<RegionSnapshot>;
+
+    fn get_key_space_id(&self) -> Option<u32> {
+        Some(self.snap.snap.get_keyspace_id())
+    }
+
+    async fn find_region_by_key(
+        &self,
+        key: &[u8],
+    ) -> tidb_query_common::storage::Result<FindRegionResult> {
+        Ok(self.get_mock_region(key))
+    }
+
+    async fn get_local_region_storage(
+        &self,
+        region: &Region,
+        _: &[KeyRange],
+    ) -> tidb_query_common::storage::Result<Self::Storage> {
+        match self.get_mock_region(&region.start_key) {
+            FindRegionResult::NotFound { .. } => Err(tidb_query_common::error::StorageError::from(
+                anyhow!("region not found"),
+            )),
+            FindRegionResult::Found { region: r, .. } => {
+                if r != *region {
+                    return Err(tidb_query_common::error::StorageError::from(anyhow!(
+                        "region not match"
+                    )));
+                }
+                Ok(CloudStore::new(
+                    self.snap.clone(),
+                    self.start_ts,
+                    TsSet::Empty,
+                    false,
+                ))
+            }
+        }
+    }
 }

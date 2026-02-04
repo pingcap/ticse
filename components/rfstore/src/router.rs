@@ -1,11 +1,21 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use kvproto::{raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
-use tikv_util::{deadline::Deadline, mpsc::Sender, warn};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
-use crate::store::{
-    Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-    SignificantMsg, StoreMsg, StoreRouter,
+use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
+use raftstore::store::fsm::ChangeObserver;
+use tikv_util::{deadline::Deadline, mpsc::Sender, time::ThreadReadId, warn};
+use trace_event::types::TraceContext;
+
+use crate::{
+    store::{
+        Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
+        SignificantMsg, StoreMsg, StoreRouter,
+    },
+    Result as RaftStoreResult,
 };
 
 /// Routes messages to the raftstore.
@@ -28,12 +38,18 @@ pub trait RaftStoreRouter: StoreRouter + ProposalRouter + CasualRouter + Send + 
     }
 
     /// Sends RaftCmdRequest to local store.
-    fn send_command(&self, req: RaftCmdRequest, cb: Callback) {
-        send_command_impl(self, req, cb, None)
+    fn send_command(&self, req: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
+        send_command_impl(self, req, trace_ctx, cb, None)
     }
 
-    fn send_command_with_deadline(&self, req: RaftCmdRequest, cb: Callback, deadline: Deadline) {
-        send_command_impl(self, req, cb, Some(deadline))
+    fn send_command_with_deadline(
+        &self,
+        req: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        cb: Callback,
+        deadline: Deadline,
+    ) {
+        send_command_impl(self, req, trace_ctx, cb, Some(deadline))
     }
 
     /// Reports the peer being unreachable to the Region.
@@ -48,25 +64,60 @@ pub trait RaftStoreRouter: StoreRouter + ProposalRouter + CasualRouter + Send + 
     }
 }
 
-impl StoreRouter for LocalReader {
+pub trait LocalReadRouter: Send + Clone {
+    fn read(
+        &self,
+        read_id: Option<ThreadReadId>,
+        req: RaftCmdRequest,
+        cb: Callback,
+    ) -> RaftStoreResult<()>;
+}
+
+/// A router that routes messages to the raftstore
+pub struct ServerRaftStoreRouter {
+    router: RaftRouter,
+    local_reader: RefCell<LocalReader>,
+}
+
+impl Clone for ServerRaftStoreRouter {
+    fn clone(&self) -> Self {
+        ServerRaftStoreRouter {
+            router: self.router.clone(),
+            local_reader: self.local_reader.clone(),
+        }
+    }
+}
+
+impl ServerRaftStoreRouter {
+    /// Creates a new router.
+    pub fn new(router: RaftRouter, reader: LocalReader) -> ServerRaftStoreRouter {
+        let local_reader = RefCell::new(reader);
+        ServerRaftStoreRouter {
+            router,
+            local_reader,
+        }
+    }
+}
+
+impl StoreRouter for ServerRaftStoreRouter {
     fn send(&self, msg: StoreMsg) {
         StoreRouter::send(&self.router, msg)
     }
 }
 
-impl ProposalRouter for LocalReader {
+impl ProposalRouter for ServerRaftStoreRouter {
     fn send(&self, cmd: RaftCommand) {
         ProposalRouter::send(&self.router, cmd)
     }
 }
 
-impl CasualRouter for LocalReader {
+impl CasualRouter for ServerRaftStoreRouter {
     fn send(&self, region_id: u64, msg: CasualMessage) {
         CasualRouter::send(&self.router, region_id, msg)
     }
 }
 
-impl RaftStoreRouter for LocalReader {
+impl RaftStoreRouter for ServerRaftStoreRouter {
     fn send_raft_msg(&self, msg: RaftMessage) {
         RaftStoreRouter::send_raft_msg(&self.router, msg)
     }
@@ -75,6 +126,19 @@ impl RaftStoreRouter for LocalReader {
     /// be dropped.
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         RaftStoreRouter::significant_send(&self.router, region_id, msg)
+    }
+}
+
+impl LocalReadRouter for ServerRaftStoreRouter {
+    fn read(
+        &self,
+        read_id: Option<ThreadReadId>,
+        req: RaftCmdRequest,
+        cb: Callback,
+    ) -> RaftStoreResult<()> {
+        let mut local_reader = self.local_reader.borrow_mut();
+        local_reader.read(read_id, req, cb);
+        Ok(())
     }
 }
 
@@ -145,12 +209,89 @@ impl RaftStoreRouter for RaftRouter {
 fn send_command_impl(
     router: &impl ProposalRouter,
     req: RaftCmdRequest,
+    trace_ctx: TraceContext,
     cb: Callback,
     _deadline: Option<Deadline>,
 ) {
-    let cmd = RaftCommand::new(req, cb);
+    let cmd = RaftCommand::new(req, trace_ctx, cb);
     // TODO(x) handle deadline
     router.send(cmd)
+}
+
+/// A handle for cdc and pitr to schedule some command back to raftstore.
+pub trait CdcHandle: Clone + Send {
+    fn capture_change(
+        &self,
+        region_id: u64,
+        region_epoch: metapb::RegionEpoch,
+        change_observer: ChangeObserver,
+        callback: Callback,
+    ) -> RaftStoreResult<()>;
+
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()>;
+}
+
+impl<T: CdcHandle> CdcHandle for Arc<Mutex<T>> {
+    fn capture_change(
+        &self,
+        region_id: u64,
+        region_epoch: metapb::RegionEpoch,
+        change_observer: ChangeObserver,
+        callback: Callback,
+    ) -> RaftStoreResult<()> {
+        Mutex::lock(self).unwrap().capture_change(
+            region_id,
+            region_epoch,
+            change_observer,
+            callback,
+        )
+    }
+
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()> {
+        Mutex::lock(self)
+            .unwrap()
+            .check_leadership(region_id, callback)
+    }
+}
+
+/// A wrapper of SignificantRouter that is specialized for implementing
+/// CdcHandle.
+#[derive(Clone)]
+pub struct CdcRaftRouter<T>(pub T);
+
+impl<T> std::ops::Deref for CdcRaftRouter<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: RaftStoreRouter> CdcHandle for CdcRaftRouter<T> {
+    fn capture_change(
+        &self,
+        region_id: u64,
+        region_epoch: metapb::RegionEpoch,
+        change_observer: ChangeObserver,
+        callback: Callback,
+    ) -> RaftStoreResult<()> {
+        self.0.significant_send(
+            region_id,
+            SignificantMsg::CaptureChange {
+                cmd: change_observer,
+                region_epoch,
+                callback,
+                can_apply: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn check_leadership(&self, region_id: u64, callback: Callback) -> RaftStoreResult<()> {
+        self.0
+            .significant_send(region_id, SignificantMsg::LeaderCallback(callback));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

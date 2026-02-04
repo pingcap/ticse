@@ -5,6 +5,7 @@
 #![feature(box_patterns)]
 #![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
+#![feature(let_chains)]
 #[cfg(test)]
 extern crate test;
 
@@ -28,17 +29,20 @@ use std::{
     time::Duration,
 };
 
+use lazy_static::lazy_static;
 use nix::{
     sys::wait::{wait, WaitStatus},
     unistd::{fork, ForkResult},
 };
 use rand::rngs::ThreadRng;
+use serde::Serialize;
 use tokio::task_local;
 
 use crate::sys::thread::StdThreadBuildWrapper;
 
 #[macro_use]
 pub mod log;
+pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
@@ -60,6 +64,7 @@ pub mod metrics;
 pub mod mpsc;
 pub mod quota_limiter;
 pub mod retry;
+pub mod rolling_retriever;
 pub mod store;
 pub mod stream;
 pub mod sys;
@@ -68,7 +73,6 @@ pub mod time;
 pub mod timer;
 pub mod topn;
 pub mod worker;
-pub mod worker_pool;
 pub mod yatp_pool;
 
 static PANIC_WHEN_UNEXPECTED_KEY_OR_DATA: AtomicBool = AtomicBool::new(false);
@@ -97,7 +101,7 @@ fn skip_dfs_worker_on_panic() -> bool {
     SKIP_DFS_WORKER_ON_PANIC.load(Ordering::SeqCst)
 }
 
-pub const DFS_WORKER_THREAD_NAME: &str = "dfs_worker";
+pub const DFS_WORKER_THREAD_NAME: &str = "dfs-worker";
 fn is_dfs_worker_thread(name: &str) -> bool {
     name == DFS_WORKER_THREAD_NAME
 }
@@ -219,7 +223,6 @@ pub fn create_panic_region_file<P: AsRef<Path>>(data_dir: P, region_id: u64) {
 pub fn get_panic_region_count<P: AsRef<Path>>(file_path: P) -> u64 {
     let data = fs::read(file_path).unwrap_or_default();
     let str = String::from_utf8_lossy(&data);
-    let str = str.trim_end_matches('\n');
     str.parse::<u64>().unwrap_or_default()
 }
 
@@ -602,10 +605,10 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     //           597ad44b131132f17ed76bf94ac489274dd16c7f/\
     //           src/symbolize/libbacktrace.rs#L126-L159
     // Caching is slow, spawn it in another thread to speed up.
-    thread::Builder::new()
-        .name(thd_name!("backtrace-loader"))
-        .spawn_wrapper(::backtrace::Backtrace::new)
-        .unwrap();
+    // thread::Builder::new()
+    //     .name(thd_name!("backtrace-loader"))
+    //     .spawn_wrapper(::backtrace::Backtrace::new)
+    //     .unwrap();
 
     let data_dir = data_dir.to_string();
 
@@ -737,6 +740,48 @@ pub fn set_vec_capacity<T>(v: &mut Vec<T>, cap: usize) {
         cmp::Ordering::Less => v.shrink_to(cap),
         cmp::Ordering::Greater => v.reserve_exact(cap - v.len()),
         cmp::Ordering::Equal => {}
+    }
+}
+
+// Global server readiness state.
+//
+// This is used to track whether TiKV is fully ready to serve requests after
+// startup. It is queried by the `/ready` API of the status server.
+lazy_static! {
+    pub static ref GLOBAL_SERVER_READINESS: Arc<ServerReadiness> =
+        Arc::new(ServerReadiness::default());
+}
+
+/// Represents the readiness state of the server.
+///
+/// Each field is a flag indicating a condition that must be met for the server
+/// to be considered fully ready to serve.
+#[derive(Serialize, Default)]
+pub struct ServerReadiness {
+    /// Indicates whether the server has connected to PD.
+    pub connected_to_pd: AtomicBool,
+    /// Indicates whether a sufficient number of Raft peers have caught up
+    /// applying logs.
+    pub raft_peers_caught_up: AtomicBool,
+}
+
+impl ServerReadiness {
+    /// Checks if the server is ready.
+    ///
+    /// All conditions must be met for the server to be considered ready.
+    pub fn is_ready(&self) -> bool {
+        self.connected_to_pd.load(Ordering::SeqCst)
+            && self.raft_peers_caught_up.load(Ordering::SeqCst)
+    }
+
+    pub fn to_json(&self) -> String {
+        let json_result = serde_json::to_string_pretty(&self);
+        match json_result {
+            Ok(json) => json,
+            Err(e) => {
+                format!("failed to serialize ServerReadiness: {}", e)
+            }
+        }
     }
 }
 

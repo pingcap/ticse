@@ -28,6 +28,7 @@ const CPU_CORES_QUOTA_ENV_VAR_KEY: &str = "TIKV_CPU_CORES_QUOTA";
 
 static GLOBAL_MEMORY_USAGE: AtomicU64 = AtomicU64::new(0);
 static MEMORY_USAGE_HIGH_WATER: AtomicU64 = AtomicU64::new(u64::MAX);
+static MEMORY_USAGE_THROTTLING_LEVEL: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[cfg(target_os = "linux")]
 lazy_static! {
@@ -53,8 +54,32 @@ impl SysQuota {
         limit_cpu_cores_quota_by_env_var(cpu_num)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn cpu_cores_quota_current() -> f64 {
+        let cgroup = cgroup::CGroupSys::new().unwrap_or_default();
+        let mut cpu_num = num_cpus::get() as f64;
+        let cpuset_cores = cgroup.cpuset_cores().len() as f64;
+        let cpu_quota = cgroup.cpu_quota().unwrap_or(0.);
+
+        if cpuset_cores != 0. {
+            cpu_num = cpu_num.min(cpuset_cores);
+        }
+
+        if cpu_quota != 0. {
+            cpu_num = cpu_num.min(cpu_quota);
+        }
+
+        limit_cpu_cores_quota_by_env_var(cpu_num)
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn cpu_cores_quota() -> f64 {
+        let cpu_num = num_cpus::get() as f64;
+        limit_cpu_cores_quota_by_env_var(cpu_num)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn cpu_cores_quota_current() -> f64 {
         let cpu_num = num_cpus::get() as f64;
         limit_cpu_cores_quota_by_env_var(cpu_num)
     }
@@ -69,8 +94,24 @@ impl SysQuota {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn memory_limit_in_bytes_current() -> u64 {
+        let cgroup = cgroup::CGroupSys::new().unwrap_or_default();
+        let total_mem = Self::sysinfo_memory_limit_in_bytes();
+        if let Some(cgroup_memory_limit) = cgroup.memory_limit_in_bytes() {
+            std::cmp::min(total_mem, cgroup_memory_limit)
+        } else {
+            total_mem
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn memory_limit_in_bytes() -> u64 {
+        Self::sysinfo_memory_limit_in_bytes()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn memory_limit_in_bytes_current() -> u64 {
         Self::sysinfo_memory_limit_in_bytes()
     }
 
@@ -125,6 +166,17 @@ pub fn memory_usage_reaches_high_water(usage: &mut u64) -> bool {
     fail_point!("memory_usage_reaches_high_water", |_| true);
     *usage = get_global_memory_usage();
     *usage >= MEMORY_USAGE_HIGH_WATER.load(Ordering::Acquire)
+}
+
+/// Register the throttling level so that
+/// `memory_usage_reaches_throttling_level` is available.
+pub fn register_memory_usage_throttling_level(mark: u64) {
+    MEMORY_USAGE_THROTTLING_LEVEL.store(mark, Ordering::Release);
+}
+
+pub fn memory_usage_reaches_throttling_level() -> bool {
+    let usage = get_global_memory_usage();
+    usage >= MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire)
 }
 
 fn limit_cpu_cores_quota_by_env_var(quota: f64) -> f64 {

@@ -51,14 +51,16 @@ pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>) -> (Ss
     let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut sst_builder = new_table_builder_for_test(sst_fid);
-    let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0, 1024 * 1024, None);
+    let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0, None);
     let meta = 0u8;
 
     for (k, v) in kvs {
         let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
         let mut v = Value::decode(value_buf.as_slice());
         let blob_ref = test_store_value_in_blob_table(&mut blob_builder, k, &mut v);
-        sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref));
+        sst_builder
+            .add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref))
+            .unwrap();
     }
 
     let mut buf = Vec::with_capacity(sst_builder.estimated_size());

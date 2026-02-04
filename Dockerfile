@@ -37,14 +37,11 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
 
 FROM amazonlinux:2023.5.20241001.1 as builder
 
-ARG GITHUB_TOKEN=
-ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-
 RUN yum clean all && yum makecache
 
 RUN yum install -y \
   make glibc-devel gcc patch \
-  perl cmake3 git && \
+  perl cmake3 && \
   yum clean all
 
 ENV LIBRARY_PATH /usr/local/lib:$LIBRARY_PATH
@@ -113,6 +110,8 @@ FROM amazonlinux:2023.5.20241001.1
 
 RUN dnf update -y && dnf install -y procps-ng
 
+# Enable profiling
+ENV MALLOC_CONF="prof:true,prof_active:false"
 COPY --from=builder /tikv-server /tikv-server
 COPY --from=builder /cse-ctl /cse-ctl
 COPY --from=builder /tikv-worker /tikv-worker

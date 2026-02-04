@@ -4,7 +4,6 @@ use std::{fmt, hash::Hash, ops, sync::Arc};
 
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
-use papaya::Operation;
 use tikv_util::time::Instant;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -19,7 +18,7 @@ pub const SEGMENT_LOCAL_FILE_DOT_SUFFIX: &str = ".seg";
 
 /// The identifier of a file segment.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileSegmentIdent {
     pub file_id: u64,
     pub start_off: u64,
@@ -84,13 +83,6 @@ impl fmt::Debug for FileSegmentIdent {
 }
 
 #[derive(Clone)]
-pub enum FileSegmentPosition {
-    InMem,
-    InStore,
-    NotExist,
-}
-
-#[derive(Clone)]
 pub enum FileSegmentData {
     InMem(Bytes),
     InStore,
@@ -120,14 +112,13 @@ lazy_static::lazy_static! {
 
 #[derive(Default)]
 pub(crate) struct LocalSegmentMap {
-    core: papaya::HashMap<FileSegmentIdent, FileSegmentData>,
+    core: DashMap<FileSegmentIdent, FileSegmentData>,
 }
 
 impl LocalSegmentMap {
     #[inline]
-    pub(crate) fn get_segment(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
-        let core = self.core.pin();
-        core.get(&ident).cloned()
+    pub(crate) fn get_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.core.get(ident).map(|x| x.value().clone())
     }
 
     #[inline]
@@ -137,16 +128,15 @@ impl LocalSegmentMap {
         segment_data: FileSegmentData,
     ) -> Option<FileSegmentData> {
         #[cfg(feature = "debug-trace-ia-segments")]
-        trace_insert_segment_data(ident, Some(&segment_data));
+        trace_insert_segment_data(&ident, Some(&segment_data));
 
         let mut memory_delta = segment_data.memory_size();
-        let core = self.core.pin();
-        let prev = core.insert(ident, segment_data).cloned();
+        let prev = self.core.insert(ident.clone(), segment_data);
 
         memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size());
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
         #[cfg(feature = "debug-trace-ia-segments")]
-        trace_remove_segment_data(ident, prev.as_ref());
+        trace_remove_segment_data(&ident, prev.as_ref());
 
         prev
     }
@@ -159,61 +149,54 @@ impl LocalSegmentMap {
         is_match: F,
     ) -> std::result::Result<(), Option<FileSegmentData>>
     where
-        F: Fn(&FileSegmentData, &FileSegmentData) -> bool,
+        F: FnOnce(&FileSegmentData, &FileSegmentData) -> bool,
     {
-        let core = self.core.pin();
-        let compute = core.compute(ident, |entry| {
-            if let Some((_, prev)) = entry {
+        match self.core.entry(ident.clone()) {
+            Entry::Occupied(mut entry) => {
+                let prev = entry.get();
                 if is_match(prev, expected) {
                     #[cfg(feature = "debug-trace-ia-segments")]
                     {
-                        trace_remove_segment_data(ident, Some(prev));
-                        trace_insert_segment_data(ident, segment_data.as_ref());
+                        trace_remove_segment_data(&ident, Some(&prev));
+                        trace_insert_segment_data(&ident, segment_data.as_ref());
                     }
 
                     let mut memory_delta = -prev.memory_size();
-                    let op = if let Some(segment_data) = &segment_data {
+                    if let Some(segment_data) = segment_data {
                         memory_delta += segment_data.memory_size();
-                        Operation::Insert(segment_data.clone())
+                        entry.insert(segment_data);
                     } else {
-                        Operation::Remove
-                    };
+                        entry.remove();
+                    }
                     ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
-                    op
+                    Ok(())
                 } else {
-                    Operation::Abort(Some(prev.clone()))
+                    Err(Some(prev.clone()))
                 }
-            } else {
-                Operation::Abort(None)
             }
-        });
-        if let papaya::Compute::Aborted(v) = compute {
-            return Err(v);
-        };
-        Ok(())
+            Entry::Vacant(_) => Err(None),
+        }
     }
 
     #[inline]
-    pub(crate) fn remove(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
-        let core = self.core.pin();
-        let prev = core.remove(&ident).cloned()?;
+    pub(crate) fn remove(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        let prev = self.core.remove(ident)?.1;
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.sub(prev.memory_size());
 
         #[cfg(feature = "debug-trace-ia-segments")]
-        trace_remove_segment_data(ident, Some(&prev));
+        trace_remove_segment_data(&ident, Some(&prev));
 
         Some(prev)
     }
 
-    pub(crate) fn contains(&self, ident: FileSegmentIdent) -> bool {
-        let core = self.core.pin();
-        core.contains_key(&ident)
+    pub(crate) fn contains(&self, ident: &FileSegmentIdent) -> bool {
+        self.core.contains_key(ident)
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn get_all(&self) -> Vec<(FileSegmentIdent, FileSegmentData)> {
-        let core = self.core.pin();
-        core.iter().map(|(k, v)| (*k, v.clone())).collect()
+    #[inline]
+    pub(crate) fn iter(&self) -> dashmap::iter::Iter<'_, FileSegmentIdent, FileSegmentData> {
+        self.core.iter()
     }
 }
 

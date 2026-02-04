@@ -30,7 +30,7 @@ pub(crate) const ACCOUNTS_TABLE_NAME: &str = "accounts";
 const BANK_ACCOUNTS: usize = 10;
 const BANK_TXN_FILE_RATIO: f64 = 0.5;
 
-const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn prepare_jepsen_bank(
     tc: TidbCluster,
@@ -223,22 +223,16 @@ async fn verify_bank_accounts(
                 .context("select sum")?;
             let sum: i32 = row.get("sum");
             let accounts = list_bank_accounts(txn.conn(), use_tiflash).await;
-            info!("verify_bank_accounts: try again"; "sum" => sum, "accounts" => ?accounts,
-                "read_ts" => txn.start_ts(), "use_tiflash" => use_tiflash);
+            info!("verify_bank_accounts: try again"; "sum" => sum, "accounts" => ?accounts, "read_ts" => txn.start_ts());
         }
 
-        #[cfg(feature = "debug-trace-txn-tasks")]
-        {
-            tikv::storage::txn::debug::dump_txn_tasks();
-        }
         dump_accounts_history();
 
         panic!(
-            "sum is not zero: {}, read_ts {}, accounts {:?}, use_tiflash {}",
+            "sum is not zero: {}, read_ts {}, accounts {:?}",
             sum,
             txn.start_ts(),
-            accounts,
-            use_tiflash
+            accounts
         );
     }
     Ok(())

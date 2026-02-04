@@ -21,6 +21,19 @@ make_auto_flush_static_metric! {
         delete,
         delete_range,
         ingest_sst,
+        ingest_shard,
+        change_set,
+        prewrite,
+        commit,
+        rollback,
+        pessimistic_lock,
+        pessimistic_rollback,
+        one_pc,
+        resolve_lock,
+        engine_meta,
+        switch_mem_table,
+        trigger_trim_over_bound,
+        txn_file_ref,
     }
 
     pub label_enum AdminCmdType {
@@ -203,6 +216,7 @@ make_static_metric! {
         conf_change,
         batch,
         dropped_read_index,
+        change_set,
     }
 
     pub label_enum RaftInvalidProposal {
@@ -231,6 +245,9 @@ make_static_metric! {
         raft_engine_purge,
         peer_msg,
         store_msg,
+        // rfstore store tick
+        update_gc_safe_point,
+        local_file_gc,
     }
 
     pub label_enum RaftLogGcSkippedReason {
@@ -350,6 +367,12 @@ lazy_static! {
             "tikv_raftstore_store_write_raftdb_duration_seconds",
             "Bucketed histogram of store write raft db duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
+        ).unwrap();
+    pub static ref STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_raftstore_store_min_write_pause_duration_seconds",
+            "Bucketed histogram of min write pause duration.",
+            exponential_buckets(0.00001, 2.0, 20).unwrap() // 0.00001 * 2^20 = 10.48s
         ).unwrap();
     pub static ref STORE_WRITE_SEND_DURATION_HISTOGRAM: Histogram =
         register_histogram!(
@@ -826,6 +849,13 @@ lazy_static! {
         "Total snapshot generate limit used",
     )
     .unwrap();
+
+    pub static ref KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC: IntGaugeVec =
+    register_int_gauge_vec!(
+        "tikv_raftstore_keyspace_gc_safe_points",
+        "GC safe points by keyspace that has been received by TiKV",
+        &["keyspace_name"]
+    ).unwrap();
 }
 
 lazy_static! {

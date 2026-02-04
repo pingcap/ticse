@@ -3,14 +3,14 @@
 use std::{
     borrow::Cow,
     cmp::min,
-    collections::HashMap,
-    fmt, fs,
+    collections::{HashMap, VecDeque},
+    fs,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     mem,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     thread,
@@ -18,8 +18,11 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use engine_traits::ObjectStorage;
+use engine_traits::{error_injection, ObjectStorage};
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
@@ -31,14 +34,14 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
-    mpsc::{Receiver, SendError, Sender},
+    mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
     DFS_WORKER_THREAD_NAME,
 };
 
 use crate::{
-    manifest::Manifest,
+    manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
     *,
@@ -57,14 +60,6 @@ const DELAY_SYNC_THRESHOLD: usize = 16 * 1024;
 pub(crate) struct WorkerHandle {
     pub(crate) task_sender: Sender<CompactTask>,
     pub(crate) handle: Option<JoinHandle<()>>,
-}
-
-impl WorkerHandle {
-    pub(crate) fn try_send(&self, task: CompactTask) {
-        if let Err(SendError(t)) = self.task_sender.send(task) {
-            warn!("failed to send task {:?}", t);
-        }
-    }
 }
 
 pub(crate) struct CompactWorker {
@@ -92,6 +87,16 @@ pub(crate) struct CompactWorker {
     rate_limiter: Arc<IoRateLimiter>,
     sync_concurrency: usize,
     files_to_sync: Vec<File>,
+    // track the number of pending compaction tasks with cached WriteBatch
+    // to control the memory usage of cached WriteBatch.
+    pending_compact_wb_count: Arc<AtomicUsize>,
+    // Size limit (bytes) for splitting rlog files during WAL
+    // compaction.
+    rlog_file_size: u32,
+    // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
+    peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+
+    statistic: Arc<DfsMeter>,
 }
 
 impl CompactWorker {
@@ -100,20 +105,24 @@ impl CompactWorker {
         task_rx: Receiver<CompactTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup: Option<&(LightweightBackupConfig, Arc<S3Fs>)>,
+        lightweight_backup_cfg: Option<&LightweightBackupConfig>,
+        s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
-        sync_concurrency: usize,
         rate_limiter: Arc<IoRateLimiter>,
+        sync_concurrency: usize,
+        pending_compact_wb_count: Arc<AtomicUsize>,
+        rlog_file_size: u32,
+        peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        statistic: Arc<DfsMeter>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
-        let (rlog_cache, compress_type, s3fs) = if let Some((config, s3fs)) = lightweight_backup {
+        let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
             (
                 RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
                 config.rlog_compression_type,
-                Some(s3fs.clone()),
             )
         } else {
-            (RlogCache::none(), CompressionType::NoCompression, None)
+            (RlogCache::none(), CompressionType::NoCompression)
         };
 
         Self {
@@ -131,6 +140,10 @@ impl CompactWorker {
             rate_limiter,
             sync_concurrency,
             files_to_sync: vec![],
+            pending_compact_wb_count,
+            rlog_file_size,
+            peer_rlog_files,
+            statistic,
         }
     }
 
@@ -141,25 +154,27 @@ impl CompactWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                CompactTask::Compact { epoch_id } => self.handle_compact(epoch_id),
+                CompactTask::Compact {
+                    epoch_id,
+                    compact_wb,
+                    require_snapshot: take_snapshot,
+                } => self.handle_compact(epoch_id, compact_wb, take_snapshot),
                 CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
                 CompactTask::Snapshot => {
                     self.handle_snapshot();
                 }
-                CompactTask::Close { force } => {
-                    self.handle_close(force);
+                CompactTask::Close => {
+                    self.handle_close();
                     return;
                 }
             }
         }
     }
 
-    fn handle_close(&mut self, force: bool) {
+    fn handle_close(&mut self) {
         // Close and join snapshot task thread.
         if let Some(snap_handle) = self.snap_task_handle.take() {
-            if !force {
-                let _ = snap_handle.join().unwrap();
-            }
+            let _ = snap_handle.join().unwrap();
         }
     }
 
@@ -183,7 +198,7 @@ impl CompactWorker {
             if next_delay.is_err() {
                 panic!("compact epoch {} retry times exceeded", epoch_id);
             }
-            match self.compact(epoch_id) {
+            match self.compact(epoch_id, None) {
                 Ok(_) => break,
                 Err(err) => {
                     error!(
@@ -199,9 +214,15 @@ impl CompactWorker {
         }
     }
 
-    fn handle_compact(&mut self, epoch_id: u32) {
+    fn handle_compact(
+        &mut self,
+        epoch_id: u32,
+        compact_wb: Option<WriteBatch>,
+        take_snapshot: bool,
+    ) {
         info!("handle compact {}", epoch_id);
-        if let Err(err) = self.compact(epoch_id) {
+        let has_wb = compact_wb.is_some();
+        if let Err(err) = self.compact(epoch_id, compact_wb) {
             let engine_id = self.manifest.get_engine_id();
             error!(
                 "{}: failed to compact epoch {} {:?}",
@@ -210,8 +231,11 @@ impl CompactWorker {
             self.handle_compact_with_backoff(epoch_id);
             info!("handle compact {} success after retry", epoch_id);
         }
+        if has_wb {
+            self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
+        }
 
-        if self.manifest.should_snapshot() {
+        if self.manifest.should_snapshot() || take_snapshot {
             self.handle_snapshot();
         }
     }
@@ -223,15 +247,65 @@ impl CompactWorker {
         self.snapshot_backup();
     }
 
-    fn compact(&mut self, epoch_id: u32) -> Result<()> {
-        let timer = Instant::now_coarse();
+    #[cfg(test)]
+    fn check_async_compact_wb(&self, epoch_id: u32, wb: &WriteBatch) {
+        let wb_disk = self.load_wal(epoch_id).unwrap();
+        assert_eq!(wb.peers.len(), wb_disk.peers.len());
+        for (id, peer_data) in &wb.peers {
+            let Some(peer_disk) = wb_disk.peers.get(id) else {
+                panic!("[epoch {}] peer {} not found in disk", epoch_id, *id);
+            };
+
+            if peer_data.meta != peer_disk.meta {
+                panic!(
+                    "[epoch {}] peer {} meta mismatch: mem: {:?}, disk: {:?}",
+                    epoch_id, *id, peer_data.meta, peer_disk.meta
+                );
+            }
+
+            if peer_data.raft_logs.len() != peer_disk.raft_logs.len() {
+                panic!(
+                    "[epoch {}] peer {} raft logs length mismatch: mem: {}, disk: {}",
+                    epoch_id,
+                    *id,
+                    peer_data.raft_logs.len(),
+                    peer_disk.raft_logs.len(),
+                );
+            }
+
+            for (log_mem, log_disk) in peer_data.raft_logs.iter().zip(&peer_disk.raft_logs) {
+                if log_mem != log_disk {
+                    panic!(
+                        "[epoch {}] peer {} raft logs mismatch: mem: {:?}, disk: {:?}",
+                        epoch_id, *id, log_mem, log_disk,
+                    );
+                }
+            }
+        }
+    }
+
+    fn load_wal(&self, epoch_id: u32) -> Result<WriteBatch> {
         let mut batch = WriteBatch::default();
-        let mut it = WalIterator::new(self.dir.clone(), epoch_id);
+        let mut it = WalIterator::new(&self.dir, epoch_id)?;
         it.iterate_batch(|data, _| {
-            WalIterator::iterate_peer_batch(data, |region_batch| {
+            iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
             });
         })?;
+        Ok(batch)
+    }
+
+    fn compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) -> Result<()> {
+        let timer = Instant::now_coarse();
+        let batch = if let Some(wb) = compact_wb {
+            // only verify in memory WriteBatch with disk file in test environment.
+            #[cfg(test)]
+            self.check_async_compact_wb(epoch_id, &wb);
+            wb
+        } else {
+            self.load_wal(epoch_id)?
+        };
+
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         let mut generated_files = 0;
@@ -249,10 +323,12 @@ impl CompactWorker {
             }
             peer_batch.truncate(peer_batch.truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
-                let (file, is_cached) = self.write_raft_log_file(peer_batch)?;
-                peer_meta_pb.mut_files().push(file);
-                generated_files += 1;
-                cached_files += is_cached as usize;
+                let files = self.write_raft_log_files(peer_batch, epoch_id)?;
+                for (file, is_cached) in files {
+                    peer_meta_pb.mut_files().push(file);
+                    generated_files += 1;
+                    cached_files += is_cached as usize;
+                }
             }
             change_set.mut_peers().push(peer_meta_pb);
         }
@@ -261,13 +337,16 @@ impl CompactWorker {
 
         self.manifest.handle_compaction(change_set)?;
 
+        // Update the peer_rlog_files that is shared with rfengine core.
+        self.peer_rlog_files
+            .store(Arc::new(self.manifest.peer_rlog_files()));
+
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
         let pending_tasks = self.task_rx.len();
         let cache_size = self.rlog_cache.cache_size();
         info!(
             "{}: compact wal", engine_id;
-            "size" => it.offset,
             "generated_files" => generated_files,
             "cached_files" => cached_files,
             "cache_size" => cache_size,
@@ -279,31 +358,93 @@ impl CompactWorker {
         Ok(())
     }
 
-    // rfenginepb::RaftLogFile format:
-    // RlogHeader + [endoffset] + [RaftLogOp + checksum]
-    fn write_raft_log_file(
+    // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
+    // [RaftLogOp + checksum]
+    fn write_raft_log_files(
         &mut self,
         peer_batch: PeerBatch,
+        epoch_id: u32,
+    ) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
+        let PeerBatch {
+            peer_id, raft_logs, ..
+        } = peer_batch;
+        let mut res = Vec::new();
+        let mut i = 0;
+        // Split raft logs into multiple files if the raft log offset
+        // exceeds size limit.
+        while i < raft_logs.len() {
+            let mut count = 0;
+            let mut log_end_off: u32 = 0;
+            while i + count < raft_logs.len() {
+                let op = &raft_logs[i + count];
+                let size = (op.encoded_len() as u32) + 4 /* checksum */;
+                if let Some(new_off) = log_end_off.checked_add(size)
+                    && new_off <= self.rlog_file_size
+                {
+                    log_end_off = new_off;
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            if count == 0 {
+                // If even one entry would exceeds `rlog_file_size`,
+                // allow at least one raft log. In practice this case
+                // should not occur, since a raft entry is capped by
+                // `raft_entry_max_size` (default 8MB) and the
+                // configured `rlog_file_size` should be >= 16MB.
+                count = 1;
+            }
+            let (meta, is_cached) =
+                self.write_raft_log_file(peer_id, epoch_id, &raft_logs, i, count)?;
+            res.push((meta, is_cached));
+            i += count;
+        }
+        Ok(res)
+    }
+
+    fn write_raft_log_file(
+        &mut self,
+        peer_id: u64,
+        epoch_id: u32,
+        raft_logs: &VecDeque<RaftLogOp>,
+        start_idx: usize,
+        count: usize,
     ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
-        let first = peer_batch.raft_logs.front().unwrap().index;
-        let last = peer_batch.raft_logs.back().unwrap().index;
-        let filename = raft_log_file_name(self.dir.as_path(), peer_batch.peer_id, first, last);
+        let first = raft_logs[start_idx].index;
+        let last = raft_logs[start_idx + count - 1].index;
+        let last_term = raft_logs[start_idx + count - 1].term;
+        let filename = raft_log_file_name(self.dir.as_path(), peer_id, first, last);
+
         self.buf.truncate(0);
-        let header = RlogHeader::new(peer_batch.raft_logs.len() as u32);
+        let header = RlogHeader::new(count as u32);
         header.encode_to(&mut self.buf);
+
         // Write index first to make the file addressable.
         let mut log_end_off = 0;
-        for rlog in &peer_batch.raft_logs {
+        for idx in start_idx..(start_idx + count) {
+            let rlog = &raft_logs[idx];
             log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
             self.buf.put_u32_le(log_end_off);
         }
-        for rlog in &peer_batch.raft_logs {
+
+        // Payload + checksums
+        for idx in start_idx..(start_idx + count) {
+            let rlog = &raft_logs[idx];
             let origin_len = self.buf.len();
             rlog.encode_to(&mut self.buf);
             let checksum = crc32c::crc32c(&self.buf[origin_len..]);
             self.buf.put_u32_le(checksum);
         }
         let mut file = fs::File::create(filename)?;
+        fail_point!(
+            "rfengine_rlog_write_error",
+            error_injection::should_inject("rfengine_rlog_write_error"),
+            |_| {
+                error!("failpoint triggered"; "name" => "rfengine_rlog_write_error");
+                return Err(Error::Other("injected rlog write error".to_string()));
+            }
+        );
         let synced_size = file_system::write_all_with_rate_limiter(
             &mut file,
             &self.buf,
@@ -321,10 +462,10 @@ impl CompactWorker {
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
+        file.last_term = last_term;
+        file.epoch_id = epoch_id;
 
-        let is_cached = self
-            .rlog_cache
-            .add_rlog(peer_batch.peer_id, &file, &self.buf);
+        let is_cached = self.rlog_cache.add_rlog(peer_id, &file, &self.buf);
         Ok((file, is_cached))
     }
 
@@ -381,14 +522,17 @@ impl CompactWorker {
         let s3fs = self.s3fs.as_ref().unwrap().clone();
         // We use the same DFS_WORKER_THREAD_NAME thread name to make panic mark file
         // work.
+        let stat = self.statistic.clone();
         let snap_task_handle = thread::Builder::new()
             .name(DFS_WORKER_THREAD_NAME.into())
             .spawn_wrapper(move || {
                 for obj in [meta_obj, rlog_obj] {
+                    let length = obj.1.len();
                     if let Err(err) = s3fs.put_objects(vec![obj]) {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
                         return Err((epoch_id, err));
                     }
+                    stat.observe_request(length as u64);
                 }
                 Ok(epoch_id)
             })
@@ -437,7 +581,7 @@ impl CompactWorker {
             Err(e) => {
                 return backup_callback(
                     task,
-                    Err(Error::Backup(format!("backup wal failed {:?}", e))),
+                    Err(format!("backup wal failed {:?}", e)),
                     "full_fail",
                     ob_start_time,
                 );
@@ -449,7 +593,7 @@ impl CompactWorker {
             Err(e) => {
                 return backup_callback(
                     task,
-                    Err(Error::Backup(format!("backup raft log failed {:?}", e))),
+                    Err(format!("backup raft log failed {:?}", e)),
                     "full_fail",
                     ob_start_time,
                 );
@@ -467,7 +611,7 @@ impl CompactWorker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
-                return backup_callback(task, Err(Error::Backup(err)), "full_fail", ob_start_time);
+                return backup_callback(task, Err(err), "full_fail", ob_start_time);
             }
             backup_callback(task, Ok(backup_meta), "full_success", ob_start_time);
         });
@@ -570,7 +714,7 @@ impl CompactWorker {
                         compress_lz4(&data, &mut chunk)?;
                         Cow::Owned(chunk)
                     }
-                    CompressionType::NoCompression => Cow::Borrowed(data.as_ref()),
+                    _ => Cow::Borrowed(data.as_ref()),
                 };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
@@ -658,7 +802,7 @@ impl CompactWorker {
                 "WAL offset invalid, current {}, given start {}",
                 task.file_off, task.config.start_offset
             );
-            return backup_callback(task, Err(Error::Backup(msg)), "incr_fail", ob_start_time);
+            return backup_callback(task, Err(msg), "incr_fail", ob_start_time);
         }
         info!(
             "Engine {} start incremental backup task, epoch {}",
@@ -677,7 +821,7 @@ impl CompactWorker {
             Err(e) => {
                 return backup_callback(
                     task,
-                    Err(Error::Backup(format!("Backup WAL failed {:?}", e))),
+                    Err(format!("Backup WAL failed {:?}", e)),
                     "incr_fail",
                     ob_start_time,
                 );
@@ -693,7 +837,7 @@ impl CompactWorker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
-                return backup_callback(task, Err(Error::Backup(err)), "incr_fail", ob_start_time);
+                return backup_callback(task, Err(err), "incr_fail", ob_start_time);
             }
             backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
@@ -801,19 +945,125 @@ impl RlogHeader {
     }
 }
 
+/// Returns raft logs within a target index range from a given rlog file.
+///
+/// - `dir`: rlog file directory
+/// - `peer_id`: rlog peer id
+/// - `file_first_idx`: rlog file first index
+/// - `file_last_idx`: rlog file last index
+/// - `start_idx`: start index of the target range (inclusive)
+/// - `end_idx`: end index of the target range (inclusive)
+pub(crate) fn fetch_entries_from_rlog(
+    dir: &Path,
+    peer_id: u64,
+    file_first_idx: u64,
+    file_last_idx: u64,
+    start_idx: u64, // inclusive
+    end_idx: u64,   // inclusive
+) -> Result<Vec<RaftLogOp>> {
+    if start_idx > end_idx {
+        return Ok(Vec::new());
+    }
+    if start_idx < file_first_idx || end_idx > file_last_idx {
+        return Err(Error::Other(format!(
+            "peer {} index range [{}, {}] out of file range [{}, {}]",
+            peer_id, start_idx, end_idx, file_first_idx, file_last_idx
+        )));
+    }
+
+    // See format in Worker::write_raft_log_files
+    let file = File::open(raft_log_file_name(
+        dir,
+        peer_id,
+        file_first_idx,
+        file_last_idx,
+    ))?;
+    let mut reader = BufReader::new(file);
+
+    // Step 1: read rlog header.
+    let mut header_buf = [0u8; RlogHeader::len()];
+    reader.read_exact(&mut header_buf)?;
+    let header = RlogHeader::decode(&header_buf)?;
+
+    // Step 2: read end offsets.
+    let mut end_offs_buf = vec![0u8; 4 * header.count as usize];
+    reader.read_exact(&mut end_offs_buf)?;
+    let end_offs: Vec<u32> = end_offs_buf
+        .chunks_exact(4)
+        .map(LittleEndian::read_u32)
+        .collect();
+    for i in 1..header.count as usize {
+        debug_assert!(
+            end_offs[i - 1] < end_offs[i],
+            "corrupted rlog file, peer {}, file range [{},{}], \
+            end offset[{}]={} > {}",
+            peer_id,
+            file_first_idx,
+            file_last_idx,
+            i - 1,
+            end_offs[i - 1],
+            end_offs[i]
+        );
+    }
+
+    // Helper function to get the start and end offsets of a log entry.
+    let entry_offsets = |log_idx: u64| -> (usize, usize) {
+        let i = (log_idx - file_first_idx) as usize;
+        (
+            if i == 0 { 0 } else { end_offs[i - 1] as usize },
+            end_offs[i] as usize,
+        )
+    };
+
+    // Step 3: read and decode the raft log entries.
+    // RaftLogFile format:
+    // RlogHeader + [end_offsets] + [RaftLogOp] + [RaftLogOp] + ...
+    let (buf_start, _) = entry_offsets(start_idx);
+    reader.seek(SeekFrom::Start(
+        (RlogHeader::len() + 4 * header.count as usize + buf_start) as u64,
+    ))?;
+
+    let mut result = Vec::with_capacity((end_idx - start_idx + 1) as usize);
+    let mut log_buf: Vec<u8> = Vec::new();
+    for log_idx in start_idx..=end_idx {
+        let (log_start, log_end) = entry_offsets(log_idx);
+        let len = log_end - log_start;
+        log_buf.resize(len, 0);
+        reader.read_exact(&mut log_buf)?;
+        let (log_bytes, checksum_bytes) = log_buf.split_at(len - 4);
+        let checksum = LittleEndian::read_u32(checksum_bytes);
+        let actual_checksum = crc32c::crc32c(log_bytes);
+        if checksum != actual_checksum {
+            return Err(Error::Other(format!(
+                "rlog checksum mismatch, peer {}, file range [{},{}], \
+                idx {}, expected {:x}, actual {:x}",
+                peer_id, file_first_idx, file_last_idx, log_idx, checksum, actual_checksum
+            )));
+        }
+        let entry = RaftLogOp::decode(log_bytes);
+        result.push(entry);
+    }
+    Ok(result)
+}
+
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     let idx = epoch_to_idx(epoch_id);
     dir.join(format!("{}.wal", idx))
 }
 
-#[derive(Debug)]
 pub(crate) enum CompactTask {
-    Compact { epoch_id: u32 },
+    Compact {
+        epoch_id: u32,
+        // cache write batch for compact.
+        compact_wb: Option<WriteBatch>,
+        // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
+        // epoches. When this set, will upload a snapshot immediately.
+        require_snapshot: bool,
+    },
     HeavyBackup(BackupTask),
-    Close { force: bool },
+    Close,
     Snapshot,
 }
-
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -853,24 +1103,15 @@ impl BackupConfig {
 
 pub struct BackupTask {
     pub object_storage: Box<dyn ObjectStorage>,
-    pub callback: Box<dyn FnOnce(Result<StoreBackupMeta>) + Send>,
+    pub callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
     pub(crate) file_off: u64,
     pub(crate) config: BackupConfig,
-}
-
-impl fmt::Debug for BackupTask {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BackupTask")
-            .field("file_off", &self.file_off)
-            .field("config", &self.config)
-            .finish()
-    }
 }
 
 impl BackupTask {
     pub fn new(
         object_storage: Box<dyn ObjectStorage>,
-        callback: Box<dyn FnOnce(Result<StoreBackupMeta>) + Send>,
+        callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
         config: BackupConfig,
     ) -> Self {
         Self {
@@ -888,7 +1129,7 @@ impl BackupTask {
 
 pub(crate) fn backup_callback(
     task: BackupTask,
-    ret: Result<StoreBackupMeta>,
+    ret: std::result::Result<StoreBackupMeta, String>,
     label: &str,
     ob_start_time: Instant,
 ) {
@@ -1073,9 +1314,14 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            None,
             dfs_worker::Healthy::default(),
-            1,
             rate_limiter,
+            1,
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            Arc::default(),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1196,9 +1442,15 @@ mod tests {
                 data: generate_random_str().into(),
             };
             peer_batch.append_raft_log(op.clone());
-            raft_logs.append(peer_id, op);
+            raft_logs.append(op);
         }
-        worker.write_raft_log_file(peer_batch).unwrap()
+        let rlog_epoch = 3;
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        assert!(files.len() == 1);
+        let (file, is_cached) = files.into_iter().next().unwrap();
+        assert!(file.last_term == last_index as u32);
+        assert!(file.epoch_id == rlog_epoch);
+        (file, is_cached)
     }
 
     #[rstest::rstest]
@@ -1220,9 +1472,14 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            None,
             dfs_worker::Healthy::default(),
-            1,
             rate_limiter,
+            1,
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            Arc::default(),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1320,15 +1577,14 @@ mod tests {
 
         // 3. open RfEngine with restored dir.
         let wal_size = 4 * 1024 * 1024;
-        let cfg = RfEngineConfig::new(wal_size);
+        let mut cfg = RfEngineConfig::new(wal_size);
+        cfg.batch_compression_threshold = tikv_util::config::ReadableSize(1024);
         // Hack wal file to let RfEngine::open pass.
         let mut wal_writer = WalWriter::new(
             tmp_path2,
-            wal_size,
-            1024,
+            &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
-            cfg.write_throttle_duration.0,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.
@@ -1352,5 +1608,143 @@ mod tests {
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
         assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+    }
+
+    #[test]
+    fn test_fetch_entries_from_rlog() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            rate_limiter,
+            1,
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            Arc::default(),
+        );
+
+        let peer_id = 1001;
+        let (raft_log_file, _) = generate_rlog_files(
+            &mut worker,
+            &mut RaftLogs::default(),
+            peer_id,
+            1000, // region id
+            10,   // first_index
+            20,   // last_index
+        );
+
+        for (start_idx, end_idx, expected_len) in vec![
+            // Success cases
+            (11, 10, Ok(0)),
+            (10, 10, Ok(1)),
+            (15, 15, Ok(1)),
+            (20, 20, Ok(1)),
+            (15, 19, Ok(5)),
+            (10, 15, Ok(6)),
+            (10, 20, Ok(11)),
+            // Failure cases
+            (9, 9, Err(())),
+            (21, 21, Err(())),
+            (9, 10, Err(())),
+            (10, 21, Err(())),
+            (9, 21, Err(())),
+        ] {
+            let result = fetch_entries_from_rlog(
+                tmp_path,
+                peer_id,
+                raft_log_file.first_index,
+                raft_log_file.last_index,
+                start_idx,
+                end_idx,
+            );
+            match expected_len {
+                Ok(expected_len) => {
+                    let logs = result.expect("expected success");
+                    assert_eq!(logs.len(), expected_len);
+                    for (i, entry) in logs.iter().enumerate() {
+                        let expected_idx = start_idx + i as u64;
+                        assert_eq!(entry.index, expected_idx);
+                        assert_eq!(entry.term, expected_idx as u32);
+                    }
+                }
+                Err(_) => {
+                    result.unwrap_err();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_raft_log_file_size_limit() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            1,
+            Arc::new(AtomicUsize::default()),
+            10 * 1024, // rlog_file_size: 10KB
+            Arc::new(ArcSwap::default()),
+            Arc::default(),
+        );
+
+        let mut peer_batch = PeerBatch::new(1, 1000);
+        for index in 1..=30 {
+            let op = RaftLogOp {
+                index,
+                term: index as u32,
+                e_type: 1,
+                context: 2,
+                data: "a".repeat(1000).into(), // 1000 bytes
+            };
+            peer_batch.append_raft_log(op.clone());
+        }
+        let rlog_epoch = 3;
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        // Check that there should be 3 rlog files, each with 10 entries.
+        assert_eq!(files.len(), 3);
+        for (i, (file, _)) in files.iter().enumerate() {
+            assert_eq!(file.first_index, (i as u64) * 10 + 1);
+            assert_eq!(file.last_index, (i as u64 + 1) * 10);
+            assert_eq!(file.last_term, file.last_index as u32);
+            assert_eq!(file.epoch_id, rlog_epoch);
+        }
+
+        // Test that if a single raft entry exceeds the size limit, an
+        // error will be returned.
+        let mut peer_batch = PeerBatch::new(1, 1000);
+        peer_batch.append_raft_log(RaftLogOp {
+            index: 1,
+            term: 1,
+            e_type: 1,
+            context: 2,
+            data: "a".repeat(20 * 1024).into(), // 20KB
+        });
+        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        assert_eq!(files.len(), 1);
     }
 }

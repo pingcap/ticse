@@ -54,9 +54,9 @@ use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
     store::{CompactionGuardGeneratorFactory, Config as RaftstoreConfig, SplitConfig},
 };
-use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
+use rfstore::store::Config as RfStoreConfig;
 use security::SecurityConfig;
 use serde::{
     de::{Error as DError, Unexpected},
@@ -65,13 +65,14 @@ use serde::{
 use serde_json::{to_value, Map, Value};
 use tikv_util::{
     config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
-    logger::{get_level_by_string, get_string_by_level, set_log_level},
-    sys::SysQuota,
+    logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
+    sys::{register_memory_usage_throttling_level, SysQuota},
     time::duration_to_sec,
     yatp_pool,
 };
 
 use crate::{
+    coprocessor_v2::Config as CoprocessorV2Config,
     import::Config as ImportConfig,
     server::{
         gc_worker::{GcConfig, RawCompactionFilterFactory, WriteCompactionFilterFactory},
@@ -88,6 +89,9 @@ pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
 /// By default, TiKV will try to limit memory usage to 75% of system memory.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
+/// By default, TiKV will try to throttle to avoid memory usage reaching 90% of
+/// system memory.
+pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
 /// may not fit one shard
@@ -1147,28 +1151,21 @@ impl DbConfig {
         opts.set_max_manifest_file_size(self.max_manifest_file_size.0);
         opts.create_if_missing(self.create_if_missing);
         opts.set_max_open_files(self.max_open_files);
-        // opts.enable_statistics(self.enable_statistics);
+        // opts.set_statistics(&RocksStatistics::new_titan());
         opts.set_stats_dump_period_sec(self.stats_dump_period.as_secs() as usize);
         opts.set_compaction_readahead_size(self.compaction_readahead_size.0);
         opts.set_max_log_file_size(self.info_log_max_size.0);
         opts.set_log_file_time_to_roll(self.info_log_roll_time.as_secs());
         opts.set_keep_log_file_num(self.info_log_keep_log_file_num);
         // if self.rate_bytes_per_sec.0 > 0 {
-        //     if self.rate_limiter_auto_tuned {
-        //         opts.set_writeampbasedratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     } else {
-        //         opts.set_ratelimiter_with_auto_tuned(
-        //             self.rate_bytes_per_sec.0 as i64,
-        //             (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
-        //             self.rate_limiter_mode,
-        //             self.rate_limiter_auto_tuned,
-        //         );
-        //     }
+        //     let limiter = RateLimiter::new_writeampbased_with_auto_tuned(
+        //         self.rate_bytes_per_sec.0 as i64,
+        //         (self.rate_limiter_refill_period.as_millis() * 1000) as i64,
+        //         10, // fairness
+        //         self.rate_limiter_mode,
+        //         self.rate_limiter_auto_tuned,
+        //     );
+        //     opts.set_rate_limiter(&limiter);
         // }
 
         opts.set_bytes_per_sync(self.bytes_per_sync.0);
@@ -1850,8 +1847,6 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
-    /// thread couunt is calculated as `num_cores * thread_count_factor`.
-    pub thread_count_factor: f64,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1908,7 +1903,6 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         }
     }
 }
@@ -1926,7 +1920,6 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -2172,8 +2165,7 @@ const DEFAULT_STORAGE_READPOOL_MAX_CONCURRENCY: usize = 8;
 // const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 2 * 1000;
 
 // Use double pool size as it's used for both read & write.
-// TODO: Use 4 * 1000
-const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 4 * 100000;
+const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 4 * 1000;
 
 const MIN_READPOOL_STACK_SIZE_MB: u64 = 2;
 const DEFAULT_READPOOL_STACK_SIZE_MB: u64 = 10;
@@ -2225,9 +2217,10 @@ impl Default for CoprReadPoolConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub struct ReadPoolConfig {
     #[online_config(submodule)]
     pub unified: UnifiedReadPoolConfig,
@@ -2271,7 +2264,6 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -2546,8 +2538,17 @@ pub struct CdcConfig {
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
+    // The number of scan tasks that is allowed to run concurrently.
     pub incremental_scan_concurrency: usize,
+    // The number of scan tasks that is allowed to be created. In other words,
+    // there will be at most `incremental_scan_concurrency_limit - incremental_scan_concurrency`
+    // number of scan tasks that is waitting to run.
+    pub incremental_scan_concurrency_limit: usize,
+    /// Limit scan speed based on disk I/O traffic.
     pub incremental_scan_speed_limit: ReadableSize,
+    /// Limit scan speed based on memory accesing traffic.
+    #[doc(hidden)]
+    pub incremental_fetch_speed_limit: ReadableSize,
     /// `TsFilter` can increase speed and decrease resource usage when
     /// incremental content is much less than total content. However in
     /// other cases, `TsFilter` can make performance worse because it needs
@@ -2566,34 +2567,32 @@ pub struct CdcConfig {
 
     pub sink_memory_quota: ReadableSize,
     pub old_value_cache_memory_quota: ReadableSize,
-
-    // Deprecated! preserved for compatibility check.
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub old_value_cache_size: usize,
 }
 
 impl Default for CdcConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            min_ts_interval: ReadableDuration::millis(200),
-            hibernate_regions_compatible: true,
+            min_ts_interval: ReadableDuration::secs(1),
+            // TODO: currently, we use resolve_by_raft by default,
+            // we may switch to check_leader if it's performance is better.
+            hibernate_regions_compatible: false,
             // 4 threads for incremental scan.
             incremental_scan_threads: 4,
             // At most 6 concurrent running tasks.
             incremental_scan_concurrency: 6,
+            // At most 10000 tasks can exist simultaneously.
+            incremental_scan_concurrency_limit: 10000,
             // TiCDC requires a SSD, the typical write speed of SSD
             // is more than 500MB/s, so 128MB/s is enough.
             incremental_scan_speed_limit: ReadableSize::mb(128),
+            incremental_fetch_speed_limit: ReadableSize::mb(512),
             incremental_scan_ts_filter_ratio: 0.2,
             tso_worker_threads: 1,
             // 512MB memory for CDC sink.
             sink_memory_quota: ReadableSize::mb(512),
             // 512MB memory for old value cache.
             old_value_cache_memory_quota: ReadableSize::mb(512),
-            // Deprecated! preserved for compatibility check.
-            old_value_cache_size: 0,
         }
     }
 }
@@ -2623,6 +2622,14 @@ impl CdcConfig {
             );
             self.incremental_scan_concurrency = self.incremental_scan_threads
         }
+        if self.incremental_scan_concurrency_limit < self.incremental_scan_concurrency {
+            warn!(
+                "cdc.incremental-scan-concurrency-limit must be larger than cdc.incremental-scan-concurrency,
+                change it to {}",
+                self.incremental_scan_concurrency
+            );
+            self.incremental_scan_concurrency_limit = self.incremental_scan_concurrency
+        }
         if self.incremental_scan_ts_filter_ratio < 0.0
             || self.incremental_scan_ts_filter_ratio > 1.0
         {
@@ -2633,6 +2640,7 @@ impl CdcConfig {
             );
             self.incremental_scan_ts_filter_ratio = default_cfg.incremental_scan_ts_filter_ratio;
         }
+
         Ok(())
     }
 }
@@ -2646,6 +2654,8 @@ pub struct ResolvedTsConfig {
     pub advance_ts_interval: ReadableDuration,
     #[online_config(skip)]
     pub scan_lock_pool_size: usize,
+    pub memory_quota: ReadableSize,
+    pub incremental_scan_concurrency: usize,
 }
 
 impl ResolvedTsConfig {
@@ -2666,6 +2676,8 @@ impl Default for ResolvedTsConfig {
             enable: true,
             advance_ts_interval: ReadableDuration::secs(1),
             scan_lock_pool_size: 2,
+            memory_quota: ReadableSize::mb(256),
+            incremental_scan_concurrency: 6,
         }
     }
 }
@@ -2698,6 +2710,7 @@ impl Default for File {
 #[serde(rename_all = "kebab-case")]
 pub struct LogConfig {
     pub level: LogLevel,
+    pub txn_info_logging: bool,
     #[online_config(skip)]
     pub format: LogFormat,
     #[online_config(skip)]
@@ -2773,6 +2786,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel(slog::Level::Info),
+            txn_info_logging: true,
             format: LogFormat::Text,
             enable_timestamp: true,
             file: File::default(),
@@ -2797,6 +2811,9 @@ impl ConfigManager for LogConfigManager {
             let log_level = LogLevel::try_from(v)?;
             set_log_level(log_level.0);
         }
+        if let Some(ConfigValue::Bool(enable)) = changes.get("txn_info_logging") {
+            set_txn_info_logging(*enable);
+        }
         info!("update log config"; "config" => ?changes);
         Ok(())
     }
@@ -2806,8 +2823,8 @@ impl ConfigManager for LogConfigManager {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MemoryConfig {
-    // Whether enable the heap profiling which may have a bit performance overhead about 2% for the
-    // default sample rate.
+    // Whether enables the heap profiling which may have a bit performance overhead about 2% for
+    // the default sample rate.
     pub enable_heap_profiling: bool,
 
     // Average interval between allocation samples, as measured in bytes of allocation activity.
@@ -2816,6 +2833,11 @@ pub struct MemoryConfig {
     // The default sample interval is 512 KB. It only accepts power of two, otherwise it will be
     // rounded up to the next power of two.
     pub profiling_sample_per_bytes: ReadableSize,
+
+    // Whether allocates the exclusive arena for threads.
+    // When disabled, the metric of memory usage for each thread would be unavailable.
+    #[online_config(skip)]
+    pub enable_thread_exclusive_arena: bool,
 }
 
 impl Default for MemoryConfig {
@@ -2823,6 +2845,7 @@ impl Default for MemoryConfig {
         Self {
             enable_heap_profiling: true,
             profiling_sample_per_bytes: ReadableSize::kb(512),
+            enable_thread_exclusive_arena: true,
         }
     }
 }
@@ -2845,6 +2868,7 @@ impl MemoryConfig {
         } else {
             info!("heap profiling is not enabled");
         }
+        tikv_alloc::set_thread_exclusive_arena(self.enable_thread_exclusive_arena);
     }
 }
 
@@ -2993,11 +3017,16 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     #[serde(rename = "raftstore")]
-    pub raft_store: RaftstoreConfig,
+    pub raft_store: RfStoreConfig, // next-gen
 
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
 
+    // Deprecated. `coprocessor_v2` is never used in prod.
+    #[online_config(skip)]
+    pub coprocessor_v2: CoprocessorV2Config,
+
+    // Deprecated for nextgen.
     #[online_config(submodule)]
     pub rocksdb: DbConfig,
 
@@ -3022,7 +3051,8 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub backup: BackupConfig,
 
-    #[online_config(submodule)]
+    // Deprecated for next-gen
+    #[online_config(skip)]
     // The term "log backup" and "backup stream" are identity.
     // The "log backup" should be the only product name exposed to the user.
     #[serde(rename = "log-backup")]
@@ -3031,15 +3061,20 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub pessimistic_txn: PessimisticTxnConfig,
 
+    // Deprecated for next-gen.
+    // NOTE: `enable_safe_point_v2` and `disable_safe_point_fallback_v1`
+    //       has already been deprecated in kvengine.
     #[online_config(submodule)]
     pub gc: GcConfig,
 
+    // TODO: load-based split is not supported in next-gen yet.
     #[online_config(submodule)]
     pub split: SplitConfig,
 
     #[online_config(submodule)]
     pub cdc: CdcConfig,
 
+    // TODO: resolved_ts is not supported in next-gen.
     #[online_config(submodule)]
     pub resolved_ts: ResolvedTsConfig,
 
@@ -3051,9 +3086,6 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub overload: OverloadConfig,
-
-    #[online_config(submodule)]
-    pub resource_control: ResourceControlConfig,
 
     #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
@@ -3083,8 +3115,9 @@ impl Default for TikvConfig {
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
-            raft_store: RaftstoreConfig::default(),
+            raft_store: RfStoreConfig::default(),
             coprocessor: CopConfig::default(),
+            coprocessor_v2: CoprocessorV2Config::default(),
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
             raftdb: RaftDbConfig::default(),
@@ -3104,7 +3137,6 @@ impl Default for TikvConfig {
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
-            resource_control: ResourceControlConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3218,13 +3250,6 @@ impl TikvConfig {
             .into());
         }
 
-        if self.raft_store.hibernate_regions && !self.cdc.hibernate_regions_compatible {
-            warn!(
-                "raftstore.hibernate-regions was enabled but cdc.hibernate-regions-compatible \
-                was disabled, hibernate regions may be broken up if you want to deploy a cdc cluster"
-            );
-        }
-
         if self.backup_stream.temp_path.is_empty() {
             self.backup_stream.temp_path =
                 config::canonicalize_sub_path(&self.storage.data_dir, "log-backup-temp")?;
@@ -3238,6 +3263,7 @@ impl TikvConfig {
         self.coprocessor.validate()?;
         self.raft_store.validate(
             self.coprocessor.region_split_size,
+            self.coprocessor.region_split_keys,
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
@@ -3331,16 +3357,18 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
+        let mut total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
-            let total = SysQuota::memory_limit_in_bytes();
-            if memory_usage_limit.0 > total {
+            if memory_usage_limit.0 > total_mem_quota {
                 // Explicitly exceeds system memory capacity is not allowed.
                 return Err(format!(
                     "memory_usage_limit is greater than system memory capacity {}",
-                    total
+                    total_mem_quota
                 )
                 .into());
             }
+            // Uses the manually set memory usage limit as the total memory quota.
+            total_mem_quota = memory_usage_limit.0;
         } else {
             // Adjust `memory_usage_limit` if necessary.
             if self.storage.block_cache.shared {
@@ -3359,6 +3387,10 @@ impl TikvConfig {
                 self.memory_usage_limit = Some(ReadableSize(limit));
             }
         }
+        // Registers the whole throttling level for global memory usage.
+        register_memory_usage_throttling_level(
+            (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
+        );
 
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());
@@ -3525,18 +3557,6 @@ impl TikvConfig {
                 "rocksdb.auto_tuned", "rocksdb.rate_limiter_auto_tuned",
             );
             self.rocksdb.auto_tuned = None;
-        }
-        // When shared block cache is enabled, if its capacity is set, it overrides
-        // individual block cache sizes. Otherwise use the sum of block cache
-        // size of all column families as the shared cache size.
-        let cache_cfg = &mut self.storage.block_cache;
-        if cache_cfg.shared && cache_cfg.capacity.is_none() {
-            cache_cfg.capacity = Some(ReadableSize(
-                self.rocksdb.defaultcf.block_cache_size.0
-                    + self.rocksdb.writecf.block_cache_size.0
-                    + self.rocksdb.lockcf.block_cache_size.0
-                    + self.raftdb.defaultcf.block_cache_size.0,
-            ));
         }
         if self.backup.sst_max_size.0 < default_coprocessor.region_max_size().0 / 10 {
             warn!(
@@ -3705,6 +3725,116 @@ impl TikvConfig {
             );
         }
         Ok(env)
+    }
+
+    pub fn compatible_adjust_to_raftstore(rfstore: &RfStoreConfig) -> RaftstoreConfig {
+        let mut cfg = RaftstoreConfig::default();
+        macro_rules! assign {
+            ($($field:ident),*) => {
+                $(cfg.$field = rfstore.$field;)*
+            }
+        }
+        // Direct field mappings
+        assign!(
+            raft_base_tick_interval,
+            raft_heartbeat_ticks,
+            split_region_check_tick_interval,
+            raft_election_timeout_ticks,
+            raft_min_election_timeout_ticks,
+            raft_max_election_timeout_ticks,
+            raft_max_size_per_msg,
+            raft_max_inflight_msgs,
+            raft_entry_max_size,
+            raft_store_max_leader_lease,
+            renew_leader_lease_advance_duration,
+            pd_heartbeat_tick_interval,
+            pd_store_heartbeat_tick_interval,
+            max_peer_down_duration,
+            max_leader_missing_duration,
+            abnormal_leader_missing_duration,
+            peer_stale_state_check_interval,
+            leader_transfer_max_log_lag,
+            raft_log_gc_tick_interval,
+            raft_log_gc_size_limit,
+            region_split_size,
+            snap_generator_pool_size,
+            snap_apply_batch_size,
+            max_snapshot_file_raw_size,
+            region_split_check_diff
+        );
+        // Supplement additional fields for full compatibility
+        assign!(
+            raft_log_compact_sync_interval,
+            raft_log_gc_threshold,
+            raft_log_gc_count_limit,
+            raft_log_reserve_max_ticks,
+            raft_engine_purge_interval,
+            raft_entry_cache_life_time,
+            raft_reject_transfer_leader_duration,
+            region_compact_check_interval,
+            region_compact_check_step,
+            region_compact_min_tombstones,
+            region_compact_tombstones_percent,
+            snap_mgr_gc_tick_interval,
+            snap_gc_timeout,
+            lock_cf_compact_interval,
+            lock_cf_compact_bytes_threshold,
+            notify_capacity,
+            messages_per_tick,
+            region_worker_tick_interval,
+            clean_stale_ranges_tick,
+            consistency_check_interval,
+            report_region_flow_interval,
+            check_leader_lease_interval,
+            right_derive_when_split,
+            merge_max_log_gap,
+            merge_check_tick_interval,
+            use_delete_range,
+            cleanup_import_sst_interval,
+            local_read_batch_size,
+            store_io_pool_size,
+            store_io_notify_capacity,
+            future_poll_size,
+            hibernate_regions,
+            dev_assert,
+            apply_yield_duration,
+            apply_yield_write_size,
+            perf_level,
+            evict_cache_on_memory_ratio,
+            cmd_batch,
+            cmd_batch_concurrent_ready_max_count,
+            raft_write_size_limit,
+            waterfall_metrics,
+            io_reschedule_concurrent_max_count,
+            io_reschedule_hotpot_duration,
+            raft_msg_flush_interval,
+            region_max_size,
+            clean_stale_peer_delay,
+            inspect_interval,
+            report_min_resolved_ts_interval,
+            reactive_memory_lock_tick_interval,
+            reactive_memory_lock_timeout_tick,
+            report_region_buckets_tick_interval,
+            local_file_gc_tick_interval,
+            local_file_gc_timeout,
+            check_long_uncommitted_interval,
+            long_uncommitted_base_threshold,
+            max_entry_cache_warmup_duration,
+            unreachable_backoff,
+            check_peers_availability_interval,
+            raft_worker_max_batch_size,
+            io_worker_min_write_duration
+        );
+        // BatchSystemConfig submodules
+        cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
+        cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
+        cfg.apply_batch_system.low_priority_pool_size =
+            rfstore.apply_batch_system.low_priority_pool_size;
+        cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
+        cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
+        cfg.store_batch_system.low_priority_pool_size =
+            rfstore.store_batch_system.low_priority_pool_size;
+        cfg
     }
 }
 
@@ -4038,7 +4168,6 @@ pub enum Module {
     ResolvedTs,
     ResourceMetering,
     Overload,
-    ResourceControl,
     BackupStream,
     Quota,
     Log,
@@ -4070,7 +4199,6 @@ impl From<&str> for Module {
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
-            "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -4199,7 +4327,7 @@ mod tests {
 
     use api_version::{ApiV1, KvFormat};
     use case_macros::*;
-    use engine_traits::{CfOptions as _, DbOptions as _, DummyFactory};
+    use engine_traits::{CfOptions as _, DbOptions as _};
     use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
@@ -4209,7 +4337,7 @@ mod tests {
     use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
-        logger::get_log_level,
+        logger::{get_log_level, txn_info_logging_enabled},
         quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
         worker::{dummy_scheduler, ReceiverWrapper},
@@ -4219,7 +4347,6 @@ mod tests {
     use crate::{
         server::{config::ServerConfigManager, ttl::TtlCheckerTask},
         storage::{
-            config_manager::StorageConfigManger,
             lock_manager::MockLockManager,
             txn::flow_controller::{EngineFlowController, FlowController},
             Storage, TestStorageBuilder,
@@ -4393,7 +4520,7 @@ mod tests {
     fn test_flatten_cfg() {
         let mut cfg = TikvConfig::default();
         cfg.server.labels.insert("zone".into(), "test".into());
-        cfg.raft_store.raft_log_gc_count_limit = Some(123);
+        cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize::kb(1));
 
         let flattened = to_flatten_config_info(&cfg);
 
@@ -4402,8 +4529,8 @@ mod tests {
         labels.insert("zone".into(), Value::String("test".into()));
         expected.insert("server.labels", Value::Object(labels));
         expected.insert(
-            "raftstore.raft-log-gc-count-limit",
-            Value::Number(123.into()),
+            "raftstore.raft-log-gc-size-limit",
+            Value::Number(1024.into()),
         );
 
         for v in &flattened {
@@ -4650,17 +4777,19 @@ mod tests {
                 shared,
             )),
         );
-        let (scheduler, receiver) = dummy_scheduler();
-        cfg_controller.register(
-            Module::Storage,
-            Box::new(StorageConfigManger::new(
-                Arc::new(DummyFactory::new(Some(engine), "".to_string())),
-                shared,
-                scheduler,
-                flow_controller.clone(),
-                storage.get_scheduler(),
-            )),
-        );
+        let (_scheduler, receiver) = dummy_scheduler();
+        // TODO: fix the registeration of StorageConfigManger.
+        // cfg_controller.register(
+        //     Module::Storage,
+        //     Box::new(StorageConfigManger::new(
+        //         Arc::new(DummyFactory::new(Some(engine), "".to_string())),
+        //         shared,
+        //         scheduler,
+        //         flow_controller.clone(),
+        //         storage.get_scheduler(),
+        //         storage.get_concurrency_manager(),
+        //     )),
+        // );
         (storage, cfg_controller, receiver, flow_controller)
     }
 
@@ -4911,6 +5040,7 @@ mod tests {
 
         cfg_controller.register(Module::Log, Box::new(LogConfigManager));
 
+        // Test log level changes
         cfg_controller.update_config("log.level", "warn").unwrap();
         assert_eq!(get_log_level().unwrap(), Level::Warning);
         assert_eq!(
@@ -4925,6 +5055,28 @@ mod tests {
             cfg_controller.get_current().log.level,
             LogLevel(Level::Warning)
         );
+
+        // Test txn-info-logging changes
+        // Set to false explicitly
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
+
+        // Enable txn_info_logging
+        cfg_controller
+            .update_config("log.txn-info-logging", "true")
+            .unwrap();
+        assert!(txn_info_logging_enabled());
+        assert!(cfg_controller.get_current().log.txn_info_logging);
+
+        // Disable txn_info_logging again
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
     }
 
     #[test]
@@ -5077,19 +5229,26 @@ mod tests {
         assert_eq!(cfg_controller.get_current(), cfg);
     }
 
+    struct DummyCfgMgr;
+
+    impl ConfigManager for DummyCfgMgr {
+        fn dispatch(&mut self, _change: ConfigChange) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_change_server_config() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
-        let (scheduler, _receiver) = dummy_scheduler();
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
-                scheduler,
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                Box::new(DummyCfgMgr),
             )),
         );
 
@@ -5190,17 +5349,38 @@ mod tests {
     }
 
     #[test]
-    fn test_raft_engine_dir() {
-        let content = r#"
-            [raft-engine]
-            enable = true
-        "#;
-        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(
-            cfg.raft_engine.config.dir,
-            config::canonicalize_sub_path(&cfg.storage.data_dir, "raft-engine").unwrap()
-        );
+    fn test_raft_dir() {
+        // raft-engine
+        {
+            let content = r#"
+                [raft-engine]
+                enable = true
+            "#;
+            let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+            cfg.validate().unwrap();
+            assert_eq!(
+                cfg.raft_engine.config.dir,
+                config::canonicalize_sub_path(&cfg.storage.data_dir, "raft-engine").unwrap()
+            );
+        }
+        // raftdb-path
+        {
+            let content = r#"
+                [raftstore]
+                raftdb-path = "tmp1_path"
+                raft-log-gc-no-kv-count = 55
+            "#;
+            let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert_eq!(cfg.raft_store.raft_log_gc_no_kv_count, 55);
+            assert_eq!(cfg.raft_store.raftdb_path, "tmp1_path");
+            cfg.compatible_adjust();
+            cfg.validate().unwrap();
+            check_critical_config(&cfg).unwrap();
+            assert_eq!(
+                cfg.raft_store.raftdb_path,
+                config::canonicalize_sub_path(&cfg.storage.data_dir, "tmp1_path").unwrap()
+            );
+        }
     }
 
     #[test]
@@ -5510,6 +5690,8 @@ mod tests {
             default_cfg.readpool.coprocessor.normal_concurrency;
         cfg.readpool.coprocessor.low_concurrency = default_cfg.readpool.coprocessor.low_concurrency;
         cfg.server.grpc_memory_pool_quota = default_cfg.server.grpc_memory_pool_quota;
+        cfg.server.grpc_concurrency = default_cfg.server.grpc_concurrency;
+        cfg.server.grpc_raft_conn_num = default_cfg.server.grpc_raft_conn_num;
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
         cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
@@ -5546,6 +5728,7 @@ mod tests {
         cfg.storage.block_cache.capacity = None; // Either `None` and a value is computed or `Some(_)` fixed value.
         cfg.memory_usage_limit = None;
         cfg.raft_engine.mut_config().memory_limit = None;
+        cfg.coprocessor_v2.coprocessor_plugin_directory = None; // Default is `None`, which is represented by not setting the key.
         cfg.rocksdb.defaultcf.level0_slowdown_writes_trigger = None;
         cfg.rocksdb.defaultcf.level0_stop_writes_trigger = None;
         cfg.rocksdb.defaultcf.soft_pending_compaction_bytes_limit = None;

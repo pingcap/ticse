@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc,
     },
     time::Duration,
@@ -10,7 +10,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use pd_client::PdClient;
 use rand::prelude::*;
 use sqlx::{
     types::{
@@ -21,10 +20,8 @@ use sqlx::{
 };
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{debug, error, info, time::Instant};
-use tokio::sync::Mutex;
 
 use crate::{
-    request_major_compact_on_store,
     sql_util::{
         get_engine_hint, is_db_error_retryable, wait_tiflash_or_columnar_replicas_available,
         DEADLOCK_ERR_MSG,
@@ -36,18 +33,13 @@ const COLUMNAR_DB_NAME: &str = "columnar_db";
 const COLUMNAR_TABLE_NAME: &str = "columnar_table";
 const EMBEDDED_DOC_TABLE_NAME: &str = "embedded_documents";
 const WORKLOAD_CONCURRENCY: usize = 1;
-const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-// Generate a random vector dimension between 1 and 64.
-lazy_static::lazy_static! {
-    static ref VECTOR_DIMENSION: u32 = rand::random::<u32>() % 64 + 1;
-}
+const VECTOR_DIMENSION: u32 = 3;
+const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn prepare_columnar(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
-    vector_common_handle: bool,
 ) {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
@@ -72,12 +64,6 @@ pub(crate) async fn prepare_columnar(
     } else {
         "".to_string()
     };
-    let vector_primary_key = if vector_common_handle {
-        "id VARCHAR(36) NOT NULL PRIMARY KEY DEFAULT (UUID())"
-    } else {
-        "id INT AUTO_INCREMENT PRIMARY KEY"
-    };
-    let dimension = *VECTOR_DIMENSION;
 
     let sqls = vec![
         format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
@@ -118,9 +104,9 @@ pub(crate) async fn prepare_columnar(
         format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 1"),
         format!(
             "create table `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` (
-            {vector_primary_key},
+            id INT AUTO_INCREMENT PRIMARY KEY,
             document TEXT,
-            embedding VECTOR({dimension}),
+            embedding VECTOR({VECTOR_DIMENSION}),
             VECTOR INDEX idx_embedding((VEC_COSINE_DISTANCE(embedding)))
             )"
         ),
@@ -179,25 +165,11 @@ async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
     .await;
 }
 
-async fn trigger_manual_columnar_major_compaction(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
-    let tag = "trigger_manual_columnar_major_compaction";
-    info!("{}: trigger manual columnar major compaction", tag);
-    let security_mgr = pd_client.get_security_mgr();
-    let stores = pd_client.get_all_stores(true).unwrap();
-    for store in stores {
-        request_major_compact_on_store(security_mgr.clone(), store, keyspace_id, true)
-            .await
-            .unwrap();
-    }
-}
-
 pub(crate) async fn run_columnar_workload(
     tc: TidbCluster,
-    pd_client: Arc<dyn PdClient>,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     running: Running,
-    vector_common_handle: bool,
 ) {
     info!("run workload with columnar");
     let keyspace_name = keyspace_manager
@@ -211,17 +183,22 @@ pub(crate) async fn run_columnar_workload(
 
     let mut handles = Vec::with_capacity(WORKLOAD_CONCURRENCY);
     let max_id = Arc::new(AtomicU64::new(0));
-    let running_mutex = Arc::new(Mutex::new(()));
+    let pause_signal = Arc::new(AtomicBool::new(false));
     for tid in 0..WORKLOAD_CONCURRENCY {
         let pool = pool.clone();
         let running = running.clone();
         let max_id = max_id.clone();
+        let pause_signal = pause_signal.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("columnar-{}-{}", keyspace_id, tid);
             let start_time = Instant::now();
             while running.get() {
+                if pause_signal.load(Relaxed) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 let mut sqls = generate_insert_sqls(10);
-                let del_sqls = generate_delete_sqls(10, max_id.load(Relaxed), vector_common_handle);
+                let del_sqls = generate_delete_sqls(10, max_id.load(Relaxed));
                 sqls.extend(del_sqls);
                 max_id.fetch_add(10, Relaxed);
                 let ok = insert_delete_random_records(&tag, &pool, &sqls)
@@ -242,14 +219,16 @@ pub(crate) async fn run_columnar_workload(
     }
 
     let pool_copy = pool.clone();
-    let running_mutex_copy = running_mutex.clone();
-    let running_copy = running.clone();
+    let pause_signal_copy = pause_signal.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
-        while running_copy.get() {
-            let guard = running_mutex_copy.lock().await;
+        while running.get() {
+            if pause_signal_copy.load(Relaxed) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             info!("verify_data randomly");
-            match verify_data(&pool_copy, false, vector_common_handle).await {
+            match verify_data(&pool_copy, false).await {
                 Ok(_) => {
                     info!("verify_data randomly success");
                 }
@@ -257,33 +236,25 @@ pub(crate) async fn run_columnar_workload(
                     panic!("verify_data randomly error: {}", err);
                 }
             }
-            drop(guard);
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         info!("columnar verify thread exit"; "dur" => ?start_time.saturating_elapsed());
     }));
 
     let pool_copy = pool.clone();
-    let running_mutex_copy = running_mutex.clone();
     handles.push(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         info!("pause columnar workload trigger columnar major compaction");
-        let _guard = running_mutex_copy.lock().await;
+        pause_signal.store(true, Relaxed);
+        // wait for already running workload done
+        tokio::time::sleep(Duration::from_secs(5)).await;
         trigger_columnar_major_compaction(&pool_copy).await;
-    }));
-
-    let pd_client_copy = pd_client.clone();
-    let running_copy = running.clone();
-    handles.push(tokio::spawn(async move {
-        while running_copy.get() {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            trigger_manual_columnar_major_compaction(pd_client_copy.clone(), keyspace_id).await;
-        }
+        pause_signal.store(false, Relaxed);
     }));
 
     join_all(handles).await;
 
-    match verify_data(&pool, true, vector_common_handle).await {
+    match verify_data(&pool, true).await {
         Ok(_) => {
             info!("verify_data columnar success");
         }
@@ -377,7 +348,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
 
     for _ in 0..count {
         let document = random_str(&mut rng, 30, true);
-        let embedding: Vec<f32> = (0..*VECTOR_DIMENSION)
+        let embedding: Vec<f32> = (0..VECTOR_DIMENSION)
             .map(|_| rng.gen::<f32>() * 10.0)
             .collect();
         let embedding_str = format!(
@@ -400,7 +371,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     sqls
 }
 
-fn generate_delete_sqls(count: usize, max_id: u64, vector_common_handle: bool) -> Vec<String> {
+fn generate_delete_sqls(count: usize, max_id: u64) -> Vec<String> {
     // Generate random count ids with max value max_id.
     let mut rng = rand::thread_rng();
     let ids: Vec<u64> = (1..=max_id).choose_multiple(&mut rng, count);
@@ -409,14 +380,9 @@ fn generate_delete_sqls(count: usize, max_id: u64, vector_common_handle: bool) -
         let sql =
             format!("delete from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id = {id};");
         sqls.push(sql);
-        let sql = if vector_common_handle {
-            let random_str = random_str(&mut rng, 3, false).to_lowercase();
-            format!(
-                "delete from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` where id like '{random_str}%';"
-            )
-        } else {
-            format!("delete from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` where id = {id};")
-        };
+        let sql = format!(
+            "delete from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` where id = {id};"
+        );
         sqls.push(sql);
     }
     sqls
@@ -462,30 +428,17 @@ async fn insert_delete_random_records(
     }
 }
 
-async fn verify_vector_data(
-    pool: &Pool<MySql>,
-    dump_rows: bool,
-    vector_common_handle: bool,
-) -> Result<()> {
-    let embedding: Vec<f32> = (0..*VECTOR_DIMENSION).map(|i| i as f32).collect();
-    let embedding_str = format!(
-        "[{}]",
-        embedding
-            .iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+async fn verify_vector_data(pool: &Pool<MySql>, dump_rows: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
     let query_engine = |use_tiflash: bool| {
         format!(
-            "select {} id, document, vec_cosine_distance(embedding, '{embedding_str}') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY distance LIMIT 3",
+            "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY distance LIMIT 3",
             get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
         )
     };
     let scan_engine = |use_tiflash: bool| {
         format!(
-            "select {} id, document, vec_cosine_distance(embedding, '{embedding_str}') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
+            "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
             get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
         )
     };
@@ -511,29 +464,19 @@ async fn verify_vector_data(
             .context("select from columnar engine")?;
         if dump_rows {
             for row in &all_row_result {
-                let id = if vector_common_handle {
-                    row.get::<&str, _>("id").to_string()
-                } else {
-                    row.get::<i64, _>("id").to_string()
-                };
                 info!(
                     "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
-                    id,
+                    row.get::<i64, _>("id"),
                     row.get::<&str, _>("document"),
-                    row.get::<Option<f32>, _>("distance")
+                    row.get::<f32, _>("distance")
                 );
             }
             for row in &all_col_result {
-                let id = if vector_common_handle {
-                    row.get::<&str, _>("id").to_string()
-                } else {
-                    row.get::<i64, _>("id").to_string()
-                };
                 info!(
                     "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
-                    id,
+                    row.get::<i64, _>("id"),
                     row.get::<&str, _>("document"),
-                    row.get::<Option<f32>, _>("distance")
+                    row.get::<f32, _>("distance")
                 );
             }
         }
@@ -549,24 +492,14 @@ async fn verify_vector_data(
         return Ok(());
     }
     for (row1, row2) in row_result.iter().zip(col_result.iter()) {
-        let id1 = if vector_common_handle {
-            row1.get::<&str, _>("id").to_string()
-        } else {
-            row1.get::<i64, _>("id").to_string()
-        };
-        let id2 = if vector_common_handle {
-            row2.get::<&str, _>("id").to_string()
-        } else {
-            row2.get::<i64, _>("id").to_string()
-        };
         info!(
             "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}, row2 id: {:?}, text: {:?}, distance: {:?}",
-            id1,
+            row1.get::<i64, _>("id"),
             row1.get::<&str, _>("document"),
-            row1.get::<Option<f32>, _>("distance"),
-            id2,
+            row1.get::<f32, _>("distance"),
+            row2.get::<i64, _>("id"),
             row2.get::<&str, _>("document"),
-            row2.get::<Option<f32>, _>("distance")
+            row2.get::<f32, _>("distance")
         );
         if let Err(err) = compare_rows(row1, row2) {
             if dump_rows {
@@ -579,29 +512,19 @@ async fn verify_vector_data(
                     .await
                     .context("select from columnar engine")?;
                 for row in all_row_result {
-                    let id = if vector_common_handle {
-                        row.get::<&str, _>("id").to_string()
-                    } else {
-                        row.get::<i64, _>("id").to_string()
-                    };
                     info!(
                         "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
-                        id,
+                        row.get::<i64, _>("id"),
                         row.get::<&str, _>("document"),
-                        row.get::<Option<f32>, _>("distance")
+                        row.get::<f32, _>("distance")
                     );
                 }
                 for row in all_col_result {
-                    let id = if vector_common_handle {
-                        row.get::<&str, _>("id").to_string()
-                    } else {
-                        row.get::<i64, _>("id").to_string()
-                    };
                     info!(
                         "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
-                        id,
+                        row.get::<i64, _>("id"),
                         row.get::<&str, _>("document"),
-                        row.get::<Option<f32>, _>("distance")
+                        row.get::<f32, _>("distance")
                     );
                 }
             }
@@ -614,11 +537,7 @@ async fn verify_vector_data(
     Ok(())
 }
 
-async fn verify_data(
-    pool: &Pool<MySql>,
-    full_scan: bool,
-    vector_common_handle: bool,
-) -> Result<()> {
+async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
     let query_engine = |use_tiflash: bool| {
         format!(
@@ -831,7 +750,7 @@ async fn verify_data(
         compare_rows(row1, row2).unwrap();
     }
 
-    verify_vector_data(pool, false, vector_common_handle).await?;
+    verify_vector_data(pool, false).await?;
 
     Ok(())
 }

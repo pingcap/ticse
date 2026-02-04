@@ -62,6 +62,10 @@ impl SkipListExt {
         self.txn_files.iter().map(|t| t.size()).sum()
     }
 
+    pub fn skip_list_entries(&self) -> usize {
+        self.skl.entries()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.size() == 0
     }
@@ -254,7 +258,7 @@ mod tests {
     }
 
     fn build_txn_file_chunk_data(chunk_id: u64, keys: Vec<usize>, kb: &KeyBuilder) -> Bytes {
-        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 10, None);
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
@@ -375,5 +379,11 @@ mod tests {
         let val = skl.get_newer(&key, 109);
         assert!(val.is_valid());
         assert_eq!(val.version, 110);
+
+        let key2 = kb.i_to_key(2);
+        let val = skl.get_newer(&key2, skl.data_max_ts());
+        assert!(val.is_empty());
+        let val = skl.get_newer(&key2, 100);
+        assert!(val.is_empty());
     }
 }

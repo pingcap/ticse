@@ -18,10 +18,10 @@ use kvengine::dfs::{
 };
 use kvproto::metapb::Store;
 use native_br::{
-    common::create_pd_client,
+    common::{create_pd_client, get_all_stores_except_tiflash},
     error::{Error, Result},
 };
-use pd_client::{util::get_all_stores_except_tiflash, RpcClient};
+use pd_client::RpcClient;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, error, info};
 use tokio::sync::{mpsc::Sender, Semaphore};
@@ -77,7 +77,14 @@ pub(crate) fn execute_stats(arg: StatsArgs) {
     let config = StatsConfig::from_args(&arg);
 
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let s3fs = S3Fs::new_from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
 
     let mut stats_worker = StatsWorker::new(pd_client, s3fs, arg.concurrency);
 

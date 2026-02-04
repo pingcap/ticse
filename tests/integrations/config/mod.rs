@@ -18,10 +18,8 @@ use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
 use raft_log_engine::{ReadableSize as RaftEngineReadableSize, RecoveryMode};
-use raftstore::{
-    coprocessor::{Config as CopConfig, ConsistencyCheckMethod},
-    store::Config as RaftstoreConfig,
-};
+use raftstore::coprocessor::{Config as CopConfig, ConsistencyCheckMethod};
+use rfstore::store::config::Config as RaftstoreConfig;
 use security::SecurityConfig;
 use slog::Level;
 use tikv::{
@@ -33,6 +31,7 @@ use tikv::{
     },
     storage::config::{
         BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoRateLimitConfig,
+        MaxTsConfig,
     },
 };
 use tikv_util::config::{AbsoluteOrPercentSize, LogFormat, ReadableDuration, ReadableSize};
@@ -61,6 +60,7 @@ fn read_file_in_project_dir(path: &str) -> String {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_serde_custom_tikv_config() {
     let mut value = TikvConfig::default();
     value.log_rotation_timespan = ReadableDuration::days(1);
@@ -75,6 +75,9 @@ fn test_serde_custom_tikv_config() {
     value.abort_on_panic = true;
     value.memory_usage_limit = Some(ReadableSize::gb(10));
     value.memory_usage_high_water = 0.65;
+    value.memory.enable_heap_profiling = false;
+    value.memory.profiling_sample_per_bytes = ReadableSize::mb(1);
+    value.memory.enable_thread_exclusive_arena = false;
     value.server = ServerConfig {
         cluster_id: 0, // KEEP IT ZERO, it is skipped by serde.
         addr: "example.com:443".to_owned(),
@@ -94,12 +97,12 @@ fn test_serde_custom_tikv_config() {
         concurrent_send_snap_limit: 4,
         concurrent_recv_snap_limit: 4,
         grpc_compression_type: GrpcCompressionType::Gzip,
+        raft_client_grpc_compression_type: GrpcCompressionType::None,
         grpc_concurrency: 123,
         grpc_concurrent_stream: 1_234,
         grpc_memory_pool_quota: ReadableSize(123_456),
         grpc_raft_conn_num: 123,
         grpc_stream_initial_window_size: ReadableSize(12_345),
-        grpc_concurrency_factor: 0.75,
         grpc_keepalive_time: ReadableDuration::secs(3),
         grpc_keepalive_timeout: ReadableDuration::secs(60),
         cop_max_resp_size: ReadableSize::mb(32),
@@ -127,6 +130,7 @@ fn test_serde_custom_tikv_config() {
         simplify_metrics: false,
         push_metrics_addr: String::default(),
         push_metrics_interval: ReadableDuration::secs(10),
+        ..Default::default()
     };
     value.readpool = ReadPoolConfig {
         unified: UnifiedReadPoolConfig {
@@ -136,7 +140,6 @@ fn test_serde_custom_tikv_config() {
             max_tasks_per_worker: 2200,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         },
         storage: StorageReadPoolConfig {
             use_unified_pool: Some(true),
@@ -195,6 +198,7 @@ fn test_serde_custom_tikv_config() {
         raft_entry_cache_life_time: ReadableDuration::secs(12),
         raft_reject_transfer_leader_duration: ReadableDuration::secs(3),
         split_region_check_tick_interval: ReadableDuration::secs(12),
+        split_region_max_keys: 256,
         region_split_check_diff: Some(ReadableSize::mb(20)),
         region_compact_check_interval: ReadableDuration::secs(12),
         clean_stale_peer_delay: ReadableDuration::secs(0),
@@ -264,12 +268,9 @@ fn test_serde_custom_tikv_config() {
         max_snapshot_file_raw_size: ReadableSize::gb(10),
         unreachable_backoff: ReadableDuration::secs(111),
         check_peers_availability_interval: ReadableDuration::secs(30),
-        ia_kv_size_discount: 0.5,
-        idle_worker_tick_slow: true,
-        enable_kv_engine_meta_diff: true,
-        kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
+        ..Default::default()
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
@@ -687,6 +688,8 @@ fn test_serde_custom_tikv_config() {
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
         scheduler_pending_write_threshold: ReadableSize::kb(123),
+        use_separated_scheduler_pool: false,
+        scheduler_use_tokio: false,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
@@ -704,8 +707,6 @@ fn test_serde_custom_tikv_config() {
             soft_store_mem_limit: Some(ReadableSize::mb(3200)),
             hard_region_mem_limit: ReadableSize::mb(768),
             soft_region_mem_limit: ReadableSize::mb(128),
-            soft_region_l0table_size_limit: None,
-            hard_region_l0table_size_limit: Some(ReadableSize::mb(256)),
             max_region_speed_limit: ReadableSize::mb(60),
             min_region_speed_limit: ReadableSize::mb(10),
         },
@@ -735,6 +736,12 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+        txn_status_cache_capacity: 1000,
+        max_ts: MaxTsConfig {
+            max_drift: ReadableDuration::secs(333),
+            cache_sync_interval: ReadableDuration::secs(44),
+            action_on_invalid_update: "error".to_owned(),
+        },
         scheduler_background_worker_pool_size: 1,
     };
     value.coprocessor = CopConfig {
@@ -758,7 +765,6 @@ fn test_serde_custom_tikv_config() {
         ca_path: "invalid path".to_owned(),
         cert_path: "invalid path".to_owned(),
         key_path: "invalid path".to_owned(),
-        cert_reload_interval: ReadableDuration::ZERO,
         override_ssl_target: "".to_owned(),
         cert_allowed_cn,
         redact_info_log: Some(true),
@@ -815,11 +821,12 @@ fn test_serde_custom_tikv_config() {
     };
     value.cdc = CdcConfig {
         min_ts_interval: ReadableDuration::secs(4),
-        old_value_cache_size: 0,
         hibernate_regions_compatible: false,
         incremental_scan_threads: 3,
         incremental_scan_concurrency: 4,
+        incremental_scan_concurrency_limit: 8,
         incremental_scan_speed_limit: ReadableSize(7),
+        incremental_fetch_speed_limit: ReadableSize(8),
         incremental_scan_ts_filter_ratio: 0.7,
         tso_worker_threads: 2,
         old_value_cache_memory_quota: ReadableSize::mb(14),
@@ -829,6 +836,7 @@ fn test_serde_custom_tikv_config() {
         enable: true,
         advance_ts_interval: ReadableDuration::secs(5),
         scan_lock_pool_size: 1,
+        ..Default::default()
     };
     value.causal_ts = CausalTsConfig {
         renew_interval: ReadableDuration::millis(100),

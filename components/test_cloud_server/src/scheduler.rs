@@ -47,8 +47,7 @@ impl Scheduler {
         if self.is_region_changed(region) {
             return false;
         }
-        self.move_peer(region.id, target_store_id, Duration::from_secs(30))
-            .is_some()
+        self.move_peer(region.id, target_store_id).is_some()
     }
 
     fn is_region_changed(&self, region: &Region) -> bool {
@@ -83,8 +82,7 @@ impl Scheduler {
         stats.ver == region_ver
     }
 
-    fn move_peer(&self, region_id: u64, store_id: u64, timeout: Duration) -> Option<()> {
-        let timeout_secs = timeout.as_secs() as usize;
+    pub fn move_peer(&self, region_id: u64, store_id: u64) -> Option<()> {
         let peer_id = self.pd.alloc_id().unwrap();
 
         // Add learner.
@@ -100,12 +98,11 @@ impl Scheduler {
                     add_learner();
                 }
                 // Wait until the learner complete restore snapshots, or the raft group will
-                // lose majority if leader down at this point.
+                // lost majority if leader down at this point.
                 let region_ver = region.get_region_epoch().get_version();
                 block_on(self.check_region_stats_exists(store_id, region_id, region_ver))
             },
-            timeout_secs * 2, /* Need more time to wait for store restart (required by
-                               * `check_region_stats_exists`). */
+            30,
             || {
                 format!(
                     "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
@@ -134,7 +131,7 @@ impl Scheduler {
                     .iter()
                     .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
             },
-            timeout_secs,
+            30,
             || {
                 format!(
                     "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
@@ -161,7 +158,7 @@ impl Scheduler {
                 to_remove = target.clone();
                 to_remove.id != old_leader.id
             },
-            timeout_secs,
+            20,
             || format!("failed to get target peer, region id {}", region_id),
         )?;
 
@@ -190,7 +187,7 @@ impl Scheduler {
                 }
                 region.get_peers().len() == 3
             },
-            timeout_secs,
+            30,
             || {
                 format!(
                     "failed to remove peer id {} region id {} leader id {}",
@@ -305,7 +302,7 @@ impl Scheduler {
         let target_stores: Vec<u64> = target.get_peers().iter().map(|p| p.store_id).collect();
         for target_store_id in &target_stores {
             if !source_stores.contains(target_store_id) {
-                self.move_peer(source.id, *target_store_id, Duration::from_secs(30));
+                self.move_peer(source.id, *target_store_id);
                 break;
             }
         }

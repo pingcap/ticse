@@ -1,13 +1,18 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
     io,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicI32, AtomicU64, Ordering},
 };
 
 use fail::fail_point;
 pub use kvproto::disk_usage::DiskUsage;
+
+// The following variables are used to store the disk capacity, used size, and
+// available size.
+static DISK_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static DISK_USED_SIZE: AtomicU64 = AtomicU64::new(0);
+static DISK_AVAILABLE_SIZE: AtomicU64 = AtomicU64::new(0);
 
 // DISK_RESERVED_SPACE means if left space is less than this, tikv will
 // turn to maintenance mode. There are another 2 value derived from this,
@@ -17,6 +22,36 @@ pub use kvproto::disk_usage::DiskUsage;
 static DISK_RESERVED_SPACE: AtomicU64 = AtomicU64::new(0);
 static RAFT_DISK_RESERVED_SPACE: AtomicU64 = AtomicU64::new(0);
 static DISK_STATUS: AtomicI32 = AtomicI32::new(0);
+
+#[inline]
+pub fn set_disk_capacity(v: u64) {
+    DISK_CAPACITY.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_capacity() -> u64 {
+    DISK_CAPACITY.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_disk_used_size(v: u64) {
+    DISK_USED_SIZE.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_used_size() -> u64 {
+    DISK_USED_SIZE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_disk_available_size(v: u64) {
+    DISK_AVAILABLE_SIZE.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_available_size() -> u64 {
+    DISK_AVAILABLE_SIZE.load(Ordering::Acquire)
+}
 
 pub fn set_disk_reserved_space(v: u64) {
     DISK_RESERVED_SPACE.store(v, Ordering::Release)
@@ -84,39 +119,41 @@ pub fn get_disk_status(_store_id: u64) -> DiskUsage {
     }
 }
 
-pub fn get_disk_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
-    fs2::total_space(dir)
-}
+pub fn get_capacity(dir: &Path) -> io::Result<u64> {
+    use nix::NixPath;
+    use sysinfo::{DiskExt, RefreshKind, System, SystemExt};
 
-/// get_disk_stats returns (total, available) disk space in bytes.
-pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
-    let mut available_spaces = vec![];
-
-    // It is possible that multiple dirs are created on the same device, in this
-    // case we should avoid counting the same device multiple times.
-    let mut device_count_map = std::collections::HashMap::new();
-    for dir in dirs {
-        let m = dir.metadata()?;
-        let device_id = m.dev();
-        let count = device_count_map.entry(device_id).or_default();
-        *count += 1;
+    lazy_static::lazy_static! {
+        static ref SYS_INFO: System = System::new_with_specifics(RefreshKind::new().with_disks_list());
     }
-    let mut total_space = 0;
-    for dir in dirs {
-        let m = dir.metadata()?;
-        // We only calculate the device once.
-        if let Some(count) = device_count_map.remove(&m.dev()) {
-            let stat = fs2::statvfs(dir)?;
-            // The same device shared by multiple dirs, we should divide the space by the
-            // count.
-            total_space += stat.total_space();
-            let available_space_per_dir = stat.available_space() / count as u64;
-            for _ in 0..count {
-                available_spaces.push(available_space_per_dir);
-            }
+
+    // find the mounted disk of the data dir.
+    let mut data_disk = None;
+    let mut mount_point_len = 0;
+    for disk in SYS_INFO.disks() {
+        let mp = disk.mount_point();
+        if dir.starts_with(mp) && mp.len() > mount_point_len {
+            data_disk = Some(disk);
+            mount_point_len = mp.len();
         }
     }
-    let num_dirs = dirs.len() as u64;
-    let available_space = available_spaces.into_iter().min().unwrap_or_default() * num_dirs;
-    Ok((total_space, available_space))
+    data_disk.map(|disk| disk.total_space()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Unable to find disk for dir: {dir:?}"),
+        )
+    })
+}
+
+pub fn get_disk_space_stats<P: AsRef<Path>>(path: P) -> std::io::Result<(u64, u64)> {
+    fail_point!("mock_disk_space_stats", |stats| {
+        let stats = stats.unwrap();
+        let values = stats.split(',').collect::<Vec<_>>();
+        Ok((
+            values[0].parse::<u64>().unwrap(),
+            values[1].parse::<u64>().unwrap(),
+        ))
+    });
+    let disk_stats = fs2::statvfs(path)?;
+    Ok((disk_stats.total_space(), disk_stats.available_space()))
 }

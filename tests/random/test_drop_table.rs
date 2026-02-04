@@ -2,7 +2,7 @@
 
 use std::{sync::atomic::Ordering, time::Duration};
 
-use schema::schema::StorageClassSpec;
+use schema::schema::StorageClass;
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{make_row_key, ClusterKeyspaceClient, KeyspaceManager},
@@ -47,7 +47,7 @@ pub fn spawn_drop_table(
                 .new_table(
                     true,
                     table_meta.is_schema_enabled(),
-                    StorageClassSpec::default(),
+                    StorageClass::default(),
                 );
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 

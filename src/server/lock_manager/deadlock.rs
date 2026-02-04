@@ -114,7 +114,7 @@ impl Locks {
 pub struct DetectTable {
     /// Keeps the DAG of wait-for-lock. Every edge from `txn_ts` to `lock_ts`
     /// has a survival time -- `ttl`. When checking the deadlock, if the ttl
-    /// has elpased, the corresponding edge will be removed.
+    /// has elapsed, the corresponding edge will be removed.
     /// `last_detect_time` is the start time of the edge. `Detect` requests will
     /// refresh it.
     // txn_ts => (lock_ts => Locks)
@@ -1523,21 +1523,21 @@ pub mod tests {
         };
 
         // Region changed
-        for event in &events[..2] {
+        for &event in &events[..2] {
             for &follower_role in &follower_roles {
-                host.on_region_changed(&region, event.clone(), follower_role);
+                host.on_region_changed(&region, event, follower_role);
                 check_role(Role::Follower);
-                host.on_region_changed(&invalid, event.clone(), StateRole::Leader);
+                host.on_region_changed(&invalid, event, StateRole::Leader);
                 check_role(Role::Follower);
-                host.on_region_changed(&other, event.clone(), StateRole::Leader);
+                host.on_region_changed(&other, event, StateRole::Leader);
                 check_role(Role::Follower);
-                host.on_region_changed(&region, event.clone(), StateRole::Leader);
+                host.on_region_changed(&region, event, StateRole::Leader);
                 check_role(Role::Leader);
-                host.on_region_changed(&invalid, event.clone(), follower_role);
+                host.on_region_changed(&invalid, event, follower_role);
                 check_role(Role::Leader);
-                host.on_region_changed(&other, event.clone(), follower_role);
+                host.on_region_changed(&other, event, follower_role);
                 check_role(Role::Leader);
-                host.on_region_changed(&region, event.clone(), follower_role);
+                host.on_region_changed(&region, event, follower_role);
                 check_role(Role::Follower);
             }
         }

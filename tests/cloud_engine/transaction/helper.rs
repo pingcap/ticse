@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use kvproto::kvrpcpb;
+use kvproto::kvrpcpb::{self, Op};
 use test_cloud_server::{client::ClusterClient, util::Mutation};
 use txn_types::{LockType, TimeStamp, WriteType};
 
@@ -68,6 +68,7 @@ pub fn must_unlocked(client: &mut ClusterClient, key: &[u8]) {
 }
 
 // Helper to assert absence of write record
+#[allow(unused)]
 pub fn must_not_written(client: &mut ClusterClient, key: &[u8], commit_ts: impl Into<TimeStamp>) {
     let commit_ts_val = commit_ts.into().into_inner();
     match get_mvcc_info(client, key) {
@@ -132,8 +133,8 @@ pub fn new_put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
     Mutation {
         key: key.into(),
         value: value.into(),
-        op: kvrpcpb::Op::Put,
-        ..Default::default()
+        op: Op::Put,
+        assertion: kvproto::kvrpcpb::Assertion::None,
     }
 }
 
@@ -141,8 +142,8 @@ pub fn new_pessimistic_lock_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
         key: key.into(),
         value: vec![].into(),
-        op: kvrpcpb::Op::PessimisticLock,
-        ..Default::default()
+        op: Op::PessimisticLock,
+        assertion: kvproto::kvrpcpb::Assertion::None,
     }
 }
 
@@ -150,8 +151,8 @@ pub fn new_delete_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
         key: key.into(),
         value: vec![].into(),
-        op: kvrpcpb::Op::Del,
-        ..Default::default()
+        op: Op::Del,
+        assertion: kvproto::kvrpcpb::Assertion::None,
     }
 }
 
@@ -159,7 +160,7 @@ pub fn new_lock_mutation(key: Vec<u8>) -> Mutation {
     Mutation {
         key: key.into(),
         value: vec![].into(),
-        op: kvrpcpb::Op::Lock,
-        ..Default::default()
+        op: Op::Lock,
+        assertion: kvproto::kvrpcpb::Assertion::None,
     }
 }

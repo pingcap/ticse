@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use engine_traits::ObjectCache;
 use kvengine::dfs::S3Fs;
 use native_br::{
     backup::BackupConfig,
@@ -14,7 +15,7 @@ use native_br::{
     restore::{get_cluster_backup_meta, get_cluster_backup_meta_async, RestoreConfig},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::PdClient;
+use pd_client::{pd_control::PdControl, PdClient};
 use rand::Rng;
 use test_cloud_server::{
     client::ClusterClient,
@@ -26,8 +27,8 @@ use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
-    create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER,
-    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER,
+    create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER,
+    RESTORE_TOLERATED_ERR_COUNTER,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -37,6 +38,7 @@ const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
+    pd_control: Option<PdControl>,
     runtime: &Runtime,
     config: RestoreConfig,
     keyspace: u32,
@@ -44,9 +46,17 @@ pub(crate) fn do_restore_keyspace(
     backup_name: &str,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
 ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config));
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
     restore_keyspace::restore_keyspace(
         keyspace,
         target_keyspace,
@@ -55,9 +65,11 @@ pub(crate) fn do_restore_keyspace(
         s3fs,
         config,
         pd_client,
+        pd_control,
         runtime,
         truncate_ts,
         reporter,
+        object_cache,
     )
 }
 
@@ -145,9 +157,7 @@ fn is_backup_error_retryable(err: &Error) -> bool {
     match err {
         Error::MetaNotFound(_)
         | Error::HttpRequestError(_)
-        | Error::IncrementalBackupToleratedError(_)
-        | Error::RfengineDfsWorkerUnhealthy(_) => true,
-        Error::BackupErrorOnStores(errs, _) => errs.iter().all(|e| is_backup_error_retryable(e)),
+        | Error::IncrementalBackupToleratedError(_) => true,
         Error::SharedError(err) => is_backup_error_retryable(err.inner()),
         _ => false,
     }
@@ -173,11 +183,13 @@ pub(crate) fn check_br() {
 
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<TestPdClient>,
+    pd_control: Option<PdControl>,
     mut client: ClusterKeyspaceClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     s3fs: &S3Fs,
     _enable_oss_chaos: bool,
+    object_cache: Option<ObjectCache>,
     timeout: Duration,
 ) -> JoinHandle<()> {
     let s3fs = s3fs.clone();
@@ -259,6 +271,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // restore.
                 restored_keyspace = match do_restore_keyspace(
                     pd_client.clone(),
+                    pd_control.clone(),
                     &runtime,
                     config.clone(),
                     source_keyspace,
@@ -266,21 +279,12 @@ pub(crate) fn spawn_restore_keyspace(
                     &backup_name,
                     Some(backup.backup_ts),
                     reporter.clone(),
+                    object_cache.clone(),
                 ) {
                     Ok(res) => Some(res),
                     Err(Error::BackupEmptyForKeyspace(_)) => {
                         // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{} backup is empty, retry", tag);
-                        continue 'next_restore;
-                    }
-                    Err(Error::WalChunkIntegrityError(msg)) => {
-                        // TODO: retry on next backup.
-                        warn!(
-                            "{} backup is broken: WAL chunk integrity error ({}), retry",
-                            tag, msg
-                        );
-                        // TODO: assert!(enable_oss_chaos);
-                        BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
                         continue 'next_restore;
                     }
                     Err(Error::RfengineHttpRequestError(err)) => {

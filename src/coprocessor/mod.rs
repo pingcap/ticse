@@ -25,6 +25,7 @@
 
 mod cache;
 mod checksum;
+mod config_manager;
 pub mod dag;
 mod endpoint;
 mod error;
@@ -35,7 +36,7 @@ pub mod remote_dispatcher;
 mod statistics;
 mod tracker;
 
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
@@ -101,9 +102,9 @@ pub trait RequestHandler: Send {
 type RequestHandlerBuilder<Snap> =
     Box<dyn for<'a> FnOnce(Snap, &ReqContext) -> Result<Box<dyn RequestHandler>> + Send>;
 
-/// Encapsulate the `kvrpcpb::Context` to provide some extra properties.
-#[derive(Debug, Clone)]
-pub struct ReqContext {
+/// The inner state of ReqContext.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReqContextInner {
     /// The tag of the request
     pub tag: ReqTag,
 
@@ -151,12 +152,10 @@ pub struct ReqContext {
 
     /// Perf level
     pub perf_level: PerfLevel,
-
-    /// pattern for lazy remote execution based on actual execution cost.
-    pub lazy_remote_pattern: Option<String>,
 }
 
-impl ReqContext {
+impl ReqContextInner {
+    #[inline]
     pub fn new(
         tag: ReqTag,
         context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
@@ -167,7 +166,6 @@ impl ReqContext {
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         perf_level: PerfLevel,
-        lazy_remote_pattern: Option<String>,
     ) -> Self {
         let mut deadline_duration = max_handle_duration;
         if context.max_execution_duration_ms > 0 {
@@ -199,7 +197,6 @@ impl ReqContext {
             lower_bound,
             upper_bound,
             perf_level,
-            lazy_remote_pattern,
         }
     }
 
@@ -215,8 +212,80 @@ impl ReqContext {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
-            None,
         )
+    }
+
+    fn check_ranges(
+        tag: &ReqTag,
+        ctx: &kvrpcpb::Context,
+        txn_start_ts: TimeStamp,
+        ranges: &[coppb::KeyRange],
+    ) {
+        for ran in ranges.windows(2) {
+            // Ranges should be in order. And this judge can also find disorder.
+            if ran[0].end.is_empty() || ran[0].end > ran[1].start {
+                warn!("coprocessor request range overlapped";
+                    "tag" => ?tag,
+                    "region" => ctx.region_id,
+                    "ts" => ?txn_start_ts,
+                    "ran" => ?ran,
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// ReqContext provides the context for the coprocessor request.
+/// It Encapsulate the `kvrpcpb::Context` to provide some extra properties.
+/// It is immutable and can be shared across threads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReqContext(Arc<ReqContextInner>);
+
+impl Deref for ReqContext {
+    type Target = Arc<ReqContextInner>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<ReqContextInner> for ReqContext {
+    fn from(inner: ReqContextInner) -> Self {
+        Self(Arc::new(inner))
+    }
+}
+
+impl ReqContext {
+    #[inline]
+    pub fn new(
+        tag: ReqTag,
+        context: kvrpcpb::Context,
+        ranges: Vec<coppb::KeyRange>,
+        max_handle_duration: Duration,
+        peer: Option<String>,
+        is_desc_scan: Option<bool>,
+        txn_start_ts: TimeStamp,
+        cache_match_version: Option<u64>,
+        perf_level: PerfLevel,
+    ) -> Self {
+        ReqContextInner::new(
+            tag,
+            context,
+            ranges,
+            max_handle_duration,
+            peer,
+            is_desc_scan,
+            txn_start_ts,
+            cache_match_version,
+            perf_level,
+        )
+        .into()
+    }
+
+    #[cfg(test)]
+    pub fn default_for_test() -> Self {
+        ReqContextInner::default_for_test().into()
     }
 
     pub fn build_task_id(&self) -> u64 {
@@ -237,26 +306,6 @@ impl ReqContext {
         } else {
             // Otherwise we use the start_ts as the task_id.
             base
-        }
-    }
-
-    fn check_ranges(
-        tag: &ReqTag,
-        ctx: &kvrpcpb::Context,
-        txn_start_ts: TimeStamp,
-        ranges: &[coppb::KeyRange],
-    ) {
-        for ran in ranges.windows(2) {
-            // Ranges should be in order. And this judge can also find disorder.
-            if ran[0].end.is_empty() || ran[0].end > ran[1].start {
-                warn!("coprocessor request range overlapped";
-                    "tag" => ?tag,
-                    "region" => ctx.region_id,
-                    "ts" => ?txn_start_ts,
-                    "ran" => ?ran,
-                );
-                return;
-            }
         }
     }
 }
@@ -285,19 +334,20 @@ mod tests {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
-            None,
         )
     }
 
     #[test]
     fn test_build_task_id() {
-        let mut ctx = ReqContext::default_for_test();
+        let mut inner = ReqContextInner::default_for_test();
         let start_ts: u64 = 0x05C6_1BFA_2648_324A;
-        ctx.txn_start_ts = start_ts.into();
-        ctx.context.set_task_id(1);
+        inner.txn_start_ts = start_ts.into();
+        inner.context.set_task_id(1);
+        let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), 0x0001_1BFA_2648_324A);
 
-        ctx.context.set_task_id(0);
+        inner.context.set_task_id(0);
+        let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), start_ts);
     }
 
@@ -322,5 +372,59 @@ mod tests {
             .deadline
             .check()
             .expect("deadline should not exceed");
+    }
+
+    #[test]
+    fn test_req_ctx_new_match_inner() {
+        let pb_ctx = kvrpcpb::Context {
+            region_id: 12345,
+            ..Default::default()
+        };
+        let ranges = vec![coppb::KeyRange {
+            start: vec![1, 2, 3],
+            end: vec![4, 5, 6],
+            ..Default::default()
+        }];
+        let max_handle_duration = Duration::from_secs(100);
+        let peer = Some(String::from("1223"));
+        let is_desc_scan = Some(true);
+        let txn_start_ts = TimeStamp::new(9898);
+        let cache_match_version = Some(42);
+        let perf_level = PerfLevel::EnableCount;
+
+        let mut inner = ReqContextInner::new(
+            ReqTag::test,
+            pb_ctx.clone(),
+            ranges.clone(),
+            max_handle_duration,
+            peer.clone(),
+            is_desc_scan,
+            txn_start_ts,
+            cache_match_version,
+            perf_level,
+        );
+
+        let ctx = ReqContext::new(
+            ReqTag::test,
+            pb_ctx,
+            ranges,
+            max_handle_duration,
+            peer,
+            is_desc_scan,
+            txn_start_ts,
+            cache_match_version,
+            perf_level,
+        );
+
+        // deadlines are not exactly equal, just compare the delta
+        assert!(
+            ctx.deadline.inner().duration_since(inner.deadline.inner()) < Duration::from_secs(1),
+            "{:?} - {:?} > 1s",
+            ctx.deadline,
+            inner.deadline
+        );
+        inner.deadline = ctx.deadline;
+        // test ReqContextInner::new and ReqContext::new should match
+        assert_eq!(ctx.0.as_ref().clone(), inner);
     }
 }

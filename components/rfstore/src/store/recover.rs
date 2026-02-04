@@ -6,9 +6,7 @@ use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{
-    collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
-};
+use kvengine::{collect_snap_lock_txn_file_refs, Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -19,15 +17,17 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
 use rfengine::{
-    load_store_ident, raft_state_key, region_state_key, WriteBatch, TRUNCATE_ALL_INDEX,
+    load_store_ident, raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY,
+    TRUNCATE_ALL_INDEX,
 };
 use slog_global::info;
 use tikv_util::{debug, warn};
+use trace_event::types::TraceContext;
 
 use crate::store::{
-    is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
-    load_raft_truncated_state, load_region_state, rlog, Applier, ApplyContext, CustomRaftLog,
-    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
+    is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
+    load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
+    RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -46,20 +46,14 @@ pub const BLACK_LIST_FILE: &str = "black_list_file";
 #[derive(Clone)]
 pub struct BlackList {
     keyspace_ids: HashSet<u32>,
-    table_ids: HashSet<(u32, i64)>,
     region_ids: HashSet<u64>,
 }
 
 impl BlackList {
-    pub fn new(
-        mut keyspace_ids: Vec<u32>,
-        mut table_ids: Vec<(u32, i64)>,
-        mut region_ids: Vec<u64>,
-    ) -> Self {
+    pub fn new(mut keyspace_ids: Vec<u32>, mut region_ids: Vec<u64>) -> Self {
         BLACKLIST_REGION_GAUGE.add(region_ids.len() as i64);
         Self {
             keyspace_ids: HashSet::from_iter(keyspace_ids.drain(..)),
-            table_ids: HashSet::from_iter(table_ids.drain(..)),
             region_ids: HashSet::from_iter(region_ids.drain(..)),
         }
     }
@@ -67,12 +61,6 @@ impl BlackList {
     pub(crate) fn check_blocked(&mut self, region_id: u64, start: &[u8]) -> bool {
         if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(start) {
             if self.keyspace_ids.contains(&keyspace_id) {
-                BLACKLIST_REGION_GAUGE.inc();
-                self.region_ids.insert(region_id);
-            }
-        }
-        if let Some((keyspace_id, table_id)) = ApiV2::get_keyspace_table_id(start) {
-            if self.is_table_blocked(keyspace_id, table_id) {
                 BLACKLIST_REGION_GAUGE.inc();
                 self.region_ids.insert(region_id);
             }
@@ -88,21 +76,9 @@ impl BlackList {
         self.keyspace_ids.contains(&keyspace_id)
     }
 
-    pub(crate) fn is_table_blocked(&self, keyspace_id: u32, table_id: i64) -> bool {
-        self.table_ids.contains(&(keyspace_id, table_id))
-    }
-
     pub fn add_regions(&mut self, region_ids: Vec<u64>) {
         BLACKLIST_REGION_GAUGE.add(region_ids.len() as i64);
         self.region_ids.extend(region_ids);
-    }
-
-    pub fn add_tables(&mut self, table_ids: Vec<(u32, i64)>) {
-        self.table_ids.extend(table_ids);
-    }
-
-    pub fn add_keyspaces(&mut self, keyspace_ids: Vec<u32>) {
-        self.keyspace_ids.extend(keyspace_ids);
     }
 }
 
@@ -224,7 +200,7 @@ impl RecoverHandler {
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
         self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
+            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
@@ -264,7 +240,7 @@ impl RecoverHandler {
                     // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
-                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
+                        meta.base_version + ctx.exec_log_index,
                         true,
                         ctx.exec_log_index,
                     );
@@ -290,7 +266,9 @@ impl RecoverHandler {
                     None
                 };
                 if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
-                    if let Err(err) = applier.exec_custom_log(ctx, &custom, cs) {
+                    if let Err(err) =
+                        applier.exec_custom_log(ctx, TraceContext::default(), &custom, cs)
+                    {
                         // Only duplicated pre-split may fail, we can ignore this error.
                         warn!("{} failed to execute custom log {:?}", tag, err);
                     }
@@ -298,9 +276,6 @@ impl RecoverHandler {
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
             applier.apply_state.applied_index_term = ctx.exec_log_term;
-        }
-        if let Some(last_entry) = entries.last() {
-            shard.update_write_sequence_on_recover(last_entry.index);
         }
         Ok(())
     }
@@ -313,7 +288,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
-        let mut ctx = ApplyContext::new(engine.clone(), None);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta)
     }
 }
@@ -345,7 +320,7 @@ fn recover_change_set(
             let cs1 = ctx.engine.prepare_change_set(
                 std::mem::take(&mut cs),
                 false,
-                FilePrepareType::from_shard_meta(meta),
+                meta.use_ia(),
                 None,
                 None,
                 encryption_key.cloned(),
@@ -389,8 +364,13 @@ impl kvengine::MetaIterator for RecoverHandler {
 
         for (region_id, peer_id) in region_to_peers {
             tikv_util::set_current_region(region_id);
-            if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
+            if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
+                let mut cs = kvenginepb::ChangeSet::new();
+                if let Err(e) = cs.merge_from_bytes(&val) {
+                    return Err(kvengine::Error::ErrOpen(e.to_string()));
+                }
                 assert_eq!(region_id, cs.shard_id);
+
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
                         panic!(
@@ -545,7 +525,7 @@ pub fn apply_custom_log_in_recover(
 ) -> crate::errors::Result<()> {
     let custom = CustomRaftLog::new_from_data(custom_req.get_data());
     let applied_index = shard.get_write_sequence();
-    let mut ctx = ApplyContext::new(engine.clone(), None);
+    let mut ctx = ApplyContext::new(engine.clone(), None, None);
     let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
@@ -554,6 +534,6 @@ pub fn apply_custom_log_in_recover(
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
-    let _ = applier.exec_custom_log(&mut ctx, &custom, None)?;
+    let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
 }

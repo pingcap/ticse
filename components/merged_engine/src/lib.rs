@@ -5,12 +5,9 @@ mod manifest;
 mod preprocessor;
 
 use std::{
-    cmp,
     cmp::max,
-    collections::{
-        hash_map::Entry as HashMapEntry, HashMap as StdHashMap, HashSet as StdHashSet, VecDeque,
-    },
-    fmt, fs, mem, ops,
+    collections::{HashMap, HashSet, VecDeque},
+    fs, io, mem,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,29 +16,35 @@ use std::{
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
-use collections::{HashMap, HashMapExt, HashSet};
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
-    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, IdVer, MetaIterator, Shard, ShardMeta,
-    ShardTag, TERM_KEY,
+    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
-use kvproto::{metapb, metapb::Peer, raft_cmdpb::AdminRequest, raft_serverpb::StoreIdent};
+use kvproto::{
+    metapb,
+    metapb::Peer,
+    raft_cmdpb::AdminRequest,
+    raft_serverpb::{RegionLocalState, StoreIdent},
+};
 use native_br::common::{
     collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
 };
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, TRUNCATE_ALL_INDEX};
+use rfengine::{
+    iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, RAFT_STATE_KEY_BYTE,
+    REGION_META_KEY_PREFIX, TRUNCATE_ALL_INDEX,
+};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
-        get_preprocess_cmd, load_last_raft_state_from_wb, state::RaftApplyState, write_engine_meta,
-        Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator, PeerMsg, PeerTag,
-        PreprocessContext, PreprocessRef, RecoverHandler, RegionIdVer, StoreMsg,
-        RAFT_INIT_LOG_INDEX,
+        get_preprocess_cmd,
+        state::{RaftApplyState, RaftState},
+        write_engine_meta, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
+        PeerMsg, PreprocessContext, PreprocessRef, RecoverHandler, StoreMsg, RAFT_INIT_LOG_INDEX,
     },
     RaftRouter,
 };
@@ -49,18 +52,14 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
+    box_try,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    debug, error, info, mpsc, warn,
+    error, info, mpsc, warn,
 };
 
-use crate::{
-    manifest::{Manifest, UncommittedEntries},
-    preprocessor::Preprocessor,
-};
+use crate::{manifest::Manifest, preprocessor::Preprocessor};
 
-// The quorum size when replicas number is 3.
-// Used to check whether the Raft log is committed.
-const QUORUM_SIZE: u8 = 2;
+const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct MergedEngineContext {
@@ -70,28 +69,27 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MergedEngineConfig {
-    pub block_cache_size: AbsoluteOrPercentSize,
+    pub block_cache_size: ReadableSize,
     pub timeout_fetch_wal: ReadableDuration,
     pub merged_store_id: u64,
     pub mem_table_size: ReadableSize,
-    pub raft_write_batch_size: ReadableSize,
     pub force_ia: bool,
 }
 
 impl Default for MergedEngineConfig {
     fn default() -> Self {
         Self {
-            block_cache_size: AbsoluteOrPercentSize::Percent(10.0),
+            block_cache_size: ReadableSize::mb(128),
             timeout_fetch_wal: ReadableDuration::secs(30),
             merged_store_id: 1024,
             mem_table_size: ReadableSize::mb(128),
-            raft_write_batch_size: ReadableSize::mb(4),
             force_ia: true,
         }
     }
@@ -100,82 +98,29 @@ impl Default for MergedEngineConfig {
 #[derive(Clone, Debug)]
 pub struct RegionProgress {
     pub keyspace_id: u32,
-    pub region_id: u64,
-    pub entries: HashMap<u64 /* log_index */, RaftLogOpWithCounter>,
+    pub entries: HashMap<u64, RaftLogOp>,
     pub synced_index: u64,
     pub commit_index: u64,
     pub truncated_index: u64,
 }
 
 impl RegionProgress {
-    pub fn new(keyspace_id: u32, region_id: u64) -> Self {
+    pub fn new(keyspace_id: u32) -> Self {
         Self {
             keyspace_id,
-            region_id,
-            entries: HashMap::default(),
+            entries: HashMap::new(),
             synced_index: 0,
             commit_index: 0,
             truncated_index: 0,
         }
     }
-
-    pub fn upsert_entry<F>(&mut self, log_index: u64, term: u32, or_insert: F)
-    where
-        F: FnOnce() -> RaftLogOpWithCounter,
-    {
-        use std::cmp::Ordering::{Equal, Greater, Less};
-
-        if let Some(existing_op) = self.entries.get_mut(&log_index) {
-            debug_assert_eq!(log_index, existing_op.index);
-            match existing_op.term.cmp(&term) {
-                Greater => return,
-                Equal => {
-                    existing_op.inc_counter();
-                    if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index
-                    {
-                        self.commit_index = existing_op.index;
-                        debug!("upsert_entry: advance commit index: {}", self.commit_index; "region" => self.region_id);
-                    }
-                    return;
-                }
-                Less => {}
-            }
-        }
-        self.entries.insert(log_index, or_insert());
-    }
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct StoreProgress {
     pub store_id: u64,
     pub epoch: u32,
     pub offset: u64,
-}
-
-impl fmt::Display for StoreProgress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{{ store: {}, epoch: {}, offset: {} }}",
-            self.store_id, self.epoch, self.offset
-        )
-    }
-}
-
-impl PartialOrd for StoreProgress {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        (self.store_id == other.store_id).then(|| {
-            self.epoch
-                .cmp(&other.epoch)
-                .then_with(|| self.offset.cmp(&other.offset))
-        })
-    }
-}
-
-impl Ord for StoreProgress {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.partial_cmp(other).unwrap()
-    }
 }
 
 impl StoreProgress {
@@ -260,26 +205,23 @@ impl MergedEngine {
             let (region_progresses, store_progresses) =
                 Self::recover_from_backup(&ctx, &backup_meta, &raft)?;
             manifest.store_progresses = store_progresses;
-            // Note: manifest is not persisted here to avoid saving all entries. If
-            // replication worker restart before next loop, we will recover from backup
-            // again.
+            manifest.persist()?;
             region_progresses
         } else {
-            Self::recover_from_merged_raft_engine(&raft, &manifest.uncommitted_entries)?
+            Self::recover_from_merged_raft_engine(&raft)?
         };
-        let mut preprocessors = HashMap::default();
+        let mut preprocessors = HashMap::new();
         for (region_id, _) in raft.get_region_peer_map() {
             if region_id == 0 {
                 continue;
             }
-            tikv_util::set_current_region(region_id);
-            let Some(processor) =
-                Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
-            else {
-                error!("{} failed to create preprocessor", region_id);
-                debug_assert!(false);
-                continue;
-            };
+            let processor = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                ctx.encryption_key_manager.clone(),
+            );
             preprocessors.insert(region_id, processor);
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -296,7 +238,7 @@ impl MergedEngine {
         )
         .unwrap();
         tikv_util::init_task_local_sync(|| {
-            Self::load_shards_impl(
+            Self::load_shards(
                 &ctx,
                 &kv,
                 recover_handler.clone(),
@@ -311,20 +253,16 @@ impl MergedEngine {
             ctx,
             manifest,
             region_progresses,
-            updated_regions: HashSet::default(),
+            updated_regions: HashSet::new(),
             raft,
             kv,
             recover_handler,
             preprocessors,
-            appliers: HashMap::default(),
+            appliers: HashMap::new(),
             _store_receiver: store_receiver,
             peer_receiver,
             router,
         })
-    }
-
-    fn merged_store_id(&self) -> u64 {
-        self.ctx.config.merged_store_id
     }
 
     pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
@@ -353,53 +291,23 @@ impl MergedEngine {
         self.router.clone()
     }
 
-    fn load_shards_impl(
+    pub fn load_shards(
         ctx: &MergedEngineContext,
         kv: &kvengine::Engine,
         mut recoverer: RecoverHandler,
         keyspace_states: &HashMap<u32, Bytes>,
     ) -> Result<()> {
-        let metas = Self::load_shard_metas_impl(ctx, &mut recoverer, keyspace_states)?;
-        kv.load_shards(metas, recoverer, None)?;
-        Ok(())
-    }
-
-    fn load_shard_metas_impl(
-        ctx: &MergedEngineContext,
-        recoverer: &mut RecoverHandler,
-        keyspace_states: &HashMap<u32, Bytes>,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         let engine_id = ctx.config.merged_store_id;
-        let mut metas = StdHashMap::default();
+        let mut metas = HashMap::new();
         recoverer.iterate(|cs| {
-            debug_assert!(cs.has_snapshot());
-            let keyspace_id = get_keyspace_id_of_snapshot(cs.get_snapshot());
-            if keyspace_states.contains_key(&keyspace_id) {
-                let meta = ShardMeta::new(engine_id, &cs);
-                info!("{} load shard meta: {:?}", meta.tag(), cs);
+            let meta = ShardMeta::new(engine_id, &cs);
+            if keyspace_states.contains_key(&meta.range.keyspace_id) {
+                info!("load keyspace insert cs {:?}", cs);
                 metas.insert(meta.id, meta);
             }
         })?;
-        Ok(metas)
-    }
-
-    pub fn load_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
-        Self::load_shards_impl(
-            &self.ctx,
-            &self.kv,
-            self.recover_handler.clone(),
-            keyspace_states,
-        )
-    }
-
-    pub fn load_keyspace_shard_metas(
-        &self,
-        keyspace_id: u32,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
-        let mut states = HashMap::with_capacity(1);
-        states.insert(keyspace_id, Bytes::new());
-        let mut recoverer = self.recover_handler.clone();
-        Self::load_shard_metas_impl(&self.ctx, &mut recoverer, &states)
+        kv.load_shards(metas, recoverer, None)?;
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -412,9 +320,9 @@ impl MergedEngine {
         backup_meta: &ClusterBackupMeta,
         merged_raft: &RfEngine,
     ) -> Result<(HashMap<u64, RegionProgress>, HashMap<u64, StoreProgress>)> {
-        let mut region_progresses = HashMap::default();
-        let mut store_progresses = HashMap::default();
-        let mut raftdb_paths = Vec::new();
+        let mut region_progresses = HashMap::new();
+        let mut store_progresses = HashMap::new();
+        let mut raftdb_pathes = Vec::new();
         for store in backup_meta.get_stores() {
             let store_progress = StoreProgress {
                 store_id: store.get_store_id(),
@@ -429,76 +337,60 @@ impl MergedEngine {
                 store_path.join("raft").to_str().unwrap().to_string();
             store_config.rfengine.lightweight_backup = false;
             let origin = Self::setup_raft_engine(ctx, backup_meta, store).unwrap();
-            raftdb_paths.push(store_config.raft_store.raftdb_path);
+            raftdb_pathes.push(store_config.raft_store.raftdb_path);
             let region_peers_map = origin.get_region_peer_map();
             for (region_id, peer_id) in region_peers_map {
                 if region_id == 0 {
                     continue;
                 }
-                let Some(region_state) = rfstore::store::load_last_peer_state(&origin, peer_id)
-                else {
-                    let mut states = HashMap::default();
-                    origin.iterate_peer_states(peer_id, false, |k, v| {
-                        states.insert(Bytes::copy_from_slice(k), Bytes::copy_from_slice(v));
-                        true
-                    });
-                    warn!("{}:{} recover_from_backup: no peer state for region", store.store_id, region_id;
-                        "peer" => peer_id, "states" => ?states);
-                    debug_assert!(false);
-                    continue;
-                };
+                let region_state = rfstore::store::load_last_peer_state(&origin, peer_id).unwrap();
                 let keyspace_id =
                     ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                         .unwrap_or_default();
                 let region_version = region_state.get_region().get_region_epoch().get_version();
-                let tag = ShardTag::new(store.store_id, IdVer::new(region_id, region_version));
                 let raft_state =
                     rfstore::store::load_peer_raft_state(&origin, peer_id, region_version).unwrap();
                 let preprocess_index = raft_state.get_last_preprocessed_index();
                 let region_progress = region_progresses
                     .entry(region_id)
-                    .or_insert(RegionProgress::new(keyspace_id, region_id));
-                let merged_commit_index = region_progress.commit_index;
-
+                    .or_insert(RegionProgress::new(keyspace_id));
                 if raft_state.get_last_index() > preprocess_index {
                     // Fetch uncommitted entries, and insert them into region progress, so that they
                     // will be replayed when commit index advances (during sync_merged).
                     let mut entry_buf = Vec::new();
                     let low_idx = preprocess_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
-                    debug!(
-                        "{} recover_from_backup: fetch uncommitted entries: [{}, {})",
-                        tag, low_idx, high_idx
-                    );
                     if let Err(err) = origin.fetch_raft_entries_to(
                         peer_id,
                         low_idx,
                         high_idx,
                         None,
                         &mut entry_buf,
+                        None,
                     ) {
                         panic!(
-                            "{} fetch raft entries failed for region, low: {}, high: {}, err: {}",
-                            tag, low_idx, high_idx, err
+                            "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
+                            region_id, low_idx, high_idx, err
                         );
                     }
                     for entry in entry_buf.iter() {
-                        debug!(
-                            "{} recover from backup: insert log index {}",
-                            tag, entry.index
-                        );
-                        region_progress.upsert_entry(entry.index, entry.term as u32, || {
-                            RaftLogOp::new(entry).into()
-                        });
+                        if let Some(existing_op) = region_progress.entries.get(&entry.index) {
+                            if existing_op.term >= entry.term as u32 {
+                                continue;
+                            }
+                        }
+                        region_progress
+                            .entries
+                            .insert(entry.index, RaftLogOp::new(entry));
                     }
                 }
-
                 // Committed entries will be replayed right away during the recovery process
                 // below.
-                let commit = raft_state.get_commit().max(region_progress.commit_index);
-                if merged_commit_index >= commit {
+                let commit = raft_state.get_commit();
+                if region_progress.commit_index >= commit {
                     continue;
                 }
+                let merged_commit_index = region_progress.commit_index;
                 region_progress.commit_index = commit;
                 region_progress.synced_index = preprocess_index;
                 let truncated_index = max(
@@ -515,32 +407,18 @@ impl MergedEngine {
                     update_peer_state(&mut batch, k, v, merged_raft.get_engine_id(), region_id);
                     true
                 });
-
-                if batch
-                    .get_state(region_id, rfengine::KV_ENGINE_META_KEY)
-                    .is_some()
-                {
-                    for k in [
-                        rfengine::KV_ENGINE_META_DIFF_KEY,
-                        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
-                    ] {
-                        if batch.get_state(region_id, k).is_none() {
-                            batch.set_state(region_id, region_id, k, &[]);
-                        }
-                    }
-                }
-
                 // merge raft logs
                 let mut entry_buf = Vec::new();
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
                 let high_idx = commit + 1;
-                debug!(
-                    "{} recover_from_backup: fetch committed entries: [{}, {})",
-                    tag, low_idx, high_idx
-                );
-                if let Err(err) =
-                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
-                {
+                if let Err(err) = origin.fetch_raft_entries_to(
+                    peer_id,
+                    low_idx,
+                    high_idx,
+                    None,
+                    &mut entry_buf,
+                    None,
+                ) {
                     panic!(
                         "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
                         region_id, low_idx, high_idx, err
@@ -554,7 +432,7 @@ impl MergedEngine {
             }
         }
         // destroy original raft engines
-        for raftdb_path in raftdb_paths {
+        for raftdb_path in raftdb_pathes {
             let raft_path = Path::new(&raftdb_path);
             // clean up dir
             std::fs::remove_dir_all(raft_path).unwrap();
@@ -564,9 +442,8 @@ impl MergedEngine {
 
     fn recover_from_merged_raft_engine(
         merged_raft: &RfEngine,
-        uncommitted_entries: &UncommittedEntries,
     ) -> Result<HashMap<u64, RegionProgress>> {
-        let mut region_progresses = HashMap::default();
+        let mut region_progersses = HashMap::new();
 
         // Get region progresses from RfEngine.
         let region_peers_map = merged_raft.get_region_peer_map();
@@ -582,20 +459,17 @@ impl MergedEngine {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                     .unwrap_or_default();
-            let region_progress = region_progresses
+            let region_progress = region_progersses
                 .entry(region_id)
-                .or_insert(RegionProgress::new(keyspace_id, region_id));
+                .or_insert(RegionProgress::new(keyspace_id));
             region_progress.commit_index = commit;
             region_progress.synced_index = commit;
             region_progress.truncated_index = merged_raft
                 .get_truncated_index(region_id)
                 .unwrap_or(RAFT_INIT_LOG_INDEX);
-            if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
-                region_progress.entries = entries.clone();
-            }
         }
 
-        Ok(region_progresses)
+        Ok(region_progersses)
     }
 
     fn setup_raft_engine(
@@ -614,6 +488,7 @@ impl MergedEngine {
             &ctx.fs.get_prefix(),
             backup_meta,
             store_id,
+            None,
         )?;
         rfengine::lightweight_restore(
             store_id,
@@ -626,6 +501,8 @@ impl MergedEngine {
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);
         let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
+        let cache_dir = store_path.join("cache");
+        box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
             pd_client: ctx.pd.clone(),
             dfs: ctx.fs.clone(),
@@ -635,6 +512,9 @@ impl MergedEngine {
             complete_wal_chunks: false,
             full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
+            cache_dir: Some(cache_dir),
+            wal_chunks_cache: None,
+            from_archive: false,
         };
         let tag = &format!("merged_{}", store_id);
         replay_wal_logs_from_backup(tag, &ctx, rlog_files.snap_epoch)?;
@@ -649,13 +529,10 @@ impl MergedEngine {
         recoverer: impl kvengine::RecoverHandler + 'static,
     ) -> Result<kvengine::Engine> {
         let kv_engine_path = ctx.local_dir.join("db");
-        if !kv_engine_path.exists() {
-            fs::create_dir_all(&kv_engine_path)?;
-        }
         let mut kv_opts = kvengine::Options::default();
-        kv_opts.local_dirs = vec![kv_engine_path];
+        kv_opts.local_dir = kv_engine_path;
         kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
-        kv_opts.max_block_cache_size = ctx.config.block_cache_size.as_memory_size() as i64;
+        kv_opts.max_block_cache_size = ctx.config.block_cache_size.0 as i64;
         kv_opts.for_restore = true;
         if ctx.config.force_ia {
             kv_opts.ia = IaConfig {
@@ -681,7 +558,6 @@ impl MergedEngine {
             meta_change_listener,
             rate_limiter,
             store_limiter,
-            None,
             ctx.master_key.clone(),
             ctx.pd.get_security_mgr(),
         )?;
@@ -727,62 +603,58 @@ impl MergedEngine {
         regions
     }
 
-    pub fn update_wal(
+    pub fn update_wal<R: io::Read>(
         &mut self,
         store_id: u64,
         epoch_id: u32,
-        offset: u64,
-        data: Bytes,
+        start_off: u64,
+        end_off: u64,
+        reader: R,
     ) -> Result<()> {
-        let cur_offset = if let Some(store_progress) = self.manifest.store_progresses.get(&store_id)
-        {
-            if store_progress.epoch != epoch_id || store_progress.offset != offset {
-                return Err(Error::StoreProgressMismatch(format!(
-                    "store {} expect ({}, {}), got ({}, {}), wal_len: {}",
+        if let Some(store_progress) = self.manifest.store_progresses.get(&store_id) {
+            if store_progress.epoch != epoch_id || store_progress.offset != start_off {
+                let err_msg = format!(
+                    "store {} expect ({}, {}), got ({}, {}), end_off: {}",
                     store_id,
                     epoch_id,
-                    offset,
+                    start_off,
                     store_progress.epoch,
                     store_progress.offset,
-                    data.len(),
-                )));
+                    end_off,
+                );
+                error!("{}", &err_msg);
+                debug_assert!(false);
+                return Err(Error::StoreProgressMismatch(err_msg));
             }
-            store_progress.offset
         } else {
             return Err(Error::StoreProgressNotFound(store_id));
         };
-        let new_offset = cur_offset + data.len() as u64;
-        let mut wal_iterator = WalIterator::new_from_chunks(data, epoch_id, offset);
+        let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
-        for origin_wb in origin_batches {
+        for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
                 if region_id == 0 {
                     continue;
                 }
-                tikv_util::set_current_region(region_id);
-                let tag = ShardTag::new(store_id, IdVer::new(region_id, 0));
-
-                let progress = match self.region_progresses.entry(region_id) {
-                    HashMapEntry::Occupied(e) => e.into_mut(),
-                    HashMapEntry::Vacant(e) => {
-                        let Some(region_local_state) = origin_wb.get_latest_peer_state(peer_id)
-                        else {
-                            info!("{} update_wal: no peer state in wb", tag);
-                            continue;
-                        };
-                        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
-                            region_local_state.get_region().get_start_key(),
-                        )
-                        .unwrap_or_default();
-                        e.insert(RegionProgress::new(keyspace_id, region_id))
-                    }
-                };
+                let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
+                    let bin = origin_wb
+                        .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
+                        .unwrap_or_else(|| {
+                            panic!("store {} region {} meta not found", store_id, region_id);
+                        });
+                    let mut region_local_state = RegionLocalState::new();
+                    region_local_state.merge_from_bytes(bin).unwrap();
+                    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
+                        region_local_state.get_region().get_start_key(),
+                    )
+                    .unwrap_or_default();
+                    RegionProgress::new(keyspace_id)
+                });
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
-                    debug!("{} update_wal: truncate all", tag);
                     continue;
                 }
                 if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
@@ -792,26 +664,32 @@ impl MergedEngine {
                         progress.truncated_index = truncated_idx;
                     }
                 }
-                if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
-                    if raft_state.get_commit() > progress.commit_index {
-                        progress.commit_index = raft_state.get_commit();
-                        debug!(
-                            "{} update_wal: advance commit index {}",
-                            tag, progress.commit_index
-                        );
+                if let Some(v) =
+                    origin_wb.get_latest_state(peer_id, region_id, &[RAFT_STATE_KEY_BYTE])
+                {
+                    if !v.is_empty() {
+                        let mut raft_state = RaftState::default();
+                        raft_state.unmarshal(v);
+                        if raft_state.get_commit() > progress.commit_index {
+                            progress.commit_index = raft_state.get_commit();
+                        }
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        debug!("{} update_wal: insert log index {}", tag, log_op.index);
-                        progress.upsert_entry(log_op.index, log_op.term, || log_op.clone().into());
+                        if let Some(existing_op) = progress.entries.get(&log_op.index) {
+                            if existing_op.term >= log_op.term {
+                                continue;
+                            }
+                        }
+                        progress.entries.insert(log_op.index, log_op.clone());
                     }
                 });
                 self.updated_regions.insert(region_id);
             }
         }
         self.manifest
-            .update_store_progress(store_id, epoch_id, new_offset);
+            .update_store_progress(store_id, epoch_id, end_off);
         Ok(())
     }
 
@@ -841,11 +719,11 @@ impl MergedEngine {
         let mut remove_dependents = Vec::new();
         let mut apply_msgs = ApplyMsgs::default();
         let raft_cfg = rfstore::store::Config::default();
-        let mut destroying = StdHashSet::default();
+        let mut destroying = HashSet::new();
         let raft_engine = self.raft.clone();
         let router = self.router.clone();
-        let pre_ctx = PreprocessContext {
-            store_id: self.merged_store_id(),
+        let mut ctx = PreprocessContext {
+            store_id: self.ctx.config.merged_store_id,
             kv: None,
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
@@ -855,57 +733,189 @@ impl MergedEngine {
             router: Some(&router),
             destroying: &mut destroying,
         };
-        let mut ctx = SyncRegionsContext {
-            pre_ctx,
-            apply_ctx,
-            prepared_msgs: HashMap::default(),
-            destroyed_regions: HashSet::default(),
-        };
+        let mut prepared_msgs = HashMap::new();
         let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
-        self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
-        self.handle_prepared_msgs(&mut ctx);
-        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
-        self.destroy_regions(&mut ctx);
-        if !ctx.raft_wb.is_empty() {
-            self.raft.write(mem::take(ctx.raft_wb))?;
+        let mut destroyed_regions = HashSet::new();
+        self.sync_merged_for_regions(
+            &mut ctx,
+            apply_ctx,
+            &updated_regions,
+            &mut destroyed_regions,
+            &mut prepared_msgs,
+        )?;
+        self.handle_prepared_msgs(&mut ctx, prepared_msgs, apply_ctx);
+        self.update_progress_and_truncate(&updated_regions, &mut raft_wb);
+        self.destroy_regions(destroyed_regions, &mut raft_wb);
+        if !raft_wb.is_empty() {
+            self.raft.write(raft_wb)?;
         }
-        self.manifest
-            .update_region_progresses(&self.region_progresses);
         self.manifest.persist()?;
         Ok(())
     }
 
     fn sync_merged_for_regions(
         &mut self,
-        ctx: &mut SyncRegionsContext<'_>,
+        ctx: &mut PreprocessContext<'_>,
+        apply_ctx: &mut ApplyContext,
         updated_regions: &[u64],
+        destroyed_regions: &mut HashSet<u64>,
+        prepared_msgs: &mut HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
     ) -> Result<()> {
-        let merged_store_id = self.merged_store_id();
-        info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
+        info!("sync merged for regions {:?}", updated_regions);
         let mut update_queue = VecDeque::from(updated_regions.to_vec());
+        let merged_store_id = self.ctx.config.merged_store_id;
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
-        let mut finished_regions = HashSet::default();
+        let mut finished_regions = HashSet::new();
         while let Some(updated_region) = update_queue.pop_front() {
-            tikv_util::set_current_region(updated_region);
-            match self.sync_region(
-                ctx,
-                updated_region,
-                &finished_regions,
-                &mut merged_wb,
-                &mut merged_wb_estimated_size,
-            )? {
-                SyncRegionResult::Finished => {
-                    finished_regions.insert(updated_region);
-                }
-                SyncRegionResult::Postponed => {
-                    update_queue.push_back(updated_region);
-                }
-                SyncRegionResult::Resume => {
-                    update_queue.push_front(updated_region);
-                }
-                SyncRegionResult::Dropped => continue,
+            let progress = self.region_progresses.get_mut(&updated_region).unwrap();
+            let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
+            let high: u64 = progress.commit_index + 1;
+            if low >= high {
+                finished_regions.insert(updated_region);
+                continue;
             }
+            if self.raft.get_truncated_index(updated_region).is_none() {
+                // region is newly inserted, should process parent first.
+                update_queue.push_back(updated_region);
+                info!("newly inserted region {}", updated_region);
+                continue;
+            }
+            let preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
+                Preprocessor::new(
+                    &self.raft,
+                    ctx.store_id,
+                    updated_region,
+                    &self.ctx.master_key,
+                    self.ctx.encryption_key_manager.clone(),
+                )
+            });
+            let mut preprocessor_ref = preprocessor.as_ref();
+            let mut entries = Vec::new();
+            let mut postponed = false;
+            // preprocess entries.
+            for log_index in low..high {
+                let mut entry = progress
+                    .entries
+                    .get(&log_index)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "entry not found for region {}, log index {}",
+                            updated_region, log_index
+                        )
+                    })
+                    .to_entry();
+                let mut admin_req = update_entry(&mut entry, merged_store_id);
+                if let Some(admin) = admin_req.as_ref() {
+                    if admin.has_commit_merge() {
+                        let commit_merge = admin.get_commit_merge();
+                        if !finished_regions.contains(&commit_merge.get_source().get_id()) {
+                            // need to process source region first.
+                            update_queue.push_back(updated_region);
+                            progress.synced_index = log_index - 1;
+                            postponed = true;
+                            info!(
+                                "{} postponed at {}, low {}, high {}",
+                                updated_region, log_index, low, high
+                            );
+                            break;
+                        }
+                    }
+                }
+                let err = preprocessor_ref.preprocess_committed_entry(ctx, &entry);
+                if let Some(err) = err {
+                    warn!("preprocess committed entry failed"; "region_id" => updated_region, "err" => ?err);
+                    // clear failed command.
+                    admin_req = None;
+                    entry.set_data(Bytes::new());
+                }
+                preprocessor_ref
+                    .raft_state
+                    .set_last_preprocessed_index(*preprocessor_ref.preprocessed_index);
+                let mut hs = eraftpb::HardState::default();
+                hs.set_term(1);
+                hs.set_vote(updated_region);
+                hs.set_commit(progress.commit_index);
+                preprocessor_ref.raft_state.set_hard_state(&hs);
+                preprocessor_ref.raft_state.set_last_index(log_index);
+                ctx.raft_wb
+                    .append_raft_log(updated_region, updated_region, &entry);
+                if let Some(admin_req) = admin_req {
+                    if admin_req.has_commit_merge() {
+                        let last_change_set = ctx.apply_msgs.get_last_change_set();
+                        let source = last_change_set.unwrap();
+                        destroyed_regions.insert(source.shard_id);
+                        ctx.raft
+                            .iterate_peer_states(source.shard_id, false, |k, _| {
+                                ctx.raft_wb
+                                    .set_state(source.shard_id, source.shard_id, k, &[]);
+                                true
+                            });
+                        ctx.raft_wb.truncate_raft_log(
+                            source.shard_id,
+                            source.shard_id,
+                            TRUNCATE_ALL_INDEX,
+                        );
+                    }
+                }
+                entries.push(entry);
+            }
+            if !postponed {
+                finished_regions.insert(updated_region);
+            }
+            if ctx.raft_wb.is_empty() {
+                continue;
+            }
+            preprocessor_ref.write_raft_state(ctx);
+            let mut wb = mem::take(ctx.raft_wb);
+            ctx.raft.apply(&mut wb);
+            merged_wb_estimated_size += wb.estimated_size();
+            merged_wb.merge_write_batch(wb);
+            if merged_wb_estimated_size > RAFT_WRITE_BATCH_SIZE {
+                ctx.raft.persist(merged_wb)?;
+                merged_wb = WriteBatch::new();
+                merged_wb_estimated_size = 0;
+            }
+            let shard = self.kv.get_shard(updated_region);
+            if shard.is_none() {
+                // shard is not in the keyspace range, skip apply.
+                continue;
+            }
+            let shard = shard.unwrap();
+            // apply committed entries.
+            let applier = self
+                .appliers
+                .entry(updated_region)
+                .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
+            ctx.build_apply_msg_for_replication(entries);
+            ctx.handle_apply_msgs_for_replication(applier, apply_ctx);
+            // We keep waiting for paused region because later region may depend on it.
+            while applier.is_paused() {
+                let msgs = if let Some(msgs) = prepared_msgs.remove(&updated_region) {
+                    // received by previous region, handle it now.
+                    msgs
+                } else {
+                    let (id, peer_msg) =
+                        match self.peer_receiver.recv_timeout(Duration::from_secs(3)) {
+                            Ok((id, msg)) => (id, msg),
+                            Err(err) => {
+                                if err.is_timeout() {
+                                    warn!("waiting for region {} to unpause", updated_region);
+                                    continue;
+                                }
+                                return Err(Error::Other(Box::new(err)));
+                            }
+                        };
+                    if id != updated_region {
+                        // For another region, handle it later.
+                        prepared_msgs.entry(id).or_default().push((id, peer_msg));
+                        continue;
+                    }
+                    vec![(id, peer_msg)]
+                };
+                Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
+            }
+            preprocessor.sync_region();
         }
         if !merged_wb.is_empty() {
             self.raft.persist(merged_wb)?;
@@ -913,219 +923,31 @@ impl MergedEngine {
         Ok(())
     }
 
-    fn sync_region(
+    fn handle_prepared_msgs(
         &mut self,
-        ctx: &mut SyncRegionsContext<'_>,
-        updated_region: u64,
-        finished_regions: &HashSet<u64>,
-        merged_wb: &mut rfengine::WriteBatch,
-        merged_wb_estimated_size: &mut usize,
-    ) -> Result<SyncRegionResult> {
-        let merged_store_id = self.merged_store_id();
-        let mut tag = PeerTag::new(merged_store_id, RegionIdVer::new(updated_region, 0));
-
-        if self.raft.get_truncated_index(updated_region).is_none() {
-            // region is newly inserted, should process parent first.
-            info!("{} sync_merged: region is newly inserted", tag);
-            return Ok(SyncRegionResult::Postponed);
-        }
-
-        let progress = self.region_progresses.get_mut(&updated_region).unwrap();
-        let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
-        let high: u64 = progress.commit_index + 1;
-        if low >= high {
-            return Ok(SyncRegionResult::Finished);
-        }
-        let preprocessor = match self.preprocessors.entry(updated_region) {
-            HashMapEntry::Occupied(e) => e.into_mut(),
-            HashMapEntry::Vacant(e) => {
-                let Some(preprocessor) = Preprocessor::new(
-                    &self.raft,
-                    ctx.store_id,
-                    updated_region,
-                    &self.ctx.master_key,
-                ) else {
-                    info!("{} sync_merged: region is merged or destroyed", tag);
-                    return Ok(SyncRegionResult::Dropped);
-                };
-                e.insert(preprocessor)
-            }
-        };
-        let mut preprocessor_ref = preprocessor.as_ref();
-        tag = preprocessor_ref.tag();
-        let mut entries = Vec::new();
-        let mut wb_encoded_len = 0;
-        let mut res = SyncRegionResult::Finished;
-        // preprocess entries.
-        for log_index in low..high {
-            let mut entry = progress
-                .entries
-                .get(&log_index)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{} entry not found for region {}, log index {}",
-                        tag, updated_region, log_index
-                    )
-                })
-                .to_entry();
-            let mut admin_req = update_entry(&mut entry, merged_store_id);
-            if let Some(admin) = admin_req.as_ref() {
-                if admin.has_commit_merge() {
-                    let commit_merge = admin.get_commit_merge();
-                    if !finished_regions.contains(&commit_merge.get_source().get_id()) {
-                        // need to process source region first.
-                        progress.synced_index = log_index - 1;
-                        res = SyncRegionResult::Postponed;
-                        info!(
-                            "{} commit merge postponed at {}, low {}, high {}",
-                            tag, log_index, low, high
-                        );
-                        break;
-                    }
-                }
-            }
-            let err = preprocessor_ref.preprocess_committed_entry(ctx, &entry);
-            if let Some(err) = err {
-                warn!("{} preprocess committed entry failed: {:?}", tag, err);
-                // clear failed command.
-                admin_req = None;
-                entry.set_data(Bytes::new());
-            }
-            preprocessor_ref
-                .raft_state
-                .set_last_preprocessed_index(*preprocessor_ref.preprocessed_index);
-            let mut hs = eraftpb::HardState::default();
-            hs.set_term(1);
-            hs.set_vote(updated_region);
-            hs.set_commit(progress.commit_index);
-            preprocessor_ref.raft_state.set_hard_state(&hs);
-            preprocessor_ref.raft_state.set_last_index(log_index);
-            wb_encoded_len += ctx
-                .raft_wb
-                .append_raft_log(updated_region, updated_region, &entry);
-            if let Some(admin_req) = admin_req {
-                if admin_req.has_commit_merge() {
-                    let last_change_set = ctx.apply_msgs.get_last_change_set();
-                    let source = last_change_set.unwrap();
-                    ctx.destroyed_regions.insert(source.shard_id);
-                    ctx.raft
-                        .iterate_peer_states(source.shard_id, false, |k, _| {
-                            ctx.raft_wb
-                                .set_state(source.shard_id, source.shard_id, k, &[]);
-                            true
-                        });
-                    wb_encoded_len += ctx.raft_wb.truncate_raft_log(
-                        source.shard_id,
-                        source.shard_id,
-                        TRUNCATE_ALL_INDEX,
-                    );
-                }
-            }
-            entries.push(entry);
-
-            if log_index + 1 < high
-                && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
-            {
-                debug!("{} sync_region: wb exceed size limit, break at {}", tag, log_index;
-                    "wb_size" => wb_encoded_len, "low" => low, "high" => high);
-                progress.synced_index = log_index;
-                res = SyncRegionResult::Resume;
-                break;
-            }
-        }
-        if ctx.raft_wb.is_empty() {
-            return Ok(res);
-        }
-        preprocessor_ref.write_raft_state(ctx);
-        let mut wb = mem::take(ctx.raft_wb);
-        ctx.raft.apply(&mut wb);
-        *merged_wb_estimated_size += wb.estimated_size();
-        merged_wb.merge_write_batch(wb);
-        if *merged_wb_estimated_size > self.ctx.config.raft_write_batch_size.0 as usize {
-            ctx.raft.persist(mem::take(merged_wb))?;
-            *merged_wb_estimated_size = 0;
-        }
-        let shard = self.kv.get_shard(updated_region);
-        if shard.is_none() {
-            // shard is not in the keyspace range, skip apply.
-            debug!("{} sync_merged_for_regions: skip apply", tag);
-            preprocessor.sync_region();
-            ctx.skip_apply();
-            return Ok(res);
-        }
-        let shard = shard.unwrap();
-        // apply committed entries.
-        let applier = self
-            .appliers
-            .entry(updated_region)
-            .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
-        ctx.build_apply_msg_for_replication(entries);
-        ctx.pre_ctx
-            .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
-        // We keep waiting for paused region because later region may depend on it.
-        while applier.is_paused() {
-            let msgs = if let Some(msgs) = ctx.prepared_msgs.remove(&updated_region) {
-                // received by previous region, handle it now.
-                msgs
-            } else {
-                let (id, peer_msg) = match self.peer_receiver.recv_timeout(Duration::from_secs(3)) {
-                    Ok((id, msg)) => (id, msg),
-                    Err(err) => {
-                        if err.is_timeout() {
-                            warn!("{} waiting for region to unpause", tag);
-                            continue;
-                        }
-                        return Err(Error::Other(Box::new(err)));
-                    }
-                };
-                if id != updated_region {
-                    // For another region, handle it later.
-                    ctx.prepared_msgs
-                        .entry(id)
-                        .or_default()
-                        .push((id, peer_msg));
-                    continue;
-                }
-                vec![(id, peer_msg)]
-            };
-            Self::apply_prepared_msgs(ctx, applier, msgs);
-        }
-        preprocessor.sync_region();
-
-        Ok(res)
-    }
-
-    fn handle_prepared_msgs(&mut self, ctx: &mut SyncRegionsContext<'_>) {
+        ctx: &mut PreprocessContext<'_>,
+        mut prepared_msgs: HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
+        apply_ctx: &mut ApplyContext,
+    ) {
         let msg_count = self.peer_receiver.len();
         for _ in 0..msg_count {
             let (id, peer_msg) = self.peer_receiver.recv().unwrap();
-            ctx.prepared_msgs
-                .entry(id)
-                .or_default()
-                .push((id, peer_msg));
+            prepared_msgs.entry(id).or_default().push((id, peer_msg));
         }
-        let prepared_msgs = mem::take(&mut ctx.prepared_msgs);
         for (region_id, msgs) in prepared_msgs {
-            tikv_util::set_current_region(region_id);
             let Some(applier) = self.appliers.get_mut(&region_id) else {
                 continue;
             };
-            Self::apply_prepared_msgs(ctx, applier, msgs);
+            Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
         }
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
         for &region_id in regions {
-            tikv_util::set_current_region(region_id);
-            let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
             // We need to keep the uncommitted index for the next round.
-            debug!(
-                "{} update_progress_and_truncate: truncate <= {}",
-                tag, commit_index
-            );
             progress.entries.retain(|&index, _| index > commit_index);
 
             let truncated_idx = self.raft.get_truncated_index(region_id).unwrap();
@@ -1148,16 +970,13 @@ impl MergedEngine {
         }
     }
 
-    fn destroy_regions(&mut self, ctx: &mut SyncRegionsContext<'_>) {
-        for region_id in ctx.destroyed_regions.drain() {
-            tikv_util::set_current_region(region_id);
+    fn destroy_regions(&mut self, destroyed_regions: HashSet<u64>, raft_wb: &mut WriteBatch) {
+        for region_id in destroyed_regions {
             self.raft.iterate_peer_states(region_id, false, |k, _| {
-                ctx.pre_ctx.raft_wb.set_state(region_id, region_id, k, &[]);
+                raft_wb.set_state(region_id, region_id, k, &[]);
                 true
             });
-            ctx.pre_ctx
-                .raft_wb
-                .truncate_raft_log(region_id, region_id, TRUNCATE_ALL_INDEX);
+            raft_wb.truncate_raft_log(region_id, region_id, TRUNCATE_ALL_INDEX);
             self.appliers.remove(&region_id);
             self.kv.remove_shard(region_id);
             self.preprocessors.remove(&region_id);
@@ -1182,58 +1001,15 @@ impl MergedEngine {
     }
 
     fn apply_prepared_msgs(
-        ctx: &mut SyncRegionsContext<'_>,
+        ctx: &mut PreprocessContext<'_>,
         applier: &mut Applier,
         msgs: Vec<(u64, Box<PeerMsg>)>,
+        apply_ctx: &mut ApplyContext,
     ) {
         for (_, msg) in msgs {
             ctx.build_prepared_msg_for_replication(msg);
         }
-        ctx.pre_ctx
-            .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
-    }
-}
-
-enum SyncRegionResult {
-    Finished,
-    Postponed,
-    Resume,
-    Dropped,
-}
-
-struct SyncRegionsContext<'a> {
-    pre_ctx: PreprocessContext<'a>,
-    apply_ctx: &'a mut ApplyContext,
-    prepared_msgs: HashMap<u64 /* region_id */, Vec<(u64 /* region_id */, Box<PeerMsg>)>>,
-    destroyed_regions: HashSet<u64>,
-}
-
-impl<'a> ops::Deref for SyncRegionsContext<'a> {
-    type Target = PreprocessContext<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.pre_ctx
-    }
-}
-
-impl ops::DerefMut for SyncRegionsContext<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.pre_ctx
-    }
-}
-
-impl Drop for SyncRegionsContext<'_> {
-    fn drop(&mut self) {
-        debug_assert!(self.apply_msgs.is_empty());
-        debug_assert!(self.prepared_msgs.is_empty());
-        debug_assert!(self.destroyed_regions.is_empty());
-        debug_assert!(self.raft_wb.is_empty());
-    }
-}
-
-impl SyncRegionsContext<'_> {
-    fn skip_apply(&mut self) {
-        self.apply_msgs.clear();
+        ctx.handle_apply_msgs_for_replication(applier, apply_ctx);
     }
 }
 
@@ -1244,7 +1020,6 @@ fn update_peer_state(
     store_id: u64,
     region_id: u64,
 ) {
-    // TODO: Compare and overwrite state only when it's newer.
     if k.starts_with(rfengine::REGION_META_KEY_PREFIX) {
         let mut origin_state = kvproto::raft_serverpb::RegionLocalState::new();
         origin_state.merge_from_bytes(v).unwrap();
@@ -1329,44 +1104,4 @@ fn merge_region_local_state(
         }
     }
     merged
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RaftLogOpWithCounter {
-    pub op: RaftLogOp,
-    counter: u8,
-}
-
-impl ops::Deref for RaftLogOpWithCounter {
-    type Target = RaftLogOp;
-
-    fn deref(&self) -> &Self::Target {
-        &self.op
-    }
-}
-
-impl ops::DerefMut for RaftLogOpWithCounter {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.op
-    }
-}
-
-impl From<RaftLogOp> for RaftLogOpWithCounter {
-    fn from(op: RaftLogOp) -> Self {
-        RaftLogOpWithCounter { op, counter: 1 }
-    }
-}
-
-impl RaftLogOpWithCounter {
-    pub fn inc_counter(&mut self) {
-        self.counter = self.counter.saturating_add(1);
-    }
-
-    pub fn counter(&self) -> u8 {
-        self.counter
-    }
-}
-
-fn get_keyspace_id_of_snapshot(snap: &kvenginepb::Snapshot) -> u32 {
-    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
 }

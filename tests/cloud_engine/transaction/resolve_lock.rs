@@ -15,6 +15,8 @@ fn test_resolve_lock() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Split to test for resolve locks on multiple regions.
     let split_keys = [5, 15, 33, 35];
@@ -31,14 +33,14 @@ fn test_resolve_lock() {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
-                ..Default::default()
+                assertion: kvrpcpb::Assertion::None,
             });
         }
         let start_ts = client.get_ts();
         // prewrite but no commit.
         let txn_muts = TxnMutations::from_normal(mutations);
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts, start_ts)
             .expect("kv_prewrite");
 
         // prewrite should meet locks of previous prewrite.
@@ -54,14 +56,14 @@ fn test_resolve_lock() {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
-                ..Default::default()
+                assertion: kvrpcpb::Assertion::None,
             });
         }
         let start_ts = client.get_ts();
         let put_time = Instant::now();
         let txn_muts = TxnMutations::from_normal(mutations);
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .expect("kv_prewrite");
 
         let mut client1 = cluster.new_client();

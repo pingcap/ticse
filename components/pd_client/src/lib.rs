@@ -14,11 +14,13 @@ mod feature_gate;
 pub mod metrics;
 mod tso;
 pub mod util;
+use bstr::ByteSlice;
 use security::GetSecurityManager;
 pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 
 mod config;
 pub mod errors;
+pub mod keyspace;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -34,8 +36,10 @@ use kvproto::{
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
+    debug, error,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
+    warn,
 };
 use txn_types::TimeStamp;
 
@@ -66,7 +70,6 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
     // cpu_usage is the CPU time usage of the leader region since the last heartbeat,
@@ -280,6 +283,8 @@ pub const INVALID_ID: u64 = 0;
 
 const SPLIT_REGIONS_INIT_RETRY_INTERVAL_MS: u64 = 100;
 const SPLIT_REGIONS_MAX_RETRY_INTERVAL_MS: u64 = 3000;
+const SCATTER_REGIONS_MAX_RETRY_INTERVAL_MS: u64 = 30000;
+const SCATTER_REGINOS_TIMEOUT: Duration = Duration::from_secs(3600); // 1 hour
 
 /// PdClient communicates with Placement Driver (PD).
 /// Because now one PD only supports one cluster, so it is no need to pass
@@ -407,10 +412,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    fn get_all_stores_async(&self, _exclude_tombstone: bool) -> PdFuture<Vec<metapb::Store>> {
-        unimplemented!();
-    }
-
     /// Gets cluster meta information.
     fn get_cluster_config(&self) -> Result<metapb::Cluster> {
         unimplemented!();
@@ -420,22 +421,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Gets Region which the key belongs to.
     fn get_region(&self, _key: &[u8]) -> Result<metapb::Region> {
         unimplemented!();
-    }
-
-    /// Retry to tolerate region holes during split.
-    #[cfg(feature = "testexport")]
-    fn get_region_with_retry(&self, key: &[u8], timeout: Duration) -> Result<metapb::Region> {
-        use tikv_util::{backoff::ExponentialBackoff, retry::try_wait_result};
-        let mut bo = ExponentialBackoff::new(
-            Duration::from_millis(100),
-            Duration::from_secs(1),
-            usize::MAX,
-        );
-        try_wait_result(
-            || self.get_region(key),
-            timeout,
-            || bo.next_delay().unwrap(),
-        )
     }
 
     /// Gets Region which the key belongs to asynchronously.
@@ -542,6 +527,30 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Tries to advance the txn safe point of the specified keyspace to the
+    /// given target. Returns `(old_txn_safe_point, new_txn_safe_point)`.
+    fn advance_txn_safe_point(
+        &self,
+        _keyspace_id: u32,
+        _target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        unimplemented!();
+    }
+
+    /// Tries to advance the gc safe point of the specified keyspace to the
+    /// given target. Returns `(old_gc_safe_point, new_gc_safe_point)`.
+    fn advance_gc_safe_point(
+        &self,
+        _keyspace_id: u32,
+        _target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        unimplemented!();
+    }
+
+    fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
+        unimplemented!();
+    }
+
     /// Gets store state if it is not a tombstone store asynchronously.
     fn get_store_stats_async(&self, _store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         unimplemented!();
@@ -565,7 +574,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!()
     }
 
-    fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+    fn get_min_tso(&self) -> Result<TimeStamp> {
         unimplemented!()
     }
 
@@ -596,23 +605,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
 
     /// `retry_limit`: Used for both request retry & server side retry.
     ///
-    /// Note:
-    /// - PD server has backoff between retries with interval `min(1m,
-    ///   pow(retry, 2) * 100ms)`.
-    /// - Regions which are already split when PD receives the request will not
-    ///   be returned.
+    /// Note that the PD server has backoff between retries with interval:
+    /// `min(1m, pow(retry, 2) * 100ms)`
     fn split_regions_opt(
         &self,
         _keys: Vec<Vec<u8>>,
         _request_timeout: Duration,
         _retry_limit: usize,
-    ) -> BoxFuture<
-        '_,
-        Result<(
-            Vec<u64>, // new_regions
-            u64,      // finished_percent
-        )>,
-    > {
+    ) -> BoxFuture<'_, Result<(Vec<u64>, u64 /* finished_percent */)>> {
         unimplemented!();
     }
 
@@ -634,22 +634,80 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         })
     }
 
-    // Returns the ids of the regions that have the key as the start key.
-    // If a key already exists as a start key, its region id will not be
-    // returned.
-    // Regions returned are not necessarily "new" regions, especially when
-    // using right derive. e.g. region 1 [10 - 20), split at 15, resulting
-    // in region 2 [10 - 15), region 1 [15 - 20). This function will return
-    // region 1.
+    fn wait_regions_scattered(&self, regions: Vec<u64>) -> BoxFuture<'_, Result<Vec<u64>>> {
+        let timer = GLOBAL_TIMER_HANDLE.clone();
+        let mut retry_ms = 2000;
+        Box::pin(async move {
+            let mut pending: std::collections::HashSet<u64> = regions.iter().copied().collect();
+            let start_time = std::time::Instant::now();
+
+            loop {
+                let mut finished_this_round = Vec::new();
+
+                for &region_id in &pending {
+                    match self.get_operator(region_id) {
+                        // get operator always return header, even there is no operator in this
+                        // region.
+                        Ok(op) => {
+                            debug!(
+                                "get_operator({}) has no error, this region has an operator {:?} running",
+                                region_id,
+                                op.get_desc().to_str(),
+                            );
+                            if op.get_desc() != b"scatter-region"
+                                || op.get_status() != pdpb::OperatorStatus::Running
+                            {
+                                // 1. other operator is running, consider scatter is finished.
+                                // 2. scatter region is not running, consider it success.
+                                // or it could be timeout, in this case, we can still run next steps
+                                finished_this_round.push(region_id);
+                            }
+                        }
+                        Err(Error::RegionNotFound(_)) => {
+                            // as long as we confirm there is no operator in this region
+                            // we confirm this region has scattered.
+                            finished_this_round.push(region_id);
+                        }
+                        Err(e) => {
+                            warn!(
+                                "get_operator({}) has other error({}), wait for next round",
+                                region_id, e
+                            );
+                        }
+                    }
+                }
+
+                for id in &finished_this_round {
+                    pending.remove(id);
+                }
+
+                if pending.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                if start_time.elapsed() > SCATTER_REGINOS_TIMEOUT {
+                    error!(
+                        "wait_regions_scattered timeout after {:?}, remaining {} regions",
+                        SCATTER_REGINOS_TIMEOUT,
+                        pending.len()
+                    );
+                    return Ok(pending.into_iter().collect());
+                }
+
+                let deadline = std::time::Instant::now() + Duration::from_millis(retry_ms);
+                timer.delay(deadline).compat().await.unwrap();
+                retry_ms = std::cmp::min(SCATTER_REGIONS_MAX_RETRY_INTERVAL_MS, retry_ms << 1);
+            }
+        })
+    }
+
     fn split_regions_with_retry(
         &self,
         keys: Vec<Vec<u8>>,
         timeout: Duration,
-    ) -> BoxFuture<'_, Result<Vec<u64>> /* regions ids */> {
-        use collections::HashSet;
+    ) -> BoxFuture<'_, Result<Vec<u64>>> {
         const RETRY_LIMIT: usize = 3;
         let request_timeout = request_timeout_for_split_regions(keys.len());
-        let mut succeeded_regions: HashSet<u64> = HashSet::default();
 
         let timer = GLOBAL_TIMER_HANDLE.clone();
         let start = Instant::now_coarse();
@@ -660,27 +718,16 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                     .split_regions_opt(keys.clone(), request_timeout, RETRY_LIMIT)
                     .await
                 {
-                    Ok((regions, finished_percent)) if finished_percent >= 100 => {
-                        return Ok(if succeeded_regions.is_empty() {
-                            regions
-                        } else {
-                            succeeded_regions.extend(regions);
-                            succeeded_regions.into_iter().collect()
-                        });
+                    Ok((regions_id, finished_percent)) if finished_percent >= 100 => {
+                        return Ok(regions_id);
                     }
                     res => {
-                        let res = res.map(|(regions, _)| {
-                            succeeded_regions.extend(regions);
-                        });
                         if start.saturating_elapsed() >= timeout {
                             return match res {
-                                Ok(()) => {
-                                    let regions_id =
-                                        succeeded_regions.into_iter().collect::<Vec<_>>();
-                                    let finished_percent = regions_id.len() * 100 / keys.len();
+                                Ok((regions_id, finished_percent)) => {
                                     Err(Error::SplitRegionsNotFinished {
                                         regions_id,
-                                        finished_percent: finished_percent as u64,
+                                        finished_percent,
                                     })
                                 }
                                 Err(e) => Err(e),
@@ -725,6 +772,27 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Get keyspaces from the keyspace manager. The name `get_all_keyspaces` is
+    /// somewhat misleading, as it does not return all keyspaces, but only a
+    /// subset of them.
+    ///
+    /// # Arguments
+    /// * `_start_id` - Optional starting keyspace ID for pagination. If None,
+    ///   starts from the beginning.
+    /// * `_limit` - Optional maximum number of keyspaces to return. If None,
+    ///   returns all keyspaces.
+    ///
+    /// NOTE: Will return the next keyspace ID if the specified ID does not
+    /// exist. Callers should verify the returned keyspace IDs match
+    /// their requirements.
+    fn get_all_keyspaces(
+        &self,
+        _start_id: Option<u32>,
+        _limit: Option<u32>,
+    ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+        unimplemented!();
+    }
+
     fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
         unimplemented!();
     }
@@ -735,7 +803,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
 }
 
 pub(crate) const LEADER_CHANGE_RETRY: usize = 10;
-pub(crate) const REQUEST_TIMEOUT: u64 = 5; // 5s
+pub(crate) const REQUEST_TIMEOUT: u64 = 30; // 30s
 
 /// Takes the peer address (for sending raft messages) from a store.
 pub fn take_peer_address(store: &mut metapb::Store) -> String {

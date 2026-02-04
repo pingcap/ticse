@@ -24,21 +24,10 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// See `kvengine::table::memtable::arena::block_cap`.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
-pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
-
 pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
 pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
-
-pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
-
-// If the number of panic regions of a table exceeds this threshold, the table
-// will be auto blacklisted.
-pub const DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD: u64 = 3;
-// If the number of blacklisted tables of a keyspace exceeds this threshold,
-// the keyspace will be auto blacklisted.
-pub const DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD: u64 = 4;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -90,13 +79,10 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
-    /// The minimum duration for a coprocessor request to be run on remote.
-    /// Currently, it is used by DAG that matches lazy remote pattern and
-    /// dynamically determines whether to run on remote or local.
-    pub remote_coprocessor_min_process_duration: ReadableDuration,
-
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
+    /// If enabled, major compaction will update inner key offset from 0 to 4.
+    pub update_inner_key_offset: bool,
 
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     pub ignore_columnar_table_load: bool,
@@ -104,35 +90,28 @@ pub struct Config {
     pub build_columnar: bool,
     /// Enable columnar table read. Default is false.
     pub read_columnar: bool,
-    /// Enable gc lock and extra cf. Default is false.
-    pub gc_lock_extra_cf: bool,
 
     pub txn_file_worker_pool_size: Option<usize>,
 
-    /// Concurrency per core for loading dfs files.
+    /// concurrency per core for loading dfs files.
     pub dfs_load_concurrency_per_core: usize,
-    /// Concurrency per request (e.g. prepare change set) for loading dfs files.
-    pub dfs_load_concurrency_per_request: usize,
 
-    /// the capacity of open fd cache.
-    pub fd_cache_capacity: usize,
+    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
+    /// memory limit for file loading based on system memory.
+    pub dfs_load_memory_ratio: f64,
 
-    /// the capacity of value cache.
-    pub value_cache_capacity: AbsoluteOrPercentSize,
-
-    /// The panic regions threshold of the table to auto blacklist.
-    pub table_auto_blacklist_threshold: u64,
-
-    /// The panic tables threshold of the keyspace to auto blacklist.
-    pub keyspace_auto_blacklist_threshold: u64,
+    /// Open-file cache TTL (seconds).
+    /// Controls how long an idle opened file (FD) is kept in the
+    /// kvengine file cache to avoid reopen overhead; once a file is idle
+    /// longer than this (and not pinned by snapshot/recovery), background
+    /// maintenance may close it and reclaim local resources. This does NOT
+    /// delete data files; it only evicts/closes cached open handles.
+    /// Default: 1800s (30 minutes).
+    pub file_ttl: u64,
 
     pub checksum_type: ChecksumType,
 
     pub block_cache_type: BlockCacheType,
-
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
-    pub extra_dirs: Vec<String>,
 
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
@@ -156,22 +135,19 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
-            keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
-            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
             flush_split_l0: true,
+            update_inner_key_offset: false,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
-            dfs_load_concurrency_per_request: 16,
-            fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
-            value_cache_capacity: 0.into(),
+            // Default memory ratio: 25% of system memory
+            dfs_load_memory_ratio: 0.25,
             checksum_type: ChecksumType::Crc32,
-            block_cache_type: BlockCacheType::Quick,
+            block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             ia: IaConfig {
@@ -180,13 +156,12 @@ impl Default for Config {
                 dynamic_capacity: true,
                 ..Default::default()
             },
-            extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
             read_columnar: false,
-            gc_lock_extra_cf: false,
+            file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
 }

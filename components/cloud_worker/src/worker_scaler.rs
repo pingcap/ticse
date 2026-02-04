@@ -48,7 +48,6 @@ const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
-const K8S_NODE_SELECTOR_NODE_NAME_KEY: &str = "serverless.tidbcloud.com/node";
 
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
@@ -72,9 +71,6 @@ pub struct StsConfig {
     pub limit_memory: f64,
     pub storage_size_gb: usize,
     pub node_group: String,
-    // `node_selector_key` and `node_selector_value` are used to select node accurately.
-    pub node_selector_key: String,
-    pub node_selector_value: String,
     // The following fields are used to configure the load-data-worker.
     pub worker_num: usize,
 }
@@ -487,19 +483,12 @@ impl WorkerScaler {
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
 
         if !sts_config.node_group.is_empty() {
-            let node_selector = if !sts_config.node_selector_key.is_empty()
-                && !sts_config.node_selector_value.is_empty()
-            {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                    sts_config.node_selector_key: sts_config.node_selector_value,
-                })
-            } else {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                })
-            };
-            pod_template_spec.node_selector = Some(serde_json::from_value(node_selector).unwrap());
+            pod_template_spec.node_selector = Some(
+                serde_json::from_value(json!({
+                    "serverless.tidbcloud.com/node": sts_config.node_group,
+                }))
+                .unwrap(),
+            );
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
             tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
         }
@@ -745,7 +734,11 @@ impl WorkerScaler {
         // immediately, this way we can ensure that the pod can survive for
         // `CLEAN_UP_WORKER_TICK_INTERVAL` after completion.
         if worker_pod.canceled {
-            self.clean_up_task(task_id).await;
+            info!("clean up task {}", task_id);
+            self.delete_sts(task_id).await;
+            self.delete_svc(task_id).await;
+            self.delete_pvc(task_id).await;
+            self.pods_map.remove(task_id);
             return;
         }
         let worker_addr = self.get_worker_addr(&worker_pod);
@@ -764,27 +757,6 @@ impl WorkerScaler {
 
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
-    }
-
-    async fn clean_up_task(&self, task_id: &str) {
-        info!("{} task is being cleaned up in scaler", task_id);
-        self.delete_sts(task_id).await;
-        self.delete_svc(task_id).await;
-        self.delete_pvc(task_id).await;
-        self.pods_map.remove(task_id);
-    }
-
-    pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
-        let task_ids: Vec<String> = self
-            .pods_map
-            .iter()
-            .filter(|entry| entry.key().starts_with(task_id_prefix))
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        for task_id in task_ids {
-            self.clean_up_task(&task_id).await;
-        }
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -950,45 +922,62 @@ fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
         StsConfig {
             min_data_size_gb: 500,
             request_cpu: large_data_request_cpu,
+            request_memory: 0.0,
             limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+            limit_memory: 0.0,
             node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
             worker_num: 16,
-            ..Default::default()
+            storage_size_gb: 0,
         },
         StsConfig {
             min_data_size_gb: 100,
             request_cpu: 14.0,
+            request_memory: 0.0,
             limit_cpu: 14.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 4,
-            ..Default::default()
+            storage_size_gb: 0,
         },
         StsConfig {
             min_data_size_gb: 50,
             request_cpu: 7.0,
+            request_memory: 0.0,
             limit_cpu: 7.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         },
         StsConfig {
             min_data_size_gb: 10,
             request_cpu: 3.5,
+            request_memory: 0.0,
             limit_cpu: 3.5,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         },
         StsConfig {
             min_data_size_gb: 1,
             request_cpu: 2.0,
+            request_memory: 0.0,
             limit_cpu: 2.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         },
         StsConfig {
             min_data_size_gb: 0,
             request_cpu: 1.0,
+            request_memory: 0.0,
             limit_cpu: 1.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         },
     ];
     let sts_configs_map: HashMap<_, _> = sts_configs_list
@@ -1132,24 +1121,34 @@ mod tests {
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 10,
             request_cpu: 100.0,
+            request_memory: 0.0,
             limit_cpu: 100.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         });
-        // test invalid config that doesn't set `request_cpu`
+        // test invalid config
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 50,
+            request_cpu: 0.0,
+            request_memory: 0.0,
             limit_cpu: 200.0,
-            ..Default::default()
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 0,
+            storage_size_gb: 0,
         });
         // test new config
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 200,
             request_cpu: 200.0,
+            request_memory: 0.0,
             limit_cpu: 200.0,
+            limit_memory: 0.0,
             node_group: "load-data-worker".to_string(),
             worker_num: 1,
-            ..Default::default()
+            storage_size_gb: 0,
         });
 
         let mut sts_configs_map = gen_default_sts_configs();
@@ -1168,10 +1167,12 @@ mod tests {
             StsConfig {
                 min_data_size_gb: 200,
                 request_cpu: 200.0,
+                request_memory: 0.0,
                 limit_cpu: 200.0,
+                limit_memory: 0.0,
                 node_group: "load-data-worker".to_string(),
                 worker_num: 1,
-                ..Default::default()
+                storage_size_gb: 0,
             },
         );
 

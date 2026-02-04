@@ -1,6 +1,11 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, i32, isize, sync::Arc, time::Duration};
+use std::{
+    cmp, i32, isize,
+    ops::{Div, Mul},
+    sync::Arc,
+    time::Duration,
+};
 
 use collections::HashMap;
 use engine_traits::{perf_level_serde, PerfLevel};
@@ -11,19 +16,49 @@ use regex::Regex;
 use tikv_util::{
     config::{self, ReadableDuration, ReadableSize, VersionTrack},
     sys::SysQuota,
-    worker::Scheduler,
 };
 
-use super::{snap::Task as SnapTask, Result};
+use super::Result;
+use crate::server::metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT};
 pub use crate::storage::config::Config as StorageConfig;
 
 pub const DEFAULT_CLUSTER_ID: u64 = 0;
 pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
 const DEFAULT_ADVERTISE_LISTENING_ADDR: &str = "";
 const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
-const DEFAULT_GRPC_CONCURRENCY: usize = 5;
+
+fn calculate_cpu_quota_base_num() -> usize {
+    // Use 8c as the default quota unit for the limit calculations
+    const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
+
+    SysQuota::cpu_cores_quota()
+        .div(DEFAULT_CPU_QUOTA_UNIT)
+        .floor() as usize
+}
+
+fn calculate_grpc_concurrency() -> usize {
+    // Multiplier applied to the number of raft connections to determine base
+    // concurrency.
+    const GRPC_RAFT_CONN_MULTIPLIER: usize = 3;
+
+    // Additional offset added to the calculated concurrency to ensure sufficient
+    // threads for handling gRPC requests and system overhead.
+    const GRPC_CONCURRENCY_OFFSET: usize = 2;
+
+    DEFAULT_GRPC_RAFT_CONN_NUM.mul(GRPC_RAFT_CONN_MULTIPLIER) + GRPC_CONCURRENCY_OFFSET
+}
+
+// Default settings related to gRPC
+lazy_static! {
+     static ref DEFAULT_GRPC_RAFT_CONN_NUM: usize = {
+        // Max count for the default setting of raft connection num is limited
+        // to 4.
+        calculate_cpu_quota_base_num().clamp(1, 4)
+    };
+
+    static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
+}
 const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 1024;
-const DEFAULT_GRPC_RAFT_CONN_NUM: usize = 1;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
@@ -47,7 +82,8 @@ const DEFAULT_SNAP_MAX_BYTES_PER_SEC: u64 = 100 * 1024 * 1024;
 const DEFAULT_MAX_GRPC_SEND_MSG_LEN: i32 = 10 * 1024 * 1024;
 
 /// A clone of `grpc::CompressionAlgorithms` with serde supports.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GrpcCompressionType {
     None,
@@ -108,6 +144,9 @@ pub struct Config {
     // TODO: use CompressionAlgorithms instead once it supports traits like Clone etc.
     #[online_config(skip)]
     pub grpc_compression_type: GrpcCompressionType,
+    /// CompressionAlgorithms for Raft messages (send/receive).
+    #[online_config(skip)]
+    pub raft_client_grpc_compression_type: GrpcCompressionType,
     #[online_config(skip)]
     pub grpc_gzip_compression_level: usize,
     #[online_config(skip)]
@@ -116,9 +155,6 @@ pub struct Config {
     pub grpc_concurrency: usize,
     #[online_config(skip)]
     pub grpc_concurrent_stream: i32,
-    /// grpc_concurrency is calculated by (num_cores * grpc_concurrency_factor).
-    #[online_config(skip)]
-    pub grpc_concurrency_factor: f64,
     #[online_config(skip)]
     pub grpc_raft_conn_num: usize,
     pub grpc_memory_pool_quota: ReadableSize,
@@ -130,8 +166,12 @@ pub struct Config {
     pub grpc_keepalive_timeout: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be sent concurrently.
     pub concurrent_send_snap_limit: usize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be recv concurrently.
     pub concurrent_recv_snap_limit: usize,
     #[online_config(skip)]
@@ -151,7 +191,9 @@ pub struct Config {
     #[serde(with = "perf_level_serde")]
     #[online_config(skip)]
     pub end_point_perf_level: PerfLevel,
+    // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
+    // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
     pub stats_concurrency: usize,
@@ -194,6 +236,12 @@ pub struct Config {
     #[online_config(skip)]
     pub push_metrics_interval: ReadableDuration,
 
+    #[doc(hidden)]
+    #[online_config(skip)]
+    /// Minimum interval to send health feedback information in each
+    /// `BatchCommands` gRPC stream. 0 to disable sending health feedback.
+    pub health_feedback_interval: ReadableDuration,
+
     // Server labels to specify some attributes about this server.
     #[online_config(skip)]
     pub labels: HashMap<String, String>,
@@ -231,17 +279,17 @@ impl Default for Config {
             status_thread_pool_size: 2,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
-            raft_client_queue_size: 16384,
+            raft_client_queue_size: 8192,
             raft_client_max_backoff: ReadableDuration::secs(5),
             raft_client_initial_reconnect_backoff: ReadableDuration::secs(1),
-            raft_msg_max_batch_size: 256,
+            raft_msg_max_batch_size: 128,
             grpc_compression_type: GrpcCompressionType::None,
+            raft_client_grpc_compression_type: GrpcCompressionType::None,
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
-            grpc_concurrency: DEFAULT_GRPC_CONCURRENCY,
+            grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
-            grpc_concurrency_factor: 0.5, // 50% of CPU cores
-            grpc_raft_conn_num: DEFAULT_GRPC_RAFT_CONN_NUM,
+            grpc_raft_conn_num: *DEFAULT_GRPC_RAFT_CONN_NUM,
             grpc_stream_initial_window_size: ReadableSize(DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE),
             grpc_memory_pool_quota: ReadableSize(DEFAULT_GRPC_MEMORY_POOL_QUOTA),
             // There will be a heartbeat every secs, it's weird a connection will be idle for more
@@ -278,6 +326,7 @@ impl Default for Config {
             // Go tikv client uses 4 as well.
             forward_max_connections_per_address: 4,
             simplify_metrics: false,
+            health_feedback_interval: ReadableDuration::secs(1),
             push_metrics_addr: "".to_owned(),
             push_metrics_interval: ReadableDuration::secs(30),
         }
@@ -409,12 +458,20 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
+        GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
+        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
+
         Ok(())
     }
 
     /// Gets configured grpc compression algorithm.
-    pub fn grpc_compression_algorithm(&self) -> CompressionAlgorithms {
-        match self.grpc_compression_type {
+    pub fn grpc_compression_algorithm(&self, for_raft_msg: bool) -> CompressionAlgorithms {
+        let compression_type = if for_raft_msg {
+            self.raft_client_grpc_compression_type
+        } else {
+            self.grpc_compression_type
+        };
+        match compression_type {
             GrpcCompressionType::None => CompressionAlgorithms::GRPC_COMPRESS_NONE,
             GrpcCompressionType::Deflate => CompressionAlgorithms::GRPC_COMPRESS_DEFLATE,
             GrpcCompressionType::Gzip => CompressionAlgorithms::GRPC_COMPRESS_GZIP,
@@ -423,9 +480,10 @@ impl Config {
 }
 
 pub struct ServerConfigManager {
-    tx: Scheduler<SnapTask>,
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    // for handling `cop_max_resp_size`
+    copr_config_manager: Box<dyn ConfigManager>,
 }
 
 unsafe impl Send for ServerConfigManager {}
@@ -433,14 +491,14 @@ unsafe impl Sync for ServerConfigManager {}
 
 impl ServerConfigManager {
     pub fn new(
-        tx: Scheduler<SnapTask>,
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
-            tx,
             config,
             grpc_mem_quota,
+            copr_config_manager,
         }
     }
 }
@@ -458,8 +516,10 @@ impl ConfigManager for ServerConfigManager {
                     .clone()
                     .resize_memory(mem_quota.0 as usize);
             }
-            if let Err(e) = self.tx.schedule(SnapTask::RefreshConfigEvent) {
-                error!("server configuration manager schedule refresh snapshot work task failed"; "err"=> ?e);
+
+            // Dispatch coprocessor config.
+            if let Err(e) = self.copr_config_manager.dispatch(c.clone()) {
+                error!("server configuration manager fails to update coprocessor config"; "err"=> ?e);
             }
         }
         info!("server configuration changed"; "change" => ?c);
@@ -511,6 +571,9 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.addr, cfg.advertise_addr);
         assert_eq!(cfg.status_addr, cfg.advertise_status_addr);
+        let base_num = calculate_cpu_quota_base_num().clamp(1, 4);
+        assert_eq!(cfg.grpc_raft_conn_num, base_num);
+        assert_eq!(cfg.grpc_concurrency, base_num * 3 + 2);
 
         let mut invalid_cfg = cfg.clone();
         invalid_cfg.concurrent_send_snap_limit = 0;
@@ -564,6 +627,16 @@ mod tests {
         cfg.validate().unwrap();
         cfg.labels.insert("k2".to_owned(), "v2?".to_owned());
         cfg.validate().unwrap_err();
+
+        assert_eq!(
+            cfg.grpc_compression_algorithm(true),
+            CompressionAlgorithms::GRPC_COMPRESS_NONE
+        );
+        cfg.raft_client_grpc_compression_type = GrpcCompressionType::Gzip;
+        assert_eq!(
+            cfg.grpc_compression_algorithm(true),
+            CompressionAlgorithms::GRPC_COMPRESS_GZIP
+        );
     }
 
     #[test]

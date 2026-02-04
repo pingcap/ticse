@@ -25,13 +25,10 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     DEADLOCK_ERR_MSG,
     "Information schema is out of date",
     "Lock wait timeout exceeded",
-    "lock wait timeout",
     "Region epoch not match for region",
     "Region epoch not match after retries",
     "tikv aborts txn",
     "Resolve lock timeout",
-    "public column val0 has changed", // Reason: modify column val0/val1 in unique workload.
-    "public column val1 has changed",
 ];
 
 const RETRYABLE_TSO_ERR_MSGS: &[&str] = &[
@@ -140,18 +137,17 @@ pub async fn wait_tiflash_or_columnar_replicas_available(
         let (available, progress) = query_tiflash_or_columnar_progress(pool, db, tb)
             .await
             .unwrap();
-        info!("{} wait TiFlash/Columnar replicas", tag; "db" => db, "tb" => tb,
-            "available" => available, "progress" => progress);
         if available {
+            info!("{} TiFlash replicas available", tag; "db" => db, "tb" => tb, "progress" => progress);
             return;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let (available, progress) = query_tiflash_or_columnar_progress(pool, db, tb)
         .await
         .unwrap();
     panic!(
-        "{} TiFlash/Columnar replicas not available, db {}, tb {}, available {}, progress {}",
+        "{} TiFlash replicas not available, db {}, tb {}, available {}, progress {}",
         tag, db, tb, available, progress,
     );
 }

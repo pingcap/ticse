@@ -3,7 +3,6 @@
 use std::{
     cmp::max,
     collections::{HashMap, HashSet},
-    fmt,
     iter::Iterator,
 };
 
@@ -12,21 +11,20 @@ use api_version::{
     ApiV2,
 };
 use bytes::{Buf, Bytes};
+use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
-use schema::schema::StorageClassSpec;
+use schema::schema::StorageClass;
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
-    table_id::{
-        get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
-    },
-    util::{is_matched_vector_index, is_same_vector_index, TxnFileLocks, TxnFileRefPropertyHelper},
+    table::{BoundedDataSet, DataBound, InnerKey},
+    table_id::{get_table_id_from_data_bound, merge_columnar_table_ids},
+    util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
 #[derive(Default, Clone, Debug)]
@@ -60,7 +58,6 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
-    pub columnar_l2_snap_version: SnapVersion,
 
     /// The following are memory-based field(s).
     ///
@@ -75,29 +72,6 @@ pub struct ShardMeta {
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
     pub(crate) txn_file_locks: TxnFileLocks,
-}
-
-impl fmt::Display for ShardMeta {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShardMeta")
-            .field("tag", &self.tag())
-            .field("range", &self.range)
-            .field("inner_key_off", &self.inner_key_off)
-            .field("seq", &self.seq)
-            .field("files", &self.files.len())
-            .field("properties", &self.properties)
-            .field("base_ver", &self.base_version)
-            .field("data_seq", &self.data_sequence)
-            .field("max_ts", &self.max_ts)
-            .field("parent", &self.parent.is_some())
-            .field("schema", &self.schema)
-            .field("columnar_table_ids", &self.columnar_table_ids.len())
-            .field("unconverted_l0s", &self.unconverted_l0s.len())
-            .field("vector_indexes", &self.vector_indexes.len())
-            .field("columnar_l2_snap_version", &self.columnar_l2_snap_version)
-            .field("txn_file_locks", &self.txn_file_locks.len())
-            .finish()
-    }
 }
 
 impl ShardMeta {
@@ -128,7 +102,6 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
-            columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
             txn_file_locks,
             ..Default::default()
         };
@@ -228,19 +201,21 @@ impl ShardMeta {
         end: &[u8],
         props: &pb::Properties,
         parent: Box<ShardMeta>,
+        enable_inner_key_offset: bool,
     ) -> Self {
-        let (range, inner_key_off) = if is_whole_keyspace_range(start, end) {
-            (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
-        } else {
-            debug!(
-                "engine new_split";
-                "shard_id" => id,
-                "start_key" => format!("{:?}", start),
-                "end_key" => format!("{:?}", end),
-                "inner_key_off" => parent.inner_key_off
-            );
-            (ShardRange::new(start, end), parent.inner_key_off)
-        };
+        let (range, inner_key_off) =
+            if enable_inner_key_offset && is_whole_keyspace_range(start, end) {
+                (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
+            } else {
+                debug!(
+                    "engine new_split";
+                    "shard_id" => id,
+                    "start_key" => format!("{:?}", start),
+                    "end_key" => format!("{:?}", end),
+                    "inner_key_off" => parent.inner_key_off
+                );
+                (ShardRange::new(start, end), parent.inner_key_off)
+            };
         Self {
             id,
             ver,
@@ -253,19 +228,13 @@ impl ShardMeta {
     }
 
     fn move_down_file(&mut self, id: u64, cf: i32, level: u32, meta_offset: u32) {
-        let tag = self.tag();
-        let fm = self
-            .files
-            .get_mut(&id)
-            .unwrap_or_else(|| panic!("{} move_down_file, file {} not found", tag, id));
+        let fm = self.files.get_mut(&id).unwrap();
         assert_eq!(
             fm.get_level() + 1,
             level,
-            "{} fm.level {} level {} id: {}",
-            tag,
+            "fm.level {} level {}",
             fm.get_level(),
-            level,
-            id
+            level
         );
         if fm.cf == -1 {
             fm.cf = cf as i8;
@@ -302,14 +271,12 @@ impl ShardMeta {
         self.properties.get(key)
     }
 
-    pub fn set_property(&mut self, key: &str, value: &[u8]) {
-        self.properties.set(key, value);
+    pub fn get_properties_pb(&self) -> kvenginepb::Properties {
+        self.properties.clone().to_pb(self.id)
     }
 
-    pub fn set_property_opt(&mut self, key: &str, value: Option<&[u8]>) {
-        if let Some(value) = value {
-            self.set_property(key, value);
-        }
+    pub fn set_property(&mut self, key: &str, value: &[u8]) {
+        self.properties.set(key, value);
     }
 
     pub fn set_property_bytes(&mut self, key: &str, value: Bytes) {
@@ -337,6 +304,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_flush() {
+            fail_point!("skip_apply_flush_shard_meta", |_| {});
             self.apply_flush(cs);
             return;
         }
@@ -380,13 +348,8 @@ impl ShardMeta {
             self.apply_update_vector_index(cs.get_update_vector_index());
             return;
         }
-        if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            self.clear_columnar(cs);
-            return;
-        }
-        // NOTE: Used for shard meta persist by diff.
-        if cs.has_snapshot_diff() {
-            self.apply_snapshot_diff(cs);
+        if cs.get_clear_columnar() {
+            self.clear_columnar();
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -407,7 +370,15 @@ impl ShardMeta {
                         .marshal(),
                 );
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
-                self.apply_update_storage_class(cs);
+                let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
+                // If the storage class of the cs is unspecified, do not set the storage class
+                // property to the shard meta.
+                if sc.is_specified() {
+                    self.properties
+                        .set(cs.get_property_key(), cs.get_property_value());
+                } else {
+                    self.properties.remove(cs.get_property_key());
+                }
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -585,27 +556,18 @@ impl ShardMeta {
         }
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
-            let cur_ver = self.schema.file_ver();
-            let valid = self.schema.is_valid();
-            let is_duplicated = if valid {
-                cur_ver >= schema_version
-            } else {
-                cur_ver > schema_version
-            };
-            if is_duplicated {
+            if schema_version <= self.schema.file_ver() {
                 info!(
-                    "{} skip duplicated update schema meta version {}, cur_ver: {}, valid: {}",
+                    "{} skip duplicated update schema meta version {}",
                     self.tag(),
-                    schema_version,
-                    cur_ver,
-                    valid
+                    schema_version
                 );
                 return true;
             }
         }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
-            let sc_spec = StorageClassSpec::unmarshal(Some(&cs.property_value));
-            return self.get_storage_class_spec() == sc_spec;
+            let sc = StorageClass::unmarshal(Some(&cs.property_value));
+            return self.get_storage_class() == sc;
         }
         false
     }
@@ -665,22 +627,88 @@ impl ShardMeta {
         u64, // ingest file id
     )> {
         let ingest_tables = ingest_files.get_table_creates();
-        // Ingest tables should be sorted, but we still check here for safety.
-        let is_sorted =
-            ingest_tables.is_sorted_by(|x, y| x.lower_bound().partial_cmp(&y.lower_bound()));
 
-        // Ingest files of load data will be in bottom level of WRITE_CF only.
-        for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
-            f.get_cf() == WRITE_CF as i32 && f.get_level() == WRITE_CF_BOTTOM_LEVEL
-        }) {
-            if let Some(i) = existed_file
-                .data_bound()
-                .find_overlap(ingest_tables, is_sorted)
-            {
-                return Some((existed_file_id, ingest_tables[i].id));
+        for ingest_file in ingest_tables {
+            for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
+                file.get_cf() == WRITE_CF as i32 && file.get_level() == ingest_file.get_level()
+            }) {
+                if existed_file
+                    .data_bound()
+                    .overlap_bound(ingest_file.data_bound())
+                {
+                    return Some((*existed_file_id, ingest_file.id));
+                }
             }
         }
         None
+    }
+
+    // Check if any compaction output files would overlap with existing files.
+    // Handles both major compaction and non-major compaction (L0/L1Plus).
+    //
+    // Returns Some((existed_file_id, output_file_id)) if overlap detected,
+    // None otherwise.
+    pub fn check_overlap_for_compaction(
+        &self,
+        cs: &pb::ChangeSet,
+    ) -> Option<(
+        u64, // existed file id
+        u64, // output file id
+    )> {
+        // Helper closure to check if output files overlap with existing files
+        let check_overlap = |output_files: &[pb::TableCreate],
+                             files_to_delete: &std::collections::HashSet<u64>|
+         -> Option<(u64, u64)> {
+            for output_file in output_files {
+                for (existed_file_id, existed_file) in self.files.iter().filter(|(id, file)| {
+                    // Skip files being deleted by this compaction
+                    !files_to_delete.contains(id)
+                        && file.get_cf() == output_file.get_cf()
+                        && file.get_level() == output_file.get_level()
+                }) {
+                    if existed_file
+                        .data_bound()
+                        .overlap_bound(output_file.data_bound())
+                    {
+                        return Some((*existed_file_id, output_file.id));
+                    }
+                }
+            }
+            None
+        };
+
+        if cs.has_major_compaction() {
+            let major_compaction = cs.get_major_compaction();
+
+            // Empty MajorCompaction (no sstable_change) can happen when manual compaction
+            // is triggered but there are no tables to compact. In this case, the compaction
+            // is still sent through raft to remove the MANUAL_MAJOR_COMPACTION property.
+            // No overlap to check.
+            let Some(sstable_change) = major_compaction.sstable_change.as_ref() else {
+                return None;
+            };
+
+            // Filter out output files that replace input files (normal overlap).
+            // Only check for overlap with OTHER existing files (e.g., newly ingested).
+            let files_to_delete: std::collections::HashSet<u64> = sstable_change
+                .get_table_deletes()
+                .iter()
+                .map(|del| del.get_id())
+                .collect();
+
+            check_overlap(sstable_change.get_table_creates(), &files_to_delete)
+        } else if cs.has_compaction() {
+            let compaction = cs.get_compaction();
+
+            // Only need to filter bottom_deletes (files at output level).
+            // top_deletes are at upper level and won't overlap with output files.
+            let files_to_delete: std::collections::HashSet<u64> =
+                compaction.get_bottom_deletes().iter().copied().collect();
+
+            check_overlap(compaction.get_table_creates(), &files_to_delete)
+        } else {
+            None
+        }
     }
 
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
@@ -712,6 +740,14 @@ impl ShardMeta {
             self.data_sequence = new_data_seq;
         }
         self.max_ts = std::cmp::max(self.max_ts, flush.max_ts);
+
+        if self
+            .properties
+            .get_inner_key_off_update_seq()
+            .is_some_and(|update_seq| update_seq <= self.data_sequence)
+        {
+            self.remove_inner_key_off_update_seq_property();
+        }
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
@@ -724,12 +760,33 @@ impl ShardMeta {
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
 
+        if let Some(update_seq) = new_meta.properties.get_inner_key_off_update_seq() {
+            debug_assert!(
+                update_seq <= new_meta.data_sequence,
+                "{} meta {:?} cs {:?}",
+                self.tag(),
+                self,
+                cs
+            );
+            self.remove_inner_key_off_update_seq_property();
+        }
+
         info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
             "columnar_table_ids" => ?new_meta.columnar_table_ids,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
+    }
+
+    fn remove_inner_key_off_update_seq_property(&mut self) {
+        let prev = self.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
+        let update_seq = prev.map(|mut x| x.get_u64_le()).unwrap_or_default();
+        info!(
+            "{} remove inner key offset update seq property: {}",
+            self.tag(),
+            update_seq
+        );
     }
 
     fn apply_compaction(&mut self, comp: &pb::Compaction) {
@@ -768,6 +825,19 @@ impl ShardMeta {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
         self.del_property(MANUAL_MAJOR_COMPACTION);
+
+        if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
+            self.inner_key_off = KEYSPACE_PREFIX_LEN;
+            debug_assert!(
+                self.properties.get_inner_key_off_update_seq().is_none(),
+                "{} meta {:?} cs {:?}",
+                self.tag(),
+                self,
+                cs
+            );
+            self.properties.set_inner_key_off_update_seq(cs.sequence);
+            info!("{} update inner key offset", self.tag(); "seq" => cs.sequence);
+        }
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {
@@ -871,9 +941,6 @@ impl ShardMeta {
         for blob_tbl in ingest_files.get_blob_creates() {
             self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
         }
-        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
-            self.columnar_table_ids.retain(|id| *id != table_id);
-        }
     }
 
     fn apply_properties(&mut self, props: &pb::Properties) {
@@ -919,6 +986,7 @@ impl ShardMeta {
         split: &kvenginepb::Split,
         sequence: u64,
         initial_seq: u64,
+        enable_inner_key_offset: bool,
     ) -> Vec<ShardMeta> {
         let old = self;
         let old_storage_class = old.get_property(STORAGE_CLASS_KEY);
@@ -941,6 +1009,7 @@ impl ShardMeta {
                 end_key,
                 new_shard,
                 Box::new(old.clone()),
+                enable_inner_key_offset,
             );
             meta.engine_id = self.engine_id;
             if id == old.id {
@@ -970,12 +1039,13 @@ impl ShardMeta {
                 .copied()
                 .collect();
             meta.columnar_table_ids = columnar_table_ids;
-            meta.columnar_l2_snap_version = old.columnar_l2_snap_version;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
             meta.schema = self.schema.clone();
-            meta.set_property_opt(STORAGE_CLASS_KEY, old_storage_class.as_deref());
+            if let Some(storage_class) = &old_storage_class {
+                meta.set_property(STORAGE_CLASS_KEY, storage_class);
+            }
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -988,20 +1058,13 @@ impl ShardMeta {
                     if fm.get_level() == 0
                         && new_shard.schema.is_valid()
                         && old.unconverted_l0s.contains(fid)
-                        && !new_shard.columnar_table_ids.is_empty()
                     {
                         new_shard.unconverted_l0s.push(*fid);
-                    }
-                    if fm.is_columnar_file() && new_shard.columnar_table_ids.is_empty() {
-                        continue;
                     }
                     new_shard.files.insert(*fid, fm.clone());
                 }
             }
             for vec_idx in &old.vector_indexes {
-                if !new_shard.columnar_table_ids.contains(&vec_idx.table_id) {
-                    continue;
-                }
                 let mut files = vec![];
                 for vec_file in vec_idx.get_files() {
                     if new_shard_bound.overlap_bound(vec_file.data_bound()) {
@@ -1019,10 +1082,6 @@ impl ShardMeta {
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
-        if comp.target_level == 2 {
-            self.columnar_l2_snap_version = comp.snap_version.into();
-        }
-
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1049,8 +1108,6 @@ impl ShardMeta {
         if comp.snap_version == 0 {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
-            self.vector_indexes.clear();
-            self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
                 .extend_from_slice(comp.get_columnar_table_ids());
@@ -1058,77 +1115,35 @@ impl ShardMeta {
             self.columnar_table_ids.dedup();
             self.columnar_table_ids
                 .retain(|id| !comp.get_columnar_table_ids_to_clear().contains(id));
-            let columnar_table_ids = self.columnar_table_ids.as_slice();
-            self.vector_indexes
-                .retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
-            // If columnar_table_ids is empty, this must be a major compaction to clear the
-            // last table. Make sure all unconverted l0s are cleared.
-            if columnar_table_ids.is_empty() {
-                self.unconverted_l0s.clear();
-            }
-        }
-        if comp.get_is_manual_major_compaction() {
-            self.del_property(MANUAL_MAJOR_COMPACTION);
         }
     }
 
     pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {
-        if let Some(old_idx) = self
-            .vector_indexes
-            .iter_mut()
-            .find(|vec_idx| is_matched_vector_index(vec_idx, update_vec_idx))
-        {
+        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|vec_idx| {
+            vec_idx.table_id == update_vec_idx.table_id
+                && vec_idx.index_id == update_vec_idx.index_id
+                && vec_idx.col_id == update_vec_idx.col_id
+        }) {
             let mut old_files = old_idx.take_files().into_vec();
             old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
             old_files.extend_from_slice(update_vec_idx.get_added());
             old_idx.set_files(old_files.into());
-            old_idx.set_snap_version(update_vec_idx.snap_version);
             return;
         }
         let mut vec_idx = kvenginepb::VectorIndex::new();
         vec_idx.table_id = update_vec_idx.table_id;
         vec_idx.index_id = update_vec_idx.index_id;
         vec_idx.col_id = update_vec_idx.col_id;
-        vec_idx.set_snap_version(update_vec_idx.snap_version);
         for file in update_vec_idx.get_added() {
             vec_idx.mut_files().push(file.clone());
         }
         self.vector_indexes.push(vec_idx)
     }
 
-    pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
-        self.ver = cs.get_shard_ver();
-        let snap = cs.get_snapshot_diff();
-        if snap.has_properties() {
-            let properties = std::mem::take(&mut self.properties);
-            self.properties = properties.apply_pb(snap.get_properties());
-        }
-        if snap.get_data_sequence() > 0 {
-            self.data_sequence = snap.get_data_sequence();
-        }
-        if snap.has_schema_meta() {
-            let schema_meta = snap.get_schema_meta();
-            self.schema.schema_file_id = schema_meta.get_file_id();
-            self.schema.schema_file_ver = schema_meta.get_version();
-            self.schema.schema_restore_ver = schema_meta.get_restore_version();
-        }
-    }
-
-    pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
-        let restore_version = if cs.has_clear_columnar_with_restore_version() {
-            cs.get_clear_columnar_with_restore_version()
-                .get_restore_version()
-        } else {
-            self.schema.restore_ver()
-        };
-        info!(
-            "{} shard_meta apply clear_columnar, restore_version: {:?}",
-            self.tag(),
-            restore_version
-        );
-        self.schema.clear(restore_version);
+    pub fn clear_columnar(&mut self) {
+        info!("{} shard_meta apply clear_columnar", self.tag());
+        self.schema.clear();
         self.columnar_table_ids.clear();
-        self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1136,27 +1151,6 @@ impl ShardMeta {
                 && fm.file_type != FileType::Schema
                 && fm.file_type != FileType::VectorIndex
         });
-    }
-
-    pub fn new_snapshot_diff_pb(&self) -> pb::ChangeSet {
-        let mut cs = new_change_set(self.id, self.ver);
-        cs.set_sequence(self.seq);
-        let snap = cs.mut_snapshot_diff();
-        let props = snap.mut_properties();
-        props.shard_id = self.id;
-        if let Some(term) = self.get_property(TERM_KEY) {
-            props.keys.push(TERM_KEY.to_string());
-            props.values.push(term.to_vec());
-        }
-        snap.set_data_sequence(self.data_sequence);
-        if self.schema.has_value() {
-            let schema_meta = snap.mut_schema_meta();
-            schema_meta.set_file_id(self.schema.file_id());
-            schema_meta.set_version(self.schema.file_ver());
-            schema_meta.set_restore_version(self.schema.restore_ver());
-            schema_meta.set_keyspace_id(self.range.keyspace_id);
-        }
-        cs
     }
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {
@@ -1169,7 +1163,6 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
@@ -1197,6 +1190,7 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
+                FileType::EncryptionDict => {}
             }
         }
         cs.set_snapshot(snap);
@@ -1229,46 +1223,36 @@ impl ShardMeta {
             .get_all_chunk_ids()
     }
 
-    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>, u32)> {
+    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
         let mut blob_files = vec![];
         for (id, file) in &self.files {
             if file.file_type == FileType::Blob {
-                blob_files.push((
-                    *id,
-                    file.smallest.to_vec(),
-                    file.biggest.to_vec(),
-                    file.table_meta_off,
-                ));
+                blob_files.push((*id, file.smallest.to_vec(), file.biggest.to_vec()));
             }
         }
         blob_files
     }
 
-    // the ingest level never skip to lower level if upper level file exists, this
-    // may not be optimal but prevent compaction generate conflicting files.
-    // It find the top most existing file's level as ingest level, if there is
-    // overlap with existing files, it will use the one level upper.
-    pub(crate) fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
-        // find the top most level as ingest level.
-        let mut ingest_level = self
-            .files
-            .values()
-            .filter(|f| f.file_type == FileType::Sst)
-            .map(|f| f.level)
-            .min()
-            .unwrap_or(3);
-        if ingest_level == 0 {
-            return 0;
+    // Find the appropriate ingest level by checking from top level (0) down to
+    // bottom level. Top-down approach: find the first level with overlap and
+    // ingest at the previous level
+    pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
+        // Check each level from 0 to bottom level to find the first level with overlap
+        for level in 0..=WRITE_CF_BOTTOM_LEVEL as u8 {
+            let has_overlap = self
+                .files
+                .values()
+                .filter(|f| f.file_type == FileType::Sst && f.level == level)
+                .any(|file| table_bound.overlap_bound(file.data_bound()));
+
+            if has_overlap {
+                // Found first level with overlap, ingest at the previous level
+                return level.saturating_sub(1) as u32;
+            }
         }
-        let overlap = self
-            .files
-            .values()
-            .filter(|f| f.level == ingest_level && f.cf == 0)
-            .any(|file| table_bound.overlap_bound(file.data_bound()));
-        if overlap {
-            ingest_level -= 1;
-        }
-        ingest_level as u32
+
+        // No overlap found at any level, ingest at the bottom level
+        WRITE_CF_BOTTOM_LEVEL
     }
 
     pub(crate) fn data_version(&self) -> u64 {
@@ -1302,6 +1286,7 @@ impl ShardMeta {
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
+            self.del_property(ENCRYPTION_META_KEY);
         }
 
         let (clear_source, clear_target) =
@@ -1382,45 +1367,16 @@ impl ShardMeta {
             source.data_bound(),
             self.data_bound(),
         );
-        self.columnar_l2_snap_version = max(
-            self.columnar_l2_snap_version,
-            source.columnar_l2_snap_version,
-        );
-        // Remove columnar and vector if related table is not in the merged
-        // columnar_table_ids.
-        self.retain_columnar_and_vector();
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
     }
 
-    fn retain_columnar_and_vector(&mut self) {
-        let columnar_table_ids = self.columnar_table_ids.clone();
-        self.files.retain(|_, file| {
-            if !file.is_columnar_file() && !file.is_vector_index_file() {
-                return true;
-            }
-            let data_bound = file.data_bound();
-            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-            columnar_table_ids
-                .iter()
-                .any(|&id| id >= min_table_id && id <= max_table_id)
-        });
-        // Source or target shard may has pending columnar major compaction, after merge
-        // the columnar_table_ids will not contains the table. If columnar_table_ids is
-        // empty, we should also clear the unconverted_l0s.
-        if columnar_table_ids.is_empty() {
-            self.unconverted_l0s.clear();
-        }
-        self.vector_indexes
-            .retain(|vec| columnar_table_ids.contains(&vec.table_id));
-    }
-
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
-        if let Some(old_idx) = self
-            .vector_indexes
-            .iter_mut()
-            .find(|v| is_same_vector_index(v, vec_idx))
-        {
+        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|v| {
+            v.table_id == vec_idx.table_id
+                && v.index_id == vec_idx.table_id
+                && v.col_id == vec_idx.col_id
+        }) {
             let old_file_ids: HashSet<u64> = old_idx.files.iter().map(|f| f.id).collect();
             for file in vec_idx.files.iter() {
                 if !old_file_ids.contains(&file.id) {
@@ -1497,21 +1453,12 @@ impl ShardMeta {
         Some(snap)
     }
 
-    pub fn get_storage_class_spec(&self) -> StorageClassSpec {
-        StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
+    pub fn use_ia(&self) -> bool {
+        self.get_storage_class() == StorageClass::Ia
     }
 
-    fn apply_update_storage_class(&self, cs: &pb::ChangeSet) {
-        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
-        let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
-        if sc_spec.is_specified() {
-            debug!("{} set storage class spec", self.tag(); "spec" => ?sc_spec);
-            self.properties
-                .set(cs.get_property_key(), cs.get_property_value());
-        } else {
-            debug!("{} clear storage class spec", self.tag());
-            self.properties.remove(cs.get_property_key());
-        }
+    pub fn get_storage_class(&self) -> StorageClass {
+        StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 }
 
@@ -1532,7 +1479,7 @@ pub struct FileMeta {
     // Available ONLY for SST level 0.
     pub l0_size: u32,
 
-    // Available ONLY for SST (level 1+) & Columnar & VectorIndex & Blob.
+    // Available ONLY for SST (level 1+) & Columnar.
     pub table_meta_off: u32,
 }
 
@@ -1581,16 +1528,18 @@ impl FileMeta {
         self.file_type == FileType::Columnar
     }
 
-    pub fn is_vector_index_file(&self) -> bool {
-        self.file_type == FileType::VectorIndex
-    }
-
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
-            FileType::VectorIndex => true,
-            FileType::Blob => true,
+            _ => false,
+        }
+    }
+
+    pub fn use_ia(&self, shard_use_ia: bool) -> bool {
+        match self.file_type {
+            FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
+            FileType::Columnar => true,
             _ => false,
         }
     }
@@ -1643,7 +1592,7 @@ impl FileMeta {
             table.get_smallest(),
             table.get_biggest(),
             0,
-            table.get_meta_offset(),
+            0,
         )
     }
 
@@ -1655,7 +1604,7 @@ impl FileMeta {
             vec_idx_file.get_smallest(),
             vec_idx_file.get_biggest(),
             0,
-            vec_idx_file.get_meta_offset(),
+            0,
         )
     }
 
@@ -1719,8 +1668,7 @@ impl Default for FileMeta {
 }
 
 pub fn is_move_down(comp: &pb::Compaction) -> bool {
-    !comp.top_deletes.is_empty()
-        && comp.top_deletes.len() == comp.table_creates.len()
+    comp.top_deletes.len() == comp.table_creates.len()
         && comp.top_deletes[0] == comp.table_creates[0].id
 }
 
@@ -1741,9 +1689,9 @@ trait MetaReader {
 
 #[derive(Default, Clone, Debug)]
 pub struct SchemaFileMeta {
-    schema_file_id: u64,
-    schema_file_ver: i64,
-    schema_restore_ver: u64,
+    pub schema_file_id: u64,
+    pub schema_file_ver: i64,
+    pub schema_restore_ver: u64,
 }
 
 impl SchemaFileMeta {
@@ -1764,11 +1712,6 @@ impl SchemaFileMeta {
     #[inline]
     pub fn restore_ver(&self) -> u64 {
         self.schema_restore_ver
-    }
-
-    #[inline]
-    pub fn has_value(&self) -> bool {
-        self.schema_file_id > 0 || self.schema_file_ver > 0 || self.schema_restore_ver > 0
     }
 
     pub fn from_snapshot(snap: &pb::Snapshot) -> Self {
@@ -1800,13 +1743,14 @@ impl SchemaFileMeta {
         self.schema_restore_ver = schema_restore_ver;
     }
 
-    pub fn clear(&mut self, reset_restore_version: u64) {
+    pub fn clear(&mut self) {
         self.schema_file_id = 0;
-        self.schema_restore_ver = reset_restore_version;
+        self.schema_file_ver = 0;
+        self.schema_restore_ver = 0;
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {
-        if self.is_valid() || self.schema_restore_ver > 0 {
+        if self.is_valid() {
             let mut sm = SchemaMeta::new();
             sm.set_file_id(self.schema_file_id);
             sm.set_version(self.schema_file_ver);
@@ -1839,8 +1783,28 @@ mod tests {
 
     use super::*;
 
+    // Helper to create a ShardMeta with files for testing.
+    // files: (id, cf, level, smallest, biggest)
+    #[cfg(any(test, feature = "testexport"))]
+    fn make_meta_with_files(files: &[(u64, i32, u32, &[u8], &[u8])]) -> ShardMeta {
+        let mut meta = ShardMeta::default();
+        for &(id, cf, level, smallest, biggest) in files {
+            let file_meta = FileMeta {
+                cf: cf as i8,
+                level: level as u8,
+                smallest: smallest.to_vec().into(),
+                biggest: biggest.to_vec().into(),
+                file_type: FileType::Sst,
+                ..Default::default()
+            };
+            meta.add_file(id, file_meta);
+        }
+        meta
+    }
+
     #[test]
     fn test_ingest_level() {
+        // Test basic single-level scenarios
         for level in 0..=3 {
             let mut cs = new_change_set(1, 1);
             let snap = cs.mut_snapshot();
@@ -1871,13 +1835,78 @@ mod tests {
                 );
             };
             let overlap_level = level.saturating_sub(1);
-            assert_get_ingest_level("0000", "0999", level);
+            assert_get_ingest_level("0000", "0999", 3);
             assert_get_ingest_level("1000", "1500", overlap_level);
             assert_get_ingest_level("1000", "2000", overlap_level);
             assert_get_ingest_level("1500", "2000", overlap_level);
             assert_get_ingest_level("1500", "2999", overlap_level);
             assert_get_ingest_level("2000", "2999", overlap_level);
-            assert_get_ingest_level("2500", "2999", level);
+            assert_get_ingest_level("2500", "2999", 3);
+        }
+
+        // Test multiple-level overlap scenarios
+        {
+            let mut cs = new_change_set(1, 1);
+            let snap = cs.mut_snapshot();
+            snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+            snap.set_max_ts(100);
+
+            let mut id = 0;
+            let mut make_table = |level: u32, smallest: &str, biggest: &str| {
+                id += 1;
+                let mut tbl = pb::TableCreate::new();
+                tbl.id = id;
+                tbl.level = level;
+                tbl.smallest = smallest.as_bytes().to_vec();
+                tbl.biggest = biggest.as_bytes().to_vec();
+                tbl
+            };
+
+            let tables = snap.mut_table_creates();
+            // Add files at different levels that will create overlaps
+            tables.push(make_table(3, "1000", "2000")); // Level 3: 1000-2000
+            tables.push(make_table(2, "1500", "2500")); // Level 2: 1500-2500 (overlaps with level 3)
+            tables.push(make_table(1, "3000", "4000")); // Level 1: 3000-4000 (no overlap)
+
+            let meta = ShardMeta::new(1, &cs);
+
+            let assert_get_ingest_level = |smallest: &str, biggest: &str, expected_level| {
+                let actual_level = meta.get_ingest_level(DataBound::new(
+                    InnerKey::from_inner_buf(smallest.as_bytes()),
+                    InnerKey::from_inner_buf(biggest.as_bytes()),
+                    true,
+                ));
+                assert_eq!(
+                    actual_level, expected_level,
+                    "Failed for range {}-{}: expected level {}, got level {}",
+                    smallest, biggest, expected_level, actual_level
+                );
+            };
+
+            // Test case 1: New file overlaps with level 2
+            // Range 1200-1800 overlaps with level 2 (1500-2500)
+            // Algorithm finds overlap at level 2, returns level 1
+            assert_get_ingest_level("1200", "1800", 1);
+
+            // Test case 2: New file overlaps with level 2
+            // Range 1600-2400 overlaps with level 2 (1500-2500)
+            // Algorithm finds overlap at level 2, returns level 1
+            assert_get_ingest_level("1600", "2400", 1);
+
+            // Test case 3: New file overlaps with level 3 but not level 2
+            // Range 0900-1200 overlaps with level 3 (1000-2000) but not level 2 (1500-2500)
+            // Algorithm finds overlap at level 3, returns level 2
+            assert_get_ingest_level("0900", "1200", 2);
+
+            // Test case 4: No overlap with any existing files
+            // Range 5000-6000 doesn't overlap with any existing files
+            // Should go to bottom level (3)
+            assert_get_ingest_level("5000", "6000", 3);
+
+            // Test case 5: File that overlaps with level 1 (the topmost level)
+            // Range 2800-3200 overlaps with level 1 (3000-4000)
+            // Algorithm finds overlap at level 1, returns level 0
+            assert_get_ingest_level("2800", "3200", 0);
         }
     }
 
@@ -2028,10 +2057,22 @@ mod tests {
 
     #[test]
     fn test_table_overlap() {
-        let (range, inner_key_off) = (
-            ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
-            4,
-        );
+        test_table_overlap_helper(false);
+        test_table_overlap_helper(true);
+    }
+
+    fn test_table_overlap_helper(enable_inner_key_off: bool) {
+        let (range, inner_key_off) = if enable_inner_key_off {
+            (
+                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
+                4,
+            )
+        } else {
+            (
+                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
+                0,
+            )
+        };
         let meta = ShardMeta {
             range,
             inner_key_off,
@@ -2159,6 +2200,7 @@ mod tests {
                     .mut_table_creates()
                     .push(kvenginepb::TableCreate {
                         id: id as u64,
+                        level: WRITE_CF_BOTTOM_LEVEL,
                         smallest,
                         biggest,
                         ..Default::default()
@@ -2172,7 +2214,15 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0, 0),
+                    FileMeta::new(
+                        WRITE_CF as i32,
+                        WRITE_CF_BOTTOM_LEVEL,
+                        FileType::Sst,
+                        &smallest,
+                        &biggest,
+                        0,
+                        0,
+                    ),
                 );
             }
             meta
@@ -2197,154 +2247,242 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_vector_index() {
-        let make_vector_index_file =
-            |id: u64, smallest: &[u8], biggest: &[u8]| -> kvenginepb::VectorIndexFile {
-                let mut file = kvenginepb::VectorIndexFile::new();
-                file.set_id(id);
-                file.set_smallest(smallest.to_vec());
-                file.set_biggest(biggest.to_vec());
-                file.set_meta_offset(100);
-                file
-            };
-
-        let make_vector_index = |table_id: i64,
-                                 index_id: i64,
-                                 col_id: i64,
-                                 files: Vec<kvenginepb::VectorIndexFile>|
-         -> VectorIndex {
-            let mut vec_idx = VectorIndex::new();
-            vec_idx.set_table_id(table_id);
-            vec_idx.set_index_id(index_id);
-            vec_idx.set_col_id(col_id);
-            vec_idx.set_files(files.into());
-            vec_idx
+    fn test_check_overlap_for_compaction() {
+        use kvenginepb::{
+            ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete,
         };
 
-        // Test case 1: Merge files into existing vector index
-        {
-            let mut meta = ShardMeta::default();
+        // Helper to create a ChangeSet with MajorCompaction
+        fn make_major_compaction_cs(
+            deletes: &[(u64, u8, u32)],
+            creates: &[(u64, u8, u32, &[u8], &[u8])],
+        ) -> ChangeSet {
+            let mut cs = ChangeSet::new();
+            let mut comp = MajorCompaction::new();
+            let mut table_change = TableChange::new();
 
-            // Add initial vector index with files [1, 2]
-            let initial_files = vec![
-                make_vector_index_file(1, b"key1", b"key2"),
-                make_vector_index_file(2, b"key3", b"key4"),
-            ];
-            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
-            meta.vector_indexes.push(initial_vec_idx);
+            for &(id, cf, level) in deletes {
+                let mut del = TableDelete::new();
+                del.set_id(id);
+                del.set_cf(cf as i32);
+                del.set_level(level);
+                table_change.mut_table_deletes().push(del);
+            }
 
-            // Merge new files [2, 3] (file 2 already exists, file 3 is new)
-            let new_files = vec![
-                make_vector_index_file(2, b"key3", b"key4"), // duplicate
-                make_vector_index_file(3, b"key5", b"key6"), // new
-            ];
-            let new_vec_idx = make_vector_index(100, 1, 10, new_files);
+            for &(id, cf, level, smallest, biggest) in creates {
+                let mut create = TableCreate::new();
+                create.set_id(id);
+                create.set_cf(cf as i32);
+                create.set_level(level);
+                create.set_smallest(smallest.to_vec());
+                create.set_biggest(biggest.to_vec());
+                table_change.mut_table_creates().push(create);
+            }
 
-            meta.merge_vector_index(&new_vec_idx);
-
-            // Verify: should have 1 vector index with files [1, 2, 3]
-            assert_eq!(meta.vector_indexes.len(), 1);
-            let merged_idx = &meta.vector_indexes[0];
-            assert_eq!(merged_idx.table_id, 100);
-            assert_eq!(merged_idx.index_id, 1);
-            assert_eq!(merged_idx.col_id, 10);
-            assert_eq!(merged_idx.files.len(), 3);
-
-            let file_ids: std::collections::HashSet<u64> =
-                merged_idx.files.iter().map(|f| f.id).collect();
-            assert!(file_ids.contains(&1));
-            assert!(file_ids.contains(&2));
-            assert!(file_ids.contains(&3));
+            comp.set_sstable_change(table_change);
+            cs.set_major_compaction(comp);
+            cs
         }
 
-        // Test case 2: Add new vector index (no matching existing index)
-        {
-            let mut meta = ShardMeta::default();
+        // Helper to create a ChangeSet with non-major Compaction (L0/L1Plus)
+        fn make_non_major_compaction_cs(
+            cf: i32,
+            level: u32,
+            top_deletes: &[u64],
+            bottom_deletes: &[u64],
+            creates: &[(u64, &[u8], &[u8])],
+        ) -> ChangeSet {
+            let mut cs = ChangeSet::new();
+            let mut comp = Compaction::new();
+            comp.set_cf(cf);
+            comp.set_level(level);
+            comp.mut_top_deletes().extend_from_slice(top_deletes);
+            comp.mut_bottom_deletes().extend_from_slice(bottom_deletes);
 
-            // Add initial vector index
-            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
-            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
-            meta.vector_indexes.push(initial_vec_idx);
+            for &(id, smallest, biggest) in creates {
+                let mut create = TableCreate::new();
+                create.set_id(id);
+                create.set_cf(cf);
+                create.set_level(level);
+                create.set_smallest(smallest.to_vec());
+                create.set_biggest(biggest.to_vec());
+                comp.mut_table_creates().push(create);
+            }
 
-            // Add new vector index with different table_id
-            let new_files = vec![make_vector_index_file(4, b"key7", b"key8")];
-            let new_vec_idx = make_vector_index(200, 1, 10, new_files);
-
-            meta.merge_vector_index(&new_vec_idx);
-
-            // Verify: should have 2 vector indexes
-            assert_eq!(meta.vector_indexes.len(), 2);
-
-            // Find the new index
-            let new_idx = meta
-                .vector_indexes
-                .iter()
-                .find(|idx| idx.table_id == 200)
-                .unwrap();
-            assert_eq!(new_idx.index_id, 1);
-            assert_eq!(new_idx.col_id, 10);
-            assert_eq!(new_idx.files.len(), 1);
-            assert_eq!(new_idx.files[0].id, 4);
+            cs.set_compaction(comp);
+            cs
         }
 
-        // Test case 3: Add new vector index with different index_id
-        {
-            let mut meta = ShardMeta::default();
+        // ===== Major Compaction Tests =====
 
-            // Add initial vector index
-            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
-            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
-            meta.vector_indexes.push(initial_vec_idx);
+        // Major Case 0: No sstable_change - should return None immediately
+        let meta = make_meta_with_files(&[(1, 0, 3, b"key000", b"key049")]);
+        let mut cs_no_change = ChangeSet::new();
+        cs_no_change.set_major_compaction(MajorCompaction::new());
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs_no_change),
+            None,
+            "Major Case 0: Should return None when has_sstable_change is false"
+        );
 
-            // Add new vector index with different index_id
-            let new_files = vec![make_vector_index_file(5, b"key9", b"key10")];
-            let new_vec_idx = make_vector_index(100, 2, 10, new_files);
+        // Major Case 1: No overlap when output only overlaps with files being deleted
+        // L3 has: File 1 [0,50), File 2 [100,150)
+        // Compaction: delete [1,2], create File 10 [0,150) on L3
+        // Expected: No overlap (File 10 replaces File 1 and 2, which is normal)
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // File 1: [0,50) on L3
+            (2, 0, 3, b"key100", b"key149"), // File 2: [100,150) on L3
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],             // delete File 1, 2
+            &[(10, 0, 3, b"key000", b"key149")], // create File 10 [0,150)
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 1: Should not report overlap when output only overlaps with deleted files"
+        );
 
-            meta.merge_vector_index(&new_vec_idx);
+        // Major Case 2: Detect overlap when output overlaps with a file NOT being
+        // deleted L3 has: File 1 [0,50), File 2 [100,150), File 3 [50,100)
+        // (newly ingested) Compaction: delete [1,2], create File 10 [0,150) on
+        // L3 Expected: Overlap detected between File 10 and File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // File 1: [0,50) on L3
+            (2, 0, 3, b"key100", b"key149"), // File 2: [100,150) on L3
+            (3, 0, 3, b"key050", b"key099"), // File 3: [50,100) on L3 (not deleted)
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],             // delete File 1, 2 only
+            &[(10, 0, 3, b"key000", b"key149")], // create File 10 [0,150)
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)), // File 3 overlaps with File 10
+            "Major Case 2: Should detect overlap with files not being deleted"
+        );
 
-            // Verify: should have 2 vector indexes
-            assert_eq!(meta.vector_indexes.len(), 2);
+        // Major Case 3: No overlap when files are on different levels
+        // L2 has: File 1 [0,100)
+        // L3 has: File 2 [0,50)
+        // Compaction: delete File 2, create File 10 [0,100) on L3
+        // Expected: No overlap (File 1 is on L2, different from output level L3)
+        let meta = make_meta_with_files(&[
+            (1, 0, 2, b"key000", b"key099"), // File 1 on L2
+            (2, 0, 3, b"key000", b"key049"), // File 2 on L3
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(2, 0, 3)],                        // delete File 2
+            &[(10, 0, 3, b"key000", b"key099")], // create File 10 on L3
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 3: Should not report overlap with files on different levels"
+        );
 
-            // Find the new index
-            let new_idx = meta
-                .vector_indexes
-                .iter()
-                .find(|idx| idx.index_id == 2)
-                .unwrap();
-            assert_eq!(new_idx.table_id, 100);
-            assert_eq!(new_idx.col_id, 10);
-            assert_eq!(new_idx.files.len(), 1);
-            assert_eq!(new_idx.files[0].id, 5);
-        }
+        // Major Case 4: No overlap when files are on different CFs
+        // CF 0, L3: File 1 [0,50)
+        // CF 1, L3: File 2 [0,100)
+        // Compaction: delete File 1, create File 10 [0,100) on CF 0, L3
+        // Expected: No overlap (File 2 is on different CF)
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"), // CF 0
+            (2, 1, 3, b"key000", b"key099"), // CF 1
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3)],                        // delete File 1 on CF 0
+            &[(10, 0, 3, b"key000", b"key099")], // create File 10 on CF 0
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 4: Should not report overlap with files on different CFs"
+        );
 
-        // Test case 4: Add new vector index with different col_id
-        {
-            let mut meta = ShardMeta::default();
+        // Major Case 5: Multiple output files, one has overlap
+        // L3 has: File 1 [0,50), File 2 [100,150), File 3 [200,250)
+        // Compaction: delete [1,2], create File 10 [0,50), File 11 [100,250) on L3
+        // Expected: Overlap between File 11 and File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 3, b"key000", b"key049"),
+            (2, 0, 3, b"key100", b"key149"),
+            (3, 0, 3, b"key200", b"key249"), // Not deleted
+        ]);
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 3), (2, 0, 3)],
+            &[
+                (10, 0, 3, b"key000", b"key049"),
+                (11, 0, 3, b"key100", b"key249"), // Overlaps with File 3
+            ],
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 11)),
+            "Major Case 5: Should detect overlap in one of multiple output files"
+        );
 
-            // Add initial vector index
-            let initial_files = vec![make_vector_index_file(1, b"key1", b"key2")];
-            let initial_vec_idx = make_vector_index(100, 1, 10, initial_files);
-            meta.vector_indexes.push(initial_vec_idx);
+        // ===== Non-Major Compaction (L0/L1Plus) Tests =====
 
-            // Add new vector index with different col_id
-            let new_files = vec![make_vector_index_file(6, b"key11", b"key12")];
-            let new_vec_idx = make_vector_index(100, 1, 20, new_files);
+        // Non-Major Case 1: No overlap when output only overlaps with files being
+        // deleted L1: File 1 [0,50), L2: File 2 [0,100), File 3 [100,150)
+        // L1Plus (L1→L2): delete [1,2], create File 10 [0,100) on L2
+        // Expected: No overlap (File 10 replaces File 1+2)
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key049"),
+            (2, 0, 2, b"key000", b"key099"),
+            (3, 0, 2, b"key100", b"key149"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 1: No overlap when output only overlaps with deleted files"
+        );
 
-            meta.merge_vector_index(&new_vec_idx);
+        // Non-Major Case 2: Detect overlap with newly ingested file
+        // L1: File 1 [0,50), L2: File 2 [0,50), File 3 [50,100) (ingested)
+        // L1Plus (L1→L2): delete [1,2], create File 10 [0,100) on L2
+        // Expected: Overlap File 10 ∩ File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key049"),
+            (2, 0, 2, b"key000", b"key049"),
+            (3, 0, 2, b"key050", b"key099"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)),
+            "Non-Major Case 2: Should detect overlap with ingested file"
+        );
 
-            // Verify: should have 2 vector indexes
-            assert_eq!(meta.vector_indexes.len(), 2);
+        // Non-Major Case 3: No overlap when files are on different levels
+        let meta = make_meta_with_files(&[
+            (1, 0, 1, b"key000", b"key099"),
+            (2, 0, 2, b"key000", b"key049"),
+            (3, 0, 3, b"key000", b"key099"),
+        ]);
+        let cs = make_non_major_compaction_cs(0, 2, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 3: No overlap when existing file is on different level"
+        );
 
-            // Find the new index
-            let new_idx = meta
-                .vector_indexes
-                .iter()
-                .find(|idx| idx.col_id == 20)
-                .unwrap();
-            assert_eq!(new_idx.table_id, 100);
-            assert_eq!(new_idx.index_id, 1);
-            assert_eq!(new_idx.files.len(), 1);
-            assert_eq!(new_idx.files[0].id, 6);
-        }
+        // Non-Major Case 4: L0 compaction with overlap
+        // L0: File 1 [0,100), L1: File 2 [0,50), File 3 [50,100) (ingested)
+        // L0 (L0→L1): delete L0 [1] and L1 [2], create File 10 [0,100) on L1
+        // Expected: Overlap with File 3
+        let meta = make_meta_with_files(&[
+            (1, 0, 0, b"key000", b"key099"), // L0
+            (2, 0, 1, b"key000", b"key049"), // L1
+            (3, 0, 1, b"key050", b"key099"), // L1 (ingested)
+        ]);
+        let cs = make_non_major_compaction_cs(0, 1, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            Some((3, 10)),
+            "Non-Major Case 4: Should detect overlap for L0 compaction"
+        );
     }
 }

@@ -78,7 +78,7 @@ impl RaftLogOp {
 
 // VecDeque is a ringbuffer which leaves one space empty, so that the capacity
 // is (n + 1).next_power_of_two() - 1 which means 256 corresponds to 511.
-const RAFT_LOG_BLOCK_CAP: usize = 255;
+pub(crate) const RAFT_LOG_BLOCK_CAP: usize = 255;
 
 /// `RaftLogBlock` contains fixed count raft logs.
 /// It's the building block of `RaftLogs`. Caller should make sure index is in
@@ -169,6 +169,10 @@ pub(crate) struct RaftLogs {
 }
 
 impl RaftLogs {
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.iter().fold(0, |acc, b| acc + b.logs.len())
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.blocks.iter().fold(0, |acc, b| acc + b.size)
     }
@@ -183,7 +187,7 @@ impl RaftLogs {
 
     /// Appends the raft log. It handles log continuity internally and returns
     /// conflicted logs if any.
-    pub(crate) fn append(&mut self, peer_id: u64, op: RaftLogOp) -> Vec<RaftLogBlock> {
+    pub(crate) fn append(&mut self, op: RaftLogOp) -> Vec<RaftLogBlock> {
         let mut truncated_blocks = vec![];
         let next_idx = self.last_index() + 1;
         let op_idx = op.index;
@@ -193,8 +197,9 @@ impl RaftLogs {
                 if self.last_index() != 0 {
                     info!(
                         "log gap exists, first: {}, last: {}, append: {}",
-                        self.first_index(), self.last_index(), op_idx;
-                        "peer_id" => peer_id
+                        self.first_index(),
+                        self.last_index(),
+                        op_idx
                     );
                 }
                 truncated_blocks.extend(self.blocks.drain(..));
@@ -260,6 +265,17 @@ impl RaftLogs {
         Some(self.blocks[block_idx].get(index).to_entry())
     }
 
+    /// Returns the index that truncating to the given index can limit the
+    /// memory usage to size.
+    ///
+    /// For example, given a size limit of 400 and the following blocks:
+    /// [
+    ///     {size=100, last_index=10},
+    ///     {size=200, last_index=30},
+    ///     {size=300, last_index=60}
+    /// ]
+    /// The function will return 30, meaning that truncating logs with index <=
+    /// 30 will reduce memory usage below 400.
     pub(crate) fn index_to_truncate_to_size(&self, mut size: usize) -> u64 {
         self.blocks
             .iter()
@@ -421,7 +437,7 @@ mod tests {
                 0,
             ));
             logs.push(log.clone());
-            assert!(raft_logs.append(1, log).is_empty());
+            assert!(raft_logs.append(log).is_empty());
         }
         assert_eq!(raft_logs.blocks.len(), 1);
         assert_eq!(raft_logs.first_index(), 1);
@@ -430,7 +446,7 @@ mod tests {
         // Extend one block.
         let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, 256, b"data", 0));
         logs.push(log.clone());
-        assert!(raft_logs.append(1, log).is_empty());
+        assert!(raft_logs.append(log).is_empty());
         assert_eq!(raft_logs.blocks.len(), 2);
         assert_eq!(raft_logs.first_index(), 1);
         assert_eq!(raft_logs.last_index(), 256);
@@ -447,7 +463,7 @@ mod tests {
         // Append conflicted logs (at first index of last block, see issue #2153).
         let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, 256, b"data1", 0));
         logs[(log.index - 1) as usize] = log.clone();
-        let conflicted = raft_logs.append(1, log.clone());
+        let conflicted = raft_logs.append(log.clone());
         assert_eq!(conflicted.len(), 1);
         assert_eq!(raft_logs.last_index(), log.index);
         assert_eq!(raft_logs.blocks.len(), 2);
@@ -458,7 +474,7 @@ mod tests {
         // Append conflicted logs.
         let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, 255, b"data2", 0));
         logs[(log.index - 1) as usize] = log.clone();
-        let conflicted = raft_logs.append(1, log.clone());
+        let conflicted = raft_logs.append(log.clone());
         assert_eq!(conflicted.len(), 1);
         assert_eq!(conflicted[0].logs, &logs[log.index as usize..]);
         assert_eq!(raft_logs.last_index(), log.index);
@@ -468,7 +484,7 @@ mod tests {
         }
 
         // Truncate.
-        assert!(raft_logs.append(1, logs.last().unwrap().clone()).is_empty());
+        assert!(raft_logs.append(logs.last().unwrap().clone()).is_empty());
         assert_eq!(raft_logs.blocks.len(), 2);
 
         let truncated = raft_logs.truncate(10);
@@ -491,7 +507,7 @@ mod tests {
 
         // Append a log with hole.
         let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, 500, b"data", 0));
-        let conflicted = raft_logs.append(1, log.clone());
+        let conflicted = raft_logs.append(log.clone());
         assert_eq!(conflicted.len(), 1);
         assert_eq!(conflicted[0].logs, &logs[255..]);
         assert_eq!(raft_logs.first_index(), 500);
@@ -512,7 +528,7 @@ mod tests {
                 b"data",
                 0,
             ));
-            raft_logs.append(1, log);
+            raft_logs.append(log);
         }
         assert!(!raft_logs.blocks.is_empty());
         assert_eq!(

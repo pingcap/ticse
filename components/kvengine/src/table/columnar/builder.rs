@@ -13,12 +13,11 @@ use tipb::ColumnInfo;
 use crate::table::{
     add_property,
     columnar::columnar::{
-        compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter,
+        compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter, Schema,
         COLUMNAR_MAGIC, HANDLE_COL_ID, VERSION_COL_ID,
     },
-    schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
-    ChecksumType, SnapVersion, LZ4_COMPRESSION,
+    ChecksumType, LZ4_COMPRESSION,
 };
 
 pub const PACK_MAX_ROW_COUNT: usize = 8192;
@@ -26,11 +25,10 @@ pub const PACK_FORMAT: u16 = 1;
 pub const ENCODING_TYPE_NONE: u16 = 0;
 pub const MAX_COLUMNAR_LEVEL: usize = 2;
 
-pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
-pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
-pub const PROP_KEY_MAX_VERSION: &[u8] = b"max_ver";
-pub const PROP_KEY_SNAP_VERSION: &[u8] = b"snap_ver";
-pub const PROP_KEY_ESTIMATED_KV_SIZE: &[u8] = b"estimated_kv_size";
+pub const PROP_KEY_SMALLEST: &str = "smallest";
+pub const PROP_KEY_BIGGEST: &str = "biggest";
+pub const PROP_KEY_MAX_VERSION: &str = "max_ver";
+pub const PROP_KEY_SNAP_VERSION: &str = "snap_ver";
 
 pub fn new_version_column_info() -> ColumnInfo {
     let mut col_info = ColumnInfo::new();
@@ -60,10 +58,9 @@ pub fn new_common_handle_column_info() -> ColumnInfo {
 
 pub struct ColumnarFileBuilder {
     pub file_id: u64,
-    snap_version: Option<SnapVersion>,
+    snap_version: Option<u64>,
     tables: Vec<ColumnarTableBuilder>,
     pub(crate) estimated_size: usize,
-    pub(crate) estimated_kv_size: usize,
     pub(crate) smallest: Vec<u8>,
     pub(crate) biggest: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
@@ -150,14 +147,13 @@ impl Default for ColumnarTableBuildOptions {
 impl ColumnarFileBuilder {
     pub fn new(
         file_id: u64,
-        snap_version: Option<SnapVersion>,
+        snap_version: Option<u64>,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         ColumnarFileBuilder {
             file_id,
             snap_version,
             estimated_size: 0,
-            estimated_kv_size: 0,
             tables: vec![],
             smallest: vec![],
             biggest: vec![],
@@ -165,11 +161,8 @@ impl ColumnarFileBuilder {
         }
     }
 
-    pub fn add_table(&mut self, mut table: ColumnarTableBuilder) {
-        // Finish the pack to get the data in buffer.
-        table.finish_pack();
+    pub fn add_table(&mut self, table: ColumnarTableBuilder) {
         self.estimated_size += table.get_estimated_size();
-        self.estimated_kv_size += table.get_estimated_kv_size();
         self.tables.push(table);
     }
 
@@ -196,32 +189,35 @@ impl ColumnarFileBuilder {
         let (smallest, biggest) = self.build_smallest_biggest();
         self.smallest = smallest;
         self.biggest = biggest;
-        add_property(&mut property_buf, PROP_KEY_SMALLEST, &self.smallest);
-        add_property(&mut property_buf, PROP_KEY_BIGGEST, &self.biggest);
         add_property(
             &mut property_buf,
-            PROP_KEY_MAX_VERSION,
+            PROP_KEY_SMALLEST.as_bytes(),
+            &self.smallest,
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_BIGGEST.as_bytes(),
+            &self.biggest,
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_MAX_VERSION.as_bytes(),
             &max_version.to_le_bytes(),
         );
         if let Some(snap_version) = self.snap_version {
             add_property(
                 &mut property_buf,
-                PROP_KEY_SNAP_VERSION,
-                &snap_version.into_inner().to_le_bytes(),
+                PROP_KEY_SNAP_VERSION.as_bytes(),
+                &snap_version.to_le_bytes(),
             );
         }
         if let Some(encryption_key) = &self.encryption_key {
             add_property(
                 &mut property_buf,
-                PROP_KEY_ENCRYPTION_VER,
-                &encryption_key.current_ver.to_le_bytes(),
+                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                &encryption_key.encryption_header().to_le_bytes(),
             );
         }
-        add_property(
-            &mut property_buf,
-            PROP_KEY_ESTIMATED_KV_SIZE,
-            &self.estimated_kv_size.to_le_bytes(),
-        );
         let file_total_size = packs_total_size
             + index_total_size
             + property_buf.len()
@@ -280,7 +276,6 @@ impl ColumnarFileBuilder {
     pub(crate) fn reset(&mut self, id: u64) {
         self.file_id = id;
         self.estimated_size = 0;
-        self.estimated_kv_size = 0;
         self.tables.clear();
     }
 }
@@ -372,14 +367,6 @@ impl ColumnarTableBuilder {
         end_offset
     }
 
-    fn finish_pack(&mut self) {
-        self.handle_builder.finish_pack(None);
-        self.version_builder.finish_pack(None);
-        for col_builder in &mut self.column_builders {
-            col_builder.finish_pack(Some(&self.del_marks));
-        }
-    }
-
     fn finish_table(&mut self) {
         self.handle_builder.finish_pack(None);
         // handle index add the handle next to the max handle
@@ -407,7 +394,7 @@ impl ColumnarTableBuilder {
         }
         add_property(
             &mut self.properties,
-            PROP_KEY_MAX_VERSION,
+            PROP_KEY_MAX_VERSION.as_bytes(),
             &self.max_version.to_le_bytes(),
         );
     }
@@ -494,19 +481,6 @@ impl ColumnarTableBuilder {
         }
         estimated_size
     }
-
-    pub(crate) fn get_estimated_kv_size(&self) -> usize {
-        let mut estimated_kv_size =
-            self.handle_builder.estimated_kv_size + self.version_builder.estimated_kv_size;
-        for cb in &self.column_builders {
-            estimated_kv_size += cb.get_estimated_kv_size();
-        }
-        estimated_kv_size
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.handle_builder.row_count == 0
-    }
 }
 
 pub struct ColumnarColumnBuilder {
@@ -522,7 +496,6 @@ pub struct ColumnarColumnBuilder {
     compressed_buf: Vec<u8>,
     compressed_packs: Vec<Vec<u8>>,
     estimated_size: usize,
-    estimated_kv_size: usize,
 }
 
 #[derive(Default, Copy, Clone, Debug)]
@@ -562,7 +535,6 @@ impl ColumnarColumnBuilder {
             compressed_buf: vec![],
             compressed_packs: vec![],
             estimated_size: 0,
-            estimated_kv_size: 0,
         }
     }
 
@@ -709,7 +681,6 @@ impl ColumnarColumnBuilder {
     }
 
     fn compress_pack(&mut self) -> Vec<u8> {
-        self.estimated_kv_size += self.uncompressed_buf.len();
         compress_pack(&self.uncompressed_buf, &mut self.compressed_buf)
     }
 
@@ -819,10 +790,6 @@ impl ColumnarColumnBuilder {
             packs_data_size,
             index_size,
         }
-    }
-
-    pub(crate) fn get_estimated_kv_size(&self) -> usize {
-        self.estimated_kv_size
     }
 
     #[inline]

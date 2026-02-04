@@ -43,3 +43,18 @@ core.*
 
 # Ignore all logs
 *.log
+
+target/
+target-terminal/
+debug/
+build/
+.fingerprint/
+mypush
+.claude/
+.env
+.cursorignore
+mypush/
+
+# Local directory (symlink to ~/dev/cloud-storage-engine-local)
+local
+local/

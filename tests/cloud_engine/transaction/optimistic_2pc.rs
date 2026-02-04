@@ -3,7 +3,7 @@
 use std::{thread, time::Duration};
 
 use test_cloud_server::{
-    client::{ClusterClient, Error, MutateOptions, PrewriteExt, TxnMutations},
+    client::{ClusterClient, Error, TxnMutations},
     ServerCluster,
 };
 use txn_types::{LockType, TimeStamp, WriteType};
@@ -20,11 +20,7 @@ fn setup_initial_value(
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(key.to_vec(), value)];
     let commit_ts_init = client
-        .prewrite_and_commit(
-            init_mutations_vec,
-            MutateOptions::start_ts(start_ts_init),
-            PrewriteExt::default(),
-        )
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(client, key, start_ts_init, commit_ts_init, WriteType::Put);
     (start_ts_init, commit_ts_init)
@@ -36,6 +32,8 @@ fn test_opt_commit_single_new_key() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange
     let k1 = i_to_key(1);
@@ -46,7 +44,7 @@ fn test_opt_commit_single_new_key() {
     // Act
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+        .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
         .expect("Prewrite failed for T1");
 
     let commit_ts = client.get_ts();
@@ -75,6 +73,8 @@ fn test_opt_commit_single_existing_key_overwrite() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange: Key K1 already has V_old
     let k1 = i_to_key(21);
@@ -82,11 +82,7 @@ fn test_opt_commit_single_existing_key_overwrite() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(
-            init_mutations_vec,
-            MutateOptions::start_ts(start_ts_init),
-            PrewriteExt::default(),
-        )
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -104,7 +100,7 @@ fn test_opt_commit_single_existing_key_overwrite() {
     // Act: T1 prewrites and commits
     let t1_start_ts = client.get_ts();
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             t1_txn_muts.primary(),
             None,
             t1_txn_muts.clone(),
@@ -138,6 +134,8 @@ fn test_opt_commit_multi_key_same_region() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange
     let k1 = i_to_key(31);
@@ -158,7 +156,7 @@ fn test_opt_commit_multi_key_same_region() {
     // Act
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             txn_muts.primary(),
             Some(&secondaries_keys),
             txn_muts.clone(),
@@ -194,6 +192,8 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange
     let k1 = i_to_key(41);
@@ -204,7 +204,7 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
     let start_ts_other = client.get_ts();
     let muts_other = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v_other.clone())]);
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             muts_other.primary(),
             None,
             muts_other.clone(),
@@ -220,14 +220,16 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
         "T1 start_ts should be greater than T_other start_ts"
     );
     let muts1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1.clone())]);
-    let mut txn1 = client.begin_transaction(Some(start_ts1));
+
     // Act: T1 prewrites
-    let res = client.kv_prewrite_ext(
+    let res = client.kv_prewrite_with_retry_opt(
         muts1.primary(),
         None,
         muts1.clone(),
-        &mut txn1,
-        PrewriteExt::no_resolve_lock(),
+        start_ts1,
+        false,
+        3000,
+        TimeStamp::zero(),
     );
 
     // Assert
@@ -260,6 +262,8 @@ fn test_opt_write_conflict_during_prewrite_check() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange: K1 initial value V_old
     let k1 = i_to_key(51);
@@ -267,11 +271,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(
-            init_mutations_vec,
-            MutateOptions::start_ts(start_ts_init),
-            PrewriteExt::default(),
-        )
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -293,11 +293,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     );
     let muts_other_vec = vec![new_put_mutation(k1.clone(), v_t_other.clone())];
     let commit_ts_other = client
-        .prewrite_and_commit(
-            muts_other_vec,
-            MutateOptions::start_ts(start_ts_other),
-            PrewriteExt::default(),
-        )
+        .prewrite_and_commit(start_ts_other, &muts_other_vec, TimeStamp::zero())
         .expect("T_other prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -310,7 +306,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     // Act: T1 attempts to modify K1 to V_T1 and commit
     let v_t1 = i_to_val(511);
     let muts1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v_t1.clone())]);
-    let res = client.kv_prewrite(muts1.primary(), None, muts1.clone(), start_ts1);
+    let res = client.kv_prewrite_with_retry(muts1.primary(), None, muts1.clone(), start_ts1);
 
     // Assert: T1 prewrite should fail with WriteConflict error
     assert!(res.is_err(), "T1 prewrite should fail");
@@ -339,6 +335,8 @@ fn test_opt_rollback_explicitly_after_prewrite() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     let k1 = i_to_key(61);
     let v1_t1 = i_to_val(611);
@@ -347,7 +345,7 @@ fn test_opt_rollback_explicitly_after_prewrite() {
     let start_ts_t1 = client.get_ts();
     let muts_t1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1_t1.clone())]);
     client
-        .kv_prewrite(muts_t1.primary(), None, muts_t1.clone(), start_ts_t1)
+        .kv_prewrite_with_retry(muts_t1.primary(), None, muts_t1.clone(), start_ts_t1)
         .expect("T1 prewrite failed");
 
     // Verify K1 is locked by T1
@@ -381,6 +379,8 @@ fn test_opt_rollback_lock_cleaned_by_other_txn_access() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     // Arrange: Key K1 initially has value V_old
     let k1 = i_to_key(71);
@@ -392,18 +392,15 @@ fn test_opt_rollback_lock_cleaned_by_other_txn_access() {
     let v1_t1 = i_to_val(711);
     let start_ts_t1 = client.get_ts();
     let muts_t1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1_t1.clone())]);
-    let mut txn_t1 = client.begin_transaction(Some(start_ts_t1));
     client
-        .kv_prewrite_ext(
+        .kv_prewrite_with_retry_opt(
             muts_t1.primary(),
             None,
             muts_t1.clone(),
-            &mut txn_t1,
-            PrewriteExt {
-                resolve_lock: false,
-                lock_ttl: Duration::from_millis(1), // 1ms TTL
-                ..Default::default()
-            },
+            start_ts_t1,
+            false,
+            1, // 1ms TTL
+            TimeStamp::zero(),
         )
         .expect("T1 prewrite failed");
 

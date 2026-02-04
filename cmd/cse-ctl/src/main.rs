@@ -1,28 +1,27 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 #![feature(lazy_cell)]
-#![feature(path_file_prefix)]
 
 #[macro_use]
 extern crate serde_derive;
 
 mod archive;
 mod backup;
-mod check_columnar;
 mod check_table;
 mod common;
 mod dfsgc;
 mod http;
 mod mvcc;
+mod pack_backup;
 mod recovery;
 mod region;
 mod resolve_lock;
 mod restore;
-mod schema_file;
 mod sst;
 mod stats;
 mod test;
 mod txn_file;
 mod txn_log;
+mod unpack_backup;
 mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io, sync::LazyLock};
@@ -36,20 +35,20 @@ use slog::Drain;
 use crate::{
     archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
-    check_columnar::{execute_check_columnar, CheckColumnarArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
+    pack_backup::{execute_pack_backup, PackBackupArgs},
     recovery::{execute_recovery, RecoveryArgs},
     resolve_lock::{execute_resolve_lock, ResolveLockArgs},
     restore::{execute_restore_command, RestoreCommand},
-    schema_file::{execute_show_schema, ShowSchemaArgs},
     sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
     stats::{execute_stats, StatsArgs},
     test::{execute_test, TestArgs},
     txn_file::{execute_show_txn_chunk, ShowTxnChunkArgs},
     txn_log::{execute_show_txn_log, ShowTxnLogArgs},
+    unpack_backup::{execute_unpack_backup, UnpackBackupArgs},
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
     Commands::*,
 };
@@ -73,6 +72,12 @@ fn main() {
         }
         Archive(archive_args) => {
             execute_archive(archive_args);
+        }
+        PackBackup(pack_backup_args) => {
+            execute_pack_backup(pack_backup_args);
+        }
+        UnpackBackup(unpack_backup_args) => {
+            execute_unpack_backup(unpack_backup_args);
         }
         Stats(stats_arg) => {
             execute_stats(stats_arg);
@@ -98,9 +103,6 @@ fn main() {
         }
         Region(region_cmd) => {
             execute_region_command(region_cmd);
-        }
-        CheckColumnar(args) => {
-            execute_check_columnar(args);
         }
     }
 }
@@ -129,14 +131,8 @@ fn init_logger() {
 }
 
 fn init_logger_impl<W: 'static + io::Write + Send>(writer: W, level: slog::Level) {
-    let drain: Box<dyn slog::Drain<Ok = (), Err = std::io::Error> + Send> =
-        if atty::is(atty::Stream::Stdout) {
-            let dec = slog_term::TermDecorator::new().build();
-            Box::new(slog_term::CompactFormat::new(dec).build())
-        } else {
-            let dec = slog_term::PlainDecorator::new(writer);
-            Box::new(slog_term::CompactFormat::new(dec).build())
-        };
+    let decorator = slog_term::PlainDecorator::new(writer);
+    let drain = slog_term::CompactFormat::new(decorator).build();
     let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
     let logger = slog::Logger::root(drain, slog::o!());
     slog_global::set_global(logger);
@@ -167,14 +163,16 @@ pub enum Commands {
     Restore(RestoreCommand),
     /// Archive old backups.
     Archive(ArchiveArgs),
+    /// Pack backup files into a compact representation.
+    PackBackup(PackBackupArgs),
+    /// Unpack backup files from another cluster to the current cluster.
+    UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
     /// Resolve lock
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.
     CheckTable(CheckTableArgs),
-    /// CheckColumnar check columnar data consistency.
-    CheckColumnar(CheckColumnarArgs),
     /// Mvcc gets the mvcc information of given keys.
     Mvcc(MvccArgs),
     /// Show some information.
@@ -205,7 +203,6 @@ enum ShowCommands {
     Archive(ShowArchiveArgs),
     TxnChunk(ShowTxnChunkArgs),
     TxnLog(ShowTxnLogArgs),
-    Schema(ShowSchemaArgs),
 }
 
 fn execute_show(args: ShowArgs) {
@@ -229,8 +226,5 @@ fn execute_show(args: ShowArgs) {
             execute_show_txn_chunk(args);
         }
         ShowCommands::TxnLog(args) => execute_show_txn_log(args),
-        ShowCommands::Schema(args) => {
-            execute_show_schema(args);
-        }
     }
 }

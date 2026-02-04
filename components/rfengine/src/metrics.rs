@@ -7,27 +7,38 @@ use prometheus_static_metric::*;
 use crate::*;
 
 make_static_metric! {
-    pub label_enum LogQueueKind {
-        rewrite,
-        append,
+    pub struct ResourceUsageIntGaugeVec: IntGauge {
+        "type" => {
+            memory,
+            disk,
+        },
     }
 
-    pub struct LogQueueHistogramVec: Histogram {
-        "type" => LogQueueKind,
-    }
-
-    pub struct LogQueueCounterVec: IntCounter {
-        "type" => LogQueueKind,
-    }
-
-    pub struct LogQueueGaugeVec: IntGauge {
-        "type" => LogQueueKind,
-    }
+    pub struct EntriesCountIntGaugeVec: IntGauge {
+         "type" => {
+             memory,
+             offloaded,
+         },
+     }
 }
 
 pub fn flush_engine_properties(_engine: &RfEngine, _name: &str) {}
 
 lazy_static! {
+    pub static ref ENGINE_RESOUCE_USAGE: ResourceUsageIntGaugeVec = register_static_int_gauge_vec!(
+        ResourceUsageIntGaugeVec,
+        "raft_engine_resouce_usage_bytes",
+        "Total number of resource usage",
+        &["type"],
+    )
+    .unwrap();
+    pub static ref ENGINE_ENTRIES_COUNT: EntriesCountIntGaugeVec = register_static_int_gauge_vec!(
+         EntriesCountIntGaugeVec,
+         "raft_engine_total_entries_count",
+         "Total number of raft entries",
+         &["type"],
+     )
+    .unwrap();
     pub static ref ENGINE_PERSIST_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_persist_duration_seconds",
         "Bucketed histogram of Raft Engine persist duration",
@@ -37,6 +48,12 @@ lazy_static! {
     pub static ref ENGINE_ROTATE_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_rotate_duration_seconds",
         "Bucketed histogram of Raft Engine rotate duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_WAL_WRITE_THROTTLE_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "raft_engine_wal_write_throttle_duration_seconds",
+        "Bucketed histogram of Raft Engine wal write throttle duration",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
@@ -68,6 +85,16 @@ lazy_static! {
         "raft_engine_compact_wal_duration_seconds",
         "Bucketed histogram of Raft Engine compact WAL duration",
         exponential_buckets(0.0005, 1.8, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER: IntCounter = register_int_counter!(
+        "raft_engine_compact_cached_wal_skipped_counter",
+        "Counter of rfengine WAL caching for compact was skipped",
+    )
+    .unwrap();
+    pub static ref ENGINE_TOTAL_WALS_GAUGE: IntGauge = register_int_gauge!(
+        "raft_engine_total_wals_count",
+        "Total number of raft WAL logs"
     )
     .unwrap();
     pub static ref ENGINE_PENDING_COMPACTION_WALS_GAUGE: IntGauge = register_int_gauge!(
@@ -111,9 +138,31 @@ lazy_static! {
         "raft_engine_dfs_worker_healthy",
         "Status of healthy dfs worker",
     ).unwrap();
+    pub static ref RFENGINE_DFS_UPLOAD_BYTES: IntCounter = register_int_counter!(
+        "raft_engine_dfs_uploaded_bytes_total",
+        "Total number of bytes uploaded to DFS",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_REQUESTS: IntCounter = register_int_counter!(
+        "raft_engine_dfs_requests_total",
+        "Total number of requests to DFS",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_UPLOAD_BYTES_ACKED: IntCounter = register_int_counter!(
+        "raft_engine_dfs_uploaded_bytes_acked",
+        "Total number of bytes uploaded to DFS",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_REQUESTS_ACKED: IntCounter = register_int_counter!(
+        "raft_engine_dfs_requests_acked",
+        "Total number of requests to DFS",
+    ).unwrap();
+
     pub static ref RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE: IntGauge = register_int_gauge!(
         "raft_engine_double_write_healthy",
         "Status of healthy wal double write",
+    )
+    .unwrap();
+    pub static ref RFENGINE_DFS_RUNNING_UPLOADS: IntGauge = register_int_gauge!(
+        "raft_engine_dfs_running_uploads",
+        "Number of running uploads to DFS",
     )
     .unwrap();
 }

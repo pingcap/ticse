@@ -58,6 +58,7 @@ pub fn create_raft_storage<
     engine: RaftKv<EK, S>,
     cfg: &StorageConfig,
     read_pool: ReadPoolHandle,
+    scheduler_pool: crate::storage::txn::SchedulerPool,
     lock_mgr: LM,
     concurrency_manager: ConcurrencyManager,
     dynamic_configs: StorageDynamicConfigs,
@@ -76,6 +77,7 @@ where
         engine,
         cfg,
         read_pool,
+        scheduler_pool,
         lock_mgr,
         concurrency_manager,
         dynamic_configs,
@@ -149,7 +151,7 @@ where
             }
         }
         if store.get_version().is_empty() {
-            store.set_version(env!("CARGO_PKG_VERSION").to_string());
+            store.set_version(crate::tikv_build_version().to_string());
         }
 
         if let Ok(path) = std::env::current_exe() {

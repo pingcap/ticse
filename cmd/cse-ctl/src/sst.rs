@@ -51,7 +51,15 @@ pub(crate) fn get_file_data_from_local(local: &Path) -> bytes::Bytes {
 }
 
 fn get_file_data_from_dfs(id: u64, config: ShowSstConfig) -> bytes::Bytes {
-    let s3fs = S3Fs::new_from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
+
     let runtime = s3fs.get_runtime();
     runtime
         .block_on(s3fs.read_file(id, Options::default().with_type(FileType::Sst)))
@@ -138,7 +146,7 @@ pub(crate) fn print_l0_table(l0: &L0Table) {
     println!("  tombs: {}", l0.tombs());
     println!("  entries_write_cf: {}", l0.entries_write_cf());
     println!("  kv_size: {}", l0.kv_size());
-    println!("  version: {}", l0.snap_version());
+    println!("  version: {}", l0.version());
     println!(
         "  smallest: {}",
         log_wrappers::hex_encode_upper(l0.smallest().deref())
@@ -173,6 +181,7 @@ pub(crate) fn print_blob_table(blob: &BlobTable) {
     );
     println!("  total_blob_size: {}", blob.total_blob_size());
     println!("  compression_tp: {}", blob.compression_tp());
+    println!("  compression_lvl: {}", blob.compression_lvl());
     println!("  min_blob_size: {}", blob.min_blob_size());
 }
 

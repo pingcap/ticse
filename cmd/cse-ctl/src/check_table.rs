@@ -16,7 +16,7 @@ use clap::Args;
 use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
-    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs::{DFSConfig, Dfs, S3Fs},
     table::sstable::BlockCache,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
@@ -127,15 +127,21 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let config = CheckTableConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new_from_config(dfs_cfg));
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_cfg.prefix,
+        dfs_cfg.s3_endpoint,
+        dfs_cfg.s3_key_id,
+        dfs_cfg.s3_secret_key,
+        dfs_cfg.s3_region,
+        dfs_cfg.s3_bucket,
+    ));
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
     let txn_chunk_manager = TxnChunkManager::new(
-        vec![],
+        None,
         s3fs.clone(),
         BlockCache::None,
-        None,
         with_pool_size(TXN_CHUNK_WORKER_POOL_SIZE),
         TxnChunkManagerConfig::default(),
     );
@@ -185,6 +191,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         false,
         None,
         true,
+        None,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {
@@ -200,7 +207,6 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         let lock_resolver = LockResolver::new(
             cluster.tag(),
             cluster.get_kvengine(),
-            cluster_backup.backup_ts,
             RESOLVE_LOCKS_BATCH_SIZE,
             cluster.get_shard_meta_getter(),
         );
@@ -213,11 +219,12 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
                 );
             });
         info!(
-            "{} resolve {} locks / {} lock_txn_files of shards {:?}",
+            "{} resolve {} locks / {} lock_txn_files of shards {:?}, resolved ts {:?}",
             cluster.tag(),
             resolved_locks.total_normal_locks_cnt,
             resolved_locks.total_lock_txn_files_cnt,
-            resolved_locks.resolved_shards
+            resolved_locks.resolved_shards,
+            resolved_locks.resolved_ts
         );
 
         let kv = cluster.get_kvengine();
@@ -561,14 +568,12 @@ impl BackupReader {
             dfs: s3fs as _,
             master_key,
             block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024),
+            encryption_key_manager: kv.get_encryption_key_manager(),
         };
         Self {
             ts,

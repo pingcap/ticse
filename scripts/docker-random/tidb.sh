@@ -7,7 +7,6 @@
 set -euo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
-LOGDIR="/data/nvme0n1/$LOGNAME/random"
 CONCURRENCY=4
 CPU=4
 MEMORY=8g
@@ -19,7 +18,6 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo "OPTIONS:"
     echo "  --work-dir DIR                  Set the work directory"
-    echo "  --log-dir DIR                   Set the log directory"
     echo "  --concurrency NUM               Set the concurrency"
     echo "  --cpu NUM                       Set the CPU"
     echo "  --memory NUM                    Set the memory"
@@ -33,10 +31,6 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --work-dir)
         WORKDIR="$2"
-        shift
-        ;;
-    --log-dir)
-        LOGDIR="$2"
         shift
         ;;
     --concurrency)
@@ -88,12 +82,11 @@ cd "$CWD" || exit 1
 
 if [ "$GIT_UPDATE" -eq 1 ]; then
     git pull
-    git merge origin/cloud-engine --signoff --no-edit
+    git merge origin/dedicated --signoff --no-edit
 fi
 ./make-bin.sh "$MAKE_BIN_ARGS"
 
 mkdir -p "$WORKDIR"
-mkdir -p "$LOGDIR"
 export CONCURRENCY
 export CPU
 export MEMORY
@@ -102,7 +95,7 @@ declare -a RUN_ARGS
 RUN_ARGS=(
     "--test" "with_tidb"
     "--path-with-suffix"
-    "--log-path" "$LOGDIR/tidb-logs"
+    "--log-path" "$WORKDIR/tidb-logs"
     "--tmp-path" "$WORKDIR/tidb-tmp"
 )
 

@@ -1,33 +1,24 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(option_get_or_insert_default)]
-
 mod apply_observer;
-mod delegate;
 mod error;
 mod kube;
 mod provisioned;
 mod scheduler;
-mod ticdc_util;
-mod util;
-mod wal;
 mod worker;
 
-use std::{
-    collections::{HashMap, HashMap as StdHashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::ApiV2;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
-use cdc::{Conn, ConnId, MemoryQuota};
+use cdc::{Conn, ConnId};
 pub use error::{Error, Result};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{table::SnapVersion, Shard, ShardMeta, WRITE_CF};
+use kvengine::{Shard, WRITE_CF};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -43,16 +34,14 @@ use kvproto::{
 };
 use merged_engine::MergedEngineConfig;
 use pd_client::{PdClient, RpcClient};
-#[cfg(feature = "testexport")]
-pub use provisioned::local_provider::LocalProvider;
+pub use provisioned::LocalProvider;
+use resolved_ts::Resolver;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
-use tikv_util::{config::ReadableDuration, error, info, warn};
+use tikv_util::{config::ReadableDuration, error, info, memory::MemoryQuota, warn};
 use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
-
-use crate::delegate::RequestId;
 
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 
@@ -70,9 +59,6 @@ pub struct ReplicationWorkerConfig {
     pub cdc_sts_name: String,
     pub namespace: String,
 
-    /// The interval to sync changes from WAL.
-    pub sync_interval: ReadableDuration,
-
     pub report_region_interval: ReadableDuration,
     pub merged_engine: MergedEngineConfig,
 }
@@ -86,7 +72,6 @@ impl Default for ReplicationWorkerConfig {
             pd_sts_name: "".to_string(),
             cdc_sts_name: "".to_string(),
             namespace: "".to_string(),
-            sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             merged_engine: Default::default(),
         }
@@ -147,6 +132,8 @@ pub trait KeyspaceService: Send {
     fn get_states_mut(&mut self) -> &mut KeyspaceStates;
 
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
+
+    fn get_resolver(&mut self) -> &mut Resolver;
 }
 
 pub enum CdcMsg {
@@ -156,14 +143,10 @@ pub enum CdcMsg {
         cdc_addr: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
-    LoadKeyspaceShards {
+    AddKeyspaceResult {
         keyspace_id: u32,
-        task_service: Box<dyn KeyspaceService>,
+        result: Result<Box<dyn KeyspaceService>>,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
-    },
-    LoadKeyspaceShardMetas {
-        keyspace_id: u32,
-        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
     },
     NewTask {
         keyspace_id: u32,
@@ -177,14 +160,11 @@ pub enum CdcMsg {
         conn_id: ConnId,
     },
     RegisterResult {
+        keyspace_id: u32,
         event: cdcpb::Event,
+        tracked_locks: Vec<(Vec<u8>, TimeStamp)>,
         conn_id: ConnId,
         initialized: bool,
-    },
-    ScanLocksResult {
-        region_id: u64,
-        locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
-        snap_version: SnapVersion,
     },
     Applied {
         region_id: u64,
@@ -195,10 +175,10 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
-    Deregister(Deregister),
+    Deregister(ConnId),
     RemoveTask {
         keyspace_id: u32,
-        changefeed_id: String,
+        change_feed_id: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     RemoveKeyspace {
@@ -211,24 +191,11 @@ pub enum CdcMsg {
     Stop,
 }
 
-pub enum Deregister {
-    Conn(ConnId),
-    Request {
-        conn_id: ConnId,
-        request_id: RequestId,
-    },
-    Region {
-        conn_id: ConnId,
-        request_id: RequestId,
-        region_id: u64,
-    },
-}
-
 #[derive(Clone)]
 struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
-    memory_quota: MemoryQuota,
+    memory_quota: Arc<MemoryQuota>,
 }
 
 impl ReplicationService {
@@ -236,7 +203,7 @@ impl ReplicationService {
         Self {
             kv,
             scheduler,
-            memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
+            memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
         }
     }
 
@@ -253,21 +220,27 @@ impl ReplicationService {
 
 static CDC_CHANNEL_CAPACITY: usize = 128;
 
-impl ReplicationService {
-    fn handle_event_feed(
+impl ChangeData for ReplicationService {
+    fn event_feed(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        sink: DuplexSink<ChangeDataEvent>,
+    ) {
+        self.event_feed_v2(ctx, stream, sink);
+    }
+
+    fn event_feed_v2(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
         mut sink: DuplexSink<ChangeDataEvent>,
-        _event_feed_v2: bool,
     ) {
-        // TODO: parse header for event_feed_v2.
-
+        let conn_id = ConnId::new();
         let (event_sink, mut event_drain) =
-            cdc::channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
+            cdc::channel(conn_id, CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
-        let conn = Conn::new(event_sink, peer);
-        let conn_id = conn.get_id();
+        let conn = Conn::new(conn_id, event_sink, peer);
 
         if let Err(status) = self.scheduler.send(CdcMsg::OpenConn(conn)).map_err(|e| {
             RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{:?}", e))
@@ -283,8 +256,14 @@ impl ReplicationService {
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
             info!("got event feed request {:?}", request);
-            let ret = Self::handle_request(&scheduler, request, conn_id)
-                .map_err(|rpc_status| grpcio::Error::RpcFailure(rpc_status));
+            let ret = scheduler
+                .send(CdcMsg::Register { request, conn_id })
+                .map_err(|e| {
+                    grpcio::Error::RpcFailure(RpcStatus::with_message(
+                        RpcStatusCode::INVALID_ARGUMENT,
+                        format!("{:?}", e),
+                    ))
+                });
             future::ready(ret)
         });
 
@@ -293,15 +272,15 @@ impl ReplicationService {
         ctx.spawn(async move {
             let res = recv_req.await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
-                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
+                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
             match res {
                 Ok(()) => {
-                    info!("cdc receive closed"; "downstream" => peer, "conn" => ?conn_id);
+                    info!("cdc receive closed"; "downstream" => peer, "conn_id" => ?conn_id);
                 }
                 Err(e) => {
-                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
+                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
                 }
             }
         });
@@ -310,83 +289,22 @@ impl ReplicationService {
         let scheduler = self.scheduler.clone();
 
         ctx.spawn(async move {
-            let res = event_drain.forward(&mut sink).await;
+            let res = event_drain.forward(&mut sink, None).await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
-                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
+                error!("cdc deregister failed"; "error" => ?e);
             }
             match res {
                 Ok(_s) => {
-                    info!("cdc send closed"; "downstream" => peer, "conn" => ?conn_id);
+                    info!("cdc send closed"; "downstream" => peer, "conn_id" => ?conn_id);
                     let _ = sink.close().await;
                 }
                 Err(e) => {
-                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
+                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
                 }
             }
         });
-        info!("cdc event feed started"; "conn" => ?conn_id);
-    }
-
-    fn handle_request(
-        scheduler: &tikv_util::mpsc::Sender<CdcMsg>,
-        request: ChangeDataRequest,
-        conn_id: ConnId,
-    ) -> std::result::Result<(), RpcStatus> {
-        match request.request {
-            None | Some(cdcpb::ChangeDataRequest_oneof_request::Register(_)) => scheduler
-                .send(CdcMsg::Register { request, conn_id })
-                .map_err(|e| {
-                    RpcStatus::with_message(
-                        RpcStatusCode::RESOURCE_EXHAUSTED,
-                        format!("replication worker is busy: {:?}", e),
-                    )
-                }),
-            Some(cdcpb::ChangeDataRequest_oneof_request::Deregister(_)) => {
-                let deregister = if request.region_id == 0 {
-                    Deregister::Request {
-                        conn_id,
-                        request_id: request.request_id.into(),
-                    }
-                } else {
-                    Deregister::Region {
-                        conn_id,
-                        request_id: request.request_id.into(),
-                        region_id: request.region_id,
-                    }
-                };
-                scheduler.send(CdcMsg::Deregister(deregister)).map_err(|e| {
-                    RpcStatus::with_message(
-                        RpcStatusCode::RESOURCE_EXHAUSTED,
-                        format!("replication worker is busy: {:?}", e),
-                    )
-                })
-            }
-            _ => Err(RpcStatus::with_message(
-                RpcStatusCode::INVALID_ARGUMENT,
-                format!("request not supported: {:?}", request),
-            )),
-        }
-    }
-}
-
-impl ChangeData for ReplicationService {
-    fn event_feed(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<ChangeDataRequest>,
-        sink: DuplexSink<ChangeDataEvent>,
-    ) {
-        self.handle_event_feed(ctx, stream, sink, false);
-    }
-
-    fn event_feed_v2(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<ChangeDataRequest>,
-        sink: DuplexSink<ChangeDataEvent>,
-    ) {
-        self.handle_event_feed(ctx, stream, sink, true);
+        info!("cdc event feed started");
     }
 }
 

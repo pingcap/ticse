@@ -14,6 +14,8 @@ fn flush_then_check<T: Simulator>(cluster: &mut Cluster<T>, interval: u64, _writ
     flush(cluster);
     // Wait for compaction.
     sleep_ms(interval * 2);
+
+    // TODO: fix me.
     // for engines in cluster.engines.values() {
     //     let compact_write_bytes = engines
     //         .kv

@@ -2,14 +2,11 @@
 
 use std::{
     cmp::Ordering,
-    fmt,
-    fmt::{Debug, Display, Formatter},
+    fmt::{Debug, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
-    path::PathBuf,
     ptr, result, slice,
-    sync::{atomic, atomic::AtomicU64},
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
@@ -259,20 +256,35 @@ unsafe impl Send for Value {}
 // Value is a short life struct used to pass value across iterators.
 // It is valid until iterator call next or next_version.
 // As long as the value is never escaped, there will be no dangling pointer.
+//
+// The Value format is as follows:
+// | meta   | user_meta_len | version |      user_meta      |     value       |
+// | 1 byte |    1 byte     | 8 bytes | user_meta_len bytes | value_len bytes |
 #[derive(Debug, Copy, Clone)]
 pub struct Value {
-    /// Points to start of user_meta_len at offset VALUE_VERSION_OFF +
+    /// Points to start of user_meta at offset VALUE_VERSION_OFF +
     /// serialized(version).
     ptr: *const u8,
-    /// Bit flags
+    /// Bit flags representing the state of the value.
+    ///
+    /// Each bit in the `meta` field indicates a specific property:
+    /// - Bit 1 (BIT_DELETE): Value has been marked for deletion.
+    /// - Bit 2 (BIT_HAS_OLD_VERSION): Value has an old version available.
+    /// - Bit 3 (BIT_BLOB_REF): Value is a reference to a blob (set if
+    ///   `blob_ptr` points to a `BlobRef`).
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
-    /// Length of the data.
+    /// Length of the **value** part (does not include user_meta)
     len: u32,
     /// The row version
     pub version: u64,
 
+    /// Pointer to blob data, which can represent two states:
+    /// 1. If `BIT_BLOB_REF` is set, this pointer points to a `BlobRef`,
+    ///    indicating that the value is a reference to external blob data.
+    /// 2. If `BIT_BLOB_REF` is not set, this pointer points to the actual blob
+    ///    data stored in memory.
     blob_ptr: *const u8,
 }
 
@@ -288,55 +300,16 @@ impl Value {
         }
     }
 
-    fn encode_preamble(buf: &mut [u8], meta: u8, version: u64, user_meta: &[u8]) -> usize {
-        buf[0] = meta;
-        buf[1] = user_meta.len() as u8;
-        let mut offset = VALUE_VERSION_OFF;
-        offset += Version::serialize(&mut buf[offset..], version);
-        if !user_meta.is_empty() {
-            buf[offset..offset + user_meta.len()].copy_from_slice(user_meta);
-        }
-        offset + user_meta.len()
-    }
+    #[cfg(test)]
+    pub fn new_with_version(data: &[u8], version: u64) -> Self {
+        let len = data.len() as u32;
+        let ptr = data.as_ptr();
 
-    pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
-        assert!(!is_blob_ref(meta));
-        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
-        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta);
-        let buf_slice = buf.as_mut_slice();
-        buf_slice[offset..offset + val.len()].copy_from_slice(val);
-        buf
-    }
-
-    /// Encode the contents in buf.
-    pub(crate) fn encode(&self, buf: &mut [u8]) {
-        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
-        unsafe {
-            ptr::copy(
-                self.ptr.add(self.user_meta_len()),
-                buf[offset..].as_mut_ptr(),
-                self.value_len(),
-            );
-        }
-    }
-
-    pub fn encode_with_blob_ref(&self, buf: &mut [u8], blob_ref: BlobRef) {
-        assert!(self.is_blob_ref());
-        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
-        blob_ref.serialize(&mut buf[offset..offset + size_of::<BlobRef>()]);
-    }
-
-    pub fn decode(buf: &[u8]) -> Self {
-        let meta = buf[0];
-        let user_meta_len = buf[1];
-        let mut offset = VALUE_VERSION_OFF;
-        let version = Version::deserialize(&buf[offset..]);
-        offset += VALUE_VERSION_LEN;
-        Self {
-            ptr: buf[offset..].as_ptr(),
-            meta,
-            user_meta_len,
-            len: (buf.len() - offset - user_meta_len as usize) as u32,
+        Value {
+            ptr,
+            meta: 0,
+            user_meta_len: 0,
+            len,
             version,
             blob_ptr: ptr::null(),
         }
@@ -371,8 +344,67 @@ impl Value {
         }
     }
 
+    fn encode_preamble(buf: &mut [u8], meta: u8, version: u64, user_meta: &[u8]) -> usize {
+        buf[0] = meta;
+        buf[1] = user_meta.len() as u8;
+        let mut offset = VALUE_VERSION_OFF;
+        offset += Version::serialize(&mut buf[offset..], version);
+        if !user_meta.is_empty() {
+            buf[offset..offset + user_meta.len()].copy_from_slice(user_meta);
+        }
+        offset + user_meta.len()
+    }
+
+    pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
+        assert!(!is_blob_ref(meta));
+        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
+        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta);
+        let buf_slice = buf.as_mut_slice();
+        buf_slice[offset..offset + val.len()].copy_from_slice(val);
+        buf
+    }
+
+    /// Encode the contents in buf.
+    pub(crate) fn encode(&self, buf: &mut [u8]) {
+        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        if self.is_value_empty() {
+            return;
+        }
+        debug_assert!(!self.ptr.is_null(),);
+        // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
+        unsafe {
+            ptr::copy(
+                self.ptr.add(self.user_meta_len()),
+                buf[offset..].as_mut_ptr(),
+                self.value_len(),
+            );
+        }
+    }
+
+    pub fn encode_with_blob_ref(&self, buf: &mut [u8], blob_ref: BlobRef) {
+        assert!(self.is_blob_ref());
+        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        blob_ref.serialize(&mut buf[offset..offset + size_of::<BlobRef>()]);
+    }
+
+    pub fn decode(buf: &[u8]) -> Self {
+        let meta = buf[0];
+        let user_meta_len = buf[1];
+        let mut offset = VALUE_VERSION_OFF;
+        let version = Version::deserialize(&buf[offset..]);
+        offset += VALUE_VERSION_LEN;
+        Self {
+            ptr: buf[offset..].as_ptr(),
+            meta,
+            user_meta_len,
+            len: (buf.len() - offset - user_meta_len as usize) as u32,
+            version,
+            blob_ptr: ptr::null(),
+        }
+    }
+
     #[inline(always)]
-    pub fn set_blob_ref(&mut self) {
+    pub(crate) fn set_blob_ref(&mut self) {
         assert!(!self.is_blob_ref());
         self.meta |= BIT_BLOB_REF;
     }
@@ -409,6 +441,19 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
+        // We check with user_meta_len() instead of is_value_empty(), because there are
+        // cases (e.g., pessimistic lock kvs) where user_meta is non-empty
+        // but value itself is empty.
+        if self.user_meta_len() == 0 {
+            return &[];
+        }
+        // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
+        // behavior that the first parameter of slice::from_raw_parts is a null ptr, we
+        // use a debug_assert! to make this case testable. Without it, the code might
+        // passes the test because undefine behavior deos not always causing an
+        // error.
+        debug_assert!(!self.ptr.is_null());
+        // SAFETY: len > 0 and ptr is non-null and points to user_meta start.
         unsafe { slice::from_raw_parts::<u8>(self.ptr, self.user_meta_len()) }
     }
 
@@ -514,6 +559,8 @@ pub enum Error {
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
+    #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
+    OutOfOrder(Vec<u8>, Vec<u8>),
     #[error("{0}")]
     Other(String),
 }
@@ -996,96 +1043,244 @@ impl std::fmt::Debug for DumpKv {
     }
 }
 
-/// SnapVersion is calculated from (base_version + write_sequence), it is used
-/// as the version of L0 table, columnar table and vector index file.
-#[derive(
-    Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
-)]
-#[repr(transparent)]
-pub struct SnapVersion(u64);
-
-impl From<u64> for SnapVersion {
-    fn from(v: u64) -> Self {
-        SnapVersion(v)
-    }
-}
-
-impl SnapVersion {
-    pub const fn zero() -> SnapVersion {
-        SnapVersion(0)
-    }
-
-    pub const fn new(base_version: u64, data_sequence: u64) -> SnapVersion {
-        SnapVersion(base_version + data_sequence)
-    }
-
-    pub fn into_inner(self) -> u64 {
-        self.0
-    }
-
-    pub fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn is_not_zero(self) -> bool {
-        self.0 != 0
-    }
-}
-
-impl Display for SnapVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl slog::Value for SnapVersion {
-    fn serialize(
-        &self,
-        record: &slog::Record<'_>,
-        key: slog::Key,
-        serializer: &mut dyn slog::Serializer,
-    ) -> slog::Result {
-        slog::Value::serialize(&self.0, record, key, serializer)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct AtomicSnapVersion(AtomicU64);
-
-impl AtomicSnapVersion {
-    pub fn new(v: SnapVersion) -> Self {
-        Self(AtomicU64::new(v.0))
-    }
-
-    pub fn load(&self) -> SnapVersion {
-        self.0.load(atomic::Ordering::Acquire).into()
-    }
-
-    pub fn store(&self, v: SnapVersion) {
-        self.0.store(v.into_inner(), atomic::Ordering::Release);
-    }
-
-    pub fn compare_exchange(&self, current: SnapVersion, new: SnapVersion) -> bool {
-        self.0
-            .compare_exchange(
-                current.into_inner(),
-                new.into_inner(),
-                atomic::Ordering::SeqCst,
-                atomic::Ordering::SeqCst,
-            )
-            .is_ok()
-    }
-}
-
-/// get_local_dir returns the local dir for the given file id.
-pub fn get_local_dir(dirs: &[PathBuf], file_id: u64) -> &PathBuf {
-    let idx = farmhash::fingerprint64(&file_id.to_le_bytes()) as usize;
-    &dirs[idx % dirs.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_value_new() {
+        let value = Value::new(); // Create a new Value instance
+
+        // Assert the fields
+        assert_eq!(value.meta, 0); // Meta should be default (0)
+        assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
+        assert_eq!(value.len, 0); // Length should be 0
+        assert_eq!(value.version, 0); // Version should be default (0)
+        assert!(value.ptr.is_null()); // Pointer should be null
+        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+        assert!(value.is_empty()); // Value should be empty
+    }
+
+    #[test]
+    fn test_value_new_with_version() {
+        let value = Value::new_with_version(b"test_value", 100);
+        assert_eq!(value.version, 100);
+        assert_eq!(value.value_len(), 10); // Length of "test_value"
+        assert!(!value.is_empty());
+    }
+
+    #[test]
+    fn test_value_new_with_meta_and_version() {
+        let user_meta = b"meta_data";
+        let meta = BIT_DELETE; // Example meta flag
+        let value = Value::new_with_meta_version(meta, 100, user_meta.len() as u8, user_meta);
+
+        // Assert the fields
+        assert_eq!(value.version, 100);
+        assert_eq!(value.user_meta_len, user_meta.len() as u8); // Length of user_meta
+        assert_eq!(value.meta, meta); // Check the meta field
+        assert_eq!(value.value_len(), 0); // Length of value should be 0 since we didn't set it
+        assert!(!value.is_empty());
+    }
+
+    #[test]
+    fn test_value_new_tombstone() {
+        let version = 100; // Example version
+        let value = Value::new_tombstone(version); // Create a new tombstone Value instance
+
+        // Assert the fields
+        assert_eq!(value.meta, BIT_DELETE); // Meta should indicate deletion
+        assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
+        assert_eq!(value.len, 0); // Length should be 0
+        assert_eq!(value.version, version); // Version should be the one provided
+        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+    }
+
+    #[test]
+    fn test_value_is_deleted() {
+        let mut value = Value::new_with_version(b"", 100);
+        value.meta |= BIT_DELETE; // Mark as deleted
+        assert!(value.is_deleted());
+    }
+
+    #[test]
+    fn test_value_is_blob_ref() {
+        let mut value = Value::new_with_version(b"", 100);
+        value.set_blob_ref(); // Set as blob reference
+        assert!(value.is_blob_ref());
+    }
+
+    #[test]
+    fn test_value_encoded_size() {
+        let user_meta = b"user_meta"; // Example user metadata
+        let data = b"test_value"; // Actual value
+
+        // Create a combined data buffer that includes user_meta and data
+        let combined_data = [&user_meta[..], &data[..]].concat();
+
+        // Create a Value instance with user metadata
+        let value = Value::new_with_meta_version(
+            1,                        // Meta (set to 1 to indicate some state)
+            100,                      // Version
+            user_meta.len() as u8,    // Length of user metadata
+            combined_data.as_slice(), // Combined data
+        );
+
+        // Calculate the expected encoded size
+        let expected_size = 1 + 1 + VALUE_VERSION_LEN + user_meta.len() + data.len(); // Meta + user_meta_len + version + user_meta + value
+
+        // Assert the encoded size
+        assert_eq!(value.encoded_size(), expected_size); // Check the encoded size
+    }
+
+    #[test]
+    fn test_encode_buf() {
+        let meta: u8 = 1; // Example meta value
+        let user_meta = b"user_meta"; // Example user metadata
+        let version: u64 = 100; // Example version
+        let value = b"test_value"; // Actual value
+
+        // Call the encode_buf function
+        let encoded = Value::encode_buf(meta, user_meta, version, value);
+
+        // Calculate the expected size
+        let expected_size = 1 + 1 + VALUE_VERSION_LEN + user_meta.len() + value.len(); // Meta + user_meta_len + version + user_meta + value
+
+        // Assert the encoded size
+        assert_eq!(encoded.len(), expected_size);
+
+        // Verify the encoded data
+        assert_eq!(encoded[0], meta); // Check meta
+        assert_eq!(encoded[1], user_meta.len() as u8); // Check user metadata length
+
+        let version_from_encoded = LittleEndian::read_u64(
+            &encoded[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN],
+        );
+        assert_eq!(version_from_encoded, version); // Check version
+
+        // Check user metadata
+        assert_eq!(
+            &encoded[VALUE_VERSION_OFF + VALUE_VERSION_LEN
+                ..VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len()],
+            user_meta
+        );
+
+        // Check value data
+        assert_eq!(
+            &encoded[VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len()..],
+            value
+        );
+    }
+
+    #[test]
+    fn test_value_encode() {
+        let user_meta = b"user_meta"; // Example user metadata
+        let data = b"test_value";
+        let combined_data = [&user_meta[..], &data[..]].concat();
+        let value = Value::new_with_meta_version(
+            1,                     // Meta
+            100,                   // Version
+            user_meta.len() as u8, // Length of user metadata
+            combined_data.as_slice(),
+        );
+
+        let mut buf = vec![0; value.encoded_size()];
+        value.encode(&mut buf);
+
+        // Verify the encoded data
+        assert_eq!(buf[0], 1); // Meta
+        assert_eq!(buf[1], user_meta.len() as u8); // User metadata length
+        let version =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(version, 100); // Compare the extracted version with 100
+        assert_eq!(
+            &buf[VALUE_VERSION_OFF + VALUE_VERSION_LEN
+                ..VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len()],
+            user_meta
+        ); // User metadata
+        assert_eq!(
+            &buf[VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len()..],
+            b"test_value"
+        ); // Value data
+    }
+
+    #[test]
+    fn test_value_decode() {
+        let user_meta = b"user_meta"; // Example user metadata
+        let data = b"test_value"; // Actual value
+
+        // Create a buffer with enough space for meta, user_meta_len, version, and value
+        let mut buf = vec![0; 29];
+        buf[0] = 1; // Meta
+        buf[1] = user_meta.len() as u8; // User meta length
+        LittleEndian::write_u64(&mut buf[VALUE_VERSION_OFF..], 100); // Version
+        let user_meta_start = VALUE_VERSION_OFF + VALUE_VERSION_LEN;
+        buf[user_meta_start..user_meta_start + user_meta.len()].copy_from_slice(user_meta); // User metadata
+        let value_start = user_meta_start + user_meta.len();
+        buf[value_start..value_start + data.len()].copy_from_slice(data); // Value data
+
+        // Decode the value from the buffer
+        let value = Value::decode(&buf);
+
+        // Assert the fields
+        assert_eq!(value.meta, 1); // Check the meta field
+        assert_eq!(value.user_meta_len, user_meta.len() as u8); // Length of user_meta
+        assert_eq!(value.version, 100);
+        assert_eq!(value.user_meta(), user_meta); // Check user metadata
+        assert_eq!(value.get_value(), data); // Check the actual value
+    }
+
+    #[test]
+    fn test_value_encode_with_blob_ref() {
+        let mut value = Value::new_with_version(b"test_value", 100);
+        value.set_blob_ref(); // Set as blob reference
+        let mut buf = vec![0; value.encoded_size_with_blob_ref()];
+        value.encode_with_blob_ref(
+            &mut buf,
+            BlobRef {
+                fid: 42,
+                offset: 100,
+                len: 100,
+                original_len: 100,
+            },
+        );
+
+        // Verify the encoded data
+        assert_eq!(buf[0], 4); // Meta with blob ref
+        assert_eq!(buf[1], 0); // User meta length
+        let version =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(version, 100); // Compare the extracted version with 100
+        // Check blob reference data
+        let blob_ref = BlobRef::deserialize(&buf[VALUE_VERSION_OFF + VALUE_VERSION_LEN..]);
+        assert_eq!(blob_ref.fid, 42);
+        assert_eq!(blob_ref.offset, 100);
+        assert_eq!(blob_ref.len, 100);
+        assert_eq!(blob_ref.original_len, 100);
+    }
+
+    #[test]
+    fn test_value_get_blob_ref() {
+        let mut value = Value::new_with_version(b"", 100);
+        value.set_blob_ref(); // Set as blob reference
+        let buf = vec![0; 100];
+        value.fill_in_blob(&buf);
+        assert!(!value.is_blob_ref());
+    }
+
+    #[test]
+    fn test_get_version() {
+        // Prepare a buffer with a known version
+        let version_value: u64 = 12345;
+        let mut buf = vec![0; VALUE_VERSION_LEN];
+        LittleEndian::write_u64(&mut buf, version_value); // Write the version into the buffer
+
+        // Call the get_version function
+        let version = Value::get_version(&buf);
+
+        // Assert that the retrieved version matches the expected value
+        assert_eq!(version, version_value);
+    }
 
     #[test]
     fn test_data_bound_overlap() {
@@ -1231,5 +1426,93 @@ mod tests {
 
         let owned_inner_key = OwnedInnerKey::new_end_key(bytes::Bytes::from(keyspace_end_key));
         assert_eq!(GLOBAL_SHARD_END_KEY, owned_inner_key.as_ref().deref());
+    }
+
+    #[test]
+    fn test_encode_ptr_cases() {
+        // Case 1: ptr is tombstone case, value_len == 0
+        let tombstone = Value::new_tombstone(123);
+        assert_eq!(tombstone.value_len(), 0);
+        let mut buf = vec![0; tombstone.encoded_size()];
+        tombstone.encode(&mut buf);
+        // Only preamble should be written: meta, user_meta_len=0, version
+        assert_eq!(buf[0], BIT_DELETE);
+        assert_eq!(buf[1], 0);
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 123);
+
+        // Case 2: ptr is non-null, value_len > 0 → encode copies value bytes
+        let user_meta = b"m"; // 1 byte user meta
+        let val = b"abc";
+        let combined = [&user_meta[..], &val[..]].concat();
+        let v = Value::new_with_meta_version(0, 7, user_meta.len() as u8, combined.as_slice());
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), val.len());
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Compare with reference encoding
+        let expected = Value::encode_buf(0, user_meta, 7, val);
+        assert_eq!(buf, expected);
+
+        // Case 3: ptr is non-null, value_len == 0 → only preamble is written
+        let only_meta = b"meta";
+        let v = Value::new_with_meta_version(0, 9, only_meta.len() as u8, only_meta);
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        assert_eq!(
+            buf.len(),
+            VALUE_VERSION_OFF + VALUE_VERSION_LEN + only_meta.len()
+        );
+
+        // Case 4: ptr is null (Value::new()) → only preamble is written
+        let v = Value::new();
+        assert!(v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        assert_eq!(v.user_meta_len, 0);
+        assert_eq!(v.version, 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Only preamble should be written: meta=0, user_meta_len=0, version=0
+        assert_eq!(buf[0], 0); // meta should be 0 (no flags set)
+        assert_eq!(buf[1], 0); // user_meta_len should be 0
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 0); // version should be 0
+    }
+
+    #[test]
+    fn test_user_meta_ptr_cases() {
+        // Test case 1: user_meta_len is 0, ptr is null
+        let value = Value::new();
+        assert_eq!(value.user_meta_len(), 0);
+        // This should return an empty slice, not panic
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 2: user_meta_len is 0, but ptr points to valid memory
+        let data = b"some_data";
+        let value = Value {
+            ptr: data.as_ptr(),
+            meta: 0,
+            user_meta_len: 0, // Length is 0
+            len: 0,
+            version: 1,
+            blob_ptr: std::ptr::null(),
+        };
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 3: user_meta_len is 0, ptr is tombstone case
+        let value = Value::new_tombstone(100);
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
     }
 }

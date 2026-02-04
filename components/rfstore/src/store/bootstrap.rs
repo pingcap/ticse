@@ -7,8 +7,7 @@ use kvproto::{
 };
 use protobuf::{Message, RepeatedField};
 use rfengine::{
-    raft_state_key, region_state_key, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY,
-    KV_ENGINE_META_SNAP_DIFF_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY, TRUNCATE_ALL_INDEX,
+    raft_state_key, region_state_key, KV_ENGINE_META_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
 };
 use tikv_util::{box_err, store::new_peer};
 
@@ -69,8 +68,11 @@ pub fn load_store_ident(engines: &Engines) -> Option<StoreIdent> {
 /// The first phase of bootstrap cluster
 ///
 /// Write the first region meta and prepare state.
-pub fn prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Region) -> Result<()> {
-    let peer_id = region.get_peers().first().unwrap().id;
+pub fn prepare_bootstrap_cluster(
+    engines: &Engines,
+    region: &metapb::Region,
+    peer_id: u64,
+) -> Result<()> {
     let mut state = RegionLocalState::default();
     state.set_region(region.clone());
     let mut raft_wb = rfengine::WriteBatch::new();
@@ -123,9 +125,6 @@ pub fn clear_prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Regio
     let raft_state_key = raft_state_key(region_ver);
     wb.set_state(peer_id, region_id, raft_state_key.chunk(), &[]);
     wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &[]);
-    wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
-    wb.set_state(peer_id, region_id, KV_ENGINE_META_SNAP_DIFF_KEY, &[]);
-    wb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
     engines.raft.write(wb)?;
     engines.kv.remove_shard(region_id);
     Ok(())

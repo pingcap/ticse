@@ -48,13 +48,20 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
-        let columnar_scanner = build_columnar_scanner(
+        let columnar_scanner = match build_columnar_scanner(
             snap.as_ref(),
             &key_ranges,
             &table_scan,
             storage.get_read_ts(),
-        )?;
-
+        ) {
+            Some(res) => match res {
+                Ok(scanner) => Some(scanner),
+                Err(e) => {
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
         let primary_prefix_column_ids = table_scan.get_primary_prefix_column_ids().to_vec();
@@ -113,7 +120,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 key_ranges,
                 is_backward,
                 is_key_only,
-                accept_prefix_next_point: no_common_handle,
+                accept_point_range: no_common_handle,
             },
             columnar_scanner,
         )?;
@@ -128,6 +135,19 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchTableScanExecutor<S, F> {
     #[inline]
     fn schema(&self) -> &[FieldType] {
         self.0.schema()
+    }
+
+    #[inline]
+    fn intermediate_schema(&self, index: usize) -> Result<&[FieldType]> {
+        self.0.intermediate_schema(index)
+    }
+
+    #[inline]
+    fn consume_and_fill_intermediate_results(
+        &mut self,
+        results: &mut [Vec<BatchExecuteResult>],
+    ) -> Result<()> {
+        self.0.consume_and_fill_intermediate_results(results)
     }
 
     #[inline]

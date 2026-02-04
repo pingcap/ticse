@@ -37,6 +37,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
+use tikv::config::TikvConfig;
 use tikv_util::{info, time::Instant, warn};
 
 use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i_to_val_opt};
@@ -47,7 +48,9 @@ const KEYSPACE_ID: u32 = 10;
 #[test]
 fn test_txn_file_commands() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+        conf.raft_store.enable_inner_key_offset = true;
+    });
     cluster.wait_region_replicated(&[], 3);
     let dfs = cluster.get_dfs().unwrap();
 
@@ -317,6 +320,7 @@ fn test_txn_file_basic_impl(
         "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.raft_store.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -353,7 +357,12 @@ fn test_txn_file_basic_impl(
     let _enter = rt.enter();
 
     if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig { enabled: true };
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("random".into()),
+            vendor: Some("test".into()),
+            ..Default::default()
+        };
         cluster
             .get_pd_client()
             .set_keyspace_encryption(KEYSPACE_ID, cfg)
@@ -456,6 +465,7 @@ fn test_txn_file_split_merge() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.raft_store.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -673,6 +683,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
     info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method, "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.raft_store.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -729,7 +740,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (muts0, txn_muts0) = make_insert_mutations("already_exist");
         let start_ts0 = client.get_ts();
         client
-            .kv_prewrite(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
+            .kv_prewrite_with_retry(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
             .unwrap();
         let commit_ts0 = client.get_ts();
         client
@@ -741,7 +752,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (_, txn_muts1) = make_insert_mutations("already_exist_1");
         let start_ts1 = client.get_ts();
         let err = client
-            .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
+            .kv_prewrite_with_retry(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
         assert_matches!(err, ClientError::AlreadyExist(_));
         client.verify_data_with_ref_store();
@@ -764,14 +775,14 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (_, txn_muts0) = make_mutations("after_rollback");
         let start_ts0 = client.get_ts();
         client
-            .kv_prewrite(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
+            .kv_prewrite_with_retry(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
             .unwrap();
 
         let (muts1, txn_muts1) = make_mutations("after_rollback_1");
         let start_ts1 = client.get_ts();
         // Will rollback txn0.
         client
-            .kv_prewrite(txn_muts1.primary(), None, txn_muts1.clone(), start_ts1)
+            .kv_prewrite_with_retry(txn_muts1.primary(), None, txn_muts1.clone(), start_ts1)
             .unwrap();
 
         let commit_ts0 = client.get_ts();
@@ -793,7 +804,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (muts0, txn_muts0) = make_mutations("write_conflict");
         let start_ts0 = client.get_ts();
         client
-            .kv_prewrite(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
+            .kv_prewrite_with_retry(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
             .unwrap();
 
         let commit_ts0 = client.get_ts();
@@ -816,7 +827,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (_, txn_muts1) = make_mutations("write_conflict_1");
         let start_ts1 = client.get_ts();
         let err = client
-            .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
+            .kv_prewrite_with_retry(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
         assert_matches!(err, ClientError::WriteConflict(_));
 
@@ -851,13 +862,13 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
             // Normal txn will write rollback record even the txn is not exist.
             // But file based txn can not do so.
             let err = client
-                .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+                .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
             assert_matches!(err, ClientError::WriteConflict(_));
             start_ts = client.get_ts();
         }
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
 
@@ -866,7 +877,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
         // Prewrite after rollback.
         let err = client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
         assert_matches!(err, ClientError::WriteConflict(_));
 
@@ -883,7 +894,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let start_ts = client.get_ts();
         let commit_ts = client.get_ts();
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
             .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
@@ -909,13 +920,13 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
             // Normal txn will write rollback record even the txn is not exist.
             // But file based txn can not do so.
             let err = client
-                .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+                .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
             assert_matches!(err, ClientError::WriteConflict(_));
             start_ts = client.get_ts();
         }
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         // Rollback the not committed txn.
         client
@@ -929,7 +940,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
         // Prewrite after rollback.
         let err = client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
         assert_matches!(err, ClientError::WriteConflict(_));
 
@@ -946,7 +957,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let start_ts = client.get_ts();
         let commit_ts = client.get_ts();
         client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
             .kv_commit(txn_muts, start_ts, commit_ts, false)
@@ -980,55 +991,6 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         client.verify_data_with_ref_store();
     }
 
-    // Check txn status
-    {
-        let (muts, txn_muts) = make_mutations("check_txn_status");
-        let start_ts = client.get_ts();
-        client
-            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
-            .unwrap();
-        {
-            // primary mismatch.
-            let second_key = muts[1].key.clone();
-            let resp = client
-                .kv_check_txn_status(
-                    &second_key,
-                    start_ts,
-                    start_ts,
-                    start_ts,
-                    false,
-                    false,
-                    false,
-                    use_txn_file,
-                )
-                .unwrap();
-            assert!(resp.has_error());
-            assert!(resp.get_error().has_primary_mismatch());
-        }
-
-        {
-            let resp = client
-                .kv_check_txn_status(
-                    &txn_muts.primary(),
-                    start_ts,
-                    start_ts,
-                    start_ts,
-                    false,
-                    false,
-                    false,
-                    use_txn_file,
-                )
-                .unwrap();
-            assert!(!resp.has_error());
-            assert_eq!(resp.commit_version, 0);
-            assert_eq!(resp.get_lock_info().lock_version, start_ts.into_inner());
-            assert_eq!(
-                resp.get_lock_info().get_primary_lock(),
-                txn_muts.primary().as_ref()
-            );
-        }
-    }
-
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();
@@ -1045,6 +1007,7 @@ fn test_txn_file_move_down() {
     info!("test_txn_file_move_down"; "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.raft_store.enable_inner_key_offset = true;
         conf.kvengine.flush_split_l0 = true;
     })
     .pd(pd_wrapper)
@@ -1113,6 +1076,7 @@ fn test_txn_file_merge() {
 
 fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf| {
+        conf.raft_store.enable_inner_key_offset = true;
         conf.storage.scheduler_worker_pool_size = 8;
         conf.kvengine.txn_file_worker_pool_size = Some(16);
     });
@@ -1207,6 +1171,7 @@ fn test_commit_primary_region() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.raft_store.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -1241,7 +1206,7 @@ fn test_commit_primary_region() {
     let (_, txn_muts) = make_mutations("value_", 0, 200);
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+        .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
         .unwrap();
 
     // Rollback the primary region.
@@ -1304,7 +1269,7 @@ where
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;
-    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
     for i in start..end {
         let key = i_to_tidb_key(i);
         let val = i_to_val(i);
@@ -1312,7 +1277,7 @@ fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) 
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);
-            txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+            txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()
                 .block_on(dfs.create(chunk_id, Bytes::from(data_buf), opts))
