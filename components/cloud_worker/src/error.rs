@@ -50,6 +50,8 @@ pub enum Error {
     SchemaError(String),
     #[error("file corrupted")]
     FileCorrupted,
+    #[error("encryption key error {0}")]
+    EncryptionKeyError(#[from] cloud_encryption::EncryptionKeyError),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

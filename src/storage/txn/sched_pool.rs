@@ -21,6 +21,7 @@ use tikv_util::{
         self, FuturePool, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, YatpPoolBuilder,
     },
 };
+use tracker::TrackedFuture;
 
 use crate::storage::{
     kv::{destroy_tls_engine, set_tls_engine, Engine, FlowStatsReporter, Statistics},
@@ -194,7 +195,10 @@ impl SchedPool {
                 handle,
                 task_monitor,
             } => {
-                let future = async move { tikv_util::init_task_local(tracked_future).await };
+                let future =
+                    TrackedFuture::new(
+                        async move { tikv_util::init_task_local(tracked_future).await },
+                    );
                 // Instrument with tokio-metrics to track schedule wait time
                 let instrumented = task_monitor.instrument(future);
                 handle.spawn(instrumented);

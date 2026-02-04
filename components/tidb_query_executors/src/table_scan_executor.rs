@@ -452,7 +452,7 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                     datum::DATUM_DATA_NULL
                 } else {
                     return Err(other_err!(
-                        "Data is corrupted, missing data for NOT NULL column (offset = {})",
+                        "Value required for NOT NULL column with no default (column offset = {})",
                         i
                     ));
                 };
