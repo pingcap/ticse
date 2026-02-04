@@ -329,8 +329,11 @@
 ### Fetching WAL from DFS
 - DFS retrieval is used when the store is unavailable, the epoch is too old, or
   the store explicitly returns `GONE`.
-- DFS WAL downloads can be throughput-limited via `dfs.max-throughput`
-  (a single shared limiter). This protects object storage / DFS backends.
+- DFS WAL downloads can be throughput-limited via `dfs.max-read-throughput`.
+  - The limiter is per-DFS-client-instance (shared by all callers using the same
+    `Arc<dyn Dfs>`).
+  - In cloud_worker, subsystems typically share a single DFS instance, so this
+    behaves like a process-wide cap in the common deployment.
 - The WAL fetcher assembles a full epoch into an in-memory `WalCache` and then
   slices ranges using `range_reader`.
 - `WalCache` reduces repeated downloads when multiple ranges are needed.

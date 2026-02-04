@@ -34,6 +34,8 @@ pub struct Config {
     /// Read throughput limit (bytes/sec) for DFS reads.
     ///
     /// Set to 0 to disable (unlimited).
+    ///
+    /// NOTE: Azure backend is not supported.
     pub max_read_throughput: ReadableSize,
 
     pub conn_options: ConnOptions,

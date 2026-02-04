@@ -23,7 +23,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use futures::StreamExt;
 use http::StatusCode;
-use tikv_util::time::{Instant, Limiter};
+use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
@@ -70,7 +70,6 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    read_speed_limiter: Option<Limiter>,
 }
 
 impl AzureFsCore {
@@ -79,7 +78,6 @@ impl AzureFsCore {
             azure,
             mut prefix,
             read_only,
-            max_read_throughput: max_throughput,
             conn_options,
             ..
         } = conf;
@@ -102,15 +100,12 @@ impl AzureFsCore {
             prefix.push_str("default");
         }
 
-        let read_speed_limiter = super::build_read_speed_limiter(max_throughput);
-
         let core = Self {
             container_client,
             prefix,
             runtime: Some(runtime),
             read_only,
             opts: conn_options,
-            read_speed_limiter,
         };
         core.ensure_container();
         Ok(core)
@@ -374,7 +369,6 @@ impl AzureFsCore {
             writer.reserve_capacity(content_len);
             let mut body = response.data;
             let response_len = {
-                let read_speed_limiter = self.read_speed_limiter.as_ref();
                 let writer = &mut writer;
                 self.timeout_or_io_err(self.opts.read_body_timeout.0, async move {
                     let mut response_len = 0;
@@ -383,9 +377,6 @@ impl AzureFsCore {
                         writer.write_all(&chunk).map_err(|err| {
                             AzureError::message(ErrorKind::Io, format!("write_all: {}", err))
                         })?;
-                        if let Some(read_speed_limiter) = read_speed_limiter {
-                            read_speed_limiter.consume(chunk.len()).await;
-                        }
                     }
                     Ok(response_len)
                 })
