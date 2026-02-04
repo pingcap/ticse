@@ -108,14 +108,7 @@ fn run_stress_with_seed(init_seed: u64, run_id: &str) -> Vec<IterationParams> {
     );
 
     let output = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "-p",
-            "tests",
-            "test_stress",
-            "--no-capture",
-        ])
+        .args(["test", "-p", "tests", "test_stress", "--", "--nocapture"])
         .env("STRESS_ARGS", &stress_args)
         .current_dir(&workspace_root)
         .output()
@@ -162,7 +155,7 @@ fn run_stress_with_seed(init_seed: u64, run_id: &str) -> Vec<IterationParams> {
 /// 1. Both runs produce the same number of iterations
 /// 2. Each iteration has identical iter_param_seed and randomized parameters
 #[test]
-#[ignore] // Run explicitly: cargo nextest run -p tests seed_test -- --ignored
+#[ignore] // Run explicitly: cargo test -p tests seed_test -- --ignored
 fn test_seed_reproducibility() {
     let init_seed = 1706500000u64;
 

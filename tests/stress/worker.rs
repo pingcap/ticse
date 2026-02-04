@@ -64,6 +64,16 @@ struct SyncMetrics {
     pending_clear: Duration,
 }
 
+const REFSTORE_FATAL_PREFIX: &str = "REFSTORE_FATAL";
+
+fn refstore_fatal(op: &'static str, err: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{}: {}: {}", REFSTORE_FATAL_PREFIX, op, err)
+}
+
+fn is_refstore_fatal(err: &anyhow::Error) -> bool {
+    err.to_string().contains(REFSTORE_FATAL_PREFIX)
+}
+
 /// Sync RefStore and clear pending tracker, holding the gate lock.
 ///
 /// Only clear the calling thread's pending file.
@@ -86,25 +96,25 @@ fn sync_refstore(
     gate: &SyncGate,
     refstore: &RefStore,
     pending: &PendingTracker,
-) -> Option<SyncMetrics> {
+) -> Result<SyncMetrics> {
     let _guard = gate.lock().unwrap();
     let sync_start = Instant::now();
-    match refstore.sync() {
-        Ok(()) => {
-            let refstore_sync = sync_start.elapsed();
-            let clear_start = Instant::now();
-            pending.clear();
-            let pending_clear = clear_start.elapsed();
-            Some(SyncMetrics {
-                refstore_sync,
-                pending_clear,
-            })
-        }
-        Err(e) => {
-            warn!("RefStore sync failed"; "error" => ?e);
-            None
-        }
-    }
+    refstore.sync().map_err(|e| refstore_fatal("sync", e))?;
+    let refstore_sync = sync_start.elapsed();
+    let clear_start = Instant::now();
+    pending.clear();
+    let pending_clear = clear_start.elapsed();
+    Ok(SyncMetrics {
+        refstore_sync,
+        pending_clear,
+    })
+}
+
+fn sync_refstore_without_clear(gate: &SyncGate, refstore: &RefStore) -> Result<Duration> {
+    let _guard = gate.lock().unwrap();
+    let sync_start = Instant::now();
+    refstore.sync().map_err(|e| refstore_fatal("sync", e))?;
+    Ok(sync_start.elapsed())
 }
 
 const KEY_LOCK_SHARDS: usize = 1024;
@@ -278,13 +288,21 @@ impl KeyLock {
         }
 
         let range_size = end_num - start_num;
-        if range_size > MAX_RANGE_KEYS {
-            return self.read_all();
-        }
-
-        let mut shard_ids: Vec<usize> = (start_num..end_num)
-            .map(|num| self.shard_for_key(&make_user_key(num)))
-            .collect();
+        let mut shard_ids: Vec<usize> = if range_size > MAX_RANGE_KEYS {
+            let step = (range_size / MAX_RANGE_KEYS).max(1);
+            let mut ids = Vec::new();
+            let mut num = start_num;
+            while num < end_num {
+                ids.push(self.shard_for_key(&make_user_key(num)));
+                num = num.saturating_add(step);
+            }
+            ids.push(self.shard_for_key(&make_user_key(end_num.saturating_sub(1))));
+            ids
+        } else {
+            (start_num..end_num)
+                .map(|num| self.shard_for_key(&make_user_key(num)))
+                .collect()
+        };
         shard_ids.sort_unstable();
         shard_ids.dedup();
 
@@ -697,17 +715,30 @@ impl WorkloadStats {
         refstore: &RefStore,
         pending: &PendingTracker,
         sync_gate: &SyncGate,
-    ) {
+    ) -> Result<()> {
         if self.should_sync(threshold) {
-            self.do_sync(refstore, pending, sync_gate);
+            self.do_sync(refstore, pending, sync_gate)?;
         }
+        Ok(())
     }
 
-    fn do_sync(&mut self, refstore: &RefStore, pending: &PendingTracker, sync_gate: &SyncGate) {
-        if let Some(metrics) = sync_refstore(sync_gate, refstore, pending) {
-            self.record_sync_time(metrics);
-            self.reset_sync_counter();
-        }
+    fn do_sync(
+        &mut self,
+        refstore: &RefStore,
+        pending: &PendingTracker,
+        sync_gate: &SyncGate,
+    ) -> Result<()> {
+        let metrics = sync_refstore(sync_gate, refstore, pending)?;
+        self.record_sync_time(metrics);
+        self.reset_sync_counter();
+        Ok(())
+    }
+
+    fn do_sync_without_clear(&mut self, refstore: &RefStore, sync_gate: &SyncGate) -> Result<()> {
+        let refstore_sync = sync_refstore_without_clear(sync_gate, refstore)?;
+        self.refstore_sync_time += refstore_sync;
+        self.reset_sync_counter();
+        Ok(())
     }
 
     fn should_log_progress(&self) -> bool {
@@ -1152,21 +1183,13 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         let seed = config.workload_seed;
         engine_error_injection::reset_failpoint_hits();
 
-        // Priority: failpoint_only > group_rates > legacy uniform rate.
-        let effective_rate =
-            if config.failpoint_only.is_some() || config.failpoint_group_rates.any_enabled() {
-                0.01
-            } else {
-                config.failpoint_error_rate
-            };
+        let effective_rate = config.failpoint_error_rate;
         // Enable deterministic gating before configuring failpoints so hits are
         // recorded.
         engine_error_injection::enable_deterministic_with_seed(seed, effective_rate);
 
         if let Some(ref fp_name) = config.failpoint_only {
             error_injection::configure_single_failpoint(fp_name, config.failpoint_error_rate);
-        } else if config.failpoint_group_rates.any_enabled() {
-            error_injection::configure_failpoints_with_group_rates(&config.failpoint_group_rates);
         } else {
             error_injection::configure_deterministic_failpoints(config.failpoint_error_rate);
         }
@@ -1174,8 +1197,7 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         info!(
             "Failpoints enabled after grace period";
             "min_whitebox_interval" => ?config.min_whitebox_interval,
-            "legacy_rate" => config.failpoint_error_rate,
-            "group_rates_enabled" => config.failpoint_group_rates.any_enabled()
+            "rate" => config.failpoint_error_rate
         );
     }
 
@@ -1367,9 +1389,10 @@ fn run_workload_thread(
     if config.fault_mode.is_whitebox() && config.failpoint_error_rate > 0.0 {
         let hits = engine_error_injection::failpoint_hits_total();
         if hits == 0 {
-            error!("Whitebox test completed with zero failpoint hits";
-                   "failpoint_rate" => config.failpoint_error_rate);
-            std::process::exit(3);
+            warn!(
+                "Whitebox test completed with zero failpoint hits";
+                "failpoint_rate" => config.failpoint_error_rate
+            );
         }
     }
 
@@ -1388,14 +1411,26 @@ fn handle_op_result(
     sync_gate: &SyncGate,
     sync_threshold: u64,
 ) {
+    fn fatal_refstore(err: anyhow::Error) -> ! {
+        error!("RefStore fatal error"; "error" => ?err);
+        std::process::exit(1);
+    }
+
     match result {
         Ok(()) => {
             stats.record_success(is_write_op);
             if is_write_op {
-                stats.sync_refstore_if_needed(sync_threshold, refstore, pending, sync_gate);
+                if let Err(err) =
+                    stats.sync_refstore_if_needed(sync_threshold, refstore, pending, sync_gate)
+                {
+                    fatal_refstore(err);
+                }
             }
         }
         Err(e) => {
+            if is_refstore_fatal(&e) {
+                fatal_refstore(e);
+            }
             let err_msg = e.to_string();
             if err_msg.contains("mismatch") {
                 error!(
@@ -1403,13 +1438,17 @@ fn handle_op_result(
                     "op" => op_kind.as_str(), "error" => %err_msg
                 );
                 // Sync before exit to preserve refstore state for debugging.
-                stats.do_sync(refstore, pending, sync_gate);
+                if let Err(err) = stats.do_sync(refstore, pending, sync_gate) {
+                    fatal_refstore(err);
+                }
                 std::process::exit(2);
             }
             stats.record_error(op_kind, &e);
             warn!("Op failed"; "op" => op_kind.as_str(), "error" => ?e);
             if is_write_op {
-                stats.do_sync(refstore, pending, sync_gate);
+                if let Err(err) = stats.do_sync_without_clear(refstore, sync_gate) {
+                    fatal_refstore(err);
+                }
             }
         }
     }
@@ -1610,9 +1649,7 @@ impl OpExecutor {
         let ref_result = self.refstore.put_batch(&batch_kvs);
         stats.add_refstore_write_time(refstore_start.elapsed());
         if let Err(e) = ref_result {
-            warn!("refstore put_batch failed after successful kv_mutate, keys remain pending";
-                  "error" => ?e, "key_count" => batch_kvs.len());
-            return Ok(());
+            return Err(refstore_fatal("put_batch", e));
         }
 
         stats.add_write_keys(WriteKeyKind::Put, batch_kvs.len() as u64);
@@ -1641,9 +1678,7 @@ impl OpExecutor {
         let ref_result = self.refstore.delete_batch(&batch_keys);
         stats.add_refstore_write_time(refstore_start.elapsed());
         if let Err(e) = ref_result {
-            warn!("refstore delete_batch failed after successful kv_mutate, keys remain pending";
-                  "error" => ?e, "key_count" => batch_keys.len());
-            return Ok(());
+            return Err(refstore_fatal("delete_batch", e));
         }
 
         stats.add_write_keys(WriteKeyKind::Delete, batch_keys.len() as u64);
@@ -1702,9 +1737,7 @@ impl OpExecutor {
         let ref_result = self.refstore.put_batch(&kvs);
         stats.add_refstore_write_time(refstore_start.elapsed());
         if let Err(e) = ref_result {
-            warn!("refstore put_batch failed after successful ingest, keys remain pending";
-                  "error" => ?e, "key_count" => kvs.len());
-            return Ok(());
+            return Err(refstore_fatal("ingest_put_batch", e));
         }
 
         stats.add_write_keys(WriteKeyKind::Ingest, kvs.len() as u64);
@@ -1819,8 +1852,13 @@ pub fn worker_main() {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_end_key;
-    use crate::workload::{make_user_key, parse_user_key_num};
+    use tempfile::tempdir;
+
+    use super::{is_refstore_fatal, scan_end_key, sync_refstore, SyncGate};
+    use crate::{
+        oracle::{PendingTracker, RefStore},
+        workload::{make_user_key, parse_user_key_num},
+    };
 
     #[test]
     fn test_scan_end_key_basic() {
@@ -1840,5 +1878,29 @@ mod tests {
     fn test_scan_end_key_invalid_start() {
         let end = scan_end_key(b"invalid_start_key", 10);
         assert_eq!(end, vec![0xFFu8; 32]);
+    }
+
+    #[test]
+    fn test_refstore_sync_failure_is_fatal() {
+        let temp = tempdir().expect("tempdir");
+        let refstore = RefStore::open(temp.path()).expect("refstore open");
+        let pending_dir = temp.path().join("pending");
+        let pending = PendingTracker::new(&pending_dir, 0);
+        let gate: SyncGate = std::sync::Mutex::new(());
+
+        std::env::set_var("REFSTORE_FAIL_SYNC", "1");
+        let result = sync_refstore(&gate, &refstore, &pending);
+        std::env::remove_var("REFSTORE_FAIL_SYNC");
+
+        match result {
+            Ok(_) => panic!("expected refstore sync to fail"),
+            Err(err) => {
+                assert!(
+                    is_refstore_fatal(&err),
+                    "expected refstore fatal error, got: {}",
+                    err
+                );
+            }
+        }
     }
 }

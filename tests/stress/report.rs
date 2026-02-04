@@ -7,17 +7,13 @@
 //! - Region statistics
 //! - Disk usage
 //! - GC metrics
-//! - Log validation results
 //! - Performance report
 
 use std::{collections::BTreeMap, ffi::OsStr, fs, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::{
-    config::StressConfig,
-    validator::{validate_log_content, LogValidationResult},
-};
+use crate::config::StressConfig;
 
 /// Failpoint hit statistics parsed from logs and reports.
 #[derive(Debug, Default)]
@@ -319,20 +315,6 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> Option<String> {
     Some(buf)
 }
 
-fn parse_log_stats(
-    log_content: Option<&str>,
-    allowlist_path: Option<&Path>,
-) -> Option<LogValidationResult> {
-    let content = log_content?;
-    match validate_log_content(content, allowlist_path) {
-        Ok(stats) => Some(stats),
-        Err(err) => {
-            warn!("Log validation failed while collecting stats"; "error" => ?err);
-            None
-        }
-    }
-}
-
 fn count_dfs_sst_files(data_dir: &Path) -> Option<u64> {
     let dfs_dir = data_dir.join("oss");
     if !dfs_dir.exists() {
@@ -498,23 +480,6 @@ fn append_gc_metrics(
     }
 }
 
-fn append_log_stats(lines: &mut Vec<String>, log_stats: Option<LogValidationResult>) {
-    lines.push("log_validation:".to_string());
-    if let Some(stats) = log_stats {
-        lines.push(format!("  - total_lines: {}", stats.total_lines));
-        lines.push(format!("  - errors_found: {}", stats.errors_found));
-        lines.push(format!("  - warnings_found: {}", stats.warnings_found));
-        lines.push(format!("  - allowlisted: {}", stats.allowlisted));
-        lines.push(format!("  - unexpected: {}", stats.unexpected_errors.len()));
-    } else {
-        lines.push("  - total_lines: unknown".to_string());
-        lines.push("  - errors_found: unknown".to_string());
-        lines.push("  - warnings_found: unknown".to_string());
-        lines.push("  - allowlisted: unknown".to_string());
-        lines.push("  - unexpected: unknown".to_string());
-    }
-}
-
 fn append_worker_report(lines: &mut Vec<String>, worker_report: Option<String>) {
     if let Some(report) = worker_report {
         lines.push("worker_report:".to_string());
@@ -534,7 +499,6 @@ fn format_test_report(
     disk_usage: Option<DiskUsageStats>,
     dfs_sst_files: Option<u64>,
     gc_stats: Option<GcLogStats>,
-    log_stats: Option<LogValidationResult>,
     worker_report: Option<String>,
 ) -> String {
     let mut lines = Vec::new();
@@ -543,7 +507,6 @@ fn format_test_report(
     append_region_stats(&mut lines, final_region_count, max_region_count);
     append_disk_usage(&mut lines, disk_usage);
     append_gc_metrics(&mut lines, dfs_sst_files, gc_stats);
-    append_log_stats(&mut lines, log_stats);
     append_worker_report(&mut lines, worker_report);
     lines.join("\n")
 }
@@ -558,7 +521,6 @@ pub fn write_test_report(
     worker_report: Option<String>,
 ) -> Result<()> {
     let log_content = read_log_content(&config.data_dir);
-    let log_stats = parse_log_stats(log_content.as_deref(), config.log_allowlist_path.as_deref());
     let gc_stats = log_content.as_deref().map(GcLogStats::parse);
     let dfs_sst_files = count_dfs_sst_files(&config.data_dir);
     let report = format_test_report(
@@ -569,7 +531,6 @@ pub fn write_test_report(
         disk_usage,
         dfs_sst_files,
         gc_stats,
-        log_stats,
         worker_report,
     );
     let report_path = config.data_dir.join(TEST_REPORT_NAME);

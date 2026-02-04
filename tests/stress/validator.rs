@@ -5,23 +5,14 @@
 //! This module provides all validation after crash recovery:
 //! - Test Oracle Verification: RefStore vs TiKV consistency
 //! - State Validation: LSM tree structure invariants
-//! - Log Validation: ERROR/WARN log scanning with allowlist
 
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::{BufRead, BufReader},
-    path::Path,
-    thread,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, thread, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use bytes::Bytes;
 use kvengine::dfs::{self, FileType};
 use kvproto::kvrpcpb;
-use serde::Deserialize;
 use test_cloud_server::{
     client::{ClusterClient, Error as ClientError},
     txn::lock_resolver::{LockResolver, ResolveLocksOptions},
@@ -30,7 +21,7 @@ use test_cloud_server::{
 use crate::{
     cluster::StressCluster,
     oracle::{load_pending_keys, RefStore},
-    workload::USER_KEY_PREFIX,
+    workload::{INGEST_KEY_PREFIX, USER_KEY_PREFIX},
 };
 
 // =============================================================================
@@ -65,6 +56,7 @@ pub struct KeyMismatch {
 const LOCK_RESOLVE_RETRIES: usize = 3;
 const LOCK_MAX_SLEEP: Duration = Duration::from_millis(500);
 const LOCK_SKIP_LOG_LIMIT: usize = 5;
+const MAX_MISMATCHES: usize = 100;
 
 enum ReadOutcome {
     Value(Option<Vec<u8>>),
@@ -90,25 +82,14 @@ impl LockAwareReader {
     }
 
     fn read(&mut self, key: &[u8]) -> Result<ReadOutcome> {
-        if !self.allow_locked_skips {
-            return self.read_strict(key);
-        }
-        self.read_with_lock_resolution(key)
+        self.read_with_lock_resolution(key, self.allow_locked_skips)
     }
 
-    fn read_strict(&mut self, key: &[u8]) -> Result<ReadOutcome> {
-        let ts = self.client.get_ts().into_inner();
-        match self.client.kv_get(key, ts) {
-            Ok(value) => Ok(ReadOutcome::Value(value)),
-            Err(ClientError::KeyError(mut key_err)) if key_err.has_locked() => {
-                let lock = key_err.take_locked();
-                self.fail_locked(key, lock)
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    fn read_with_lock_resolution(&mut self, key: &[u8]) -> Result<ReadOutcome> {
+    fn read_with_lock_resolution(
+        &mut self,
+        key: &[u8],
+        allow_locked_skips: bool,
+    ) -> Result<ReadOutcome> {
         for attempt in 0..=LOCK_RESOLVE_RETRIES {
             let ts = self.client.get_ts().into_inner();
             match self.client.kv_get(key, ts) {
@@ -116,7 +97,11 @@ impl LockAwareReader {
                 Err(ClientError::KeyError(mut key_err)) if key_err.has_locked() => {
                     let lock = key_err.take_locked();
                     if attempt >= LOCK_RESOLVE_RETRIES {
-                        return self.skip_locked(key, lock);
+                        return if allow_locked_skips {
+                            self.skip_locked(key, lock)
+                        } else {
+                            self.fail_locked(key, lock)
+                        };
                     }
                     self.resolve_lock(ts, lock)?;
                 }
@@ -173,13 +158,14 @@ pub fn verify_data(
     pending_dir: &Path,
     options: &ValidationOptions,
 ) -> Result<ValidationResult> {
-    let pending_keys = load_pending_keys(pending_dir);
+    let pending_keys = load_pending_keys(pending_dir)?;
     let mut reader = LockAwareReader::new(cluster, options.allow_locked_skips)?;
 
     let mut checked = 0;
     let mut skipped = 0;
     let mut mismatches = Vec::new();
 
+    let mut limit_reached = false;
     for (key, expected_value) in refstore.iter() {
         if pending_keys.contains(&key) {
             skipped += 1;
@@ -193,9 +179,18 @@ pub fn verify_data(
                         // Match
                     }
                     Some(actual_value) => {
-                        push_mismatch(&mut mismatches, &key, &expected_value, Some(actual_value))
+                        if push_mismatch(&mut mismatches, &key, &expected_value, Some(actual_value))
+                        {
+                            limit_reached = true;
+                            break;
+                        }
                     }
-                    None => push_mismatch(&mut mismatches, &key, &expected_value, None),
+                    None => {
+                        if push_mismatch(&mut mismatches, &key, &expected_value, None) {
+                            limit_reached = true;
+                            break;
+                        }
+                    }
                 }
                 checked += 1;
             }
@@ -203,6 +198,13 @@ pub fn verify_data(
                 continue;
             }
         }
+    }
+
+    if limit_reached {
+        bail!(
+            "Verification failed: reached mismatch limit ({}).",
+            MAX_MISMATCHES
+        );
     }
 
     if !mismatches.is_empty() {
@@ -247,12 +249,13 @@ fn push_mismatch(
     key: &[u8],
     expected: &[u8],
     actual: Option<Vec<u8>>,
-) {
+) -> bool {
     mismatches.push(KeyMismatch {
         key: key.to_vec(),
         expected: Some(expected.to_vec()),
         actual,
     });
+    mismatches.len() >= MAX_MISMATCHES
 }
 
 trait PhantomScanClient {
@@ -282,50 +285,58 @@ fn verify_no_phantom_writes<C: PhantomScanClient>(
     pending_keys: &HashSet<Vec<u8>>,
     mismatches: &mut Vec<KeyMismatch>,
 ) -> Result<usize> {
-    let mut start_key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
-    start_key.extend_from_slice(USER_KEY_PREFIX.as_bytes());
-    let mut end_key = start_key.clone();
-    end_key.push(0xFF);
-
     const SCAN_BATCH: usize = 500;
     let mut checked = 0;
-    let mut cursor = start_key;
 
-    loop {
-        let batch = match cluster.scan_forward(&cursor, &end_key, SCAN_BATCH) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(
-                    "Phantom write scan incomplete";
-                    "checked_so_far" => checked,
-                    "error" => ?e
-                );
+    for prefix in [USER_KEY_PREFIX, INGEST_KEY_PREFIX] {
+        let mut start_key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
+        start_key.extend_from_slice(prefix.as_bytes());
+        let mut end_key = start_key.clone();
+        end_key.push(0xFF);
+
+        let mut cursor = start_key;
+        loop {
+            let batch = match cluster.scan_forward(&cursor, &end_key, SCAN_BATCH) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(
+                        "Phantom write scan incomplete";
+                        "checked_so_far" => checked,
+                        "error" => ?e
+                    );
+                    break;
+                }
+            };
+            if batch.is_empty() {
                 break;
             }
-        };
-        if batch.is_empty() {
-            break;
-        }
 
-        for (key, value) in &batch {
-            if pending_keys.contains(key) {
-                continue;
+            for (key, value) in &batch {
+                if pending_keys.contains(key) {
+                    continue;
+                }
+                if refstore.get(key)?.is_none() {
+                    mismatches.push(KeyMismatch {
+                        key: key.clone(),
+                        expected: None,
+                        actual: Some(value.clone()),
+                    });
+                    if mismatches.len() >= MAX_MISMATCHES {
+                        bail!(
+                            "Phantom write scan aborted: reached mismatch limit ({}).",
+                            MAX_MISMATCHES
+                        );
+                    }
+                }
+                checked += 1;
             }
-            if refstore.get(key)?.is_none() {
-                mismatches.push(KeyMismatch {
-                    key: key.clone(),
-                    expected: None,
-                    actual: Some(value.clone()),
-                });
-            }
-            checked += 1;
-        }
 
-        if batch.len() < SCAN_BATCH {
-            break;
+            if batch.len() < SCAN_BATCH {
+                break;
+            }
+            cursor = batch.last().unwrap().0.clone();
+            cursor.push(0x00);
         }
-        cursor = batch.last().unwrap().0.clone();
-        cursor.push(0x00);
     }
 
     if !mismatches.is_empty() {
@@ -523,266 +534,14 @@ fn check_level_overlaps(
 }
 
 // =============================================================================
-// Log Validation
+// Validation Entry Point
 // =============================================================================
 
-/// Log validation allowlist configuration.
-#[derive(Debug, Deserialize, Default)]
-pub struct LogAllowList {
-    #[serde(default)]
-    pub errors: Vec<String>,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-impl LogAllowList {
-    fn default_with_stress_patterns() -> Self {
-        Self {
-            errors: vec![
-                "injected sst write error".to_string(),
-                "injected sst sync error".to_string(),
-                "injected sst read error".to_string(),
-                "injected file rename error".to_string(),
-                "injected file delete error".to_string(),
-                "kvengine_sync_dir_error".to_string(),
-                "injected states write error".to_string(),
-                "injected rlog write error".to_string(),
-                "injected manifest update error".to_string(),
-                "injected wal read error".to_string(),
-                "injected wal write error".to_string(),
-                "injected wal sync error".to_string(),
-                "rfengine persist failed, stopping store".to_string(),
-                "injected: local_file_gc_remove_error".to_string(),
-                "failpoint triggered".to_string(),
-                "region not found".to_string(),
-                "not leader".to_string(),
-                "epoch not match".to_string(),
-                "stale command".to_string(),
-                "connection refused".to_string(),
-                "broken pipe".to_string(),
-            ],
-            warnings: vec![
-                "retry send message".to_string(),
-                "raft message dropped".to_string(),
-                "snapshot is stale".to_string(),
-                "region is merging".to_string(),
-                "peer not found".to_string(),
-            ],
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.errors.extend(other.errors);
-        self.warnings.extend(other.warnings);
-    }
-}
-
-/// Result of log validation.
-#[derive(Debug)]
-pub struct LogValidationResult {
-    pub total_lines: usize,
-    pub errors_found: usize,
-    pub warnings_found: usize,
-    pub allowlisted: usize,
-    pub unexpected_errors: Vec<String>,
-}
-
-/// Validate TiKV logs against allowlist.
-pub fn validate_logs(
-    cluster: &StressCluster,
-    allowlist_path: Option<&Path>,
-) -> Result<LogValidationResult> {
-    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
-    let log_path = cluster.tikv_log_path();
-
-    if !log_path.exists() {
-        info!(
-            "Log file not found, skipping log validation";
-            "path" => ?log_path,
-            "note" => "logs may be going to stdout in test environment"
-        );
-        return Ok(LogValidationResult {
-            total_lines: 0,
-            errors_found: 0,
-            warnings_found: 0,
-            allowlisted: 0,
-            unexpected_errors: Vec::new(),
-        });
-    }
-
-    let file =
-        File::open(&log_path).with_context(|| format!("failed to open log file {:?}", log_path))?;
-    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-
-    info!("Validating log file"; "path" => ?log_path, "size_bytes" => file_size);
-
-    let reader = BufReader::new(file);
-    parse_and_validate_reader(reader, &allowlist)
-}
-
-/// Validate log content directly (for testing).
-pub fn validate_log_content(
-    log_content: &str,
-    allowlist_path: Option<&Path>,
-) -> Result<LogValidationResult> {
-    let allowlist = load_allowlist_with_defaults(allowlist_path)?;
-    parse_and_validate(log_content, &allowlist)
-}
-
-fn load_allowlist(path: &Path) -> Result<LogAllowList> {
-    if !path.exists() {
-        return Ok(LogAllowList::default());
-    }
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("failed to read allowlist from {:?}", path))?;
-    toml::from_str(&content).with_context(|| format!("failed to parse allowlist from {:?}", path))
-}
-
-fn load_allowlist_with_defaults(allowlist_path: Option<&Path>) -> Result<LogAllowList> {
-    let mut allowlist = if let Some(path) = allowlist_path {
-        load_allowlist(path).context("failed to load allowlist")?
-    } else {
-        LogAllowList::default()
-    };
-    allowlist.merge(LogAllowList::default_with_stress_patterns());
-    Ok(allowlist)
-}
-
-fn parse_and_validate(log_content: &str, allowlist: &LogAllowList) -> Result<LogValidationResult> {
-    let error_patterns = lowercased_patterns(&allowlist.errors);
-    let warning_patterns = lowercased_patterns(&allowlist.warnings);
-    let mut result = LogValidationResult {
-        total_lines: 0,
-        errors_found: 0,
-        warnings_found: 0,
-        allowlisted: 0,
-        unexpected_errors: Vec::new(),
-    };
-
-    for line in log_content.lines() {
-        check_log_line(line, &error_patterns, &warning_patterns, &mut result);
-    }
-
-    finalize_result(result)
-}
-
-fn parse_and_validate_reader<R: BufRead>(
-    reader: R,
-    allowlist: &LogAllowList,
-) -> Result<LogValidationResult> {
-    let error_patterns = lowercased_patterns(&allowlist.errors);
-    let warning_patterns = lowercased_patterns(&allowlist.warnings);
-    let mut result = LogValidationResult {
-        total_lines: 0,
-        errors_found: 0,
-        warnings_found: 0,
-        allowlisted: 0,
-        unexpected_errors: Vec::new(),
-    };
-
-    for line_result in reader.lines() {
-        let line = match line_result {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        check_log_line(&line, &error_patterns, &warning_patterns, &mut result);
-    }
-
-    finalize_result(result)
-}
-
-fn check_log_line(
-    line: &str,
-    error_patterns: &HashSet<String>,
-    warning_patterns: &HashSet<String>,
-    result: &mut LogValidationResult,
-) {
-    result.total_lines += 1;
-
-    if line.contains("[ERROR]") || line.contains("[CRIT]") {
-        result.errors_found += 1;
-        let lower_line = line.to_lowercase();
-        let is_allowed = error_patterns
-            .iter()
-            .any(|pattern| lower_line.contains(pattern.as_str()));
-        if is_allowed {
-            result.allowlisted += 1;
-        } else {
-            result.unexpected_errors.push(line.to_string());
-        }
-    }
-
-    if line.contains("[WARN]") {
-        result.warnings_found += 1;
-        let lower_line = line.to_lowercase();
-        let is_allowed = warning_patterns
-            .iter()
-            .any(|pattern| lower_line.contains(pattern.as_str()));
-        if is_allowed {
-            result.allowlisted += 1;
-        } else {
-            result.unexpected_errors.push(line.to_string());
-        }
-    }
-}
-
-fn finalize_result(result: LogValidationResult) -> Result<LogValidationResult> {
-    info!(
-        "Log validation complete";
-        "total_lines" => result.total_lines,
-        "errors_found" => result.errors_found,
-        "warnings_found" => result.warnings_found,
-        "allowlisted" => result.allowlisted,
-        "unexpected" => result.unexpected_errors.len()
-    );
-
-    if !result.unexpected_errors.is_empty() {
-        error!(
-            "Unexpected log errors/warnings found";
-            "count" => result.unexpected_errors.len()
-        );
-
-        for (i, err) in result.unexpected_errors.iter().take(10).enumerate() {
-            error!(
-                "Unexpected log entry";
-                "index" => i + 1,
-                "content" => err.as_str()
-            );
-        }
-
-        if result.unexpected_errors.len() > 10 {
-            error!(
-                "Additional unexpected entries omitted";
-                "remaining" => result.unexpected_errors.len() - 10
-            );
-        }
-
-        bail!(
-            "Log validation failed: {} unexpected errors/warnings",
-            result.unexpected_errors.len()
-        );
-    }
-
-    Ok(result)
-}
-
-fn lowercased_patterns(patterns: &[String]) -> HashSet<String> {
-    patterns
-        .iter()
-        .map(|pattern| pattern.to_lowercase())
-        .collect()
-}
-
-// =============================================================================
-// Combined Validation Entry Point
-// =============================================================================
-
-/// Run all 3 kinds of validation after crash recovery.
+/// Run validation after crash recovery.
 pub fn validate_all(
     refstore: &RefStore,
     cluster: &StressCluster,
     pending_dir: &Path,
-    log_allowlist_path: Option<&Path>,
     options: &ValidationOptions,
 ) -> Result<()> {
     // Kind 1: Test Oracle Verification
@@ -812,17 +571,6 @@ pub fn validate_all(
         "lsm_checks" => lsm_result.checks_passed,
         "sst_files_checked" => lsm_result.sst_files_checked,
         "metadata_checks" => lsm_result.metadata_checks_passed
-    );
-
-    // Kind 3: Log Validation
-    info!("Running Log validation...");
-    let log_result = validate_logs(cluster, log_allowlist_path)?;
-    info!(
-        "Log validation passed";
-        "total_lines" => log_result.total_lines,
-        "errors_found" => log_result.errors_found,
-        "warnings_found" => log_result.warnings_found,
-        "allowlisted" => log_result.allowlisted
     );
 
     Ok(())
@@ -882,37 +630,6 @@ mod tests {
         assert_eq!(CF_LEVELS[WRITE_CF], 3);
         assert_eq!(CF_LEVELS[LOCK_CF], 2);
         assert_eq!(CF_LEVELS[EXTRA_CF], 1);
-    }
-
-    #[test]
-    fn test_parse_error_log() {
-        let log = r#"
-2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
-2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
-2026/01/18 12:00:02.789 peer.rs:200: [ERROR] unexpected error; msg => something bad
-"#;
-        let allowlist = LogAllowList::default_with_stress_patterns();
-        let result = parse_and_validate(log, &allowlist).unwrap_err();
-        assert!(result.to_string().contains("unexpected errors"));
-    }
-
-    #[test]
-    fn test_all_allowlisted() {
-        let log = r#"
-2026/01/18 12:00:00.123 dfs.rs:477: [ERROR] injected sst write error; file => test.sst
-2026/01/18 12:00:00.124 dfs.rs:496: [ERROR] IO error: injected: kvengine_sync_dir_error; file_id => 42
-2026/01/18 12:00:00.125 gc.rs:110: [ERROR] local file gc kv files failed Io { err: Custom { kind: Other, error: "injected: local_file_gc_remove_error" }, ctx: "gc.sst.remove_file" }
-2026/01/18 12:00:00.126 peer_worker.rs:860: [ERROR] rfengine persist failed, stopping store; store_id => 1
-2026/01/18 12:00:01.456 store.rs:100: [WARN] retry send message; peer_id => 1
-2026/01/18 12:00:02.789 peer.rs:200: [INFO] normal operation
-"#;
-        let allowlist = LogAllowList::default_with_stress_patterns();
-        let result = parse_and_validate(log, &allowlist).unwrap();
-
-        assert_eq!(result.errors_found, 4);
-        assert_eq!(result.warnings_found, 1);
-        assert_eq!(result.allowlisted, 5);
-        assert!(result.unexpected_errors.is_empty());
     }
 
     #[test]

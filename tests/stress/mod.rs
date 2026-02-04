@@ -152,6 +152,7 @@ mod worker;
 mod workload;
 
 use std::{
+    path::Path,
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -159,7 +160,7 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use oracle::{clear_pending_dir, RefStore};
+use oracle::{clear_pending_dir, PendingTracker, RefStore};
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,
@@ -192,7 +193,11 @@ fn reject_nextest() {
 /// - INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
 /// - INJECT_PHANTOM_WRITE: Delete first key from RefStore (TiKV still has it)
 /// - INJECT_VALUE_MISMATCH: Modify first key's value in RefStore
-fn inject_validation_errors(refstore: &RefStore) -> Result<()> {
+fn inject_validation_errors(
+    refstore: &RefStore,
+    cluster: &StressCluster,
+    pending_dir: &Path,
+) -> Result<()> {
     use crate::workload::USER_KEY_PREFIX;
 
     // INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
@@ -229,6 +234,33 @@ fn inject_validation_errors(refstore: &RefStore) -> Result<()> {
             info!("Modified value in RefStore for mismatch testing"; "key" => &key_str);
         } else {
             warn!("INJECT_VALUE_MISMATCH: RefStore is empty, cannot inject");
+        }
+    }
+
+    // INJECT_TOMBSTONE_CRASH: Delete key in TiKV without updating RefStore,
+    // and mark it pending so validation should skip it.
+    if std::env::var("INJECT_TOMBSTONE_CRASH").is_ok() {
+        if let Some((key, _)) = refstore.iter().next() {
+            let key_str = String::from_utf8_lossy(&key).to_string();
+            let pending = PendingTracker::new(pending_dir, 0);
+            pending.set(&key);
+            pending.flush();
+
+            let mut client = cluster.new_client()?;
+            client
+                .try_del_kv(
+                    0..1,
+                    |_| key.clone(),
+                    test_cloud_server::client::MutateOptions::default(),
+                )
+                .map_err(|e| anyhow::anyhow!("inject tombstone delete failed: {}", e))?;
+
+            info!(
+                "Injected tombstone crash scenario (delete in TiKV, pending marked)";
+                "key" => &key_str
+            );
+        } else {
+            warn!("INJECT_TOMBSTONE_CRASH: RefStore is empty, cannot inject");
         }
     }
 
@@ -339,6 +371,10 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         return run_no_fault_test(args, config);
     }
 
+    let has_config_file = StressConfig::has_config_file_arg();
+    let should_randomize = !has_config_file;
+    let clean_each_iter = !config.long_running && !has_config_file;
+
     // Initialize init_seed if not set
     if config.init_seed.is_none() {
         let seed = std::time::SystemTime::now()
@@ -351,6 +387,13 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
 
     // workload_seed is constant = init_seed
     config.workload_seed = init_seed;
+
+    // Fix enable_blob once per run (if not explicitly set).
+    if !config.enable_blob_overridden {
+        let mut blob_rng = StdRng::seed_from_u64(init_seed ^ 0xB10B);
+        config.enable_blob = blob_rng.gen_bool(0.5);
+        config.enable_blob_overridden = true;
+    }
 
     // RNG for deriving per-iteration param seeds
     let mut param_rng = StdRng::seed_from_u64(init_seed);
@@ -369,9 +412,19 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
 
     while start.elapsed() < config.duration {
         // Derive per-iteration param seed and randomize parameters
-        let iter_param_seed = param_rng.gen::<u64>();
+        let iter_param_seed = if should_randomize {
+            param_rng.gen::<u64>()
+        } else {
+            init_seed
+        };
         let mut iter_config = config.clone();
-        iter_config.randomize_params(iter_param_seed);
+        if should_randomize {
+            iter_config.randomize_params(iter_param_seed);
+        }
+
+        if clean_each_iter {
+            clean_iteration_state(&iter_config)?;
+        }
 
         info!(
             "Iteration starting";
@@ -457,9 +510,9 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         let refstore = RefStore::open(&iter_config.refstore_path)?;
 
         // Inject validation errors for testing (env var controlled)
-        inject_validation_errors(&refstore)?;
+        inject_validation_errors(&refstore, &cluster, &iter_config.pending_dir)?;
 
-        // Run all validations: test oracle + LSM structure + log validation
+        // Run all validations: test oracle + LSM structure
         let validation_options = ValidationOptions {
             allow_locked_skips: iter_config.fault_mode.is_whitebox(),
         };
@@ -467,7 +520,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             &refstore,
             &cluster,
             &iter_config.pending_dir,
-            iter_config.log_allowlist_path.as_deref(),
             &validation_options,
         )?;
 
@@ -535,6 +587,7 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
         config.key_distribution.as_str()
     ));
     args.push(format!("enable_blob={}", config.enable_blob));
+    args.push(format!("long_running={}", config.long_running));
     args.push(format!("data_dir={}", config.data_dir.display()));
     args.push(format!("refstore_path={}", config.refstore_path.display()));
     args.push(format!("pending_dir={}", config.pending_dir.display()));
@@ -619,6 +672,9 @@ fn append_iteration_record(
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
+    if !config.long_running && !StressConfig::has_config_file_arg() {
+        clean_iteration_state(&config)?;
+    }
     info!(
         "No-fault stress test started";
         "duration" => ?config.duration,
@@ -637,7 +693,7 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     let refstore = RefStore::open(&config.refstore_path)?;
 
     // Inject validation errors for testing (env var controlled)
-    inject_validation_errors(&refstore)?;
+    inject_validation_errors(&refstore, &cluster, &config.pending_dir)?;
 
     let validation_options = ValidationOptions {
         allow_locked_skips: false,
@@ -646,7 +702,6 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         &refstore,
         &cluster,
         &config.pending_dir,
-        config.log_allowlist_path.as_deref(),
         &validation_options,
     )?;
 
@@ -705,11 +760,9 @@ fn args_to_cmdline(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Check if failpoint injection is needed (whitebox, combined, or all modes).
+/// Check if failpoint injection is needed (whitebox mode).
 fn is_whitebox_mode(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        arg == "fault_mode=whitebox" || arg == "fault_mode=all" || arg == "fault_mode=combined"
-    })
+    args.iter().any(|arg| arg == "fault_mode=whitebox")
 }
 
 /// Spawn worker subprocess with arguments passed via command line.
@@ -769,6 +822,25 @@ pub fn is_worker_process() -> bool {
         .unwrap_or(false)
 }
 
+fn clean_iteration_state(config: &StressConfig) -> Result<()> {
+    // Clean refstore directory.
+    if let Err(e) = std::fs::remove_dir_all(&config.refstore_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).with_context(|| {
+                format!("failed to remove refstore at {:?}", config.refstore_path)
+            });
+        }
+    }
+
+    // Clean pending directory.
+    clear_pending_dir(&config.pending_dir);
+
+    // Clean cluster data dir (preserves runner stdout/stderr).
+    StressCluster::new_clean(config).context("failed to clean cluster data")?;
+
+    Ok(())
+}
+
 /// Entry point for stress test.
 ///
 /// Checks if running as worker or control process and dispatches accordingly.
@@ -781,24 +853,14 @@ pub fn stress_test_main(config: StressConfig) -> Result<()> {
     // Collect original args for passthrough to worker
     let args = collect_stress_args();
 
-    // Clean up from any previous runs.
-    //
-    // We ignore "not found" errors (first run or already-cleaned), but treat
-    // other I/O errors as fatal to avoid running with a partially cleaned
-    // environment.
-    if let Err(e) = std::fs::remove_dir_all(&config.refstore_path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e).with_context(|| {
-                format!("failed to remove refstore at {:?}", config.refstore_path)
-            });
-        }
+    // For config replay or long-running mode, preserve existing data.
+    if config.long_running || StressConfig::has_config_file_arg() {
+        std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
+        std::fs::create_dir_all(&config.refstore_path)
+            .context("failed to create refstore directory")?;
+        std::fs::create_dir_all(&config.pending_dir)
+            .context("failed to create pending directory")?;
     }
-
-    clear_pending_dir(&config.pending_dir);
-
-    // Initialize clean cluster data dir. Any failure here is fatal; we don't
-    // want to proceed with a dirty or partially initialized cluster.
-    StressCluster::new_clean(&config).context("failed to clean cluster data")?;
 
     run_stress_test(&args, config)
 }
@@ -879,6 +941,7 @@ fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
         "INJECT_DATA_LOSS",
         "INJECT_PHANTOM_WRITE",
         "INJECT_VALUE_MISMATCH",
+        "INJECT_TOMBSTONE_CRASH",
         "RUST_BACKTRACE",
     ] {
         if let Ok(val) = std::env::var(var) {

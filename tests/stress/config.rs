@@ -9,8 +9,6 @@ use std::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::error_injection::FailpointGroupRates;
-
 /// Fault injection mode configuration.
 #[derive(Clone, Debug)]
 pub struct FaultMode {
@@ -33,10 +31,6 @@ impl FaultMode {
         Self::new(false, true)
     }
 
-    pub fn all() -> Self {
-        Self::new(true, true)
-    }
-
     fn new(blackbox: bool, whitebox: bool) -> Self {
         Self { blackbox, whitebox }
     }
@@ -56,9 +50,28 @@ impl FaultMode {
     pub fn is_none(&self) -> bool {
         !self.blackbox && !self.whitebox
     }
+
+    pub fn as_str(&self) -> &'static str {
+        if self.whitebox && self.blackbox {
+            "invalid"
+        } else if self.whitebox {
+            "whitebox"
+        } else if self.blackbox {
+            "blackbox"
+        } else {
+            "none"
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl Default for FaultMode {
+    fn default() -> Self {
+        FaultMode::blackbox_only()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum KeyDistribution {
     #[default]
     Uniform,
@@ -86,10 +99,15 @@ impl KeyDistribution {
 }
 
 /// Configuration for stress test.
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StressConfig {
     /// Total test duration.
+    #[serde(with = "duration_secs", alias = "duration_secs")]
     pub duration: Duration,
+
+    /// Long-running mode (do not clean between iterations).
+    pub long_running: bool,
 
     /// Number of worker threads.
     pub threads: u32,
@@ -119,10 +137,8 @@ pub struct StressConfig {
     pub enable_blob: bool,
 
     /// True if enable_blob was explicitly configured.
+    #[serde(skip)]
     pub enable_blob_overridden: bool,
-
-    /// Value size in bytes (legacy).
-    pub value_size: usize,
 
     /// Minimum value size in bytes (per operation).
     pub value_size_min: usize,
@@ -131,28 +147,36 @@ pub struct StressConfig {
     pub value_size_max: usize,
 
     /// Minimum interval between crashes.
+    #[serde(with = "duration_secs", alias = "min_blackbox_interval_secs")]
     pub min_blackbox_interval: Duration,
 
     /// Maximum interval between crashes.
+    #[serde(with = "duration_secs", alias = "max_blackbox_interval_secs")]
     pub max_blackbox_interval: Duration,
 
     /// Interval between explicit GC triggers (0 = disabled).
+    #[serde(with = "duration_secs", alias = "gc_interval_secs")]
     pub gc_interval: Duration,
 
     /// Interval between DFS GC triggers (0 = disabled).
+    #[serde(with = "duration_secs", alias = "dfs_gc_interval_secs")]
     pub dfs_gc_interval: Duration,
 
     /// Interval between local file GC ticks.
+    #[serde(with = "duration_secs", alias = "local_file_gc_interval_secs")]
     pub local_file_gc_interval: Duration,
 
     /// Age threshold for local file GC.
+    #[serde(with = "duration_secs", alias = "local_file_gc_timeout_secs")]
     pub local_file_gc_timeout: Duration,
 
     /// DFS GC start time safe interval.
+    #[serde(with = "duration_secs", alias = "dfs_gc_start_time_safe_interval_secs")]
     pub dfs_gc_start_time_safe_interval: Duration,
 
     /// DFS GC lifetime for permanently removing deleted files (None =
     /// disabled).
+    #[serde(with = "option_duration_secs", alias = "dfs_gc_lifetime_secs")]
     pub dfs_gc_lifetime: Option<Duration>,
 
     /// Directory for cluster data.
@@ -171,12 +195,6 @@ pub struct StressConfig {
     /// operation (for performance comparison). Note: Each operation already
     /// syncs to TiKV and pending file individually.
     pub ops_per_refstore_sync: u64,
-
-    /// Legacy write batch size setting.
-    ///
-    /// Kept for backward compatibility with older configs. Use
-    /// write_batch_min/max instead.
-    pub batch_size: usize,
 
     /// Minimum number of KV pairs per write batch.
     ///
@@ -243,6 +261,7 @@ pub struct StressConfig {
     pub op_mix_batch_get_pct: u32,
 
     /// Fault injection mode.
+    #[serde(with = "fault_mode_serde")]
     pub fault_mode: FaultMode,
 
     /// Initial seed for the entire stress test run.
@@ -261,32 +280,22 @@ pub struct StressConfig {
     pub workload_seed: u64,
 
     /// Failpoint error rate (e.g., 0.001 = 1 in 1000 operations).
-    ///
-    /// This is a legacy option that sets all groups to the same rate.
-    /// Use per-group rates (fp_*_rate) for finer control.
+    #[serde(alias = "failpoint_rate")]
     pub failpoint_error_rate: f64,
 
     /// Only enable this specific failpoint (all others disabled).
     ///
-    /// When set, overrides both failpoint_error_rate and failpoint_group_rates.
+    /// When set, overrides failpoint_error_rate for all other failpoints.
     /// The specified failpoint uses failpoint_error_rate as its rate.
     pub failpoint_only: Option<String>,
-
-    /// Per-group failpoint error rates.
-    ///
-    /// Groups: kvengine_write, kvengine_read, kvengine_lifecycle,
-    /// s3_metadata, s3_data, rfengine_write.
-    pub failpoint_group_rates: FailpointGroupRates,
 
     /// Minimum interval before enabling failpoints (whitebox mode).
     ///
     /// After worker threads start, wait this duration before enabling
     /// failpoint injection. Similar to min_blackbox_interval for blackbox mode,
     /// this ensures some data is written before fault injection begins.
+    #[serde(with = "duration_secs", alias = "min_whitebox_interval_secs")]
     pub min_whitebox_interval: Duration,
-
-    /// Path to log validation allowlist file (TOML).
-    pub log_allowlist_path: Option<PathBuf>,
 
     /// Enable remote compaction via tikv_workers (default: false).
     ///
@@ -299,6 +308,7 @@ impl Default for StressConfig {
     fn default() -> Self {
         Self {
             duration: Duration::from_secs(90),
+            long_running: false,
             threads: 8,
             key_range: 100_000,
             shared_key_range: false,
@@ -308,13 +318,12 @@ impl Default for StressConfig {
             zipf_exponent: 1.2,
             enable_blob: false,
             enable_blob_overridden: false,
-            value_size: 1024,
             value_size_min: 1024,
             value_size_max: 1024,
             min_blackbox_interval: Duration::from_secs(5),
             max_blackbox_interval: Duration::from_secs(15),
-            gc_interval: Duration::from_secs(600),
-            dfs_gc_interval: Duration::from_secs(300),
+            gc_interval: Duration::from_secs(30),
+            dfs_gc_interval: Duration::from_secs(60),
             local_file_gc_interval: Duration::from_secs(60),
             local_file_gc_timeout: Duration::from_secs(300),
             dfs_gc_start_time_safe_interval: Duration::from_secs(300),
@@ -323,7 +332,6 @@ impl Default for StressConfig {
             refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
             pending_dir: PathBuf::from("/tmp/stress_test_pending"),
             ops_per_refstore_sync: 1000,
-            batch_size: 50,
             write_batch_min: 50,
             write_batch_max: 100,
             ingest_one_in: 1000,
@@ -347,13 +355,9 @@ impl Default for StressConfig {
             fault_mode: FaultMode::blackbox_only(),
             init_seed: None,
             workload_seed: 0,
-            failpoint_error_rate: 0.05,
+            failpoint_error_rate: 0.001,
             failpoint_only: None,
-            failpoint_group_rates: FailpointGroupRates::default(),
             min_whitebox_interval: Duration::from_secs(1),
-            log_allowlist_path: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stress/log_allowlist.toml"),
-            ),
             use_remote_compaction: false,
         }
     }
@@ -376,6 +380,9 @@ impl StressConfig {
                 self.write_batch_min,
                 self.write_batch_max
             );
+        }
+        if self.fault_mode.blackbox && self.fault_mode.whitebox {
+            anyhow::bail!("fault_mode cannot enable both whitebox and blackbox");
         }
         if self.min_blackbox_interval > self.max_blackbox_interval {
             anyhow::bail!(
@@ -419,7 +426,6 @@ impl StressConfig {
         {
             anyhow::bail!("failpoint_error_rate must be between 0.0 and 1.0");
         }
-        self.failpoint_group_rates.validate()?;
         let op_mix_sum = self.op_mix_put_pct
             + self.op_mix_get_pct
             + self.op_mix_delete_pct
@@ -483,13 +489,13 @@ impl StressConfig {
     /// - `--hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
     /// - `--hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
     /// - `--zipf_exponent=<n>`: Zipf exponent (zipf mode)
-    /// - `--value_size=<n>`: Legacy fixed value size in bytes
     /// - `--value_size_min=<n>`: Minimum value size in bytes
     /// - `--value_size_max=<n>`: Maximum value size in bytes
     /// - `--data_dir=<path>`: Cluster data directory
     /// - `--refstore_path=<path>`: RefStore directory
     /// - `--pending_dir=<path>`: Pending directory
-    /// - `--ops_per_refstore_sync=<n>`: Ops before refstore sync (default: 100)
+    /// - `--ops_per_refstore_sync=<n>`: Ops before refstore sync (default:
+    ///   1000)
     /// - `--ingest_one_in=<n>`: Trigger ingest every N ops (0=disabled)
     /// - `--flush_one_in=<n>`: Trigger flush every N ops (0=disabled)
     /// - `--compaction_one_in=<n>`: Trigger compaction every N ops (0=disabled)
@@ -500,6 +506,8 @@ impl StressConfig {
     /// - `--batch_split_size=<n>`: Number of split keys per batch-split
     /// - `--write_batch_min=<n>`: Minimum write batch size (default: 50)
     /// - `--write_batch_max=<n>`: Maximum write batch size (default: 100)
+    /// - `--min_blackbox_interval=<n>`: Minimum seconds between crashes
+    /// - `--max_blackbox_interval=<n>`: Maximum seconds between crashes
     /// - `--write_only=<true|false>`: Only Put/Delete, skip reads/background
     /// - `--disable_normal_ops=<true|false>`: Skip normal ops
     /// - `--op_mix_put_pct=<n>`: Put percent in normal op mix
@@ -507,6 +515,7 @@ impl StressConfig {
     /// - `--op_mix_delete_pct=<n>`: Delete percent in normal op mix
     /// - `--op_mix_scan_pct=<n>`: Scan percent in normal op mix
     /// - `--op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
+    /// - `--long_running=<true|false>`: Use long-running preset defaults
     ///
     /// Example:
     /// ```sh
@@ -567,6 +576,16 @@ impl StressConfig {
                                 Duration::from_secs(secs.saturating_add(5));
                         }
                     }
+                    "min_blackbox_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.min_blackbox_interval = Duration::from_secs(secs);
+                        }
+                    }
+                    "max_blackbox_interval" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.max_blackbox_interval = Duration::from_secs(secs);
+                        }
+                    }
                     "gc_interval_secs" | "gc_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.gc_interval = Duration::from_secs(secs);
@@ -607,13 +626,6 @@ impl StressConfig {
                             config.key_range = n;
                         }
                     }
-                    "value_size" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.value_size = n;
-                            config.value_size_min = n;
-                            config.value_size_max = n;
-                        }
-                    }
                     "value_size_min" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size_min = n;
@@ -622,11 +634,6 @@ impl StressConfig {
                     "value_size_max" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size_max = n;
-                        }
-                    }
-                    "batch_size" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.batch_size = n;
                         }
                     }
                     "shared_key_range" => {
@@ -769,7 +776,6 @@ impl StressConfig {
                         config.fault_mode = match value {
                             "blackbox" => FaultMode::blackbox_only(),
                             "whitebox" => FaultMode::whitebox_only(),
-                            "all" => FaultMode::all(),
                             "none" => FaultMode::none(),
                             _ => config.fault_mode,
                         };
@@ -798,43 +804,19 @@ impl StressConfig {
                     "failpoint_only" => {
                         config.failpoint_only = Some(value.to_string());
                     }
-                    "fp_kvengine_write_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.kvengine_write = rate;
-                        }
-                    }
-                    "fp_kvengine_read_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.kvengine_read = rate;
-                        }
-                    }
-                    "fp_kvengine_lifecycle_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.kvengine_lifecycle = rate;
-                        }
-                    }
-                    "fp_s3_metadata_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.s3_metadata = rate;
-                        }
-                    }
-                    "fp_s3_data_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.s3_data = rate;
-                        }
-                    }
-                    "fp_rfengine_write_rate" => {
-                        if let Ok(rate) = value.parse::<f64>() {
-                            config.failpoint_group_rates.rfengine_write = rate;
-                        }
-                    }
                     "min_whitebox_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_whitebox_interval = Duration::from_secs(secs);
                         }
                     }
-                    "log_allowlist" => {
-                        config.log_allowlist_path = Some(PathBuf::from(value));
+                    "long_running" => {
+                        if let Some(flag) = parse_bool_arg(value) {
+                            if flag {
+                                config.apply_long_running_preset();
+                            } else {
+                                config.long_running = false;
+                            }
+                        }
                     }
                     "use_remote_compaction" => {
                         if let Some(flag) = parse_bool_arg(value) {
@@ -846,21 +828,20 @@ impl StressConfig {
             }
         }
 
-        config.value_size = config.value_size_max;
         config
     }
 
     /// Load configuration from TOML file.
     pub fn from_toml(path: &PathBuf) -> anyhow::Result<Self> {
         let content = fs::read_to_string(path)?;
-        let toml_config: TomlStressConfig = toml::from_str(&content)?;
-        Ok(toml_config.into())
+        let mut config: StressConfig = toml::from_str(&content)?;
+        config.enable_blob_overridden = true;
+        Ok(config)
     }
 
     /// Save configuration to TOML file.
     pub fn save_toml(&self, path: &PathBuf) -> anyhow::Result<()> {
-        let toml_config = TomlStressConfig::from(self.clone());
-        let content = toml::to_string_pretty(&toml_config)?;
+        let content = toml::to_string_pretty(self)?;
         fs::write(path, content)?;
         Ok(())
     }
@@ -904,6 +885,14 @@ impl StressConfig {
             .any(|arg| arg.starts_with("config="))
     }
 
+    fn apply_long_running_preset(&mut self) {
+        self.long_running = true;
+        self.duration = Duration::from_secs(24 * 60 * 60);
+        self.key_range = 100_000_000;
+        self.gc_interval = Duration::from_secs(600);
+        self.dfs_gc_interval = Duration::from_secs(300);
+    }
+
     /// Randomize test parameters using the given param_seed.
     ///
     /// Called by control process before spawning each iteration's worker.
@@ -911,7 +900,6 @@ impl StressConfig {
     /// workload_seed constant for reproducible operation sequences.
     ///
     /// Parameters randomized:
-    /// - enable_blob (if not explicitly set)
     /// - value_size_min/max
     /// - write_batch_min/max
     /// - key_distribution (70% uniform, 15% hot, 15% zipf)
@@ -919,16 +907,10 @@ impl StressConfig {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(param_seed);
 
-        // Bool parameters (only if not explicitly set)
-        if !self.enable_blob_overridden {
-            self.enable_blob = rng.gen_bool(0.5);
-        }
-
         // Value size: choose from common sizes
         let sizes = [64usize, 128, 256, 512, 1024];
         self.value_size_min = *sizes.choose(&mut rng).unwrap();
         self.value_size_max = self.value_size_min * rng.gen_range(1..=4);
-        self.value_size = self.value_size_max;
 
         // Batch size
         self.write_batch_min = rng.gen_range(10..50);
@@ -949,382 +931,92 @@ impl StressConfig {
     /// Returns a command that can be copy-pasted to reproduce this exact run.
     pub fn reproduction_command(&self) -> String {
         let init_seed = self.init_seed.unwrap_or(0);
-        format!(
+        let mut cmd = format!(
             "cargo test -p tests test_stress -- --nocapture -- --init_seed={}",
             init_seed
-        )
+        );
+        if self.long_running {
+            cmd.push_str(" --long_running=true");
+        }
+        cmd
     }
 }
 
-/// TOML-serializable configuration structure.
-#[derive(Debug, Serialize, Deserialize)]
-struct TomlStressConfig {
-    test: TomlTestConfig,
-    fault: TomlFaultConfig,
-    operations: TomlOperationsConfig,
-    paths: TomlPathsConfig,
+mod duration_secs {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u64(duration.as_secs())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let secs = u64::deserialize(deserializer)?;
+        Ok(Duration::from_secs(secs))
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TomlTestConfig {
-    duration_secs: u64,
-    #[serde(default = "default_gc_interval_secs")]
-    gc_interval_secs: u64,
-    #[serde(default = "default_dfs_gc_interval_secs")]
-    dfs_gc_interval_secs: u64,
-    #[serde(default = "default_local_file_gc_interval_secs")]
-    local_file_gc_interval_secs: u64,
-    #[serde(default = "default_local_file_gc_timeout_secs")]
-    local_file_gc_timeout_secs: u64,
-    #[serde(default = "default_dfs_gc_start_time_safe_interval_secs")]
-    dfs_gc_start_time_safe_interval_secs: u64,
-    #[serde(default)]
-    dfs_gc_lifetime_secs: u64,
-    threads: u32,
-    key_range: u64,
-    value_size: usize,
-    #[serde(default)]
-    value_size_min: usize,
-    #[serde(default)]
-    value_size_max: usize,
-    #[serde(default)]
-    shared_key_range: bool,
-    #[serde(default = "default_key_distribution")]
-    key_distribution: String,
-    #[serde(default = "default_hot_key_percent")]
-    hot_key_percent: u32,
-    #[serde(default = "default_hot_op_percent")]
-    hot_op_percent: u32,
-    #[serde(default = "default_zipf_exponent")]
-    zipf_exponent: f64,
-    #[serde(default)]
-    enable_blob: bool,
-    batch_size: usize,
-    ops_per_refstore_sync: u64,
-    init_seed: Option<u64>,
-    #[serde(default)]
-    workload_seed: u64,
-    #[serde(default)]
-    use_remote_compaction: bool,
-}
+mod option_duration_secs {
+    use std::time::Duration;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TomlFaultConfig {
-    mode: String,
-    min_blackbox_interval_secs: u64,
-    max_blackbox_interval_secs: u64,
-    failpoint_error_rate: f64,
-    #[serde(default)]
-    failpoint_only: Option<String>,
-    #[serde(default = "default_min_whitebox_interval_secs")]
-    min_whitebox_interval_secs: u64,
-    #[serde(default)]
-    fp_kvengine_write_rate: f64,
-    #[serde(default)]
-    fp_kvengine_read_rate: f64,
-    #[serde(default)]
-    fp_kvengine_lifecycle_rate: f64,
-    #[serde(default)]
-    fp_s3_metadata_rate: f64,
-    #[serde(default)]
-    fp_s3_data_rate: f64,
-    #[serde(default)]
-    fp_rfengine_write_rate: f64,
-}
+    use serde::{Deserialize, Deserializer, Serializer};
 
-impl TomlFaultConfig {
-    fn failpoint_group_rates(&self) -> FailpointGroupRates {
-        FailpointGroupRates {
-            kvengine_write: self.fp_kvengine_write_rate,
-            kvengine_read: self.fp_kvengine_read_rate,
-            kvengine_lifecycle: self.fp_kvengine_lifecycle_rate,
-            s3_metadata: self.fp_s3_metadata_rate,
-            s3_data: self.fp_s3_data_rate,
-            rfengine_write: self.fp_rfengine_write_rate,
+    pub fn serialize<S>(duration: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match duration {
+            Some(d) => serializer.serialize_some(&d.as_secs()),
+            None => serializer.serialize_none(),
         }
     }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let secs = Option::<u64>::deserialize(deserializer)?;
+        Ok(secs.map(Duration::from_secs))
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TomlOperationsConfig {
-    #[serde(default)]
-    write_only: bool,
-    #[serde(default)]
-    disable_normal_ops: bool,
-    #[serde(default = "default_op_mix_put_pct")]
-    op_mix_put_pct: u32,
-    #[serde(default = "default_op_mix_get_pct")]
-    op_mix_get_pct: u32,
-    #[serde(default = "default_op_mix_delete_pct")]
-    op_mix_delete_pct: u32,
-    #[serde(default = "default_op_mix_scan_pct")]
-    op_mix_scan_pct: u32,
-    #[serde(default = "default_op_mix_batch_get_pct")]
-    op_mix_batch_get_pct: u32,
-    #[serde(default = "default_write_batch_min")]
-    write_batch_min: usize,
-    #[serde(default = "default_write_batch_max")]
-    write_batch_max: usize,
-    ingest_one_in: u64,
-    flush_one_in: u64,
-    compaction_one_in: u64,
-    split_one_in: u64,
-    merge_one_in: u64,
-    scan_one_in: u64,
-    scan_max_limit: usize,
-    batch_get_one_in: u64,
-    batch_get_size: usize,
-    batch_split_one_in: u64,
-    batch_split_size: usize,
-}
+mod fault_mode_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TomlPathsConfig {
-    data_dir: String,
-    refstore_path: String,
-    pending_dir: String,
-    log_allowlist_path: Option<String>,
-}
+    use super::FaultMode;
 
-impl From<TomlStressConfig> for StressConfig {
-    fn from(toml: TomlStressConfig) -> Self {
-        let fault_mode = match toml.fault.mode.as_str() {
+    pub fn serialize<S>(mode: &FaultMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(mode.as_str())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<FaultMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        let mode = match value.as_str() {
             "blackbox" => FaultMode::blackbox_only(),
             "whitebox" => FaultMode::whitebox_only(),
-            "all" => FaultMode::all(),
             "none" => FaultMode::none(),
-            _ => FaultMode::blackbox_only(),
+            _ => {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid fault_mode: {}",
+                    value
+                )));
+            }
         };
-        let key_distribution =
-            KeyDistribution::from_str(&toml.test.key_distribution).unwrap_or_default();
-        let value_size_min = if toml.test.value_size_min == 0 {
-            toml.test.value_size
-        } else {
-            toml.test.value_size_min
-        };
-        let value_size_max = if toml.test.value_size_max == 0 {
-            toml.test.value_size
-        } else {
-            toml.test.value_size_max
-        };
-
-        Self {
-            duration: Duration::from_secs(toml.test.duration_secs),
-            gc_interval: Duration::from_secs(toml.test.gc_interval_secs),
-            dfs_gc_interval: Duration::from_secs(toml.test.dfs_gc_interval_secs),
-            local_file_gc_interval: Duration::from_secs(toml.test.local_file_gc_interval_secs),
-            local_file_gc_timeout: Duration::from_secs(toml.test.local_file_gc_timeout_secs),
-            dfs_gc_start_time_safe_interval: Duration::from_secs(
-                toml.test.dfs_gc_start_time_safe_interval_secs,
-            ),
-            dfs_gc_lifetime: (toml.test.dfs_gc_lifetime_secs > 0)
-                .then(|| Duration::from_secs(toml.test.dfs_gc_lifetime_secs)),
-            threads: toml.test.threads,
-            key_range: toml.test.key_range,
-            shared_key_range: toml.test.shared_key_range,
-            key_distribution,
-            hot_key_percent: toml.test.hot_key_percent,
-            hot_op_percent: toml.test.hot_op_percent,
-            zipf_exponent: toml.test.zipf_exponent,
-            enable_blob: toml.test.enable_blob,
-            enable_blob_overridden: true,
-            value_size: value_size_max,
-            value_size_min,
-            value_size_max,
-            batch_size: toml.test.batch_size,
-            write_batch_min: toml.operations.write_batch_min,
-            write_batch_max: toml.operations.write_batch_max,
-            ops_per_refstore_sync: toml.test.ops_per_refstore_sync,
-            init_seed: toml.test.init_seed,
-            workload_seed: toml.test.workload_seed,
-            min_blackbox_interval: Duration::from_secs(toml.fault.min_blackbox_interval_secs),
-            max_blackbox_interval: Duration::from_secs(toml.fault.max_blackbox_interval_secs),
-            fault_mode,
-            failpoint_error_rate: toml.fault.failpoint_error_rate,
-            failpoint_only: toml.fault.failpoint_only.clone(),
-            failpoint_group_rates: toml.fault.failpoint_group_rates(),
-            min_whitebox_interval: Duration::from_secs(toml.fault.min_whitebox_interval_secs),
-            ingest_one_in: toml.operations.ingest_one_in,
-            flush_one_in: toml.operations.flush_one_in,
-            compaction_one_in: toml.operations.compaction_one_in,
-            split_one_in: toml.operations.split_one_in,
-            merge_one_in: toml.operations.merge_one_in,
-            scan_one_in: toml.operations.scan_one_in,
-            scan_max_limit: toml.operations.scan_max_limit,
-            batch_get_one_in: toml.operations.batch_get_one_in,
-            batch_get_size: toml.operations.batch_get_size,
-            batch_split_one_in: toml.operations.batch_split_one_in,
-            batch_split_size: toml.operations.batch_split_size,
-            write_only: toml.operations.write_only,
-            disable_normal_ops: toml.operations.disable_normal_ops,
-            op_mix_put_pct: toml.operations.op_mix_put_pct,
-            op_mix_get_pct: toml.operations.op_mix_get_pct,
-            op_mix_delete_pct: toml.operations.op_mix_delete_pct,
-            op_mix_scan_pct: toml.operations.op_mix_scan_pct,
-            op_mix_batch_get_pct: toml.operations.op_mix_batch_get_pct,
-            data_dir: PathBuf::from(toml.paths.data_dir),
-            refstore_path: PathBuf::from(toml.paths.refstore_path),
-            pending_dir: PathBuf::from(toml.paths.pending_dir),
-            log_allowlist_path: toml.paths.log_allowlist_path.map(PathBuf::from),
-            use_remote_compaction: toml.test.use_remote_compaction,
-        }
+        Ok(mode)
     }
-}
-
-impl From<StressConfig> for TomlStressConfig {
-    fn from(config: StressConfig) -> Self {
-        let fault_mode_str = if config.fault_mode.blackbox && config.fault_mode.whitebox {
-            "all"
-        } else if config.fault_mode.whitebox {
-            "whitebox"
-        } else if config.fault_mode.blackbox {
-            "blackbox"
-        } else {
-            "none"
-        };
-
-        Self {
-            test: TomlTestConfig {
-                duration_secs: config.duration.as_secs(),
-                gc_interval_secs: config.gc_interval.as_secs(),
-                dfs_gc_interval_secs: config.dfs_gc_interval.as_secs(),
-                local_file_gc_interval_secs: config.local_file_gc_interval.as_secs(),
-                local_file_gc_timeout_secs: config.local_file_gc_timeout.as_secs(),
-                dfs_gc_start_time_safe_interval_secs: config
-                    .dfs_gc_start_time_safe_interval
-                    .as_secs(),
-                dfs_gc_lifetime_secs: config.dfs_gc_lifetime.map(|d| d.as_secs()).unwrap_or(0),
-                threads: config.threads,
-                key_range: config.key_range,
-                value_size: config.value_size_max,
-                value_size_min: config.value_size_min,
-                value_size_max: config.value_size_max,
-                shared_key_range: config.shared_key_range,
-                key_distribution: config.key_distribution.as_str().to_string(),
-                hot_key_percent: config.hot_key_percent,
-                hot_op_percent: config.hot_op_percent,
-                zipf_exponent: config.zipf_exponent,
-                enable_blob: config.enable_blob,
-                batch_size: config.batch_size,
-                ops_per_refstore_sync: config.ops_per_refstore_sync,
-                init_seed: config.init_seed,
-                workload_seed: config.workload_seed,
-                use_remote_compaction: config.use_remote_compaction,
-            },
-            fault: TomlFaultConfig {
-                mode: fault_mode_str.to_string(),
-                min_blackbox_interval_secs: config.min_blackbox_interval.as_secs(),
-                max_blackbox_interval_secs: config.max_blackbox_interval.as_secs(),
-                failpoint_error_rate: config.failpoint_error_rate,
-                failpoint_only: config.failpoint_only.clone(),
-                min_whitebox_interval_secs: config.min_whitebox_interval.as_secs(),
-                fp_kvengine_write_rate: config.failpoint_group_rates.kvengine_write,
-                fp_kvengine_read_rate: config.failpoint_group_rates.kvengine_read,
-                fp_kvengine_lifecycle_rate: config.failpoint_group_rates.kvengine_lifecycle,
-                fp_s3_metadata_rate: config.failpoint_group_rates.s3_metadata,
-                fp_s3_data_rate: config.failpoint_group_rates.s3_data,
-                fp_rfengine_write_rate: config.failpoint_group_rates.rfengine_write,
-            },
-            operations: TomlOperationsConfig {
-                write_only: config.write_only,
-                disable_normal_ops: config.disable_normal_ops,
-                op_mix_put_pct: config.op_mix_put_pct,
-                op_mix_get_pct: config.op_mix_get_pct,
-                op_mix_delete_pct: config.op_mix_delete_pct,
-                op_mix_scan_pct: config.op_mix_scan_pct,
-                op_mix_batch_get_pct: config.op_mix_batch_get_pct,
-                write_batch_min: config.write_batch_min,
-                write_batch_max: config.write_batch_max,
-                ingest_one_in: config.ingest_one_in,
-                flush_one_in: config.flush_one_in,
-                compaction_one_in: config.compaction_one_in,
-                split_one_in: config.split_one_in,
-                merge_one_in: config.merge_one_in,
-                scan_one_in: config.scan_one_in,
-                scan_max_limit: config.scan_max_limit,
-                batch_get_one_in: config.batch_get_one_in,
-                batch_get_size: config.batch_get_size,
-                batch_split_one_in: config.batch_split_one_in,
-                batch_split_size: config.batch_split_size,
-            },
-            paths: TomlPathsConfig {
-                data_dir: config.data_dir.to_string_lossy().to_string(),
-                refstore_path: config.refstore_path.to_string_lossy().to_string(),
-                pending_dir: config.pending_dir.to_string_lossy().to_string(),
-                log_allowlist_path: config
-                    .log_allowlist_path
-                    .map(|p| p.to_string_lossy().to_string()),
-            },
-        }
-    }
-}
-
-fn default_write_batch_min() -> usize {
-    50
-}
-
-fn default_write_batch_max() -> usize {
-    100
-}
-
-fn default_key_distribution() -> String {
-    "uniform".to_string()
-}
-
-fn default_gc_interval_secs() -> u64 {
-    600
-}
-
-fn default_dfs_gc_interval_secs() -> u64 {
-    300
-}
-
-fn default_local_file_gc_interval_secs() -> u64 {
-    60
-}
-
-fn default_local_file_gc_timeout_secs() -> u64 {
-    300
-}
-
-fn default_dfs_gc_start_time_safe_interval_secs() -> u64 {
-    300
-}
-
-fn default_hot_key_percent() -> u32 {
-    10
-}
-
-fn default_hot_op_percent() -> u32 {
-    80
-}
-
-fn default_zipf_exponent() -> f64 {
-    1.2
-}
-
-fn default_op_mix_put_pct() -> u32 {
-    60
-}
-
-fn default_op_mix_get_pct() -> u32 {
-    20
-}
-
-fn default_op_mix_delete_pct() -> u32 {
-    20
-}
-
-fn default_op_mix_scan_pct() -> u32 {
-    0
-}
-
-fn default_op_mix_batch_get_pct() -> u32 {
-    0
-}
-
-fn default_min_whitebox_interval_secs() -> u64 {
-    1
 }
 
 fn normalize_arg(arg: &str) -> String {

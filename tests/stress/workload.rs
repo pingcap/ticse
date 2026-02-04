@@ -379,9 +379,15 @@ impl WorkloadGenerator {
         let batch_size = self.rng.gen_range(5..=10);
         let mut keys = Vec::with_capacity(batch_size);
         let mut values = Vec::with_capacity(batch_size);
-        let start = self.ingest_next_key;
         let span = batch_size as u64;
-        self.ingest_next_key = self.ingest_next_key.saturating_add(span);
+        let max_span = self.key_span.max(1);
+        let mut start = self.ingest_next_key;
+        if start.saturating_add(span) >= max_span {
+            start = 0;
+            self.ingest_next_key = span % max_span;
+        } else {
+            self.ingest_next_key = start + span;
+        }
 
         for i in 0..batch_size {
             keys.push(make_ingest_key(self.thread_id, start + i as u64));

@@ -2450,6 +2450,7 @@ impl ClusterClient {
                 let ctx = match self.new_rpc_ctx(region_id, &entries[0].1) {
                     Some(ctx) => ctx,
                     None => {
+                        last_err = Some(Error::RpcContext(region_id));
                         sleep(Duration::from_millis(100));
                         continue;
                     }
