@@ -22,7 +22,7 @@ fn get_region_id_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> u64
     pd_client.get_region(&encoded_key).unwrap().get_id()
 }
 
-/// Test the `/encryption-meta-gen` API end-to-end with JSON body.
+/// Test the `/encryption/gen-meta` API end-to-end with JSON body.
 ///
 /// This test validates:
 /// 1. API correctly generates new encryption meta with rotated data key
@@ -90,8 +90,8 @@ fn test_encryption_meta_gen_api() {
     let http_client: Client<HttpConnector> = Client::new();
     let runtime = Runtime::new().unwrap();
 
-    // Call the encryption-meta-gen API with JSON body
-    let api_url = format!("http://{}/encryption-meta-gen", status_addr);
+    // Call the encryption/gen-meta API with JSON body
+    let api_url = format!("http://{}/encryption/gen-meta", status_addr);
     let request_body = serde_json::json!({
         "keyspace_id": keyspace_id,
         "region_id": region_id,
@@ -120,12 +120,17 @@ fn test_encryption_meta_gen_api() {
     let data_key_id = response["data_key_id"]
         .as_u64()
         .expect("data_key_id should exist");
-    let rotated = response["rotated"].as_bool().expect("rotated should exist");
-    assert!(rotated, "rotated should be true");
+    let new_data_key_generated = response["new_data_key_generated"]
+        .as_bool()
+        .expect("new_data_key_generated should exist");
+    assert!(
+        new_data_key_generated,
+        "new_data_key_generated should be true"
+    );
 
     info!(
-        "API response: file_id={}, data_key_id={}, rotated={}",
-        file_id, data_key_id, rotated
+        "API response: file_id={}, data_key_id={}, new_data_key_generated={}",
+        file_id, data_key_id, new_data_key_generated
     );
 
     // Verify: read the meta from S3
