@@ -369,9 +369,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         return run_no_fault_test(args, config);
     }
 
-    let has_config_file = StressConfig::has_config_file_arg();
-    let should_randomize = !has_config_file;
-
     // Initialize init_seed if not set
     if config.init_seed.is_none() {
         let seed = std::time::SystemTime::now()
@@ -384,13 +381,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
 
     // workload_seed is constant = init_seed
     config.workload_seed = init_seed;
-
-    // Fix enable_blob once per run (if not explicitly set).
-    if !config.enable_blob_overridden {
-        let mut blob_rng = StdRng::seed_from_u64(init_seed ^ 0xB10B);
-        config.enable_blob = blob_rng.gen_bool(0.5);
-        config.enable_blob_overridden = true;
-    }
 
     // RNG for deriving per-iteration param seeds
     let mut param_rng = StdRng::seed_from_u64(init_seed);
@@ -408,16 +398,10 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
     );
 
     while start.elapsed() < config.duration {
-        // Derive per-iteration param seed and randomize parameters
-        let iter_param_seed = if should_randomize {
-            param_rng.gen::<u64>()
-        } else {
-            init_seed
-        };
+        // Derive per-iteration param seed and randomize Level 4 parameters
+        let iter_param_seed = param_rng.gen::<u64>();
         let mut iter_config = config.clone();
-        if should_randomize {
-            iter_config.randomize_params(iter_param_seed);
-        }
+        iter_config.randomize_params(iter_param_seed);
 
         info!(
             "Iteration starting";
@@ -595,7 +579,6 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
         config.key_distribution.as_str()
     ));
     args.push(format!("enable_blob={}", config.enable_blob));
-    args.push(format!("long_running={}", config.long_running));
     args.push(format!("base_dir={}", config.base_dir.display()));
 
     // Fault mode
@@ -793,7 +776,7 @@ fn spawn_worker(args: &[String], base_dir: &std::path::Path) -> Result<Child> {
 
     // Worker process logs to worker_process.log; TiKV runtime logs stay in
     // tikv.log.
-    let worker_log = data_dir.join("worker_process.log");
+    let worker_log = base_dir.join("worker_process.log");
     cmd.env("LOG_FILE", &worker_log);
     cmd.env("LOG_APPEND", "1");
     cmd.env("RFENGINE_LOCK_DIAG", "1");
@@ -855,20 +838,7 @@ fn clean_all_state(config: &StressConfig) -> Result<()> {
 /// This is the main stress test executor. It spawns worker subprocesses,
 /// sends SIGKILL for crash modes, and validates data consistency.
 pub fn control_process_main(config: StressConfig) -> Result<()> {
-    // Collect original args for passthrough to worker
     let args = collect_stress_args();
-
-    // For config replay or long-running mode, preserve existing data.
-    if config.long_running || StressConfig::has_config_file_arg() {
-        std::fs::create_dir_all(&config.base_dir).context("failed to create base directory")?;
-        std::fs::create_dir_all(config.cluster_dir())
-            .context("failed to create cluster directory")?;
-        std::fs::create_dir_all(config.refstore_dir())
-            .context("failed to create refstore directory")?;
-        std::fs::create_dir_all(config.pending_dir())
-            .context("failed to create pending directory")?;
-    }
-
     run_stress_test(&args, config)
 }
 
@@ -891,8 +861,8 @@ fn main() {
     let config = StressConfig::from_args();
 
     // Clean up previous test data only if not reproducing a specific run.
-    // If seed or config file is specified, preserve existing data.
-    let is_reproduction = config.init_seed.is_some() || StressConfig::has_config_file_arg();
+    // If init_seed is specified, preserve existing data for reproduction.
+    let is_reproduction = config.init_seed.is_some();
     if !is_reproduction {
         clean_all_state(&config).expect("failed to clean test state");
     }

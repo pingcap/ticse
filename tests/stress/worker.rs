@@ -1051,7 +1051,6 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         "  - ops_per_refstore_sync: {}",
         config.ops_per_refstore_sync
     ));
-    lines.push(format!("  - write_only: {}", config.write_only));
     lines.join("\n")
 }
 
@@ -1097,18 +1096,11 @@ fn init_worker_log(config: &StressConfig) -> Result<()> {
 
 /// Run the worker subprocess.
 pub fn run_worker() -> Result<()> {
-    let mut config = StressConfig::from_args();
+    let config = StressConfig::from_args();
     init_worker_log(&config)?;
     config.validate()?;
 
     let has_existing_data = config.cluster_dir().join("db").exists();
-
-    // Finalize and save config only on first run (not restart after crash)
-    // and only if not loaded from an explicit config file.
-    if !has_existing_data && !StressConfig::has_config_file_arg() {
-        config.finalize_and_save()?;
-    }
-
     let mut cluster = StressCluster::new(&config)?;
     if has_existing_data {
         cluster.start_for_restart()?;
