@@ -36,7 +36,7 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::{create_pd_client, PACKED_META_NAME_FORMAT},
+    common::{PACKED_META_NAME_FORMAT, create_pd_client},
     error::Error,
     lock::LockResolver,
     restore::RestoreConfig,
