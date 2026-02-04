@@ -100,21 +100,6 @@ pub struct Config {
     /// memory limit for file loading based on system memory.
     pub dfs_load_memory_ratio: f64,
 
-    /// Open-file cache TTL (seconds).
-    /// Controls how long an idle opened file (FD) is kept in the
-    /// kvengine file cache to avoid reopen overhead; once a file is idle
-    /// longer than this (and not pinned by snapshot/recovery), background
-    /// maintenance may close it and reclaim local resources. This does NOT
-    /// delete data files; it only evicts/closes cached open handles.
-    /// Default: 1800s (30 minutes).
-    pub file_ttl: u64,
-
-    pub checksum_type: ChecksumType,
-
-    pub block_cache_type: BlockCacheType,
-
-    pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
-
     /// If set, kvengine tries to flush pending immutable memtables during a
     /// graceful shutdown and waits for up to the specified duration.
     ///
@@ -138,6 +123,21 @@ pub struct Config {
 
     /// The maximum size of a fetch request for recovery.
     pub recover_fetch_max_size: ReadableSize,
+
+    /// Open-file cache TTL (seconds).
+    /// Controls how long an idle opened file (FD) is kept in the
+    /// kvengine file cache to avoid reopen overhead; once a file is idle
+    /// longer than this (and not pinned by snapshot/recovery), background
+    /// maintenance may close it and reclaim local resources. This does NOT
+    /// delete data files; it only evicts/closes cached open handles.
+    /// Default: 1800s (30 minutes).
+    pub file_ttl: u64,
+
+    pub checksum_type: ChecksumType,
+
+    pub block_cache_type: BlockCacheType,
+
+    pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     pub ia: IaConfig,
