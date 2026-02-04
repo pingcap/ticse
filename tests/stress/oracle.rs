@@ -399,7 +399,7 @@ mod tests {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&file_path)
+            .open(file_path)
             .expect("open pending file");
         let len = file.metadata().expect("file metadata").len();
         assert!(len > 0, "pending file should be non-empty");

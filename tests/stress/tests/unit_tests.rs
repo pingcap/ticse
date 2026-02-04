@@ -98,7 +98,7 @@ fn test_cmdline_args_parsing() {
     let exe = std::env::current_exe().expect("failed to get current exe");
 
     // Spawn subprocess with test parameters via command line
-    let output = Command::new(&exe)
+    let output = Command::new(exe)
         .args([
             "--exact",
             "tests::unit_tests::test_cmdline_args_receiver",
@@ -203,7 +203,7 @@ fn test_cmdline_args_receiver() {
 fn test_has_config_file_arg_from_cmdline() {
     let exe = std::env::current_exe().expect("failed to get current exe");
 
-    let output = Command::new(&exe)
+    let output = Command::new(exe)
         .args([
             "--exact",
             "tests::unit_tests::test_has_config_file_arg_receiver",
@@ -270,7 +270,7 @@ fn test_subprocess_args_passthrough() {
     fs::create_dir_all(&test_dir).expect("failed to create test dir");
 
     // Spawn subprocess that will save its config
-    let output = Command::new(&exe)
+    let output = Command::new(exe)
         .args([
             "--exact",
             "tests::unit_tests::test_subprocess_args_saver",

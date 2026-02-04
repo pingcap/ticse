@@ -337,13 +337,6 @@ impl StressCluster {
     }
 
     /// Get the path to the TiKV log file.
-    ///
-    /// This file contains TiKV runtime logs from the worker process.
-    /// Used by Log Validation to check for unexpected errors.
-    pub fn tikv_log_path(&self) -> std::path::PathBuf {
-        self.config.data_dir.join("tikv.log")
-    }
-
     /// Get the kvengine for state validation.
     ///
     /// Used by state_validator to inspect LSM structure.
@@ -429,13 +422,6 @@ impl StressCluster {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         workload::write_sst(cluster_ext, keys, values)
-    }
-
-    /// Ingest SST into kvengine.
-    pub fn ingest_sst(&self, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        workload::ingest_sst(cluster_ext, sst_meta, target_key)
     }
 
     /// Ingest SST into kvengine (single attempt).
