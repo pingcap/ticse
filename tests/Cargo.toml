@@ -35,6 +35,12 @@ path = "cloud_engine_failpoints/mod.rs"
 required-features = ["failpoints", "testexport"]
 
 [[test]]
+name = "stress"
+path = "stress/mod.rs"
+harness = false
+required-features = ["failpoints", "testexport"]
+
+[[test]]
 name = "rfstore"
 path = "rfstore/mod.rs"
 required-features = ["testexport"]
@@ -173,6 +179,7 @@ replication_worker = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", package = "rocksdb", features = ["encryption"] }
 schema = { workspace = true }
 slog = { version = "2.3", features = [
     "max_level_trace",

@@ -9649,6 +9649,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rocksdb",
  "rstest",
  "schema",
  "security",
