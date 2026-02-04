@@ -73,7 +73,7 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
         Err(err) => err,
     };
 
-    assert_eq!(err.status, hyper::StatusCode::NOT_FOUND);
+    assert_eq!(err.status_code(), hyper::StatusCode::NOT_FOUND);
     assert_eq!(pd_client.calls(), 0);
 }
 
@@ -90,7 +90,7 @@ fn test_rotate_data_key_keyspace_mismatch_does_not_allocate_tso() {
         Err(err) => err,
     };
 
-    assert_eq!(err.status, hyper::StatusCode::BAD_REQUEST);
+    assert_eq!(err.status_code(), hyper::StatusCode::BAD_REQUEST);
     assert_eq!(pd_client.calls(), 0);
 }
 
@@ -114,7 +114,7 @@ fn test_rotate_data_key_skip_does_not_allocate_tso() {
         &pd_client_dyn,
     )) {
         Ok(res) => res,
-        Err(err) => panic!("expected Ok, got {}", err.message),
+        Err(err) => panic!("expected Ok, got {}", err),
     };
 
     match res {
@@ -157,7 +157,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
         &pd_client_dyn,
     )) {
         Ok(res) => res,
-        Err(err) => panic!("expected Ok, got {}", err.message),
+        Err(err) => panic!("expected Ok, got {}", err),
     };
 
     match res {
@@ -208,7 +208,7 @@ fn test_enable_cmek_conflict_does_not_allocate_tso() {
         Err(err) => err,
     };
 
-    assert_eq!(err.status, hyper::StatusCode::CONFLICT);
+    assert_eq!(err.status_code(), hyper::StatusCode::CONFLICT);
     assert_eq!(pd_client.calls(), 0);
 }
 
@@ -230,7 +230,7 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
         &pd_client_dyn,
     )) {
         Ok(res) => res,
-        Err(err) => panic!("expected Ok, got {}", err.message),
+        Err(err) => panic!("expected Ok, got {}", err),
     };
 
     match res {

@@ -1663,7 +1663,7 @@ impl StatusServer {
         }
     }
 
-    async fn encryption_meta_gen(
+    async fn generate_encryption_meta(
         req: Request<Body>,
         engine: kvengine::Engine,
         pd_client: Arc<dyn PdClient>,
@@ -1707,7 +1707,7 @@ impl StatusServer {
         {
             Ok(meta) => meta,
             Err(e) => {
-                return Ok(make_response(e.status, e.message));
+                return Ok(make_response(e.status_code(), e.to_string()));
             }
         };
 
@@ -1746,7 +1746,7 @@ impl StatusServer {
         let result = match result {
             Ok(r) => r,
             Err(e) => {
-                return Ok(make_response(e.status, e.message));
+                return Ok(make_response(e.status_code(), e.to_string()));
             }
         };
 
@@ -2565,8 +2565,8 @@ impl StatusServer {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, ctx.kvengine.clone(), data_dir).await
                             },
-                            (Method::POST, path) if path.starts_with("/encryption-meta-gen") => {
-                                Self::encryption_meta_gen(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
                             _ => {
                                 is_unknown_path = true;

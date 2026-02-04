@@ -61,33 +61,29 @@ pub enum DeriveResult {
 }
 
 /// Error during meta derivation, with HTTP status code.
-pub struct DeriveError {
-    pub status: StatusCode,
-    pub message: String,
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum DeriveError {
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl DeriveError {
-    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
+            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            DeriveError::Conflict(_) => StatusCode::CONFLICT,
+            DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, message)
-    }
-
-    pub fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    pub fn conflict(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, message)
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
 
@@ -103,10 +99,10 @@ pub fn parse_and_validate_meta(
 
     let mut meta = kvenginepb::EncryptionMeta::default();
     meta.merge_from_bytes(&bytes)
-        .map_err(|e| DeriveError::internal(format!("failed to parse encryption meta: {}", e)))?;
+        .map_err(|e| DeriveError::Internal(format!("failed to parse encryption meta: {}", e)))?;
 
     if meta.keyspace_id != keyspace_id {
-        return Err(DeriveError::bad_request(format!(
+        return Err(DeriveError::BadRequest(format!(
             "keyspace_id mismatch: request={}, meta={}",
             keyspace_id, meta.keyspace_id
         )));
@@ -122,7 +118,7 @@ pub async fn derive_rotate_data_key(
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
     let mut meta = existing_meta
-        .ok_or_else(|| DeriveError::not_found("encryption meta not found in shard"))?;
+        .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
 
     // Check max_data_key_age: skip rotation if current key is not old enough
     if let Some(max_age) = max_data_key_age {
@@ -139,7 +135,7 @@ pub async fn derive_rotate_data_key(
 
     let master_key = encryption_key_manager
         .get_or_decrypt_master_key(&meta)
-        .map_err(|e| DeriveError::internal(format!("failed to decrypt master key: {}", e)))?;
+        .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
 
     // Generate new data key with unique ID check
     const MAX_KEY_GEN_ATTEMPTS: u32 = 100;
@@ -152,8 +148,8 @@ pub async fn derive_rotate_data_key(
             }
             attempts += 1;
             if attempts >= MAX_KEY_GEN_ATTEMPTS {
-                return Err(DeriveError::internal(
-                    "failed to generate unique data key ID after max attempts",
+                return Err(DeriveError::Internal(
+                    "failed to generate unique data key ID after max attempts".into(),
                 ));
             }
         }
@@ -170,7 +166,7 @@ pub async fn derive_rotate_data_key(
     let file_id = pd_client
         .batch_get_tso(1)
         .await
-        .map_err(|e| DeriveError::internal(format!("failed to get tso: {}", e)))?
+        .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
         .into_inner();
 
     let mut current = kvenginepb::EncryptionEpoch::default();
@@ -199,8 +195,8 @@ pub async fn derive_enable_cmek(
 ) -> Result<DeriveResult, DeriveError> {
     // Check if shard already has encryption meta
     if existing_meta.is_some() {
-        return Err(DeriveError::conflict(
-            "encryption meta already exists for this shard",
+        return Err(DeriveError::Conflict(
+            "encryption meta already exists for this shard".into(),
         ));
     }
 
@@ -216,7 +212,7 @@ pub async fn derive_enable_cmek(
     let file_id = pd_client
         .batch_get_tso(1)
         .await
-        .map_err(|e| DeriveError::internal(format!("failed to get tso: {}", e)))?
+        .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
         .into_inner();
 
     // Build encryption meta using the rfstore helper
@@ -225,7 +221,7 @@ pub async fn derive_enable_cmek(
         rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, &rt)
             .await
             .map_err(|e| {
-                DeriveError::internal(format!("failed to build encryption meta: {}", e))
+                DeriveError::Internal(format!("failed to build encryption meta: {}", e))
             })?;
 
     let data_key_id = meta.get_current().get_data_key_id();
