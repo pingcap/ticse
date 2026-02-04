@@ -147,8 +147,7 @@ pub struct WorkloadGenerator {
     op_mix_scan_pct: u32,
     write_batch_min: usize,
     write_batch_max: usize,
-    write_only: bool,
-    disable_normal_ops: bool,
+    disable_foreground_ops: bool,
     ingest_next_key: u64,
     next_value_base: u32,
 }
@@ -200,8 +199,7 @@ impl WorkloadGenerator {
             op_mix_scan_pct: config.op_mix_scan_pct,
             write_batch_min: config.write_batch_min,
             write_batch_max: config.write_batch_max,
-            write_only: config.write_only,
-            disable_normal_ops: config.disable_normal_ops,
+            disable_foreground_ops: config.disable_foreground_ops,
             ingest_next_key: 0,
             next_value_base: thread_seed as u32,
         }
@@ -214,10 +212,6 @@ impl WorkloadGenerator {
     /// Generate the next operation.
     pub fn next_op(&mut self) -> Operation {
         self.ops_count += 1;
-
-        if self.write_only {
-            return self.next_write_op();
-        }
 
         // Background operations (probabilistic triggers)
         if self.one_in(self.ingest_one_in) {
@@ -249,29 +243,11 @@ impl WorkloadGenerator {
             return self.generate_batch_get_op();
         }
 
-        if self.disable_normal_ops {
+        if self.disable_foreground_ops {
             return self.pick_ingest_or_compaction();
         }
 
         self.next_normal_op()
-    }
-
-    fn next_write_op(&mut self) -> Operation {
-        let write_total = self.op_mix_put_pct + self.op_mix_delete_pct;
-        let op_type = self.rng.gen_range(0..write_total);
-        let batch_size = self.write_batch_size();
-        if op_type < self.op_mix_put_pct {
-            Operation::Put {
-                key: self.generate_key(),
-                value: self.generate_value(),
-                batch_size,
-            }
-        } else {
-            Operation::Delete {
-                key: self.generate_key(),
-                batch_size,
-            }
-        }
     }
 
     fn next_normal_op(&mut self) -> Operation {

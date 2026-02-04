@@ -1,12 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, time::Duration};
 
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// Fault injection mode configuration.
@@ -106,9 +101,6 @@ pub struct StressConfig {
     #[serde(with = "duration_secs", alias = "duration_secs")]
     pub duration: Duration,
 
-    /// Long-running mode (do not clean between iterations).
-    pub long_running: bool,
-
     /// Number of worker threads.
     pub threads: u32,
 
@@ -133,12 +125,8 @@ pub struct StressConfig {
     /// Zipf exponent (zipf distribution only).
     pub zipf_exponent: f64,
 
-    /// Enable blob table (randomized by seed if not set explicitly).
+    /// Enable blob table (randomized per iteration by iter_param_seed).
     pub enable_blob: bool,
-
-    /// True if enable_blob was explicitly configured.
-    #[serde(skip)]
-    pub enable_blob_overridden: bool,
 
     /// Minimum value size in bytes (per operation).
     pub value_size_min: usize,
@@ -241,13 +229,9 @@ pub struct StressConfig {
     /// Number of split keys per BatchSplit operation.
     pub batch_split_size: usize,
 
-    /// Generate only write operations (Put/Delete), skip reads and background
-    /// ops.
-    pub write_only: bool,
-
-    /// Disable normal ops (Put/Get/Delete/Scan/BatchGet). Background ops still
-    /// run based on one_in settings.
-    pub disable_normal_ops: bool,
+    /// Disable foreground ops (Put/Get/Delete/Scan/BatchGet). Background ops
+    /// still run based on one_in settings.
+    pub disable_foreground_ops: bool,
 
     /// Operation mix percentages (sum must be 100).
     pub op_mix_put_pct: u32,
@@ -292,19 +276,12 @@ pub struct StressConfig {
     /// this ensures some data is written before fault injection begins.
     #[serde(with = "duration_secs", alias = "min_whitebox_interval_secs")]
     pub min_whitebox_interval: Duration,
-
-    /// Enable remote compaction via tikv_workers (default: false).
-    ///
-    /// When false, compaction runs locally in-process. When true, compaction
-    /// is offloaded to tikv_worker processes for distributed execution.
-    pub use_remote_compaction: bool,
 }
 
 impl Default for StressConfig {
     fn default() -> Self {
         Self {
             duration: Duration::from_secs(90),
-            long_running: false,
             threads: 8,
             key_range: 100_000,
             shared_key_range: false,
@@ -313,7 +290,6 @@ impl Default for StressConfig {
             hot_op_percent: 80,
             zipf_exponent: 1.2,
             enable_blob: false,
-            enable_blob_overridden: false,
             value_size_min: 1024,
             value_size_max: 1024,
             min_blackbox_interval: Duration::from_secs(5),
@@ -339,8 +315,7 @@ impl Default for StressConfig {
             batch_get_size: 16,
             batch_split_one_in: 1000,
             batch_split_size: 3,
-            write_only: false,
-            disable_normal_ops: false,
+            disable_foreground_ops: false,
             op_mix_put_pct: 60,
             op_mix_get_pct: 20,
             op_mix_delete_pct: 20,
@@ -352,7 +327,6 @@ impl Default for StressConfig {
             failpoint_error_rate: 0.001,
             failpoint_only: None,
             min_whitebox_interval: Duration::from_secs(1),
-            use_remote_compaction: false,
         }
     }
 }
@@ -443,12 +417,6 @@ impl StressConfig {
         if op_mix_sum != 100 {
             anyhow::bail!("op_mix percentages must sum to 100: sum={}", op_mix_sum);
         }
-        if self.write_only && self.disable_normal_ops {
-            anyhow::bail!("write_only and disable_normal_ops cannot both be true");
-        }
-        if self.write_only && self.op_mix_put_pct + self.op_mix_delete_pct == 0 {
-            anyhow::bail!("write_only requires put/delete mix to be > 0");
-        }
         match self.key_distribution {
             KeyDistribution::Uniform => {}
             KeyDistribution::Hot => {
@@ -479,87 +447,28 @@ impl StressConfig {
     /// Uses `--key=value` format after `--` separator.
     ///
     /// Supported arguments:
-    /// - `--config=<path>`: Load config from TOML file
-    /// - `--duration=<secs>`: Total test duration (default: 30)
-    /// - `--crash_interval=<secs>`: Crash interval in seconds (default: 5-10)
-    /// - `--gc_interval=<secs>`: GC trigger interval in seconds (0 = disabled)
-    /// - `--dfs_gc_interval=<secs>`: DFS GC trigger interval (0 = disabled)
-    /// - `--local_file_gc_interval=<secs>`: Local file GC tick interval
-    /// - `--local_file_gc_timeout=<secs>`: Local file GC timeout
-    /// - `--dfs_gc_start_time_safe_interval=<secs>`: DFS GC start time safe
-    ///   interval
-    /// - `--dfs_gc_lifetime=<secs>`: DFS GC lifetime (0 = disabled)
-    /// - `--threads=<n>`: Number of worker threads (default: 2)
+    /// - `--duration=<secs>`: Total test duration (default: 90)
+    /// - `--threads=<n>`: Number of worker threads (default: 8)
     /// - `--key_range=<n>`: Key range per thread (default: 100000)
-    /// - `--shared_key_range=<true|false>`: Share keyspace across threads
-    /// - `--key_distribution=<uniform|hot|zipf>`: Key distribution mode
-    /// - `--enable_blob=<true|false>`: Enable blob table for default keyspace
-    /// - `--hot_key_percent=<n>`: Percent of keys in hot set (hot mode)
-    /// - `--hot_op_percent=<n>`: Percent of ops hitting hot set (hot mode)
-    /// - `--zipf_exponent=<n>`: Zipf exponent (zipf mode)
-    /// - `--value_size_min=<n>`: Minimum value size in bytes
-    /// - `--value_size_max=<n>`: Maximum value size in bytes
+    /// - `--fault_mode=<blackbox|whitebox|none>`: Fault injection mode
+    /// - `--init_seed=<n>`: Initial seed for reproducibility
     /// - `--base_dir=<path>`: Base directory for all test data
-    /// - `--ops_per_refstore_sync=<n>`: Ops before refstore sync (default:
-    ///   1000)
-    /// - `--ingest_one_in=<n>`: Trigger ingest every N ops (0=disabled)
-    /// - `--flush_one_in=<n>`: Trigger flush every N ops (0=disabled)
-    /// - `--compaction_one_in=<n>`: Trigger compaction every N ops (0=disabled)
-    /// - `--batch_get_one_in=<n>`: Trigger batch-get every N ops (0=disabled)
-    /// - `--batch_get_size=<n>`: Number of keys per batch-get (default: 16)
-    /// - `--batch_split_one_in=<n>`: Trigger batch-split every N ops
-    ///   (0=disabled)
-    /// - `--batch_split_size=<n>`: Number of split keys per batch-split
-    /// - `--write_batch_min=<n>`: Minimum write batch size (default: 50)
-    /// - `--write_batch_max=<n>`: Maximum write batch size (default: 100)
-    /// - `--min_blackbox_interval=<n>`: Minimum seconds between crashes
-    /// - `--max_blackbox_interval=<n>`: Maximum seconds between crashes
-    /// - `--write_only=<true|false>`: Only Put/Delete, skip reads/background
-    /// - `--disable_normal_ops=<true|false>`: Skip normal ops
-    /// - `--op_mix_put_pct=<n>`: Put percent in normal op mix
-    /// - `--op_mix_get_pct=<n>`: Get percent in normal op mix
-    /// - `--op_mix_delete_pct=<n>`: Delete percent in normal op mix
-    /// - `--op_mix_scan_pct=<n>`: Scan percent in normal op mix
-    /// - `--op_mix_batch_get_pct=<n>`: BatchGet percent in normal op mix
-    /// - `--long_running=<true|false>`: Use long-running preset defaults
+    ///
+    /// Level 3 (advanced) parameters can also be passed but are not needed
+    /// for reproduction since they use fixed defaults.
     ///
     /// Example:
     /// ```sh
-    /// # Command line args (after --)
     /// cargo test -p tests test_stress -- --nocapture --duration=600 --fault_mode=whitebox
-    ///
-    /// # Using config file
-    /// cargo test -p tests test_stress -- --nocapture --config=/path/to/config.toml
     /// ```
     pub fn from_args() -> Self {
         let args = stress_args_from_cmdline();
         let mut config = Self::default();
-        let mut config_path = None;
-
-        // Check for config path in args
-        for arg in &args {
-            if let Some((key, value)) = arg.split_once('=') {
-                if key == "config" {
-                    config_path = Some(PathBuf::from(value));
-                    break;
-                }
-            }
-        }
-
-        if let Some(path) = &config_path {
-            match Self::from_toml(path) {
-                Ok(loaded) => config = loaded,
-                Err(err) => {
-                    warn!("Failed to load config, using defaults"; "path" => ?path, "error" => ?err);
-                }
-            }
-        }
 
         // Apply command-line args
         for arg in &args {
             if let Some((key, value)) = arg.split_once('=') {
                 match key {
-                    "config" => {}
                     "duration" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.duration = Duration::from_secs(secs);
@@ -626,6 +535,8 @@ impl StressConfig {
                             config.key_range = n;
                         }
                     }
+                    // Level 4 params: randomized per-iteration by control process,
+                    // passed to worker via command line. Users should not set these directly.
                     "value_size_min" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size_min = n;
@@ -636,9 +547,14 @@ impl StressConfig {
                             config.value_size_max = n;
                         }
                     }
-                    "shared_key_range" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            config.shared_key_range = flag;
+                    "write_batch_min" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.write_batch_min = n;
+                        }
+                    }
+                    "write_batch_max" => {
+                        if let Ok(n) = value.parse::<usize>() {
+                            config.write_batch_max = n;
                         }
                     }
                     "key_distribution" => {
@@ -649,7 +565,11 @@ impl StressConfig {
                     "enable_blob" => {
                         if let Some(flag) = parse_bool_arg(value) {
                             config.enable_blob = flag;
-                            config.enable_blob_overridden = true;
+                        }
+                    }
+                    "shared_key_range" => {
+                        if let Some(flag) = parse_bool_arg(value) {
+                            config.shared_key_range = flag;
                         }
                     }
                     "hot_key_percent" => {
@@ -665,16 +585,6 @@ impl StressConfig {
                     "zipf_exponent" => {
                         if let Ok(n) = value.parse::<f64>() {
                             config.zipf_exponent = n;
-                        }
-                    }
-                    "write_batch_min" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.write_batch_min = n;
-                        }
-                    }
-                    "write_batch_max" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.write_batch_max = n;
                         }
                     }
                     "batch_get_one_in" => {
@@ -737,14 +647,9 @@ impl StressConfig {
                             config.scan_max_limit = n;
                         }
                     }
-                    "write_only" => {
+                    "disable_foreground_ops" => {
                         if let Some(flag) = parse_bool_arg(value) {
-                            config.write_only = flag;
-                        }
-                    }
-                    "disable_normal_ops" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            config.disable_normal_ops = flag;
+                            config.disable_foreground_ops = flag;
                         }
                     }
                     "op_mix_put_pct" => {
@@ -809,20 +714,6 @@ impl StressConfig {
                             config.min_whitebox_interval = Duration::from_secs(secs);
                         }
                     }
-                    "long_running" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            if flag {
-                                config.apply_long_running_preset();
-                            } else {
-                                config.long_running = false;
-                            }
-                        }
-                    }
-                    "use_remote_compaction" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            config.use_remote_compaction = flag;
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -831,81 +722,23 @@ impl StressConfig {
         config
     }
 
-    /// Load configuration from TOML file.
-    pub fn from_toml(path: &PathBuf) -> anyhow::Result<Self> {
-        let content = fs::read_to_string(path)?;
-        let mut config: StressConfig = toml::from_str(&content)?;
-        config.enable_blob_overridden = true;
-        Ok(config)
-    }
-
-    /// Save configuration to TOML file.
-    pub fn save_toml(&self, path: &PathBuf) -> anyhow::Result<()> {
-        let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
-        Ok(())
-    }
-
-    /// Finalize configuration and save to file.
-    ///
-    /// Called by worker after parsing args. This method:
-    /// 1. Generates init_seed if not specified
-    /// 2. Sets workload_seed = init_seed
-    /// 3. Saves the complete configuration to base_dir/stress-test.toml
-    ///
-    /// Note: Parameter randomization (randomize_params) is done by control
-    /// process before spawning worker, not here. Worker receives already-
-    /// randomized config via STRESS_ARGS.
-    pub fn finalize_and_save(&mut self) -> Result<()> {
-        // Generate init_seed if not set
-        if self.init_seed.is_none() {
-            let seed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            self.init_seed = Some(seed);
-            info!("Generated init_seed from timestamp"; "init_seed" => seed);
-        }
-
-        // Set workload_seed from init_seed
-        self.workload_seed = self.init_seed.unwrap_or(0);
-
-        // Save to TOML
-        let config_path = self.base_dir.join("stress-test.toml");
-        self.save_toml(&config_path)?;
-        info!("Config saved"; "path" => ?config_path);
-
-        Ok(())
-    }
-
-    /// Check if config was loaded from a file (config=<path> argument).
-    pub fn has_config_file_arg() -> bool {
-        stress_args_from_cmdline()
-            .iter()
-            .any(|arg| arg.starts_with("config="))
-    }
-
-    fn apply_long_running_preset(&mut self) {
-        self.long_running = true;
-        self.duration = Duration::from_secs(24 * 60 * 60);
-        self.key_range = 100_000_000;
-        self.gc_interval = Duration::from_secs(600);
-        self.dfs_gc_interval = Duration::from_secs(300);
-    }
-
     /// Randomize test parameters using the given param_seed.
     ///
     /// Called by control process before spawning each iteration's worker.
     /// This provides parameter diversity across iterations while keeping
     /// workload_seed constant for reproducible operation sequences.
     ///
-    /// Parameters randomized:
+    /// Parameters randomized (Level 4):
+    /// - enable_blob (50% true/false)
     /// - value_size_min/max
     /// - write_batch_min/max
     /// - key_distribution (70% uniform, 15% hot, 15% zipf)
     pub fn randomize_params(&mut self, param_seed: u64) {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
         let mut rng = StdRng::seed_from_u64(param_seed);
+
+        // Enable blob: 50% chance
+        self.enable_blob = rng.gen_bool(0.5);
 
         // Value size: choose from common sizes
         let sizes = [64usize, 128, 256, 512, 1024];
@@ -929,16 +762,20 @@ impl StressConfig {
     /// Build a reproduction command string for logging.
     ///
     /// Returns a command that can be copy-pasted to reproduce this exact run.
+    /// Outputs Level 1 (core) + Level 2 (common) parameters only.
+    /// Level 3 (advanced) uses defaults, Level 4 (random) derived from seed.
     pub fn reproduction_command(&self) -> String {
         let init_seed = self.init_seed.unwrap_or(0);
-        let mut cmd = format!(
-            "cargo test -p tests test_stress -- --nocapture -- --init_seed={}",
-            init_seed
-        );
-        if self.long_running {
-            cmd.push_str(" --long_running=true");
-        }
-        cmd
+        format!(
+            "./scripts/stress-test test_stress -- \
+             --init_seed={} --duration={} --fault_mode={} \
+             --threads={} --key_range={}",
+            init_seed,
+            self.duration.as_secs(),
+            self.fault_mode.as_str(),
+            self.threads,
+            self.key_range
+        )
     }
 }
 
