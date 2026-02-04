@@ -179,14 +179,10 @@ pub struct StressConfig {
     #[serde(with = "option_duration_secs", alias = "dfs_gc_lifetime_secs")]
     pub dfs_gc_lifetime: Option<Duration>,
 
-    /// Directory for cluster data.
-    pub data_dir: PathBuf,
-
-    /// Directory for RefStore data.
-    pub refstore_path: PathBuf,
-
-    /// Directory for pending operation files.
-    pub pending_dir: PathBuf,
+    /// Base directory for all stress test data.
+    ///
+    /// Contains: logs, config, cluster/, pending/, refstore/
+    pub base_dir: PathBuf,
 
     /// Number of operations before syncing RefStore and clearing pending files.
     ///
@@ -328,9 +324,7 @@ impl Default for StressConfig {
             local_file_gc_timeout: Duration::from_secs(300),
             dfs_gc_start_time_safe_interval: Duration::from_secs(300),
             dfs_gc_lifetime: None,
-            data_dir: PathBuf::from("/tmp/stress_test_data"),
-            refstore_path: PathBuf::from("/tmp/stress_test_refstore"),
-            pending_dir: PathBuf::from("/tmp/stress_test_pending"),
+            base_dir: PathBuf::from("/tmp/stress_test_data"),
             ops_per_refstore_sync: 1000,
             write_batch_min: 50,
             write_batch_max: 100,
@@ -364,6 +358,21 @@ impl Default for StressConfig {
 }
 
 impl StressConfig {
+    /// Directory for TiKV cluster data.
+    pub fn cluster_dir(&self) -> PathBuf {
+        self.base_dir.join("cluster")
+    }
+
+    /// Directory for RefStore data.
+    pub fn refstore_dir(&self) -> PathBuf {
+        self.base_dir.join("refstore")
+    }
+
+    /// Directory for pending operation files.
+    pub fn pending_dir(&self) -> PathBuf {
+        self.base_dir.join("pending")
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.threads == 0 {
             anyhow::bail!("threads must be >= 1");
@@ -491,9 +500,7 @@ impl StressConfig {
     /// - `--zipf_exponent=<n>`: Zipf exponent (zipf mode)
     /// - `--value_size_min=<n>`: Minimum value size in bytes
     /// - `--value_size_max=<n>`: Maximum value size in bytes
-    /// - `--data_dir=<path>`: Cluster data directory
-    /// - `--refstore_path=<path>`: RefStore directory
-    /// - `--pending_dir=<path>`: Pending directory
+    /// - `--base_dir=<path>`: Base directory for all test data
     /// - `--ops_per_refstore_sync=<n>`: Ops before refstore sync (default:
     ///   1000)
     /// - `--ingest_one_in=<n>`: Trigger ingest every N ops (0=disabled)
@@ -559,14 +566,8 @@ impl StressConfig {
                             config.duration = Duration::from_secs(secs);
                         }
                     }
-                    "data_dir" => {
-                        config.data_dir = PathBuf::from(value);
-                    }
-                    "refstore_path" => {
-                        config.refstore_path = PathBuf::from(value);
-                    }
-                    "pending_dir" => {
-                        config.pending_dir = PathBuf::from(value);
+                    "base_dir" => {
+                        config.base_dir = PathBuf::from(value);
                     }
                     "crash_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
@@ -851,12 +852,12 @@ impl StressConfig {
     /// Called by worker after parsing args. This method:
     /// 1. Generates init_seed if not specified
     /// 2. Sets workload_seed = init_seed
-    /// 3. Saves the complete configuration to data_dir/stress-test.toml
+    /// 3. Saves the complete configuration to base_dir/stress-test.toml
     ///
     /// Note: Parameter randomization (randomize_params) is done by control
     /// process before spawning worker, not here. Worker receives already-
     /// randomized config via STRESS_ARGS.
-    pub fn finalize_and_save(&mut self, data_dir: &Path) -> Result<()> {
+    pub fn finalize_and_save(&mut self) -> Result<()> {
         // Generate init_seed if not set
         if self.init_seed.is_none() {
             let seed = SystemTime::now()
@@ -871,7 +872,7 @@ impl StressConfig {
         self.workload_seed = self.init_seed.unwrap_or(0);
 
         // Save to TOML
-        let config_path = data_dir.join("stress-test.toml");
+        let config_path = self.base_dir.join("stress-test.toml");
         self.save_toml(&config_path)?;
         info!("Config saved"; "path" => ?config_path);
 

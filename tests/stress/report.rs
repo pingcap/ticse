@@ -520,9 +520,9 @@ pub fn write_test_report(
     disk_usage: Option<DiskUsageStats>,
     worker_report: Option<String>,
 ) -> Result<()> {
-    let log_content = read_log_content(&config.data_dir);
+    let log_content = read_log_content(&config.base_dir);
     let gc_stats = log_content.as_deref().map(GcLogStats::parse);
-    let dfs_sst_files = count_dfs_sst_files(&config.data_dir);
+    let dfs_sst_files = count_dfs_sst_files(&config.cluster_dir());
     let report = format_test_report(
         config,
         crash_count,
@@ -533,7 +533,7 @@ pub fn write_test_report(
         gc_stats,
         worker_report,
     );
-    let report_path = config.data_dir.join(TEST_REPORT_NAME);
+    let report_path = config.base_dir.join(TEST_REPORT_NAME);
     fs::write(&report_path, report.as_bytes()).context("write test report failed")?;
     info!("Test report written"; "path" => ?report_path);
     Ok(())

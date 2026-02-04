@@ -87,17 +87,17 @@ impl StressCluster {
         write_buffer_size: ReadableSize,
         target_file_size_base: ReadableSize,
     ) -> ServerCluster {
-        let data_dir = self.config.data_dir.clone();
-        let tikv_log = data_dir.join("tikv.log");
+        let cluster_dir = self.config.cluster_dir();
+        let tikv_log = self.config.base_dir.join("tikv.log");
         let enable_blob = self.config.enable_blob;
         let local_file_gc_interval = self.config.local_file_gc_interval;
         let local_file_gc_timeout = self.config.local_file_gc_timeout;
 
         ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
-            let data_dir_str = data_dir.to_string_lossy().to_string();
-            conf.storage.data_dir = data_dir_str.clone();
-            conf.rfengine.wal_sync_dir = format!("{}/wal", data_dir_str);
-            conf.rfengine.wal_secondary_dir = format!("{}/wal2", data_dir_str);
+            let cluster_dir_str = cluster_dir.to_string_lossy().to_string();
+            conf.storage.data_dir = cluster_dir_str.clone();
+            conf.rfengine.wal_sync_dir = format!("{}/wal", cluster_dir_str);
+            conf.rfengine.wal_secondary_dir = format!("{}/wal2", cluster_dir_str);
             conf.rocksdb.writecf.write_buffer_size = write_buffer_size;
             conf.rocksdb.writecf.target_file_size_base = target_file_size_base;
             conf.rocksdb.max_open_files = 8192;
@@ -140,7 +140,7 @@ impl StressCluster {
 
     /// Start a local object store with a stable on-disk backing directory.
     fn start_object_store(&self) -> Result<(ObjectStorageService, DFSConfig)> {
-        let oss_dir = self.config.data_dir.join("oss");
+        let oss_dir = self.config.cluster_dir().join("oss");
         fs::create_dir_all(&oss_dir).context("failed to create oss directory")?;
 
         let mut oss = ObjectStorageService::new(oss_dir);
@@ -162,7 +162,8 @@ impl StressCluster {
 
     /// Create cluster without cleaning data.
     pub fn new(config: &StressConfig) -> Result<Self> {
-        std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
+        std::fs::create_dir_all(config.cluster_dir())
+            .context("failed to create cluster directory")?;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(None)),
@@ -430,7 +431,7 @@ impl StressCluster {
         };
 
         let config = DfsGcConfigToml {
-            data_dir: self.config.data_dir.to_string_lossy().to_string(),
+            data_dir: self.config.cluster_dir().to_string_lossy().to_string(),
             pd: pd_config,
             security: tikv_config.security.clone(),
             dfs: tikv_config.dfs.clone(),
