@@ -4,7 +4,7 @@ use std::{
     cmp,
     collections::{
         hash_map, BTreeMap,
-        Bound::{Excluded, Unbounded},
+        Bound::{Excluded, Included, Unbounded},
     },
     iter::FromIterator,
     sync::{
@@ -1702,14 +1702,57 @@ impl PdClient for TestPdClient {
     fn get_region(&self, key: &[u8]) -> Result<metapb::Region> {
         self.check_bootstrap()?;
 
+        let search_key = data_key(key);
+        let mut last_candidate: Option<metapb::Region> = None;
         for _ in 1..500 {
             sleep_ms(10);
-            if let Some(region) = self.cluster.rl().get_region(data_key(key)) {
+            if let Some(region) = self.cluster.rl().get_region(search_key.clone()) {
                 if check_key_in_region(key, &region) {
                     return Ok(region);
                 }
+                last_candidate = Some(region);
             }
         }
+
+        let (prev_region, next_region, region_count) = {
+            let cluster = self.cluster.rl();
+            let prev = cluster
+                .regions
+                .range((Unbounded, Included(search_key.clone())))
+                .next_back()
+                .map(|(_, r)| r.clone());
+            let next = cluster
+                .regions
+                .range((Excluded(search_key.clone()), Unbounded))
+                .next()
+                .map(|(_, r)| r.clone());
+            (prev, next, cluster.regions.len())
+        };
+        let fmt_region = |region: &metapb::Region| {
+            format!(
+                "id={} start={} end={}",
+                region.get_id(),
+                log_wrappers::hex_encode_upper(region.get_start_key()),
+                log_wrappers::hex_encode_upper(region.get_end_key()),
+            )
+        };
+        warn!(
+            "get_region failed after retries";
+            "key" => log_wrappers::hex_encode_upper(key),
+            "search_key" => log_wrappers::hex_encode_upper(&search_key),
+            "region_count" => region_count,
+            "last_candidate" => last_candidate.as_ref().map(fmt_region),
+            "prev_region" => prev_region.as_ref().map(fmt_region),
+            "next_region" => next_region.as_ref().map(fmt_region),
+            "key_eq_prev_end" => prev_region
+                .as_ref()
+                .map(|r| r.get_end_key() == key)
+                .unwrap_or(false),
+            "key_eq_next_start" => next_region
+                .as_ref()
+                .map(|r| r.get_start_key() == key)
+                .unwrap_or(false),
+        );
 
         Err(box_err!(
             "no region contains key {}",

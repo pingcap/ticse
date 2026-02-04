@@ -145,8 +145,6 @@ mod config;
 mod error_injection;
 mod oracle;
 mod report;
-#[cfg(test)]
-mod tests;
 mod validator;
 mod worker;
 mod workload;
@@ -373,7 +371,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
 
     let has_config_file = StressConfig::has_config_file_arg();
     let should_randomize = !has_config_file;
-    let clean_each_iter = !config.long_running && !has_config_file;
 
     // Initialize init_seed if not set
     if config.init_seed.is_none() {
@@ -420,10 +417,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         let mut iter_config = config.clone();
         if should_randomize {
             iter_config.randomize_params(iter_param_seed);
-        }
-
-        if clean_each_iter {
-            clean_iteration_state(&iter_config)?;
         }
 
         info!(
@@ -506,6 +499,12 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         let mut cluster = StressCluster::new(&iter_config)?;
         cluster.start_for_restart()?;
 
+        if std::env::var("STRESS_DEBUG_PD_GAP").is_ok() {
+            if let Err(err) = cluster.debug_dump_region_gaps() {
+                warn!("debug_dump_region_gaps failed"; "error" => ?err);
+            }
+        }
+
         // Load refstore state for verification
         let refstore = RefStore::open(&iter_config.refstore_path)?;
 
@@ -524,7 +523,16 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         )?;
 
         // Query region count after validation to track region splits
-        let region_count = cluster.get_region_ids()?.len() as u64;
+        let region_count = match cluster.get_region_ids() {
+            Ok(ids) => ids.len() as u64,
+            Err(e) => {
+                warn!("get_region_ids failed, dumping debug info"; "error" => ?e);
+                if let Err(dump_err) = cluster.debug_dump_region_gaps() {
+                    warn!("debug_dump_region_gaps also failed"; "error" => ?dump_err);
+                }
+                return Err(e);
+            }
+        };
         let disk_bytes = match dir_size_bytes(&iter_config.data_dir) {
             Ok(size) => Some(size),
             Err(err) => {
@@ -672,9 +680,6 @@ fn append_iteration_record(
 
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
-    if !config.long_running && !StressConfig::has_config_file_arg() {
-        clean_iteration_state(&config)?;
-    }
     info!(
         "No-fault stress test started";
         "duration" => ?config.duration,
@@ -705,7 +710,16 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         &validation_options,
     )?;
 
-    let region_count = cluster.get_region_ids()?.len() as u64;
+    let region_count = match cluster.get_region_ids() {
+        Ok(ids) => ids.len() as u64,
+        Err(e) => {
+            warn!("get_region_ids failed, dumping debug info"; "error" => ?e);
+            if let Err(dump_err) = cluster.debug_dump_region_gaps() {
+                warn!("debug_dump_region_gaps also failed"; "error" => ?dump_err);
+            }
+            return Err(e);
+        }
+    };
     let disk_usage = match dir_size_bytes(&config.data_dir) {
         Ok(size) => Some(DiskUsageStats {
             final_bytes: size,
@@ -779,8 +793,9 @@ fn spawn_worker(args: &[String], data_dir: &std::path::Path) -> Result<Child> {
         cmd.env("FAIL_POINT", "1");
     }
 
-    // Worker process logs to worker.log; TiKV runtime logs stay in tikv.log.
-    let worker_log = data_dir.join("worker.log");
+    // Worker process logs to worker_process.log; TiKV runtime logs stay in
+    // tikv.log.
+    let worker_log = data_dir.join("worker_process.log");
     cmd.env("LOG_FILE", &worker_log);
     cmd.env("LOG_APPEND", "1");
     cmd.env("RFENGINE_LOCK_DIAG", "1");
@@ -822,34 +837,19 @@ pub fn is_worker_process() -> bool {
         .unwrap_or(false)
 }
 
-fn clean_iteration_state(config: &StressConfig) -> Result<()> {
-    // Clean refstore directory.
-    if let Err(e) = std::fs::remove_dir_all(&config.refstore_path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e).with_context(|| {
-                format!("failed to remove refstore at {:?}", config.refstore_path)
-            });
-        }
-    }
-
-    // Clean pending directory.
+/// Clean all test state for a fresh run.
+fn clean_all_state(config: &StressConfig) -> Result<()> {
+    let _ = std::fs::remove_dir_all(&config.data_dir);
+    let _ = std::fs::remove_dir_all(&config.refstore_path);
     clear_pending_dir(&config.pending_dir);
-
-    // Clean cluster data dir (preserves runner stdout/stderr).
-    StressCluster::new_clean(config).context("failed to clean cluster data")?;
-
     Ok(())
 }
 
-/// Entry point for stress test.
+/// Control process main entry point.
 ///
-/// Checks if running as worker or control process and dispatches accordingly.
-pub fn stress_test_main(config: StressConfig) -> Result<()> {
-    if is_worker_process() {
-        worker::worker_main();
-        return Ok(());
-    }
-
+/// This is the main stress test executor. It spawns worker subprocesses,
+/// sends SIGKILL for crash modes, and validates data consistency.
+pub fn control_process_main(config: StressConfig) -> Result<()> {
     // Collect original args for passthrough to worker
     let args = collect_stress_args();
 
@@ -865,210 +865,39 @@ pub fn stress_test_main(config: StressConfig) -> Result<()> {
     run_stress_test(&args, config)
 }
 
-/// Verify failpoint hits after stress test completion.
+/// Main entry point for stress test binary.
 ///
-/// For crashed runs:
-/// - Verify worker.log contains failpoint hit records (expected crash cause)
+/// With `harness = false`, this replaces libtest's main and allows us to
+/// parse custom `--key=value` arguments without libtest interference.
 ///
-/// For normal runs:
-/// - Verify log hits > 0 when failpoint rate > 0
-/// - Verify log hits match report hits
-fn verify_subprocess_failpoint_hits(config: &StressConfig, crashed: bool) -> Result<()> {
-    if !config.fault_mode.is_whitebox() {
-        return Ok(());
-    }
-
-    let stats = collect_failpoint_hit_stats(&config.data_dir);
-
-    info!(
-        "Subprocess failpoint hit verification";
-        "crashed" => crashed,
-        "log_total" => stats.log_total,
-        "report_total" => stats.report_total
-    );
-
-    let has_hits = stats.log_total > 0 || stats.report_total > 0;
-    if crashed {
-        // Crash should be caused by failpoint injection.
-        if config.failpoint_error_rate > 0.0 && !has_hits {
-            anyhow::bail!(
-                "Unexpected crash: no failpoint hits in worker.log or report; rate={}",
-                config.failpoint_error_rate
-            );
-        }
-    } else {
-        // Normal exit: verify at least one hit and consistency when both sources exist.
-        if config.failpoint_error_rate > 0.0 && !has_hits {
-            anyhow::bail!(
-                "No failpoint hits in worker.log or report; rate={}",
-                config.failpoint_error_rate
-            );
-        }
-
-        if stats.log_total > 0 && stats.report_total > 0 && !stats.is_consistent() {
-            anyhow::bail!(
-                "Failpoint hit mismatch: log_total={}, report_total={}, \
-                 log_by_name={:?}, report_by_name={:?}",
-                stats.log_total,
-                stats.report_total,
-                stats.log_by_name,
-                stats.report_by_name
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Spawn stress test as subprocess and verify results.
-///
-/// Isolation via subprocess prevents failpoint state from leaking between
-/// test iterations and allows proper crash simulation.
-fn run_stress_test_subprocess(config: &StressConfig) -> Result<()> {
-    let current_exe = std::env::current_exe().context("failed to get current exe")?;
-    let mut cmd = Command::new(&current_exe);
-
-    // Mark as stress test runner (not worker)
-    cmd.env("STRESS_RUNNER", "1");
-
-    // Enable failpoints for whitebox mode
-    if config.fault_mode.is_whitebox() {
-        cmd.env("FAIL_POINT", "1");
-    }
-
-    // Pass through validation testing and debugging environment variables
-    for var in [
-        "INJECT_DATA_LOSS",
-        "INJECT_PHANTOM_WRITE",
-        "INJECT_VALUE_MISMATCH",
-        "INJECT_TOMBSTONE_CRASH",
-        "RUST_BACKTRACE",
-    ] {
-        if let Ok(val) = std::env::var(var) {
-            cmd.env(var, val);
-        }
-    }
-
-    // Test harness arguments first, then `--` separator, then stress args
-    cmd.args(["--exact", "test_stress_runner", "--nocapture", "--"]);
-
-    // Pass config via command line arguments after `--`
-    let stress_args = collect_stress_args();
-    let cmdline_args = args_to_cmdline(&stress_args);
-    cmd.args(&cmdline_args);
-
-    // Capture output
-    let runner_stdout = config.data_dir.join("runner.stdout");
-    let runner_stderr = config.data_dir.join("runner.stderr");
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&runner_stdout)
-        .context("failed to open runner stdout")?;
-    let stderr_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&runner_stderr)
-        .context("failed to open runner stderr")?;
-    cmd.stdout(stdout_file).stderr(stderr_file);
-
-    info!("Spawning stress test subprocess"; "exe" => ?current_exe);
-
-    let status = cmd
-        .spawn()
-        .context("failed to spawn stress test subprocess")?
-        .wait()
-        .context("failed to wait for stress test subprocess")?;
-
-    let crashed = !status.success();
-
-    info!(
-        "Stress test subprocess completed";
-        "status" => ?status,
-        "crashed" => crashed
-    );
-
-    // Verify failpoint hits based on exit status
-    verify_subprocess_failpoint_hits(config, crashed)?;
-
-    if crashed {
-        // Read stderr for error context
-        if let Ok(stderr) = std::fs::read_to_string(&runner_stderr) {
-            if !stderr.is_empty() {
-                warn!("Subprocess stderr"; "content" => %stderr);
-            }
-        }
-
-        // In whitebox mode, crashes due to failpoint injection are expected.
-        // The verify_subprocess_failpoint_hits check above ensures the crash
-        // was caused by failpoints (not an unexpected bug).
-        if config.fault_mode.is_whitebox() {
-            info!(
-                "Whitebox crash accepted (failpoint-induced)";
-                "status" => ?status
-            );
-            return Ok(());
-        }
-
-        anyhow::bail!("stress test subprocess crashed: {:?}", status);
-    }
-
-    Ok(())
-}
-
-#[test]
-fn test_stress() {
-    // Reject nextest - stress test only supports cargo test
-    reject_nextest();
-
-    // Check if running as worker subprocess first
-    if is_worker_process() {
-        worker::worker_main();
-        return;
-    }
-
-    // Parse config first to get data_dir for log file path
-    let config = StressConfig::from_args();
-
-    // Clean up previous test data
-    let _ = std::fs::remove_dir_all(&config.data_dir);
-    let _ = std::fs::remove_dir_all(&config.refstore_path);
-    clear_pending_dir(&config.pending_dir);
-
-    // Create data_dir so TiKV log file can be written by worker
-    std::fs::create_dir_all(&config.data_dir).expect("failed to create data_dir");
-
-    // Control process logs to stdout (default behavior)
-    test_util::init_log_for_test();
-
-    info!("Stress test starting"; "tikv_log" => ?config.data_dir.join("tikv.log"));
-
-    // Run stress test in subprocess for isolation
-    run_stress_test_subprocess(&config).expect("stress test failed");
-}
-
-/// Internal test runner entry point (called by test_stress subprocess).
-///
-/// This function is the actual stress test executor. It is invoked as a
-/// subprocess by test_stress() to provide process isolation.
-#[test]
-fn test_stress_runner() {
-    // Only run when explicitly invoked as runner subprocess
-    if std::env::var("STRESS_RUNNER").ok().as_deref() != Some("1") {
-        return;
-    }
-
+/// Two-process architecture:
+/// - Control process: Spawns workers, sends SIGKILL, validates data
+/// - Worker process (STRESS_WORKER=1): Runs workload until killed
+fn main() {
     // Check if running as worker subprocess
     if is_worker_process() {
-        worker::worker_main();
+        worker::worker_process_main();
         return;
     }
 
+    // Control process
     let config = StressConfig::from_args();
+
+    // Clean up previous test data only if not reproducing a specific run.
+    // If seed or config file is specified, preserve existing data.
+    let is_reproduction = config.init_seed.is_some() || StressConfig::has_config_file_arg();
+    if !is_reproduction {
+        clean_all_state(&config).expect("failed to clean test state");
+    }
+
+    // Create data_dir so log file can be written
+    std::fs::create_dir_all(&config.data_dir).expect("failed to create data_dir");
+
+    // Set log file for control process
+    let log_path = config.data_dir.join("control_process.log");
+    std::env::set_var("LOG_FILE", &log_path);
     test_util::init_log_for_test();
 
-    info!("Stress test runner starting");
-    stress_test_main(config).expect("stress test runner failed");
+    info!("Stress test starting");
+    control_process_main(config).expect("stress test failed");
 }

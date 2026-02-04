@@ -1027,6 +1027,18 @@ pub fn write_peer_state(
     peer_state: PeerState,
     merge_state: Option<MergeState>,
 ) {
+    let debug_split_meta = std::env::var("STRESS_DEBUG_SPLIT_META").is_ok();
+    if debug_split_meta {
+        info!(
+            "write_peer_state";
+            "peer_id" => peer_id,
+            "region_id" => region.get_id(),
+            "ver" => region.get_region_epoch().get_version(),
+            "state" => ?peer_state,
+            "start" => log_wrappers::hex_encode_upper(region.get_start_key()),
+            "end" => log_wrappers::hex_encode_upper(region.get_end_key()),
+        );
+    }
     let store_id = region
         .get_peers()
         .iter()

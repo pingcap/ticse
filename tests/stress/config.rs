@@ -1025,19 +1025,26 @@ fn normalize_arg(arg: &str) -> String {
 
 /// Collect stress test arguments from command line.
 ///
-/// Looks for arguments after `--` in the format `--key=value`.
-/// Falls back to STRESS_ARGS env var for backward compatibility.
+/// With `harness = false`, args are passed directly to the binary.
+/// Accepts `--key=value` format. Falls back to STRESS_ARGS env var.
+///
+/// Example:
+/// ```sh
+/// cargo test -p tests --test stress -- --duration=30 --fault_mode=blackbox
+/// ```
 pub fn stress_args_from_cmdline() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Find `--` separator (libtest convention)
-    if let Some(sep_pos) = args.iter().position(|a| a == "--") {
-        // Everything after `--` is our args
-        return args[sep_pos + 1..]
-            .iter()
-            .filter(|a| a.starts_with("--") && a.contains('='))
-            .map(|a| normalize_arg(a))
-            .collect();
+    // Skip binary name, parse all --key=value args
+    let parsed: Vec<String> = args
+        .iter()
+        .skip(1) // Skip binary name
+        .filter(|a| a.starts_with("--") && a.contains('='))
+        .map(|a| normalize_arg(a))
+        .collect();
+
+    if !parsed.is_empty() {
+        return parsed;
     }
 
     // Fallback: check STRESS_ARGS env var (for backward compatibility)
