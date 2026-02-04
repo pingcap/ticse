@@ -175,7 +175,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
             assert!(meta.get_data_keys().contains_key(&old_data_key_id));
             assert!(meta.get_data_keys().contains_key(&data_key_id));
             assert_eq!(meta.get_history().len(), 1);
-            let history_epoch = meta.get_history().get(0).unwrap();
+            let history_epoch = meta.get_history().first().unwrap();
             assert_eq!(history_epoch.get_file_id(), old_file_id);
             assert_eq!(history_epoch.get_data_key_id(), old_epoch.get_data_key_id());
         }
