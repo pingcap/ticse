@@ -155,7 +155,7 @@ pub fn collect_failpoint_hit_stats(data_dir: &Path) -> FailpointHitStats {
 
     // Parse worker.log
     let worker_log_path = data_dir.join("worker.log");
-    if let Ok(content) = fs::read_to_string(&worker_log_path) {
+    if let Ok(content) = fs::read_to_string(worker_log_path) {
         let (total, by_name) = parse_failpoint_hits_from_log(&content);
         stats.log_total = total;
         stats.log_by_name = by_name;
@@ -163,7 +163,7 @@ pub fn collect_failpoint_hit_stats(data_dir: &Path) -> FailpointHitStats {
 
     // Try worker_report.txt first (written by worker before control reads it)
     let report_path = data_dir.join("worker_report.txt");
-    if let Ok(content) = fs::read_to_string(&report_path) {
+    if let Ok(content) = fs::read_to_string(report_path) {
         let (total, by_name) = parse_failpoint_hits_from_report(&content);
         stats.report_total = total;
         stats.report_by_name = by_name;
@@ -172,7 +172,7 @@ pub fn collect_failpoint_hit_stats(data_dir: &Path) -> FailpointHitStats {
 
     // Fallback: try test_report.txt (control embeds worker_report section)
     let test_report_path = data_dir.join("test_report.txt");
-    if let Ok(content) = fs::read_to_string(&test_report_path) {
+    if let Ok(content) = fs::read_to_string(test_report_path) {
         let (total, by_name) = parse_failpoint_hits_from_report(&content);
         stats.report_total = total;
         stats.report_by_name = by_name;

@@ -7,7 +7,7 @@
 //! - Value generation: Deterministic values with embedded checksums
 //! - SST ingest helpers: HTTP client for write_sst and ingest_sst
 
-use std::{thread, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
@@ -654,7 +654,6 @@ impl std::error::Error for ValueVerifyError {}
 // SST Ingest Helpers
 // =============================================================================
 
-const INGEST_RETRY_LIMIT: usize = 3;
 pub const INGEST_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 fn parse_error_body(body: &[u8]) -> (Option<errorpb::Error>, String) {
@@ -871,22 +870,6 @@ pub fn ingest_sst_once(
         errpb,
         message,
     })
-}
-
-pub fn ingest_sst(cluster: &ServerCluster, sst_meta: &SstMeta, target_key: &[u8]) -> Result<()> {
-    for attempt in 1..=INGEST_RETRY_LIMIT {
-        match ingest_sst_once(cluster, sst_meta, target_key) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if attempt < INGEST_RETRY_LIMIT && err.should_retry() {
-                    thread::sleep(INGEST_RETRY_BACKOFF);
-                    continue;
-                }
-                return Err(anyhow::anyhow!("{}", err));
-            }
-        }
-    }
-    Err(anyhow::anyhow!("ingest_s3 failed: retry limit reached"))
 }
 
 #[cfg(test)]

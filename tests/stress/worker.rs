@@ -95,26 +95,21 @@ fn is_refstore_fatal(err: &anyhow::Error) -> bool {
 fn sync_refstore(
     gate: &SyncGate,
     refstore: &RefStore,
-    pending: &PendingTracker,
+    pending: Option<&PendingTracker>,
 ) -> Result<SyncMetrics> {
     let _guard = gate.lock().unwrap();
     let sync_start = Instant::now();
     refstore.sync().map_err(|e| refstore_fatal("sync", e))?;
     let refstore_sync = sync_start.elapsed();
     let clear_start = Instant::now();
-    pending.clear();
+    if let Some(p) = pending {
+        p.clear();
+    }
     let pending_clear = clear_start.elapsed();
     Ok(SyncMetrics {
         refstore_sync,
         pending_clear,
     })
-}
-
-fn sync_refstore_without_clear(gate: &SyncGate, refstore: &RefStore) -> Result<Duration> {
-    let _guard = gate.lock().unwrap();
-    let sync_start = Instant::now();
-    refstore.sync().map_err(|e| refstore_fatal("sync", e))?;
-    Ok(sync_start.elapsed())
 }
 
 const KEY_LOCK_SHARDS: usize = 1024;
@@ -311,12 +306,6 @@ impl KeyLock {
                 .into_iter()
                 .map(|idx| self.shards[idx].read().unwrap())
                 .collect(),
-        }
-    }
-
-    fn read_all(&self) -> KeyLockReadGuard<'_> {
-        KeyLockReadGuard {
-            _guards: self.shards.iter().map(|s| s.read().unwrap()).collect(),
         }
     }
 
@@ -728,15 +717,15 @@ impl WorkloadStats {
         pending: &PendingTracker,
         sync_gate: &SyncGate,
     ) -> Result<()> {
-        let metrics = sync_refstore(sync_gate, refstore, pending)?;
+        let metrics = sync_refstore(sync_gate, refstore, Some(pending))?;
         self.record_sync_time(metrics);
         self.reset_sync_counter();
         Ok(())
     }
 
     fn do_sync_without_clear(&mut self, refstore: &RefStore, sync_gate: &SyncGate) -> Result<()> {
-        let refstore_sync = sync_refstore_without_clear(sync_gate, refstore)?;
-        self.refstore_sync_time += refstore_sync;
+        let metrics = sync_refstore(sync_gate, refstore, None)?;
+        self.refstore_sync_time += metrics.refstore_sync;
         self.reset_sync_counter();
         Ok(())
     }
@@ -1889,7 +1878,7 @@ mod tests {
         let gate: SyncGate = std::sync::Mutex::new(());
 
         std::env::set_var("REFSTORE_FAIL_SYNC", "1");
-        let result = sync_refstore(&gate, &refstore, &pending);
+        let result = sync_refstore(&gate, &refstore, Some(&pending));
         std::env::remove_var("REFSTORE_FAIL_SYNC");
 
         match result {
