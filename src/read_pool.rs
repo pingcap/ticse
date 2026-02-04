@@ -1,9 +1,8 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, RefCell},
     future::Future,
-    ptr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -45,6 +44,7 @@ const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
 const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
+const TOKIO_REPORTER_TICK_TASKS: u64 = 1000;
 
 pub enum ReadPool {
     FuturePools {
@@ -202,6 +202,7 @@ impl ReadPoolHandle {
                 running_tasks.inc();
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
+                    try_tick_reporter_ticker_every_n_tasks(TOKIO_REPORTER_TICK_TASKS);
                     running_tasks.dec();
                 });
                 runtime.spawn(tracked);
@@ -388,10 +389,10 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         })
         .before_stop_wrapper(|| unsafe {
             destroy_tls_engine::<E>();
-            destroy_reporter_ticker::<R>();
+            destroy_reporter_ticker();
         })
-        .on_thread_park(move || unsafe {
-            try_tick_reporter_ticker::<R>();
+        .on_thread_park(move || {
+            tick_reporter_ticker();
         })
         .enable_all()
         .build()
@@ -680,36 +681,67 @@ mod metrics {
     }
 }
 
+trait ReporterTickerHandle {
+    fn tick(&mut self);
+    fn try_tick(&mut self);
+}
+
+impl<R: FlowStatsReporter> ReporterTickerHandle for yatp_pool::TickerWrapper<ReporterTicker<R>> {
+    fn tick(&mut self) {
+        yatp_pool::TickerWrapper::on_tick(self);
+    }
+
+    fn try_tick(&mut self) {
+        let _ = yatp_pool::TickerWrapper::try_tick(self);
+    }
+}
+
 thread_local! {
-    static REPORTER_TICKER: UnsafeCell<*mut ()> = const { UnsafeCell::new(std::ptr::null_mut()) };
+    static REPORTER_TICKER: RefCell<Option<Box<dyn ReporterTickerHandle>>> = RefCell::new(None);
+    static TOKIO_TASKS_SINCE_TICK: Cell<u64> = const { Cell::new(0) };
 }
 
 fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
-    REPORTER_TICKER.with(move |t| unsafe {
-        if (*t.get()).is_null() {
-            let ticker = Box::into_raw(Box::new(ticker)) as *mut ();
-            *t.get() = ticker;
+    REPORTER_TICKER.with(move |t| {
+        let mut t = t.borrow_mut();
+        if t.is_none() {
+            *t = Some(Box::new(ticker));
         }
     });
 }
 
-unsafe fn destroy_reporter_ticker<R: FlowStatsReporter>() {
+fn destroy_reporter_ticker() {
     REPORTER_TICKER.with(|t| {
-        let ptr = *t.get();
-        if !ptr.is_null() {
-            drop(Box::from_raw(
-                ptr as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>,
-            ));
-            *t.get() = ptr::null_mut();
+        t.borrow_mut().take();
+    });
+}
+
+fn try_tick_reporter_ticker() {
+    REPORTER_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.try_tick();
         }
     });
 }
 
-unsafe fn try_tick_reporter_ticker<R: FlowStatsReporter>() {
-    REPORTER_TICKER.with(|e| {
-        let ticker = &mut *(*e.get() as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>);
-        ticker.try_tick();
-    })
+fn tick_reporter_ticker() {
+    REPORTER_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.tick();
+        }
+    });
+}
+
+fn try_tick_reporter_ticker_every_n_tasks(n: u64) {
+    TOKIO_TASKS_SINCE_TICK.with(|counter| {
+        let next = counter.get() + 1;
+        if next >= n {
+            counter.set(0);
+            try_tick_reporter_ticker();
+        } else {
+            counter.set(next);
+        }
+    });
 }
 
 #[cfg(test)]
