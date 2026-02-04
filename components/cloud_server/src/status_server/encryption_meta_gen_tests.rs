@@ -165,9 +165,9 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
             meta,
             file_id,
             data_key_id,
-            rotated,
+            new_data_key_generated,
         } => {
-            assert_eq!(rotated, Some(true));
+            assert_eq!(new_data_key_generated, Some(true));
             assert_eq!(file_id, 1000);
             assert_eq!(meta.get_current().get_file_id(), file_id);
             assert_eq!(meta.get_current().get_data_key_id(), data_key_id);
@@ -238,9 +238,9 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
             meta,
             file_id,
             data_key_id,
-            rotated,
+            new_data_key_generated,
         } => {
-            assert_eq!(rotated, None);
+            assert_eq!(new_data_key_generated, None);
             assert_eq!(file_id, 2000);
             assert_eq!(meta.keyspace_id, keyspace_id);
             assert_eq!(meta.get_current().get_file_id(), file_id);
@@ -259,15 +259,15 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
 }
 
 #[test]
-fn test_response_serialization_omits_rotated_when_none() {
+fn test_response_serialization_omits_new_data_key_generated_when_none() {
     let response = EncryptionMetaGenResponse {
         file_id: 1,
         data_key_id: 2,
-        rotated: None,
+        new_data_key_generated: None,
     };
     let value: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
-    assert!(value.get("rotated").is_none());
+    assert!(value.get("new_data_key_generated").is_none());
 }
 
 #[test]

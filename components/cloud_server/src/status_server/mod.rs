@@ -1755,7 +1755,7 @@ impl StatusServer {
                 meta,
                 file_id,
                 data_key_id,
-                rotated,
+                new_data_key_generated,
             } => {
                 let mut opts = kvengine::dfs::Options::default();
                 opts.file_type = kvengine::dfs::FileType::EncryptionDict;
@@ -1771,7 +1771,7 @@ impl StatusServer {
                 let response = EncryptionMetaGenResponse {
                     file_id,
                     data_key_id,
-                    rotated,
+                    new_data_key_generated,
                 };
                 Ok(Response::builder()
                     .status(StatusCode::OK)
@@ -1786,7 +1786,7 @@ impl StatusServer {
                 let response = EncryptionMetaGenResponse {
                     file_id,
                     data_key_id,
-                    rotated: Some(false),
+                    new_data_key_generated: Some(false),
                 };
                 Ok(Response::builder()
                     .status(StatusCode::OK)

@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
     pub data_key_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rotated: Option<bool>,
+    pub new_data_key_generated: Option<bool>,
 }
 
 pub enum DeriveResult {
@@ -54,7 +54,7 @@ pub enum DeriveResult {
         meta: kvenginepb::EncryptionMeta,
         file_id: u64,
         data_key_id: u32,
-        rotated: Option<bool>,
+        new_data_key_generated: Option<bool>,
     },
     /// Rotation skipped due to max_data_key_age check.
     Skipped { file_id: u64, data_key_id: u32 },
@@ -142,10 +142,20 @@ pub async fn derive_rotate_data_key(
         .map_err(|e| DeriveError::internal(format!("failed to decrypt master key: {}", e)))?;
 
     // Generate new data key with unique ID check
-    let new_data_key = loop {
-        let key = master_key.generate_encryption_key();
-        if !meta.get_data_keys().contains_key(&key.get_key_id()) {
-            break key;
+    const MAX_KEY_GEN_ATTEMPTS: u32 = 100;
+    let new_data_key = {
+        let mut attempts = 0;
+        loop {
+            let key = master_key.generate_encryption_key();
+            if !meta.get_data_keys().contains_key(&key.get_key_id()) {
+                break key;
+            }
+            attempts += 1;
+            if attempts >= MAX_KEY_GEN_ATTEMPTS {
+                return Err(DeriveError::internal(
+                    "failed to generate unique data key ID after max attempts",
+                ));
+            }
         }
     };
 
@@ -173,7 +183,7 @@ pub async fn derive_rotate_data_key(
         meta,
         file_id,
         data_key_id: new_data_key.get_key_id(),
-        rotated: Some(true),
+        new_data_key_generated: Some(true),
     })
 }
 
@@ -224,6 +234,6 @@ pub async fn derive_enable_cmek(
         meta,
         file_id,
         data_key_id,
-        rotated: None,
+        new_data_key_generated: None,
     })
 }
