@@ -837,6 +837,18 @@ pub fn is_worker_process() -> bool {
         .unwrap_or(false)
 }
 
+/// Initialize logging for control process.
+fn init_control_log(config: &StressConfig) -> Result<()> {
+    if std::env::var("LOG_FILE").is_err() {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let log_path = config.data_dir.join("control_process.log");
+        std::env::set_var("LOG_FILE", &log_path);
+        std::env::set_var("LOG_APPEND", "1");
+    }
+    test_util::init_log_for_test();
+    Ok(())
+}
+
 /// Clean all test state for a fresh run.
 fn clean_all_state(config: &StressConfig) -> Result<()> {
     let _ = std::fs::remove_dir_all(&config.data_dir);
@@ -890,14 +902,7 @@ fn main() {
         clean_all_state(&config).expect("failed to clean test state");
     }
 
-    // Create data_dir so log file can be written
-    std::fs::create_dir_all(&config.data_dir).expect("failed to create data_dir");
-
-    // Set log file for control process
-    let log_path = config.data_dir.join("control_process.log");
-    std::env::set_var("LOG_FILE", &log_path);
-    test_util::init_log_for_test();
-
+    init_control_log(&config).expect("failed to init control log");
     info!("Stress test starting");
     control_process_main(config).expect("stress test failed");
 }
