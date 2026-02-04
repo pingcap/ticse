@@ -78,47 +78,7 @@ Overall, current mechanisms have critical limitations:
 
   
 
-# Architecture Overview
-
-```Plain
-┌─────────────────────────────────────────────────────────────┐
-│                               Read Operations (Unified Read Pool)                                    │
-├─────────────────────────────────────────────────────────────┤
-│                                                                                      │
-│  ┌──────────────┐  ┌───────────────┐  ┌──────────────┐     
-│  │      Coprocessor      │  │          Get            │  │     Batch-Get         │
-│  │        Requests       │  │   Requests     │  │   Requests   │
-│  └──────┬───────┘  └──────┬────────┘  └──────┬───────┘     
-│              │                           │                            │              │
-│              └────────────────┴─────────────────┘              │
-│                                          ↓                                  
-│         ┌──────────────────────────────────────┐             │
-│         │            Token Bucket Check (PROACTIVE)                     │             │
-│         │            - Acquire tokens from global bucket                │             │
-│         │            - Acquire tokens from keyspace bucket              │           │
-│         │            - Wait if tokens unavailable                       │             │
-│         └──────────────────────────────────────┘             │
-│                                       ↓                                  
-│      ┌──────────────────────────────────────┐                │
-│      │          CPU Usage Monitor (Periodic)                         │                │
-│      │          - Global TiKV CPU usage                              │                │
-│      │          - Per-keyspace CPU usage                             │                │
-│      │          - Adjusts token refill rates                         │                │
-│      └──────────────────────────────────────┘                │
-│                                       ↓                                  
-│      ┌──────────────────────────────────────┐                
-│      │          Fair Allocation & Adaptive Rate                      │
-│      │          - Proportional allocation by quota                   │
-│      │          - Global CPU high? → Reduce global refill rate      │                
-│      │          - Keyspace CPU high? → Reduce keyspace refill rate  │          
-│      └──────────────────────────────────────┘                
-│                                       ↓                                  
-│                               Unified Read Pool                          
-│                                                               
-└─────────────────────────────────────────────────────────────┘
-```
-
-  
+# Architecture Overview  
 
 ## Key Component 1: CPU Usage Monitor
 
