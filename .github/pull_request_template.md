@@ -8,7 +8,7 @@ Problem Summary:
 ### Check List 
 ***all must be checked or comment on why it is not checked***
 
-- [ ] Sync [feature docs](https://github.com/tidbcloud/cloud-storage-engine/tree/cloud-engine/doc/features)
+- [ ] Sync `MAINTAINER_GUIDE.md` for the relevant modules.
 - [ ] Tests (At least one of them must be included.)
   - Unit test
   - Integration test
@@ -20,3 +20,5 @@ Problem Summary:
 - [ ] Do not break compatibility during upgrade process *(write upgrade notes if not checked)*
   - Upgrade Notes
 - [ ] Do not have performance regression
+
+### Deep Review
