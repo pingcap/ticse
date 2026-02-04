@@ -5,7 +5,7 @@ mod config;
 mod controller;
 mod cpu_config;
 mod cpu_throttle;
-mod cpu_tracker;
+mod cpu_token_check_future;
 mod event;
 mod hub;
 mod limiter;
@@ -21,14 +21,20 @@ pub use config::{Config, ConfigManager};
 pub use controller::ResourceController;
 pub use cpu_config::CpuThrottleConfig;
 pub use cpu_throttle::{CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, ThrottleError};
-pub use cpu_tracker::{CpuTimeTracker, CpuTokenResult, with_cpu_token_management, CPU_TRACKER};
+pub use cpu_token_check_future::{CpuTokenCheckFuture, CpuTokenError};
 pub use event::{Metric, ResourceEvent, Scope, Severity, SeverityThreshold};
 use hub::{EventHub, ResourceHub};
 pub use limiter::{KeyspaceReadLimiter, ReadLimiter};
 pub use metrics::{
     ACTIVE_KEYSPACE_READ_BYTES, CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT,
     CPU_THROTTLE_BURST_TOKENS_USED, CPU_THROTTLE_FAIR_ALLOCATIONS,
-    CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE,
+    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE, CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY,
+    CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
+    CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
+    CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
+    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
+    CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
+    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE,
     REQUEST_WAIT_HISTOGRAM_VEC,
 };
 use publisher::EventPublisher;

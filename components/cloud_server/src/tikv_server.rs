@@ -923,6 +923,7 @@ impl TikvServer {
             self.config.kvengine.remote_coprocessor_min_blocks_size,
             self.config.kvengine.remote_coprocessor_num_ranges,
         );
+        copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
 
         // Create server
@@ -1607,11 +1608,13 @@ impl TikvServer {
 
             let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
-            // Convert global millicores to us per 100ms
-            let global_cpu_us = CpuThrottleConfig::millicores_to_us_per_interval(
-                cpu_throttle_config.global_cpu_millicores,
-                cpu_throttle_config.refill_interval_ms,
-            );
+            // Calculate global CPU quota using the same formula as subscriber:
+            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
+            // This ensures baseline alignment between ratio calculation and fair allocation.
+            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+            let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
+            let global_cpu_us = (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
 
             // Parse keyspace quotas from config string
             // Note: parse_keyspace_quotas already converts millicores to us per interval
@@ -1636,9 +1639,12 @@ impl TikvServer {
             read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
 
             info!(
-                "CPU throttle manager initialized with global_cpu_us: {}, keyspace count: {}",
-                global_cpu_us,
-                keyspace_count
+                "[CPU throttle] CPU throttle manager initialized";
+                "global_cpu_us" => global_cpu_us,
+                "cpu_cores" => cpu_cores,
+                "max_read_cpu_ratio" => max_read_cpu_ratio,
+                "refill_interval_ms" => refill_interval_ms,
+                "keyspace_count" => keyspace_count,
             );
         }
 

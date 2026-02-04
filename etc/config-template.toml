@@ -1251,9 +1251,6 @@
 ## Keyspace IDs to ignore for resource control.
 # ignore-keyspace-ids = "[]"
 
-## Enable or disable read throttling.
-# read-enabled = false
-
 ## Maximum CPU ratio for read operations.
 # max-read-cpu-ratio = 0.6
 
@@ -1285,9 +1282,24 @@
 ## Example: "1:1000,2:2000,3:500"
 # cpu-throttle-keyspace-cpu-quotas = ""
 
+## Enforce global CPU limit for keyspace allocations.
+## When false (default), keyspace quotas are enforced and global bucket is tracking-only.
+## When true, allocations must succeed in both keyspace and global buckets.
+# cpu-throttle-enforce-global-limit = false
+
 ## Estimated CPU time per request in microseconds.
 ## Used as initial token allocation for each request.
 # cpu-throttle-estimated-cpu-per-request-us = 1000
+
+## Keyspace-specific estimated CPU time per request in microseconds.
+## When adaptive estimation is enabled, these values are used as initial estimates.
+## Format: "keyspace_id:cpu_us,..."
+## Example: "2:1500,3:5000"
+# cpu-throttle-keyspace-estimated-cpu-per-request-us = ""
+
+## Enable adaptive adjustment for keyspace estimated CPU per request.
+## When enabled, estimates are updated from observed CPU usage once per stats-interval.
+# cpu-throttle-enable-adaptive-estimated-cpu-per-request-us = false
 
 ## Token refill interval in milliseconds.
 # cpu-throttle-refill-interval = "100ms"
@@ -1319,10 +1331,6 @@
 ## Burst threshold (0.0 - 1.0).
 ## Burst is allowed when global CPU usage is below this threshold.
 # cpu-throttle-burst-threshold = 0.9
-
-## Smoothing factor for CPU token allocation adjustment (0.0 - 1.0).
-## Higher values mean more aggressive smoothing.
-# cpu-throttle-smoothing-factor = 0.5
 
 ## ============ Runtime CPU Token Management ============
 

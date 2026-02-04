@@ -13,10 +13,6 @@ pub struct CpuThrottleConfig {
     /// Whether CPU throttling is enabled
     pub enabled: bool,
 
-    /// Global CPU quota in millicores (1000 millicores = 1 CPU core)
-    /// 0 means no limit
-    pub global_cpu_millicores: u64,
-
     /// Keyspace CPU quotas in format "keyspace_id:millicores,..."
     /// Example: "1:1000,2:2000,3:500" means keyspace 1 gets 1 core, keyspace 2 gets 2 cores, etc.
     pub keyspace_cpu_quotas: String,
@@ -24,6 +20,19 @@ pub struct CpuThrottleConfig {
     /// Estimated CPU time per request in microseconds
     /// Used as the initial token allocation for each request
     pub estimated_cpu_per_request_us: u64,
+
+    /// Keyspace-specific estimated CPU time per request in microseconds
+    /// Used as initial estimates when adaptive adjustment is enabled
+    /// Format: "keyspace_id:cpu_us,..."
+    /// Example: "2:1500,3:5000"
+    pub keyspace_estimated_cpu_per_request_us: String,
+
+    /// Enable adaptive adjustment for keyspace estimated CPU per request
+    /// When enabled, estimates are updated from observed CPU usage
+    pub enable_adaptive_estimated_cpu_per_request_us: bool,
+
+    /// Stats interval in milliseconds for adaptive estimate updates
+    pub stats_interval_ms: u64,
 
     /// Token refill interval in milliseconds
     pub refill_interval_ms: u64,
@@ -56,10 +65,6 @@ pub struct CpuThrottleConfig {
     /// Burst is allowed when global CPU usage is below this threshold
     pub burst_threshold: f64,
 
-    /// Smoothing factor for token allocation adjustment (0.0 - 1.0)
-    /// Higher values mean more aggressive smoothing
-    pub smoothing_factor: f64,
-
     /// Enable runtime CPU token management
     /// When enabled, tokens will be dynamically allocated during request execution
     pub enable_runtime_token_management: bool,
@@ -77,15 +82,29 @@ pub struct CpuThrottleConfig {
     /// Must satisfy: per_allocation_us >= runtime_check_interval_us * 2
     /// This constraint ensures tokens are allocated faster than they can be consumed
     pub per_allocation_us: u64,
+
+    /// Whether to enable debug logging for resource control (e.g. CPU throttle events)
+    /// When true, verbose logs such as dynamic burst mode switch are printed
+    pub debug: bool,
+
+    /// Whether to enforce global CPU limit for keyspace allocations
+    /// When false (default): keyspace quotas are enforced; global bucket is best-effort tracking
+    /// When true: allocations must succeed in both global and keyspace buckets (legacy behavior)
+    ///
+    /// Recommended: false for hard isolation between keyspaces
+    /// Use true only when sum(keyspace_quotas) > global_quota and you want to enforce global limit
+    pub enforce_global_limit: bool,
 }
 
 impl Default for CpuThrottleConfig {
     fn default() -> Self {
         CpuThrottleConfig {
             enabled: false,
-            global_cpu_millicores: 0,
             keyspace_cpu_quotas: String::new(),
             estimated_cpu_per_request_us: 1000, // 1ms
+            keyspace_estimated_cpu_per_request_us: String::new(),
+            enable_adaptive_estimated_cpu_per_request_us: false,
+            stats_interval_ms: 1000,
             refill_interval_ms: 100,
             enable_dynamic_adjustment: true,
             high_watermark: 0.8,
@@ -94,11 +113,12 @@ impl Default for CpuThrottleConfig {
             fair_allocation_threshold: 0.7,
             enable_burst: true,
             burst_threshold: 0.9,
-            smoothing_factor: 0.5,
             enable_runtime_token_management: true,
             runtime_check_interval_us: 2000, // 2ms
             additional_allocation_threshold: 0.5, // Allocate more when 50% used
             per_allocation_us: 4000, // 4ms (satisfies per_allocation >= check_interval * 2)
+            debug: false,
+            enforce_global_limit: false, // Default to hard isolation via keyspace quotas
         }
     }
 }
@@ -115,7 +135,7 @@ impl CpuThrottleConfig {
     ///
     /// # Formula
     /// 1 core = 1000 millicores
-    /// 1 core running for 100ms = 100,000 microseconds
+    /// 1 core running for `refill_interval_ms` = refill_interval_ms * 1000 microseconds
     /// So: quota_us = (millicores / 1000) * (refill_interval_ms * 1000)
     pub fn millicores_to_us_per_interval(millicores: u64, refill_interval_ms: u64) -> u64 {
         if millicores == 0 {
@@ -135,9 +155,10 @@ impl CpuThrottleConfig {
     ///
     /// # Example
     /// ```
+    /// use resource_control::CpuThrottleConfig;
     /// let quotas = CpuThrottleConfig::parse_keyspace_quotas("1:1000,2:2000", 100);
-    /// assert_eq!(quotas.get(&1), Some(&100000)); // 1 core * 100ms = 100000us
-    /// assert_eq!(quotas.get(&2), Some(&200000)); // 2 cores * 100ms = 200000us
+    /// assert_eq!(quotas.get(&1), Some(&100000)); // 1 core * 100ms interval
+    /// assert_eq!(quotas.get(&2), Some(&200000)); // 2 cores * 100ms interval
     /// ```
     pub fn parse_keyspace_quotas(
         quotas_str: &str,
@@ -179,14 +200,62 @@ impl CpuThrottleConfig {
         quotas
     }
 
-    /// Get global CPU quota in microseconds per refill interval
-    pub fn global_cpu_us(&self) -> u64 {
-        Self::millicores_to_us_per_interval(self.global_cpu_millicores, self.refill_interval_ms)
-    }
-
     /// Get keyspace CPU quotas in microseconds per refill interval
     pub fn keyspace_cpu_us(&self) -> HashMap<u32, u64> {
         Self::parse_keyspace_quotas(&self.keyspace_cpu_quotas, self.refill_interval_ms)
+    }
+
+    /// Parse keyspace estimated CPU time per request from string format
+    ///
+    /// # Arguments
+    /// * `estimated_str` - Format "keyspace_id:cpu_us,..."
+    pub fn parse_keyspace_estimated_cpu_per_request_us(
+        estimated_str: &str,
+    ) -> HashMap<u32, u64> {
+        let mut overrides = HashMap::new();
+
+        if estimated_str.is_empty() {
+            return overrides;
+        }
+
+        for entry in estimated_str.split(',') {
+            let parts: Vec<&str> = entry.trim().split(':').collect();
+            if parts.len() != 2 {
+                warn!(
+                    "Invalid keyspace estimated cpu format: {}. Expected 'keyspace_id:cpu_us'",
+                    entry
+                );
+                continue;
+            }
+
+            match (parts[0].parse::<u32>(), parts[1].parse::<u64>()) {
+                (Ok(keyspace_id), Ok(cpu_us)) => {
+                    if cpu_us == 0 {
+                        warn!(
+                            "Keyspace estimated cpu cannot be 0; skipping";
+                            "keyspace_id" => keyspace_id,
+                        );
+                        continue;
+                    }
+                    overrides.insert(keyspace_id, cpu_us);
+                }
+                _ => {
+                    warn!(
+                        "Failed to parse keyspace estimated cpu: {}. Expected numeric values",
+                        entry
+                    );
+                }
+            }
+        }
+
+        overrides
+    }
+
+    /// Get keyspace estimated CPU time per request override map
+    pub fn keyspace_estimated_cpu_per_request_us_map(&self) -> HashMap<u32, u64> {
+        Self::parse_keyspace_estimated_cpu_per_request_us(
+            &self.keyspace_estimated_cpu_per_request_us,
+        )
     }
 
     /// Validate configuration
@@ -216,13 +285,6 @@ impl CpuThrottleConfig {
             return Err(format!(
                 "burst_threshold must be in range [0.0, 1.0], got {}",
                 self.burst_threshold
-            ));
-        }
-
-        if self.smoothing_factor > 1.0 || self.smoothing_factor < 0.0 {
-            return Err(format!(
-                "smoothing_factor must be in range [0.0, 1.0], got {}",
-                self.smoothing_factor
             ));
         }
 
@@ -269,19 +331,19 @@ mod tests {
     #[test]
     fn test_millicores_to_us_conversion() {
         // 1 core = 1000 millicores
-        // 1 core for 100ms = 100,000 microseconds
+        // 1 core for 100ms interval = 100,000 microseconds
         assert_eq!(
             CpuThrottleConfig::millicores_to_us_per_interval(1000, 100),
             100_000
         );
 
-        // 2 cores for 100ms = 200,000 microseconds
+        // 2 cores for 100ms interval = 200,000 microseconds
         assert_eq!(
             CpuThrottleConfig::millicores_to_us_per_interval(2000, 100),
             200_000
         );
 
-        // 0.5 cores (500 millicores) for 100ms = 50,000 microseconds
+        // 0.5 cores (500 millicores) for 100ms interval = 50,000 microseconds
         assert_eq!(
             CpuThrottleConfig::millicores_to_us_per_interval(500, 100),
             50_000
@@ -317,15 +379,6 @@ mod tests {
         assert_eq!(quotas.len(), 2);
         assert_eq!(quotas.get(&1), Some(&100_000));
         assert_eq!(quotas.get(&2), Some(&200_000));
-    }
-
-    #[test]
-    fn test_config_global_cpu_us() {
-        let mut config = CpuThrottleConfig::default();
-        config.global_cpu_millicores = 4000; // 4 cores
-        config.refill_interval_ms = 100;
-
-        assert_eq!(config.global_cpu_us(), 400_000); // 4 cores * 100ms
     }
 
     #[test]
@@ -374,8 +427,10 @@ mod tests {
         let config = CpuThrottleConfig::default();
 
         assert!(!config.enabled);
-        assert_eq!(config.global_cpu_millicores, 0);
         assert_eq!(config.estimated_cpu_per_request_us, 1000);
+        assert!(config.keyspace_estimated_cpu_per_request_us.is_empty());
+        assert!(!config.enable_adaptive_estimated_cpu_per_request_us);
+        assert_eq!(config.stats_interval_ms, 1000);
         assert_eq!(config.refill_interval_ms, 100);
         assert!(config.enable_dynamic_adjustment);
         assert_eq!(config.high_watermark, 0.8);
@@ -388,6 +443,7 @@ mod tests {
         assert_eq!(config.runtime_check_interval_us, 2000);
         assert_eq!(config.additional_allocation_threshold, 0.5);
         assert_eq!(config.per_allocation_us, 4000);
+        assert!(!config.enforce_global_limit);
     }
 
     #[test]
@@ -422,5 +478,28 @@ mod tests {
         config.enable_runtime_token_management = false;
         config.per_allocation_us = 100; // Would fail if enabled
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_parse_keyspace_estimated_cpu_per_request_us() {
+        let overrides = CpuThrottleConfig::parse_keyspace_estimated_cpu_per_request_us(
+            "1:1000,2:2000,3:500",
+        );
+
+        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides.get(&1), Some(&1000));
+        assert_eq!(overrides.get(&2), Some(&2000));
+        assert_eq!(overrides.get(&3), Some(&500));
+    }
+
+    #[test]
+    fn test_parse_keyspace_estimated_cpu_per_request_us_invalid() {
+        let overrides = CpuThrottleConfig::parse_keyspace_estimated_cpu_per_request_us(
+            "1:1000,invalid,2:0,3:2000",
+        );
+
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides.get(&1), Some(&1000));
+        assert_eq!(overrides.get(&3), Some(&2000));
     }
 }

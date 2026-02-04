@@ -79,7 +79,7 @@ impl ResourceCollector {
             (CpuType::StatusServer, "status_server".to_string()),
             (CpuType::PdWorker, "pd_worker_".to_string()),
             (CpuType::GrpcServer, "grpc_server_".to_string()),
-            (CpuType::UnifiedReadPool, "unified_read_pool_".to_string()),
+            (CpuType::UnifiedReadPool, "unified-read-pool".to_string()),
             (CpuType::RemoteCoprocessor, "remote_coproces".to_string()),
         ];
         for (cpu_type, thread_prefix) in thread_prefixes {
@@ -105,6 +105,12 @@ impl ResourceCollector {
         let mut cpu_events = Vec::with_capacity(self.cpu.len());
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();
+            tikv_util::info!(
+                "ResourceCollector collected CPU: type={:?} cpu_time={} thread_count={}",
+                cpu_type,
+                cpu_time,
+                thread_collector.thread_ids.len()
+            );
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,
