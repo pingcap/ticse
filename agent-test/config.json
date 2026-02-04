@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "repo_root": "..",
+  "agent_root": ".",
+  "policy": {
+    "architect_backend": "codex",
+    "investigator_backend": "codex",
+    "test_owner_backend": "claude",
+    "fixer_backend": "claude",
+    "runner_backend": "claude",
+    "reviewer_backend": "codex",
+    "review_backends": [
+      "codex",
+      "claude"
+    ],
+    "pk_rounds": 1,
+    "pk_escalate_on_diverge": true,
+    "default_timeout_sec": 600
+  },
+  "commands": {
+    "codex": {
+      "exec": [
+        "codex",
+        "exec"
+      ],
+      "sandbox_architect": "workspace-write",
+      "sandbox_default": "read-only",
+      "extra_args": [
+        "--color",
+        "never"
+      ]
+    },
+    "claude": {
+      "cmd": [
+        "claude",
+        "-p",
+        "--no-session-persistence"
+      ],
+      "permission_mode": "dontAsk",
+      "extra_args": [
+        "--output-format",
+        "text"
+      ]
+    }
+  }
+}

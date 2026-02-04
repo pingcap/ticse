@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# Runtime work products (created by agentctl.py init)
+work/runs/
+work/sessions/
+work/reviews/
+work/deliberations/
+work/hypothesis_reviews/
+work/test_reviews/
+work/rollbacks/
+work/context-packs/
+
+# Runtime state
+prd.json
