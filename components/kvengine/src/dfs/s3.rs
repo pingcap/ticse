@@ -224,6 +224,9 @@ pub struct S3FsCore {
     runtime: Option<tokio::runtime::Runtime>,
     provider: CloudProvider,
     virtual_host: bool,
+    // `rusoto` uses https by default, but cse uses http as default protocol.
+    // This marker indicates the original endpoint has no protocol hence http should be used.
+    use_http: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
     verifier: OperationVerifier,
@@ -303,6 +306,7 @@ impl S3FsCore {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
+        let use_http = !endpoint.starts_with("https://");
         let no_schema_endpoint = endpoint
             .find("://")
             .map(|p| &endpoint[p + 3..])
@@ -329,6 +333,7 @@ impl S3FsCore {
             runtime: Some(runtime),
             provider,
             virtual_host,
+            use_http,
             opts: options,
             read_only,
             verifier: OperationVerifier::new(1000),
@@ -709,7 +714,9 @@ impl S3FsCore {
             format!("/{}/{}", &self.bucket, key)
         };
         let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        req.scheme = Some("http".to_string());
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
         req
     }
 
