@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run stress test with automatic recompilation.
+# All arguments are passed to the test binary as test options.
+#
+# Usage:
+#   ./scripts/stress-test                                    # run with defaults
+#   ./scripts/stress-test --fault_mode=blackbox --duration=30
+
+set -euo pipefail
+
+# Run from the Makefile environment to inherit all build variables
+MAKEFILE_RUN=${MAKEFILE_RUN:-""}
+if [[ -z $MAKEFILE_RUN ]] ; then
+    COMMAND="$0 $*" exec make run
+fi
+
+export RUST_BACKTRACE=1
+export FAIL_POINT=1
+
+cargo test -p tests --test stress --features "failpoints,testexport" -- --nocapture "$@"
