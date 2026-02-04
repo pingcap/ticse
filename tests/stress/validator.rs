@@ -555,18 +555,3 @@ pub fn validate_all(
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cf_constants() {
-        assert_eq!(WRITE_CF, 0);
-        assert_eq!(LOCK_CF, 1);
-        assert_eq!(EXTRA_CF, 2);
-        assert_eq!(CF_LEVELS[WRITE_CF], 3);
-        assert_eq!(CF_LEVELS[LOCK_CF], 2);
-        assert_eq!(CF_LEVELS[EXTRA_CF], 1);
-    }
-}

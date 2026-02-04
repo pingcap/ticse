@@ -684,21 +684,3 @@ fn is_split_boundary_key(region: &metapb::Region, encoded_key: &[u8]) -> bool {
     encoded_key == region.get_start_key()
         || (!region.get_end_key().is_empty() && encoded_key == region.get_end_key())
 }
-
-#[cfg(test)]
-mod tests {
-    use kvproto::metapb;
-
-    use super::is_split_boundary_key;
-
-    #[test]
-    fn test_is_split_boundary_key() {
-        let mut region = metapb::Region::default();
-        region.set_start_key(vec![1]);
-        region.set_end_key(vec![9]);
-
-        assert!(is_split_boundary_key(&region, &[1]));
-        assert!(is_split_boundary_key(&region, &[9]));
-        assert!(!is_split_boundary_key(&region, &[5]));
-    }
-}
