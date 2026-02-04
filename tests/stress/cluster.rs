@@ -11,9 +11,11 @@ use anyhow::{Context, Result};
 use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
 use cloud_server::status_server::SstMeta;
 use futures::executor::block_on;
+use keys::{origin_end_key, validate_data_key};
 use kvengine::{config::PerKeyspaceConfig, dfs::DFSConfig};
-use kvproto::metapb;
+use kvproto::{metapb, raft_serverpb::RegionLocalState};
 use pd_client::{Config as PdConfig, PdClient};
+use protobuf::Message as _;
 use rfengine::RfEngine;
 use security::SecurityConfig;
 use serde::Serialize;
@@ -28,7 +30,7 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
-    codec::bytes::encode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     config::{ReadableDuration, ReadableSize},
 };
 
@@ -158,38 +160,7 @@ impl StressCluster {
         Ok((oss, dfs_config))
     }
 
-    /// Create a new cluster, cleaning any existing data.
-    /// Use this only for initial setup in control process.
-    pub fn new_clean(config: &StressConfig) -> Result<Self> {
-        if config.data_dir.exists() {
-            // Clean data_dir but preserve runner stdout/stderr files which are used
-            // by the parent process to capture this subprocess's output.
-            for entry in std::fs::read_dir(&config.data_dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name == "runner.stdout" || name == "runner.stderr" {
-                    continue;
-                }
-                let path = entry.path();
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path)?;
-                } else {
-                    std::fs::remove_file(&path)?;
-                }
-            }
-        } else {
-            std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
-        }
-
-        Ok(Self {
-            inner: Arc::new(Mutex::new(None)),
-            oss: Arc::new(Mutex::new(None)),
-            config: config.clone(),
-        })
-    }
-
     /// Create cluster without cleaning data.
-    /// Use this for worker subprocess and verification.
     pub fn new(config: &StressConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir).context("failed to create data directory")?;
 
@@ -351,6 +322,101 @@ impl StressCluster {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         Ok(cluster_ext.get_rfengine(NODE_ID))
+    }
+
+    /// Debug helper to inspect PD/rfengine region gaps after restart.
+    pub fn debug_dump_region_gaps(&self) -> Result<()> {
+        let guard = self.inner.lock().unwrap();
+        let cluster_ext = guard.as_ref().context("cluster not started")?;
+        let pd_client = cluster_ext.get_pd_client_ext();
+        let pd_regions = pd_client.get_all_regions();
+
+        let rfengine = cluster_ext.get_rfengine(NODE_ID);
+        let region_to_peer = rfengine.get_region_peer_map();
+        let mut rf_regions: Vec<(u64, Vec<u8>, Vec<u8>, String)> = Vec::new();
+        for (region_id, peer_id) in region_to_peer {
+            if let Some(val) = rfengine
+                .get_last_state_with_prefix(peer_id, rfengine::utils::REGION_META_KEY_PREFIX)
+            {
+                let mut state = RegionLocalState::default();
+                if state.merge_from_bytes(&val).is_err() {
+                    continue;
+                }
+                let region = state.get_region();
+                rf_regions.push((
+                    region_id,
+                    region.get_start_key().to_vec(),
+                    region.get_end_key().to_vec(),
+                    format!("{:?}", state.get_state()),
+                ));
+            }
+        }
+
+        info!(
+            "debug_dump_region_gaps";
+            "pd_region_count" => pd_regions.len(),
+            "rf_region_count" => rf_regions.len()
+        );
+
+        let mut pd_ranges: Vec<(u64, Vec<u8>, Vec<u8>)> = pd_regions
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get_id(),
+                    r.get_start_key().to_vec(),
+                    r.get_end_key().to_vec(),
+                )
+            })
+            .collect();
+        pd_ranges.sort_by(|a, b| a.1.cmp(&b.1));
+
+        let fmt_region_key = |key: &[u8]| -> String {
+            if key.is_empty() {
+                return "<empty>".to_string();
+            }
+            if !validate_data_key(key) {
+                let mut cursor = key;
+                return match decode_bytes(&mut cursor, false) {
+                    Ok(raw) => String::from_utf8_lossy(&raw).to_string(),
+                    Err(_) => format!("hex={}", log_wrappers::hex_encode_upper(key)),
+                };
+            }
+            let encoded_user_key = origin_end_key(key);
+            if encoded_user_key.is_empty() {
+                return "<end>".to_string();
+            }
+            let mut cursor = encoded_user_key;
+            match decode_bytes(&mut cursor, false) {
+                Ok(raw) => String::from_utf8_lossy(&raw).to_string(),
+                Err(_) => format!("hex={}", log_wrappers::hex_encode_upper(key)),
+            }
+        };
+
+        for win in pd_ranges.windows(2) {
+            let (prev_id, _prev_start, prev_end) = &win[0];
+            let (next_id, next_start, _next_end) = &win[1];
+            if !prev_end.is_empty() && prev_end < next_start {
+                let cover = rf_regions.iter().find(|(_, start, end, _)| {
+                    start.as_slice() <= prev_end.as_slice()
+                        && (end.is_empty() || end.as_slice() >= next_start.as_slice())
+                });
+                let rf_cover_desc = cover
+                    .map(|(id, _, _, state)| format!("id={} state={}", id, state))
+                    .unwrap_or_else(|| "none".to_string());
+                warn!(
+                    "pd region gap detected";
+                    "gap_start" => log_wrappers::hex_encode_upper(prev_end),
+                    "gap_end" => log_wrappers::hex_encode_upper(next_start),
+                    "gap_start_raw" => fmt_region_key(prev_end),
+                    "gap_end_raw" => fmt_region_key(next_start),
+                    "prev_region" => *prev_id,
+                    "next_region" => *next_id,
+                    "rf_cover" => rf_cover_desc,
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Write dfsgc config for dfs-gc runs.

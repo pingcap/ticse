@@ -42,7 +42,8 @@ required-features = ["testexport"]
 [[test]]
 name = "stress"
 path = "stress/mod.rs"
-required-features = ["testexport"]
+harness = false
+required-features = ["failpoints", "testexport"]
 
 [[bench]]
 name = "raftstore"

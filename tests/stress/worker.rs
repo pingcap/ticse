@@ -1087,7 +1087,7 @@ fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
 fn init_worker_log(config: &StressConfig) -> Result<()> {
     if env::var("LOG_FILE").is_err() {
         std::fs::create_dir_all(&config.data_dir)?;
-        let worker_log = config.data_dir.join("worker.log");
+        let worker_log = config.data_dir.join("worker_process.log");
         env::set_var("LOG_FILE", worker_log);
         env::set_var("LOG_APPEND", "1");
     }
@@ -1832,7 +1832,7 @@ impl OpExecutor {
 }
 
 /// Entry point for worker subprocess.
-pub fn worker_main() {
+pub fn worker_process_main() {
     if let Err(e) = run_worker() {
         error!("Worker failed"; "error" => ?e);
         std::process::exit(1);

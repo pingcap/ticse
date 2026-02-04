@@ -2343,6 +2343,16 @@ impl<'a> PreprocessRef<'a> {
         req: &RaftCmdRequest,
     ) -> Result<()> {
         let tag = self.tag();
+        let debug_split_meta = std::env::var("STRESS_DEBUG_SPLIT_META").is_ok();
+        if debug_split_meta {
+            info!(
+                "preprocess_pending_splits start";
+                "tag" => tag,
+                "region_id" => self.region_id(),
+                "entry_index" => entry.index,
+                "ver" => self.get_preprocessed_region().get_region_epoch().get_version(),
+            );
+        }
         if let Err(err) = check_region_epoch(req, self.get_preprocessed_region(), false) {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return Err(err);
@@ -2423,25 +2433,64 @@ impl<'a> PreprocessRef<'a> {
         ctx.apply_msgs.msgs.push(ApplyMsg::PendingSplit(cs));
         for (new_meta, new_region) in new_metas.iter().zip(regions.iter()) {
             let new_peer_id = get_peer_id_by_store_id(new_region, self.peer.store_id).unwrap();
+            if debug_split_meta {
+                info!(
+                    "split_meta new_region";
+                    "tag" => tag,
+                    "new_region_id" => new_region.get_id(),
+                    "new_peer_id" => new_peer_id,
+                    "ver" => new_region.get_region_epoch().get_version(),
+                    "start" => log_wrappers::hex_encode_upper(new_region.get_start_key()),
+                    "end" => log_wrappers::hex_encode_upper(new_region.get_end_key()),
+                );
+            }
             if new_meta.id == self.region_id() {
                 self.update_meta_on_version_change(ctx, new_meta, new_region, None);
             } else {
                 // The peer has been created or destroyed.
-                if load_last_peer_state(ctx.raft, new_peer_id).is_some()
-                    || ctx.destroying.contains(&new_region.id)
+                let existing_state = load_last_peer_state(ctx.raft, new_peer_id);
+                let destroying = ctx.destroying.contains(&new_region.id);
+                let wb_has_meta = ctx
+                    .raft_wb
+                    .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
+                    .is_some();
+                if debug_split_meta {
+                    info!(
+                        "split_meta precheck";
+                        "tag" => tag,
+                        "new_region_id" => new_region.get_id(),
+                        "existing_state" => existing_state.as_ref().map(|s| format!("{:?}", s.get_state())),
+                        "destroying" => destroying,
+                        "wb_has_meta" => wb_has_meta,
+                    );
+                }
+                if existing_state.is_some()
+                    || destroying
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
-                    || ctx
-                        .raft_wb
-                        .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
-                        .is_some()
+                    || wb_has_meta
                 {
                     info!(
                         "{} avoid write region meta for region {:?}",
                         self.tag(),
                         new_region,
                     );
+                    if debug_split_meta {
+                        info!(
+                            "split_meta skip_write";
+                            "tag" => tag,
+                            "new_region_id" => new_region.get_id(),
+                        );
+                    }
                     continue;
+                }
+                if debug_split_meta {
+                    info!(
+                        "split_meta write";
+                        "tag" => tag,
+                        "new_region_id" => new_region.get_id(),
+                        "new_peer_id" => new_peer_id,
+                    );
                 }
                 write_peer_state(
                     ctx.raft_wb,
