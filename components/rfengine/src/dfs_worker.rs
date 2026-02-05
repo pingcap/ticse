@@ -42,6 +42,26 @@ use crate::{
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
+#[derive(Default)]
+pub(crate) struct DfsStatistic {
+    pub(crate) uploaded_bytes: AtomicU64,
+    pub(crate) request_count: AtomicU64,
+}
+
+pub(crate) struct FrozenDfsStatistic {
+    pub(crate) uploaded_bytes: u64,
+    pub(crate) request_count: u64,
+}
+
+impl DfsStatistic {
+    pub fn record_and_reset(&self) -> FrozenDfsStatistic {
+        FrozenDfsStatistic {
+            uploaded_bytes: self.uploaded_bytes.swap(0, Ordering::SeqCst),
+            request_count: self.request_count.swap(0, Ordering::SeqCst),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LightweightBackupConfig {
     pub(crate) dir: PathBuf,
@@ -177,6 +197,7 @@ pub(crate) struct ObjectStorageWorker {
     // not be recovered until next success snapshot, so we skip the epoch before the next
     // snapshot.
     skip_sync_before_epoch: u32,
+    statistic: Arc<DfsStatistic>,
 }
 
 impl ObjectStorageWorker {
@@ -198,6 +219,7 @@ impl ObjectStorageWorker {
         task_rx: Receiver<ObjectStorageTask>,
         compact_worker_tx: Sender<CompactTask>,
         service_worker_epoch: Arc<AtomicU32>,
+        statistic: Arc<DfsStatistic>,
     ) -> Self {
         info!("dfs worker config: {:?}", config);
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
@@ -222,6 +244,7 @@ impl ObjectStorageWorker {
             snapshot_state: SnapshotState::Idle,
             persisted_snap_delayed_to_epoch: 0,
             skip_sync_before_epoch: 0,
+            statistic,
         }
     }
 
@@ -555,12 +578,17 @@ impl ObjectStorageWorker {
         let wal_chunk = self.new_wal_chunk(true);
         let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
+        let stat = Arc::clone(&self.statistic);
         let handle = self.dfs.get_runtime().spawn_blocking(move || {
-            let _acquired = mem_limiter.acquire(chunk.len())?;
+            let length = chunk.len();
+            let _acquired = mem_limiter.acquire(length)?;
             metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
             let res = fs
                 .put_objects(vec![(file_key, Bytes::from(chunk))])
                 .map_err(|err| Error::Dfs(err));
+            stat.request_count.fetch_add(1, Ordering::SeqCst);
+            stat.uploaded_bytes
+                .fetch_add(length as u64, Ordering::SeqCst);
             metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
             res
         });
@@ -773,15 +801,21 @@ impl ObjectStorageWorker {
         // snapshot by the rlog object.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
         let dfs = self.dfs.clone();
+        let stat = Arc::clone(&self.statistic);
         let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn_blocking(move || {
-                for obj in [meta_obj, prepared_snap.rlog_obj] {
-                    if let Err(err) = dfs.put_objects(vec![obj]) {
-                        error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
-                        return Err(Error::Dfs(err));
-                    }
+            for obj in [meta_obj, prepared_snap.rlog_obj] {
+                let length = obj.1.len();
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
+                if let Err(err) = dfs.put_objects(vec![obj]) {
+                    error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
+                    return Err(Error::Dfs(err));
                 }
-                Ok(())
-            });
+                stat.request_count.fetch_add(1, Ordering::SeqCst);
+                stat.uploaded_bytes.fetch_add(length as u64, Ordering::SeqCst);
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
+            }
+            Ok(())
+        });
         self.snapshot_state = SnapshotState::Persisting(BackgroundSnapshot {
             delayed_to_epoch_id,
             join_handle,
@@ -862,17 +896,19 @@ impl ObjectStorageWorker {
         // So we keep the the error handling logic in one place for simplicity.
         let fs = self.dfs.clone();
         let mut mem_limiter = self.memory_limiter.clone();
+        let stat = Arc::clone(&self.statistic);
         let handle = {
             self.dfs.get_runtime().spawn_blocking(move || {
                 let chunk = chunk_res?;
+                let length = chunk.len();
                 info!(
                     "{}: put wal chunk {} len {} compress len {}",
                     store_id,
                     file_key,
                     ChunkHeader::len() + buf_len,
-                    chunk.len()
+                    length
                 );
-                let _acquired = mem_limiter.acquire(chunk.len())?;
+                let _acquired = mem_limiter.acquire(length)?;
                 fail_point!(
                     "dfs_worker_put_wal_chunk_error",
                     failpoint_target_matches_store(store_id),
@@ -882,6 +918,9 @@ impl ObjectStorageWorker {
                 let res = fs
                     .put_objects(vec![(file_key, Bytes::from(chunk))])
                     .map_err(|err| Error::Dfs(err));
+                stat.request_count.fetch_add(1, Ordering::SeqCst);
+                stat.uploaded_bytes
+                    .fetch_add(length as u64, Ordering::SeqCst);
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
                 res
             })
@@ -1200,6 +1239,7 @@ mod tests {
             rx,
             tx,
             service_worker_epoch,
+            Arc::new(DfsStatistic::default()),
         );
 
         let mut origin_data = vec![];
@@ -1249,6 +1289,7 @@ mod tests {
             rx,
             tx,
             service_worker_epoch.clone(),
+            Arc::new(DfsStatistic::default()),
         );
 
         let cases = vec![
