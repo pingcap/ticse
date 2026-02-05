@@ -4875,7 +4875,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=438649d89ee7940cacfefef830ad8222e0c5dfac#438649d89ee7940cacfefef830ad8222e0c5dfac"
+source = "git+https://github.com/pingcap/kvproto.git#ce377754b2fde678eceab17605e78a093d7669e1"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6388,6 +6388,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "prometheus-static-metric",
  "rand 0.8.5",
  "regex",
  "security",
@@ -7559,6 +7560,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "security",
  "semver 0.10.0",
  "serde",
@@ -7797,6 +7799,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "memory_trace_macros",
  "online_config",
  "papaya",
  "pd_client",
@@ -10119,7 +10122,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "7.5.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
@@ -10420,6 +10423,7 @@ dependencies = [
  "gag",
  "grpcio",
  "http 0.2.9",
+ "hyper",
  "kvproto",
  "lazy_static",
  "libc 0.2.174",

@@ -30,14 +30,21 @@ use rusoto_s3::{
     CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
     ListObjectsV2Error, PutObjectError,
 };
-use tikv_util::{box_join_err, errors::BoxError, sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    box_join_err,
+    config::ReadableSize,
+    errors::BoxError,
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
     self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
-    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
-    MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
+    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
+    get_file_type_from_key,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -172,22 +179,32 @@ impl S3Fs {
         read_only: bool,
     ) -> Self {
         let core = Arc::new(S3FsCore::new(
-            endpoint, key_id, secret_key, region, bucket, prefix, options, read_only,
+            endpoint,
+            key_id,
+            secret_key,
+            region,
+            bucket,
+            prefix,
+            options,
+            read_only,
+            ReadableSize(0),
         ));
         Self { core }
     }
 
     pub fn new_from_config(conf: Config) -> Self {
-        Self::new(
-            conf.prefix,
+        let core = Arc::new(S3FsCore::new(
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
             conf.s3_region,
             conf.s3_bucket,
+            conf.prefix,
             conf.conn_options,
             conf.read_only,
-        )
+            conf.max_read_throughput,
+        ));
+        Self { core }
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -223,8 +240,12 @@ pub struct S3FsCore {
     runtime: Option<tokio::runtime::Runtime>,
     provider: CloudProvider,
     virtual_host: bool,
+    // `rusoto` uses https by default, but cse uses http as default protocol.
+    // This marker indicates the original endpoint has no protocol hence http should be used.
+    use_http: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
+    read_speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
 }
 
@@ -238,6 +259,7 @@ impl S3FsCore {
         prefix: String,
         options: ConnOptions,
         read_only: bool,
+        max_read_throughput: ReadableSize,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -280,7 +302,10 @@ impl S3FsCore {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only)
+        let mut core =
+            Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only);
+        core.read_speed_limiter = super::build_read_speed_limiter(max_read_throughput);
+        core
     }
 
     pub fn new_with_s3_client(
@@ -302,6 +327,7 @@ impl S3FsCore {
         if prefix.is_empty() {
             prefix.push_str("default")
         }
+        let use_http = !endpoint.starts_with("https://");
         let no_schema_endpoint = endpoint
             .find("://")
             .map(|p| &endpoint[p + 3..])
@@ -328,8 +354,10 @@ impl S3FsCore {
             runtime: Some(runtime),
             provider,
             virtual_host,
+            use_http,
             opts: options,
             read_only,
+            read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
         }
     }
@@ -441,7 +469,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -506,7 +534,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -552,7 +580,7 @@ impl S3FsCore {
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(file_key);
+        let file_type = get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
@@ -562,7 +590,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp).await;
+                let body_res = self.read_body(&mut resp, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -651,7 +679,7 @@ impl S3FsCore {
         file_name: String,
     ) -> Result<http::HeaderMap<String>, dfs::Error> {
         let mut retry_cnt = 0;
-        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(&key));
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&key));
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -708,7 +736,9 @@ impl S3FsCore {
             format!("/{}/{}", &self.bucket, key)
         };
         let mut req = SignedRequest::new(method, "s3", &self.region, &path);
-        req.scheme = Some("http".to_string());
+        if self.use_http {
+            req.scheme = Some("http".to_string());
+        }
         req
     }
 
@@ -744,9 +774,13 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
-        let (writer, _) = self
-            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()))
+    async fn read_body(
+        &self,
+        resp: &mut Response,
+        need_throttle: bool,
+    ) -> Result<Bytes, HttpDispatchError> {
+        let (writer, ..) = self
+            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()), need_throttle)
             .await?;
         Ok(writer.into_inner().freeze())
     }
@@ -755,7 +789,8 @@ impl S3FsCore {
         &self,
         resp: &mut Response,
         build_writer: &F,
-    ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
+        need_throttle: bool,
+    ) -> Result<(W, u64 /* read_len */, Duration /* throttled */), HttpDispatchError>
     where
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
@@ -773,6 +808,7 @@ impl S3FsCore {
             writer.reserve_capacity(cap);
         }
         let mut read_len = 0;
+        let mut throttled = Duration::from_secs(0);
         while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
@@ -782,13 +818,22 @@ impl S3FsCore {
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
+            if let Some(read_speed_limiter) = self.read_speed_limiter.as_ref()
+                && need_throttle
+            {
+                let sleep_dur = read_speed_limiter.consume_duration(chunk.len());
+                if !sleep_dur.is_zero() {
+                    tokio::time::sleep(sleep_dur).await;
+                    throttled += sleep_dur;
+                }
+            }
         }
         if cap > 0 && read_len != cap {
             warn!("content length mismatch";
                 "content_length" => cap, "read_len" => read_len);
             debug_assert!(false);
         }
-        Ok((writer, read_len))
+        Ok((writer, read_len, throttled))
     }
 
     pub async fn get_object(
@@ -815,7 +860,7 @@ impl S3FsCore {
         F: Fn() -> std::io::Result<W> + 'static,
     {
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -827,9 +872,11 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let res = self.read_body_to_writer(&mut resp, &build_writer).await;
+                let res = self
+                    .read_body_to_writer(&mut resp, &build_writer, true)
+                    .await;
                 match res {
-                    Ok((writer, object_len)) => {
+                    Ok((writer, object_len, throttled)) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
@@ -848,6 +895,12 @@ impl S3FsCore {
                             .get
                             .get(MetricsFileType::from(file_type))
                             .observe(duration.as_secs_f64());
+                        if !throttled.is_zero() {
+                            KVENGINE_DFS_THROTTLED
+                                .s3
+                                .get
+                                .observe(throttled.as_secs_f64());
+                        }
                         let duration_with_retry = start_time_with_retry.saturating_elapsed();
                         KVENGINE_DFS_LATENCY_WITH_RETRY
                             .get
@@ -925,7 +978,7 @@ impl S3FsCore {
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         loop {
             let start_time = Instant::now();
             let mut req = self.new_request("PUT", &key);
@@ -1027,7 +1080,7 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
         loop {
             let start_time = Instant::now_coarse();
@@ -1107,7 +1160,7 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(target_key));
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(target_key));
         let start_time_with_retry = Instant::now_coarse();
         let full_source_key = format!("/{}/{}", self.bucket, source_key);
         loop {
@@ -1212,24 +1265,6 @@ impl S3FsCore {
             self.storage_class_str(StorageClass::InfrequentAccess)
         } else {
             self.storage_class_str(StorageClass::Default)
-        }
-    }
-
-    fn get_file_type_from_key(&self, key: &str) -> &'static str {
-        if key.ends_with(".sst") {
-            "sst"
-        } else if key.ends_with(".blob") {
-            "blob"
-        } else if key.ends_with(".txn") {
-            "txn"
-        } else if key.ends_with(".schema") {
-            "schema"
-        } else if key.ends_with(".col") {
-            "col"
-        } else if key.ends_with(".vec") {
-            "vec"
-        } else {
-            "unknown"
         }
     }
 }

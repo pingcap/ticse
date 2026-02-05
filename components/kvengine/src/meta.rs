@@ -1727,7 +1727,21 @@ impl ShardMeta {
         Self::extend_unique_fts_files(&mut self.fts_l0_files, &source.fts_l0_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l1_files, &source.fts_l1_files, |f| f.get_id());
         Self::extend_unique_fts_files(&mut self.fts_l2_files, &source.fts_l2_files, |f| f.get_id());
-        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(&source.fts_pending_l0_ids);
+        // See `kvengine::split::merge_fts` for the reasoning behind adding
+        // "source-unindexed" columnar L0 ids to the pending list.
+        let mut source_pending_l0_ids = source.fts_pending_l0_ids.clone();
+        source_pending_l0_ids.extend(
+            source
+                .files
+                .iter()
+                .filter(|(_, fm)| {
+                    fm.file_type == FileType::Columnar
+                        && fm.get_level() == 0
+                        && fm.get_snap_version() > source.fts_l0_snap_version
+                })
+                .map(|(id, _)| *id),
+        );
+        self.fts_pending_l0_ids = self.collect_fts_pending_l0_ids(&source_pending_l0_ids);
         self.fts_l0_snap_version = max(self.fts_l0_snap_version, source.fts_l0_snap_version);
     }
 

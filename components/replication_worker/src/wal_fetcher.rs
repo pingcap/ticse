@@ -22,7 +22,11 @@ use native_br::{
 use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use rfengine::MIN_EPOCH_ROTATE_LEN;
-use tikv_util::{box_err, box_try, debug, info, time::Instant, warn};
+use tikv_util::{
+    box_err, box_try, debug, info,
+    time::{Instant, Limiter},
+    warn,
+};
 use tokio::sync::{
     mpsc::{self, error::TryRecvError},
     watch,
@@ -33,7 +37,7 @@ use crate::{
     Error, ReplicationWorkerConfig, Result, WalConfig,
     error::{error_is_force_advance_eligible, error_label},
     metrics::*,
-    util::send_request_to_store_with_writer,
+    util::{WriterWritePolicy, send_request_to_store_with_writer},
     wal::{
         FetchWalError, StoreLag, StoreWalProgresses, WalTarget, WalTargetFetcher,
         WalTargetFetcherHandle, WalTargetReceiver, wal_target_channel,
@@ -169,6 +173,7 @@ pub(crate) fn spawn_wal_fetcher(
         fs,
         http_client,
         worker_dir,
+        &config.wal,
     ));
 
     let fetcher = WalFetcher::new(
@@ -282,16 +287,32 @@ impl RealWalFetcherIo {
         fs: Arc<dyn Dfs>,
         http_client: Arc<security::HttpClient>,
         worker_dir: PathBuf,
+        wal_config: &WalConfig,
     ) -> Self {
+        info!("create RealWalFetcherIo"; "config" => ?wal_config);
+        let store_fetch_speed_limit = wal_fetch_speed_limit(wal_config.store_fetch_max_throughput);
         Self {
             inner: Arc::new(RealWalFetcherIoInner {
                 pd,
                 fs,
                 http_client,
                 worker_dir,
+                store_fetch_speed_limit,
+                store_limiters: Mutex::new(HashMap::default()),
                 wal_cache: Mutex::new(WalCache::default()),
             }),
         }
+    }
+
+    fn store_fetch_limiter(&self, store_id: u64) -> Option<Limiter> {
+        let store_fetch_speed_limit = self.inner.store_fetch_speed_limit?;
+        let mut store_limiters = self.inner.store_limiters.lock();
+        Some(
+            store_limiters
+                .entry(store_id)
+                .or_insert_with(|| build_wal_fetch_limiter(store_fetch_speed_limit))
+                .clone(),
+        )
     }
 
     fn store_cache_dir(&self, store_id: u64) -> PathBuf {
@@ -347,6 +368,8 @@ struct RealWalFetcherIoInner {
     fs: Arc<dyn Dfs>,
     http_client: Arc<security::HttpClient>,
     worker_dir: PathBuf,
+    store_fetch_speed_limit: Option<f64>,
+    store_limiters: Mutex<HashMap<u64, Limiter>>,
     wal_cache: Mutex<WalCache>,
 }
 
@@ -361,6 +384,7 @@ impl WalFetcherIo for RealWalFetcherIo {
         end_off: u64,
     ) -> Result<(StatusCode, TempLocalObject, u64)> {
         let cache_dir = self.ensure_store_cache_dir(store_id)?;
+        let store_limiter = self.store_fetch_limiter(store_id);
 
         let security_mgr = self.inner.pd.get_security_mgr();
         let uri = security_mgr
@@ -375,6 +399,7 @@ impl WalFetcherIo for RealWalFetcherIo {
             req,
             self.inner.http_client.as_ref(),
             FETCH_WAL_TIMEOUT,
+            WriterWritePolicy::Blocking(store_limiter),
             || {
                 let obj = create_temp_wal_spool_object(&cache_dir, store_id, epoch_id, start_off)?;
                 Ok(TempLocalObjectWriter::new(obj))
@@ -418,6 +443,20 @@ impl WalFetcherIo for RealWalFetcherIo {
         .await
         .map_err(|e| -> Error { box_err!("fetch wal from dfs task join failed: {:?}", e) })?
     }
+}
+
+fn wal_fetch_speed_limit(max_throughput: tikv_util::config::ReadableSize) -> Option<f64> {
+    if max_throughput.0 == 0 {
+        None
+    } else {
+        Some(max_throughput.0 as f64)
+    }
+}
+
+fn build_wal_fetch_limiter(speed_limit: f64) -> Limiter {
+    <Limiter>::builder(speed_limit)
+        .refill(Duration::from_millis(10))
+        .build()
 }
 
 struct WalFetcher {

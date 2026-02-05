@@ -73,6 +73,8 @@
 - Incremental scans run on the tokio runtime and are rate-limited by a
   semaphore.
 - Lock scans run on a blocking thread to avoid starving async tasks.
+- WAL chunk spooling writes are offloaded to a blocking thread (`spawn_blocking`)
+  so large downloads do not block tokio worker threads.
 - HTTP requests to TiCDC and stores are performed by async tasks; failures are
   reported back through callbacks.
 - The apply observer defers old-value reads onto the runtime to keep apply
@@ -319,13 +321,22 @@
   endpoint `/rfengine/wal_chunk`.
 - The request includes `start_off` and `end_off`, where `end_off` may be zero
   (read to end) depending on epoch.
+- Store WAL downloads can be throughput-limited via `wal.store-fetch-max-throughput`
+  (per-store independent limiters). This protects store backends when
+  replication_worker runs with high fetch concurrency.
 - Store responses are streamed directly into temporary spool files under the
-  worker directory to avoid large in-memory buffers.
+  worker directory (spool writes run on a blocking thread to avoid blocking the
+  async runtime) to avoid large in-memory buffers.
 - If the store responds `GONE`, the WAL fetcher falls back to DFS for that epoch.
 
 ### Fetching WAL from DFS
 - DFS retrieval is used when the store is unavailable, the epoch is too old, or
   the store explicitly returns `GONE`.
+- DFS WAL downloads can be throughput-limited via `dfs.max-read-throughput`.
+  - The limiter is per-DFS-client-instance (shared by all callers using the same
+    `Arc<dyn Dfs>`).
+  - In cloud_worker, subsystems typically share a single DFS instance, so this
+    behaves like a process-wide cap in the common deployment.
 - The WAL fetcher assembles a full epoch into an in-memory `WalCache` and then
   slices ranges using `range_reader`.
 - `WalCache` reduces repeated downloads when multiple ranges are needed.

@@ -29,6 +29,7 @@ use engine_rocks::{
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
+use lazy_static::lazy_static;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
@@ -1428,8 +1429,6 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
-    /// thread couunt is calculated as `num_cores * thread_count_factor`.
-    pub thread_count_factor: f64,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1486,7 +1485,6 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         }
     }
 }
@@ -1504,7 +1502,6 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -1849,7 +1846,6 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
-            thread_count_factor: 1.0,
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -4737,6 +4733,8 @@ mod tests {
             default_cfg.readpool.coprocessor.normal_concurrency;
         cfg.readpool.coprocessor.low_concurrency = default_cfg.readpool.coprocessor.low_concurrency;
         cfg.server.grpc_memory_pool_quota = default_cfg.server.grpc_memory_pool_quota;
+        cfg.server.grpc_concurrency = default_cfg.server.grpc_concurrency;
+        cfg.server.grpc_raft_conn_num = default_cfg.server.grpc_raft_conn_num;
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
         cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;

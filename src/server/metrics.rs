@@ -6,6 +6,7 @@ use std::{
 };
 
 use collections::HashMap;
+use lazy_static::lazy_static;
 use prometheus::{exponential_buckets, local::LocalIntCounter, *};
 use prometheus_static_metric::*;
 use tikv_util::time::Instant;

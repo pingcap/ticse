@@ -11,7 +11,7 @@ use bytes::Bytes;
 
 use super::{
     FtsDedSnapVersionAllocator,
-    merge_utils::{MergeMapping, compute_merge_mapping, merge_tantivy_indexes},
+    merge_utils::{MergeMapping, SafeTsPrunePolicy, compute_merge_mapping, merge_tantivy_indexes},
 };
 use crate::table::{
     SnapVersion,
@@ -167,6 +167,17 @@ pub async fn merge_fts_l0_l1(
             LpTargetLevel::L1
         };
 
+        let prune_policy = if already_in_l2 {
+            // When this LP already has L2 files, we may emit a new L2 file for
+            // incremental updates before L2 compaction merges all L2 files
+            // together. Keep tombstones below `safe_ts` in this stage to avoid
+            // resurrecting older versions that may still exist in existing L2
+            // files.
+            SafeTsPrunePolicy::KeepDeleteBelowSafeTs
+        } else {
+            SafeTsPrunePolicy::DropDeleteBelowSafeTs
+        };
+
         let lp_n_docs: Vec<u32> = lps_to_merge
             .iter()
             .map(|lp| lp.props().get_n_pk())
@@ -177,14 +188,14 @@ pub async fn merge_fts_l0_l1(
                 for lp in &lps_to_merge {
                     iters.push(lp.as_int_lp()?.pk_iter()?);
                 }
-                compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
+                compute_merge_mapping(iters, &lp_n_docs, safe_ts, prune_policy).await?
             }
             EPackedFileLp::Common(_) => {
                 let mut iters = Vec::with_capacity(lps_to_merge.len());
                 for lp in &lps_to_merge {
                     iters.push(lp.as_common_lp()?.pk_iter()?);
                 }
-                compute_merge_mapping(iters, &lp_n_docs, safe_ts).await?
+                compute_merge_mapping(iters, &lp_n_docs, safe_ts, prune_policy).await?
             }
         };
 

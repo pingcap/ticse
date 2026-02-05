@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use super::{
     FtsDedSnapVersionAllocator,
-    merge_utils::{compute_merge_mapping, merge_tantivy_indexes},
+    merge_utils::{SafeTsPrunePolicy, compute_merge_mapping, merge_tantivy_indexes},
 };
 use crate::table::fts::{
     FtsBuildOptions, IntPk,
@@ -40,6 +40,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     lp_n_docs: &[u32],
     tantivy_indexes: &[tantivy::Index],
     safe_ts: u64,
+    prune_policy: SafeTsPrunePolicy,
     builder_opt: DedicatedFileBuilderOptions,
     table_id: i64,
     lp_key: &[u8],
@@ -50,7 +51,8 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     for file in files {
         mapping_iters.push(file.pk_iter()?);
     }
-    let merge_mapping = compute_merge_mapping(mapping_iters, lp_n_docs, safe_ts).await?;
+    let merge_mapping =
+        compute_merge_mapping(mapping_iters, lp_n_docs, safe_ts, prune_policy).await?;
     if merge_mapping.doc_mapping.is_empty() {
         return Ok(None);
     }
@@ -99,11 +101,18 @@ pub async fn merge_fts_l2_files(
     files: &[EDedicatedFile],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
+    drop_delete_below_safe_ts: bool,
     snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
 ) -> Result<Option<super::L2FileOutput>> {
     if files.is_empty() {
         return Ok(None);
     }
+
+    let prune_policy = if drop_delete_below_safe_ts {
+        SafeTsPrunePolicy::DropDeleteBelowSafeTs
+    } else {
+        SafeTsPrunePolicy::KeepDeleteBelowSafeTs
+    };
 
     let props0 = files[0].props();
     for file in files {
@@ -156,6 +165,7 @@ pub async fn merge_fts_l2_files(
             &lp_n_docs,
             &tantivy_indexes,
             safe_ts,
+            prune_policy,
             builder_opt,
             props0.get_table_id(),
             props0.get_lp_key(),
@@ -173,6 +183,7 @@ pub async fn merge_fts_l2_files(
             &lp_n_docs,
             &tantivy_indexes,
             safe_ts,
+            prune_policy,
             builder_opt,
             props0.get_table_id(),
             props0.get_lp_key(),
