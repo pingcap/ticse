@@ -72,6 +72,7 @@ impl RfEngineCore {
             if send_rotate {
                 self.try_send_task(ServiceTask::Rotate {
                     epoch_id: epoch - 1,
+                    cache_wb_for_compact: false,
                 });
             }
             let (sync_offset, async_offset) =
