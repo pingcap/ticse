@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run stress test with automatic recompilation.
+# All arguments are passed to the test binary as test options.
+#
+# Usage:
+#   ./scripts/stress-test                                    # run with defaults
+#   ./scripts/stress-test --duration_secs=30 --threads=1 --key_range=1000
+
+set -euo pipefail
+
+print_help() {
+    cat <<'EOF'
+stress-test options:
+Usage: ./scripts/stress-test [options]
+
+Options:
+  -h, --help                      Show this help
+  --no-fault                      Disable blackbox fault injection
+  --duration_secs=SECS            Total test duration in seconds (control process)
+  --threads=N                     Worker threads
+  --key_range=N                   Keys per thread
+  --value_size_bytes=BYTES        Value size in bytes
+  --ops_per_refstore_sync=N       Ops per RefStore WAL sync (per thread)
+  --write_batch_min=N             Min KV pairs per write batch (default: 50)
+  --write_batch_max=N             Max KV pairs per write batch (default: 100)
+  --min_blackbox_interval_secs=SECS    Min crash interval seconds (0 disables blackbox)
+  --max_blackbox_interval_secs=SECS    Max crash interval seconds (0 disables blackbox)
+  --dfs_gc_interval_secs=SECS          DFS GC interval seconds (0 disables)
+  --local_file_gc_interval_secs=SECS   Local file GC tick interval seconds
+  --local_file_gc_timeout_secs=SECS    Local file GC age threshold seconds
+  --base_dir=PATH                 Base directory for stress data
+  --init_seed=N                   Seed for reproducible runs
+
+Examples:
+  ./scripts/stress-test --duration_secs=30 --threads=1 --key_range=100
+  ./scripts/stress-test --no-fault --duration_secs=30
+
+Notes:
+  - For backward compatibility, the old parameter names without `_secs` / `_bytes` are still accepted.
+EOF
+}
+
+BASE_DIR="/tmp/stress_test"
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        --base_dir=*)
+            BASE_DIR="${arg#*=}"
+            ;;
+    esac
+done
+
+# Run from the Makefile environment to inherit all build variables
+MAKEFILE_RUN=${MAKEFILE_RUN:-""}
+if [[ -z $MAKEFILE_RUN ]] ; then
+    COMMAND="$0 $*" exec make run
+fi
+
+export RUST_BACKTRACE=1
+export FAIL_POINT=1
+
+cargo test -p tests --test stress --features "failpoints,testexport" -- --nocapture "$@"
+
+REPORT_FILE="$BASE_DIR/test_report.txt"
+if [[ -f "$REPORT_FILE" ]]; then
+    echo ""
+    echo "=== Test Report ==="
+    cat "$REPORT_FILE"
+fi
