@@ -1088,3 +1088,40 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         other => panic!("unexpected store msg: {:?}", other.to_debug()),
     }
 }
+
+#[test]
+fn test_prepare_merge_fence_allows_engine_meta_initial_flush() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    // Make this peer a leader so proposals are accepted.
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    // Activate the fence to block normal writes.
+    fsm.peer.prepare_merge_fence = 1;
+
+    // Build an EngineMeta ChangeSet with initial_flush.
+    let mut cs = kvenginepb::ChangeSet::default();
+    cs.mut_initial_flush();
+
+    let mut custom_builder = crate::store::rlog::CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_region_id(fsm.peer.region_id);
+    req.mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    req.set_custom_request(custom_builder.build());
+
+    let before = fsm.peer.raft_group.raft.raft_log.last_index();
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req, TraceContext::default(), Callback::None, None);
+    let after = fsm.peer.raft_group.raft.raft_log.last_index();
+
+    assert_eq!(
+        after,
+        before + 1,
+        "EngineMeta(initial_flush) should be allowed under fence"
+    );
+}

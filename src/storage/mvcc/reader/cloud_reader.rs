@@ -462,7 +462,8 @@ impl CloudReader {
         Ok((locks, false))
     }
 
-    // scans locks from both storage and optionally in-memory pessimistic locks
+    /// Scans locks from both storage and optionally in-memory pessimistic
+    /// locks.
     pub fn scan_locks<F>(
         &mut self,
         in_memory_lock_ctx: Option<InMemoryLockContext>,

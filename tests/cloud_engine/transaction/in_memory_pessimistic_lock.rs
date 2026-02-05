@@ -10,7 +10,9 @@ use std::{sync::mpsc::sync_channel, thread, time::Duration};
 use kvproto::kvrpcpb::{self, Op};
 #[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
-use test_cloud_server::{client::TxnMutations, util::scan_locks_from_storage, ServerCluster};
+use test_cloud_server::{
+    client::TxnMutations, util::scan_locks_from_storage, ServerCluster, TryWaiter,
+};
 use test_pd_client::PdClientExt;
 use tikv_util::{defer, info};
 use txn_types::{Key, LockType, PessimisticLock, WriteType};
@@ -2136,19 +2138,21 @@ fn test_lock_conflict_in_memory() {
 
 /// Test that in-memory pessimistic locks respect memory limits.
 ///
-/// When the per-region or per-instance memory limit is exceeded, new lock
-/// acquisitions should fail with an appropriate error.
+/// When the per-region or per-instance memory limit is exceeded, new locks
+/// should fall back to being written to storage (LOCK_CF) instead of growing
+/// the in-memory lock table.
 #[test]
 fn test_memory_limit_enforcement() {
     test_util::init_log_for_test();
 
     // Setup: cluster with very small memory limits
     // 1KB per region limit means we can only store a few locks
+    let peer_size_limit = tikv_util::config::ReadableSize::kb(1);
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
         // Set a very small limit - 1KB per region
-        cfg.pessimistic_txn.in_memory_peer_size_limit = tikv_util::config::ReadableSize::kb(1);
+        cfg.pessimistic_txn.in_memory_peer_size_limit = peer_size_limit;
         // Keep instance limit reasonable
         cfg.pessimistic_txn.in_memory_instance_size_limit =
             tikv_util::config::ReadableSize::mb(100);
@@ -2160,77 +2164,46 @@ fn test_memory_limit_enforcement() {
     client.split_keyspace(keyspace_id);
 
     let lock_ttl = 5000;
+    let region = client.get_region_by_key(&i_to_key(0));
 
-    // Step 1: Acquire a few locks that should succeed
-    // Each lock takes roughly key_size + lock_size bytes
-    // With 1KB limit, we should be able to fit only a few locks
-    let mut successful_locks = Vec::new();
-    let mut exceeded_limit = false;
-
-    for i in 0..50 {
+    // Step 1: Acquire enough locks to exceed the in-memory limit.
+    let mut acquired_locks = Vec::new();
+    for i in 0..200 {
         let key = i_to_key(i);
         let start_ts = client.get_ts();
         let for_update_ts = client.get_ts();
 
-        let result = client.kv_pessimistic_lock(
-            key.clone().into(),
-            vec![key.clone().into()],
-            start_ts,
-            lock_ttl,
-            for_update_ts,
-            Some(0), // No wait
-        );
+        let result = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts,
+                lock_ttl,
+                for_update_ts,
+                Some(0), // No wait
+            )
+            .expect("pessimistic lock should succeed");
+        assert!(result.1.is_empty());
 
-        match result {
-            Ok((_, key_errors)) => {
-                if key_errors.is_empty() {
-                    successful_locks.push((key, start_ts, for_update_ts));
-                } else {
-                    // Lock failed due to memory limit
-                    exceeded_limit = true;
-                    break;
-                }
-            }
-            Err(_) => {
-                // Request failed - could be due to memory limit
-                exceeded_limit = true;
-                break;
-            }
-        }
-
-        // Small delay to let pipelined locks settle
-        if i % 5 == 4 {
-            thread::sleep(Duration::from_millis(50));
-        }
+        acquired_locks.push((key, start_ts, for_update_ts));
     }
 
-    // Step 2: Verify that we hit the limit eventually
-    // With 1KB limit and ~50 byte locks, we should hit the limit
-    // Note: The exact behavior depends on implementation - the lock might
-    // succeed but then fail to be stored in memory, in which case it
-    // falls back to storage. We verify we got at least some locks.
-    assert!(
-        !successful_locks.is_empty(),
-        "should have acquired at least one lock"
-    );
+    // Step 2: In-memory lock table should not exceed the configured limit.
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    let (mem_size, mem_count) = {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        (pessimistic_locks.memory_size, pessimistic_locks.len())
+    };
+    assert!(mem_size as u64 <= peer_size_limit.0);
+    assert!(mem_count < acquired_locks.len());
 
-    // Step 3: Cleanup all acquired locks
-    for (key, start_ts, for_update_ts) in &successful_locks {
-        let _ = client.kv_pessimistic_rollback(vec![key.clone()], *start_ts, *for_update_ts);
-    }
-
-    // Log the result for debugging
-    if exceeded_limit {
-        println!(
-            "Memory limit enforced: acquired {} locks before hitting limit",
-            successful_locks.len()
-        );
-    } else {
-        println!(
-            "Note: All {} locks succeeded (limit may not have been hit or locks fell back to storage)",
-            successful_locks.len()
-        );
-    }
+    // Step 3: We should have fallen back to storage for some locks.
+    let ok = TryWaiter::timeout_dur(Duration::from_secs(5)).try_wait(|| {
+        let (storage_locks, _has_remain) =
+            scan_locks_from_storage(&cluster, &region, None, None, 10);
+        !storage_locks.is_empty()
+    });
+    assert!(ok);
 
     cluster.stop();
 }

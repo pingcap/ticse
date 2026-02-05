@@ -3950,14 +3950,26 @@ impl Peer {
             }
         }
 
-        // When prepare_merge_fence is active, reject non-PrepareMerge proposals.
-        // This ensures no new writes happen while we're waiting for in-flight
-        // writes to complete before proposing locks for merge.
-        if self.prepare_merge_fence > 0
-            && !(req.has_admin_request()
-                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge)
-        {
-            return Err(Error::ProposalInMergingMode(self.region_id));
+        if self.prepare_merge_fence > 0 {
+            let is_prepare_merge = req.has_admin_request()
+                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
+            // Allow EngineMeta(initial_flush) so shards can finish initialization (avoids
+            // snapshot deadlock) while we're waiting for the merge fence to be met.
+            let is_engine_meta_initial_flush =
+                req.has_custom_request() && !req.get_custom_request().get_data().is_empty() && {
+                    let custom_log =
+                        CustomRaftLog::new_from_data(req.get_custom_request().get_data());
+                    custom_log.get_type() == CustomRaftLogType::EngineMeta
+                        && custom_log
+                            .get_change_set()
+                            .map(|cs| cs.has_initial_flush())
+                            .unwrap_or(false)
+                };
+            // Reject new write proposals until we retry PrepareMerge, otherwise writes may
+            // slip in between "fence met" and "retry".
+            if !is_prepare_merge && !is_engine_meta_initial_flush {
+                return Err(Error::ProposalInMergingMode(self.region_id));
+            }
         }
 
         if self.has_applied_to_current_term() {
