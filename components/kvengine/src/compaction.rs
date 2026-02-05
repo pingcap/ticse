@@ -5010,7 +5010,7 @@ async fn compact_for_cf(
     cf: usize,
     target_lvl: u32,
     sst_config: &TableBuilderOptions,
-    bt_config: &Option<BlobTableBuildOptions>,
+    bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
@@ -5040,7 +5040,8 @@ async fn compact_for_cf(
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
-    let mut blob_table_builder = if let Some(config) = bt_config {
+    let effective_bt_config = if cf == LOCK_CF { None } else { bt_config };
+    let mut blob_table_builder = if let Some(config) = effective_bt_config {
         cur_blob_table_id = id_allocator.alloc_id().await;
         Some((
             config,
@@ -5341,7 +5342,7 @@ async fn l0_compact(
             cf,
             1,
             &l0_compaction.sst_config,
-            &l0_compaction.bt_config,
+            l0_compaction.bt_config,
             //&None,
             true,
             &HashMap::new(),
@@ -5396,7 +5397,7 @@ async fn l1_plus_compact(
         l1_plus_compaction.cf as usize,
         l1_plus_compaction.level as u32 + 1,
         &l1_plus_compaction.sst_config,
-        &None,
+        None,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
@@ -5490,7 +5491,7 @@ async fn major_compact(
             cf,
             CF_LEVELS[cf] as u32,
             &major_compaction.sst_config,
-            &major_compaction.bt_config,
+            major_compaction.bt_config,
             false,
             &blob_tables,
             id_allocator,
