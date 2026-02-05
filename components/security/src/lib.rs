@@ -150,6 +150,11 @@ impl SecurityConfig {
         } else if self.master_key.vendor == "aliyun" {
             let master_key_plain_text = aliyun::decrypt_master_key(&self.master_key).await.unwrap();
             return MasterKey::new(&master_key_plain_text);
+        } else if self.master_key.vendor == "tencentcloud" {
+            let master_key_plain_text = tencentcloud::decrypt_master_key(&self.master_key)
+                .await
+                .unwrap();
+            return MasterKey::new(&master_key_plain_text);
         } else if self.master_key.vendor == "test" {
             let mut master_key = self.master_key.key_id.as_bytes().to_vec();
             master_key.resize(32, 11);
