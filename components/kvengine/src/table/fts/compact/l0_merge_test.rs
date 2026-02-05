@@ -318,6 +318,44 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn merge_keeps_tombstone_below_safe_ts_when_lp_already_in_l2() -> Result<()> {
+    let lp = lp_key(3, 10);
+    let lp_vec = lp.to_vec();
+    let file = new_packed(12, 0)
+        .lp(3, 10, |d| {
+            d(69, 150, true, "pk69deleted");
+            d(70, 160, false, "pk70v160");
+        })
+        .finish_as_file();
+
+    let mut existing = HashSet::new();
+    existing.insert(lp_vec);
+    let tracked = tracked(&[(3, 10)]);
+
+    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 200, &existing, &tracked).await?;
+    assert!(outputs.l1_files.is_empty());
+    assert_eq!(outputs.l2_files.len(), 1);
+
+    let l2 = &outputs.l2_files[0];
+    assert_eq!(l2.lp_key.as_slice(), lp.as_slice());
+
+    let dedicated = DedicatedFile::from_buffer(l2.data.as_ref())?;
+    let file = match dedicated {
+        EDedicatedFile::Int(file) => file,
+        _ => panic!("expected Int dedicated file"),
+    };
+
+    let mut iter = file.pk_iter()?;
+    let mut entries = Vec::new();
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
+        entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
+    }
+
+    assert_eq!(entries, vec![(69, 150, true), (70, 160, false)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 2);
     let file = new_packed(7, 0)

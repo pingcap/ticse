@@ -115,7 +115,7 @@ pub(crate) fn new_test_engine_opt(
     build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
 }
 
-fn new_test_engine_opt_with_custom_options(
+pub(crate) fn new_test_engine_opt_with_custom_options(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,

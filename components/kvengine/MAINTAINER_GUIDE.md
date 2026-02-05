@@ -870,6 +870,17 @@ Invariants:
   tracked by FTS yet (newer than watermark or explicitly pending), because the
   incremental indexer and read fallback rely on those L0 files.
 
+### 20.3 `safe_ts` Pruning And Full-L2 Compaction
+
+- FTS merges use `safe_ts` to prune old MVCC versions and delete markers.
+- When a logical partition (LP) already has L2 files, incremental pipelines may
+  keep tombstones below `safe_ts` temporarily to avoid resurrecting older live
+  versions that still exist in other L2 files.
+- Tombstones below `safe_ts` are reclaimed by a *full L2 compaction* that merges
+  all L2 files of an LP; it can be triggered by
+  `fts_build_options.l2_full_compact_dead_ratio` and
+  `fts_build_options.l2_full_compact_dead_bytes`.
+
 ## 21. TxnFile And Lock Handling
 
 ### 21.1 Why TxnFile Exists
