@@ -96,7 +96,6 @@ pub struct CpuTokenCheckFuture<F> {
 
     /// Amount to allocate each time in microseconds
     per_allocation_us: u64,
-
 }
 
 impl<F> CpuTokenCheckFuture<F> {
@@ -161,9 +160,9 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 let current_cpu_us =
                                     this.observed.total_duration().as_micros() as u64;
                                 let allocated = this.token_handle.allocated();
-                                let threshold =
-                                    (allocated as f64 * this.additional_allocation_threshold)
-                                        as u64;
+                                let threshold = (allocated as f64
+                                    * this.additional_allocation_threshold)
+                                    as u64;
 
                                 // 4. Check if we need more tokens
                                 if current_cpu_us > threshold {
@@ -198,17 +197,22 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                         Poll::Ready(Ok(allocated_us)) => {
                             // Allocation succeeded, return to executing
                             // Rate-limit log: always print in debug mode, otherwise every 5 seconds
-                            let should_log = if this.token_handle.config.as_ref().is_some_and(|c| c.debug) {
-                                true
-                            } else {
-                                let mut last_log = this.token_handle.last_periodic_allocation_log.write().unwrap();
-                                if last_log.elapsed() >= Duration::from_secs(5) {
-                                    *last_log = Instant::now();
+                            let should_log =
+                                if this.token_handle.config.as_ref().map_or(false, |c| c.debug) {
                                     true
                                 } else {
-                                    false
-                                }
-                            };
+                                    let mut last_log = this
+                                        .token_handle
+                                        .last_periodic_allocation_log
+                                        .write()
+                                        .unwrap();
+                                    if last_log.elapsed() >= Duration::from_secs(5) {
+                                        *last_log = Instant::now();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
 
                             if should_log {
                                 info!(
@@ -229,8 +233,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                             continue;
                         }
                         Poll::Ready(Err(ThrottleError::RequestTimeout)) => {
-                            let actual_cpu_us =
-                                this.observed.total_duration().as_micros() as u64;
+                            let actual_cpu_us = this.observed.total_duration().as_micros() as u64;
                             this.token_handle.record_actual_usage(actual_cpu_us);
                             // Timeout - terminate request
                             warn!(
@@ -274,17 +277,18 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
     }
 }
 
-// Safe because CpuObserveFuture uses ThreadTime only during each poll on the same thread.
-// The token_handle uses Arc and atomic operations which are Send-safe.
-// The state machine transitions happen within a single poll on a single thread.
+// Safe because CpuObserveFuture uses ThreadTime only during each poll on the
+// same thread. The token_handle uses Arc and atomic operations which are
+// Send-safe. The state machine transitions happen within a single poll on a
+// single thread.
 unsafe impl<F: Future + Send> Send for CpuTokenCheckFuture<F> {}
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{atomic::AtomicU64, RwLock};
+
     use super::*;
     use crate::CpuTokenBucket;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::RwLock;
 
     #[tokio::test]
     async fn test_cpu_token_check_future_success() {
@@ -331,8 +335,8 @@ mod tests {
             },
             handle.clone(),
             Duration::from_millis(10), // check interval
-            0.5,                        // threshold
-            4000,                       // per allocation
+            0.5,                       // threshold
+            4000,                      // per allocation
         );
 
         match check_future.await {
@@ -347,16 +351,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_cpu_token_check_future_timeout() {
-        let global_bucket = Arc::new(CpuTokenBucket::new(
-            1000,
-            1000,
-            Duration::from_millis(100),
-        ));
-        let keyspace_bucket = Arc::new(CpuTokenBucket::new(
-            500,
-            500,
-            Duration::from_millis(100),
-        ));
+        let global_bucket = Arc::new(CpuTokenBucket::new(1000, 1000, Duration::from_millis(100)));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(500, 500, Duration::from_millis(100)));
 
         // Allocate initial tokens (leave very little)
         assert!(global_bucket.try_allocate(500));
@@ -390,8 +386,8 @@ mod tests {
             },
             handle.clone(),
             Duration::from_micros(10), // Very frequent checks
-            0.1,                        // Low threshold - trigger allocation quickly
-            10000,                      // Large allocation - will fail
+            0.1,                       // Low threshold - trigger allocation quickly
+            10000,                     // Large allocation - will fail
         );
 
         match check_future.await {

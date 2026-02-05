@@ -33,7 +33,8 @@ thread_local! {
     static LOCAL_KEYSPACE_CACHE: RefCell<HashMap<u32, Arc<KeyspaceInfo>>> = RefCell::new(HashMap::new());
 }
 
-/// Manages keyspace ID to metadata (name and state) mapping with multi-level caching strategy.
+/// Manages keyspace ID to metadata (name and state) mapping with multi-level
+/// caching strategy.
 ///
 /// This struct provides efficient keyspace info lookups by maintaining:
 /// 1. A global cache shared across all threads

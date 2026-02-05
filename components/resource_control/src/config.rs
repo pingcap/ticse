@@ -184,16 +184,25 @@ impl Config {
         // CPU throttle validation
         if self.cpu_throttle_enabled {
             if self.cpu_throttle_refill_interval.0 < Duration::from_millis(1) {
-                return Err("cpu-throttle-refill-interval cannot be less than 1 milliseconds".into());
+                return Err(
+                    "cpu-throttle-refill-interval cannot be less than 1 milliseconds".into(),
+                );
             }
             if self.cpu_throttle_high_watermark <= self.cpu_throttle_low_watermark {
-                return Err("cpu-throttle-high-watermark must be greater than cpu-throttle-low-watermark".into());
+                return Err(
+                    "cpu-throttle-high-watermark must be greater than cpu-throttle-low-watermark"
+                        .into(),
+                );
             }
             if self.cpu_throttle_high_watermark > 1.0 || self.cpu_throttle_low_watermark < 0.0 {
                 return Err("cpu-throttle watermarks must be in range [0.0, 1.0]".into());
             }
-            if self.cpu_throttle_fair_allocation_threshold > 1.0 || self.cpu_throttle_fair_allocation_threshold < 0.0 {
-                return Err("cpu-throttle-fair-allocation-threshold must be in range [0.0, 1.0]".into());
+            if self.cpu_throttle_fair_allocation_threshold > 1.0
+                || self.cpu_throttle_fair_allocation_threshold < 0.0
+            {
+                return Err(
+                    "cpu-throttle-fair-allocation-threshold must be in range [0.0, 1.0]".into(),
+                );
             }
             if self.cpu_throttle_burst_threshold > 1.0 || self.cpu_throttle_burst_threshold < 0.0 {
                 return Err("cpu-throttle-burst-threshold must be in range [0.0, 1.0]".into());
@@ -202,16 +211,13 @@ impl Config {
                 return Err("cpu-throttle-estimated-cpu-per-request-us cannot be 0".into());
             }
             if self.cpu_throttle_enable_pd_service_limit {
-                if self.cpu_throttle_pd_service_limit_fetch_interval.0 < Duration::from_millis(1)
-                {
+                if self.cpu_throttle_pd_service_limit_fetch_interval.0 < Duration::from_millis(1) {
                     return Err(
                         "cpu-throttle-pd-service-limit-fetch-interval cannot be less than 1 milliseconds"
                             .into(),
                     );
                 }
-                if self.cpu_throttle_pd_service_limit_request_timeout.0
-                    < Duration::from_millis(1)
-                {
+                if self.cpu_throttle_pd_service_limit_request_timeout.0 < Duration::from_millis(1) {
                     return Err(
                         "cpu-throttle-pd-service-limit-request-timeout cannot be less than 1 milliseconds"
                             .into(),
@@ -224,9 +230,7 @@ impl Config {
                     );
                 }
                 if self.cpu_throttle_pd_service_limit_consecutive_404 == 0 {
-                    return Err(
-                        "cpu-throttle-pd-service-limit-consecutive-404 cannot be 0".into(),
-                    );
+                    return Err("cpu-throttle-pd-service-limit-consecutive-404 cannot be 0".into());
                 }
                 if !(0.0..=1.0).contains(&self.cpu_throttle_pd_service_limit_update_threshold) {
                     return Err(

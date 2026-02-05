@@ -157,8 +157,9 @@ pub struct CpuObserveFuture<F> {
 impl<F> CpuObserveFuture<F> {
     /// Create a new CpuObserveFuture that always tracks CPU time.
     ///
-    /// This constructor enables CPU tracking unconditionally, unlike `Sample::observe_cpu_async`
-    /// which only tracks when quota limiting is configured.
+    /// This constructor enables CPU tracking unconditionally, unlike
+    /// `Sample::observe_cpu_async` which only tracks when quota limiting is
+    /// configured.
     pub fn new(delegate: F) -> Self {
         CpuObserveFuture {
             enabled: true,

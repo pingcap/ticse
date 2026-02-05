@@ -10,13 +10,15 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use kvproto::keyspacepb::KeyspaceState;
 use http::StatusCode;
-use pd_client::{keyspace::{get_keyspace_state, to_keyspace_name}, PdClient};
+use kvproto::keyspacepb::KeyspaceState;
+use pd_client::{
+    keyspace::{get_keyspace_state, to_keyspace_name},
+    PdClient,
+};
 use security::RestfulClient;
 use serde::Deserialize;
-use tikv_util::{info, warn};
-use tikv_util::sys::thread::StdThreadBuildWrapper;
+use tikv_util::{info, sys::thread::StdThreadBuildWrapper, warn};
 
 use crate::{
     cpu_config::CpuThrottleConfig,
@@ -346,7 +348,9 @@ impl ServiceLimitFetcher {
         let global_capacity_us = self.cpu_throttle_manager.global_capacity();
 
         for (keyspace_id, limit) in service_limits {
-            if limit <= 0.0 && (self.pd_override_config || !self.config_keyspaces.contains(&keyspace_id)) {
+            if limit <= 0.0
+                && (self.pd_override_config || !self.config_keyspaces.contains(&keyspace_id))
+            {
                 self.cpu_throttle_manager.remove_keyspace(keyspace_id);
                 self.last_quota_us.remove(&keyspace_id);
                 SERVICE_LIMIT_KEYSPACE_QUOTA_US
@@ -416,7 +420,6 @@ impl ServiceLimitFetcher {
         }
     }
 }
-
 
 fn clamp_gauge_value(value: u64) -> i64 {
     if value > i64::MAX as u64 {

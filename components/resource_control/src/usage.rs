@@ -79,9 +79,10 @@ impl GlobalInstantUsages {
 
     /// Calculate CPU time from global metrics using delta semantics.
     ///
-    /// Global metrics contain cumulative counters from the system, so we compute
-    /// the delta between the latest and oldest samples in the window.
-    /// This is different from keyspace metrics which are per-request samples.
+    /// Global metrics contain cumulative counters from the system, so we
+    /// compute the delta between the latest and oldest samples in the
+    /// window. This is different from keyspace metrics which are
+    /// per-request samples.
     pub(crate) fn cpu_time(&self) -> f64 {
         let total = self.usages.total();
         if total > 1 {

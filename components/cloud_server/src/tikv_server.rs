@@ -1441,22 +1441,26 @@ impl TikvServer {
         // Read
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
-        let mut read_subscriber = ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+        let mut read_subscriber =
+            ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
 
         // Initialize CPU throttle manager if enabled
         if config.resource_control.get_cpu_throttle_enabled() {
-            use resource_control::CpuThrottleConfig;
             use std::collections::HashMap;
+
+            use resource_control::CpuThrottleConfig;
 
             let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
 
             // Calculate global CPU quota using the same formula as subscriber:
             // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
-            // This ensures baseline alignment between ratio calculation and fair allocation.
+            // This ensures baseline alignment between ratio calculation and fair
+            // allocation.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
             let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
-            let global_cpu_us = (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+            let global_cpu_us =
+                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
 
             // Parse keyspace quotas from config string
             // Note: parse_keyspace_quotas already converts millicores to us per interval

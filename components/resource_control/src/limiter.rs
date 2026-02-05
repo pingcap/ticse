@@ -172,7 +172,8 @@ impl ReadLimiter {
     }
 
     /// Get the estimated CPU time per request for a keyspace
-    /// Returns the configured value if CPU throttling is enabled, otherwise returns default value
+    /// Returns the configured value if CPU throttling is enabled, otherwise
+    /// returns default value
     pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {
