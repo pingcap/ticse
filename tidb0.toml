@@ -1,2 +1,0 @@
-keyspace-name = "SYSTEM"
-tikv-worker-url = "http://tikv-worker:20001"
