@@ -78,399 +78,70 @@ Overall, current mechanisms have critical limitations:
 
   
 
-# Architecture Overview
+# Architecture Overview  
 
-## Key Component 1: Cpu Usage Monitor
+## Key Component 1: CPU Usage Monitor
 
-Periodically monitors real CPU usage of the node and each keyspace.
+CPU usage monitoring is built on the existing `resource_control` sliding window and is updated
+every `stats-interval` by `ReadSubscriber` (no extra polling loop is added).
 
-The existing `resource_control` infrastructure provides CPU time tracking with sliding windows. Here's how to measure CPU usage for a specific keyspace:
+**Data sources**
 
-- **Sliding Window Mechanism**:
-    
-    - `InstantUsages` maintains a `VecDeque<InstantUsage>` with timestamps
-        
-    - Each `InstantUsage` contains: `(instant: Instant, usage: ResourceValue)`
-        
-    - Old entries outside the window are automatically evicted
-        
-- **Data Source**:
-    
-    - CPU time has been already collected via `ResourceCollector` from thread statistics
-        
-    - Threads need to be tagged with keyspace_id via resource metering
-        
-    - Aggregate CPU time per keyspace
-        
+- Global CPU: cumulative thread CPU counters collected by `ResourceCollector`.
+- Per-keyspace CPU: per-request CPU samples reported via resource metering tags.
+
+**Windowing and ratios**
+
+`InstantUsages` keeps a window of samples within `window-size`. The ratios are computed as:
+
+```Plain
+global_cpu_time = delta(latest_global, oldest_global)   // cumulative counters
+keyspace_cpu_time = sum(per_request_samples_in_window)  // per-request samples
+max_cpu_time = cpu_cores * max_read_cpu_ratio * window_size
+global_ratio = global_cpu_time / max_cpu_time
+keyspace_ratio = keyspace_cpu_time / max_cpu_time
+```
+
+These ratios are pushed into `CpuThrottleManager` and exported as:
+
+- `tikv_cpu_usage_monitor_global_ratio`
+- `tikv_cpu_usage_monitor_keyspace_ratio{keyspace_id}`
 
   
 
-**Structure**:
+## **Key Component 2:** **Keyspace Quota Source (Config + PD service_limit)**
 
-```Rust
-pub struct CpuUsageMonitor {
-    // Current CPU usage statistics
-    global_cpu_usage: Arc<AtomicF64>,  // Total TiKV CPU usage (0.0-1.0)
-    keyspace_cpu_usage: Arc<DashMap<u32, AtomicF64>>,  // Per-keyspace CPU usage ratio
-    // Configuration
-    config: Arc<CpuMonitorConfig>,
+**Config quotas**
 
-    // Measurement state
-    last_measurement: Arc<Mutex<Instant>>,
-    measurement_interval: Duration,
-}
+- Per-keyspace quotas are configured via
+  `cpu-throttle-keyspace-cpu-quotas = "keyspace_id:millicores,..."`.
+- Quotas are converted to **microseconds per refill interval** based on
+  `cpu-throttle-refill-interval`.
+- Global bucket capacity is derived from `cpu_cores * max_read_cpu_ratio *
+  refill_interval_ms * 1000`, so the global budget is tied to the read pool CPU budget.
 
-pub struct CpuMonitorConfig {
-    // Global CPU usage threshold (0.0-1.0)
-    // Throttle when total TiKV CPU > this threshold
-    pub global_cpu_threshold: f64,  // e.g., 0.8 (80%)
-    // Per-keyspace CPU usage threshold (0.0-1.0)
-    // Throttle when single keyspace CPU > this threshold of total CPU
-    pub keyspace_cpu_threshold: f64,  // e.g., 0.6 or 0.7 (60-70% of total)
-    // Measurement interval (how often to check CPU usage)
-    pub measurement_interval: Duration,  // e.g., 1s or 2s
-    // CPU measurement window (sliding window for averaging)
-    pub measurement_window: Duration,  // e.g., 5s
-}
-```
+**PD service_limit (implemented)**
 
-**Key Methods**:
+- TiKV periodically fetches each keyspace's `service_limit` (RU/s) from PD.
+- `service_limit = 0` means unlimited: it does **not** participate in proportional allocation.
+  The per-keyspace quota is removed unless `cpu-throttle-pd-override-config = false` and the
+  keyspace has a static config quota.
+- `service_limit > 0` participates in proportional allocation:
+  `quota_us = global_capacity_us * (service_limit_i / sum(service_limit))`.
+  This uses **ratios only** (no RU-to-CPU calibration is needed).
+- Updates are applied only when relative change exceeds
+  `cpu-throttle-pd-service-limit-update-threshold`.
+- PD unreachable: keep last successful quotas.
 
-```Rust
-impl CpuUsageMonitor {
-    /// Periodically measure CPU usage (called by background task)
-    pub async fn measure_cpu_usage(&self) {
-        loop {
-            tokio::time::sleep(self.measurement_interval).await;
+**Keyspace discovery and lifecycle**
 
-            // Measure global TiKV CPU usage
-            let global_cpu = self.measure_global_cpu_usage().await;
-            self.global_cpu_usage.store(global_cpu, Ordering::Relaxed);
-
-            // Measure per-keyspace CPU usage
-            let keyspace_cpus = self.measure_keyspace_cpu_usage().await;
-            for (keyspace_id, cpu_ratio) in keyspace_cpus {
-                self.keyspace_cpu_usage
-                    .entry(keyspace_id)
-                    .or_insert_with(|| AtomicF64::new(0.0))
-                    .store(cpu_ratio, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Check if throttling is needed based on current CPU usage
-    pub fn should_throttle(&self, keyspace_id: u32) -> ThrottleDecision {
-        let global_cpu = self.global_cpu_usage.load(Ordering::Relaxed);
-        let keyspace_cpu = self.keyspace_cpu_usage
-            .get(&keyspace_id)
-            .map(|v| v.load(Ordering::Relaxed))
-            .unwrap_or(0.0);
-
-        // Check global threshold
-        if global_cpu > self.config.global_cpu_threshold {
-            return ThrottleDecision::Throttle {
-                reason: ThrottleReason::GlobalCpuHigh(global_cpu),
-                severity: self.calculate_severity(global_cpu, self.config.global_cpu_threshold),
-            };
-        }
-
-        // Check keyspace threshold (percentage of total CPU)
-        if keyspace_cpu > self.config.keyspace_cpu_threshold {
-            return ThrottleDecision::Throttle {
-                reason: ThrottleReason::KeyspaceCpuHigh(keyspace_cpu),
-                severity: self.calculate_severity(keyspace_cpu, self.config.keyspace_cpu_threshold),
-            };
-        }
-
-        ThrottleDecision::Allow
-    }
-    
-    /// Get CPU time consumed by a keyspace in the past time window
-    pub fn get_keyspace_cpu_time(
-        &self,
-        keyspace_id: u32,
-        window_size: Duration,
-    ) -> f64 {
-        // Get usage from resource control hub
-        let usage = self.resource_controller
-            .event_hub
-            .get_keyspace_usage(
-                ResourceType::Cpu { cpu_type: CpuType::UnifiedReadPool },
-                keyspace_id,
-            );
-        
-        match usage {
-            Some(usages) => {
-                // The InstantUsages structure maintains a sliding window
-                // cpu_time() calculates the difference between oldest and latest
-                // usage in the window, which gives total CPU time consumed
-                usages.usages.cpu_time()  // Returns CPU time in seconds (f64)
-            }
-            None => 0.0
-        }
-    }
-    
-    /// Get CPU usage ratio (0.0-1.0) for a keyspace in past time window
-    pub fn get_keyspace_cpu_ratio(
-        &self,
-        keyspace_id: u32,
-        window_size: Duration,
-    ) -> f64 {
-        let cpu_time_consumed = self.get_keyspace_cpu_time(keyspace_id, window_size);
-        
-        // Calculate maximum possible CPU time in the window
-        let cpu_cores = SysQuota::cpu_cores_quota();
-        let max_cpu_time = cpu_cores * window_size.as_secs_f64();
-        
-        // Return ratio (0.0-1.0)
-        (cpu_time_consumed / max_cpu_time).min(1.0)
-    }
-    
-    /// Get CPU time consumed by a keyspace in past N seconds
-    pub fn get_keyspace_cpu_time_past_seconds(
-        &self,
-        keyspace_id: u32,
-        seconds: u64,
-    ) -> f64 {
-        self.get_keyspace_cpu_time(keyspace_id, Duration::from_secs(seconds))
-    }
-}
-```
-
-  
-
-## **Key Component 2:** **Keyspace** **Quota Manager (Quota Management)**
-
-Manages CPU quotas for each keyspace with support for both static configuration and dynamic runtime updates.
-
-**Purpose**:
-
-- Provides centralized quota management for all keyspaces
-    
-- Supports static configuration (file-based) and dynamic updates (PD/API)
-    
-- Enables runtime quota adjustment without TiKV restart
-    
-- Maintains quota persistence via PD
-    
-
-**Structure**:
-
-```Rust
-pub struct KeyspaceQuotaManager {
-    // Keyspace ID -> CPU quota mapping
-    keyspace_quotas: Arc<DashMap<u32, KeyspaceCpuQuota>>,
-
-    // Default quota for new/unconfigured keyspaces
-    default_quota: KeyspaceCpuQuota,
-
-    // PD client for persistent storage
-    pd_client: Arc<dyn PdClient>,
-
-    // Notify throttler when quotas change
-    throttler_notifier: Arc<Mutex<Option<Arc<KeyspaceCpuThrottler>>>>,
-}
-
-pub struct KeyspaceCpuQuota {
-    pub keyspace_id: u32,
-
-    // CPU quota as ratio of total node CPU (0.0-1.0)
-    // e.g., 0.25 = 25% of total CPU = 2 cores on 8-core node
-    pub cpu_quota_ratio: f64,
-
-    // Minimum guaranteed CPU (0.0-1.0)
-    // Even under contention, keyspace gets at least this much
-    pub min_cpu_ratio: f64,  // e.g., 0.05 = 5% minimum
-
-    // Maximum CPU cap (0.0-1.0)
-    // Keyspace never exceeds this limit
-    pub max_cpu_ratio: f64,  // e.g., 0.5 = 50% maximum
-
-    // Priority for scheduling (higher = more priority)
-    // Used to break ties when multiple keyspaces need resources
-    pub priority: i32,  // e.g., 0 (normal), 1 (high), -1 (low)
-
-    // Timestamp when quota was last updated
-    pub updated_at: Instant,
-}
-
-#[derive(Clone, Debug)]
-pub enum QuotaSource {
-    Default,           // Using default quota
-    Configuration,     // Loaded from configuration file
-    PdDynamic,        // Loaded from PD dynamically
-}
-```
-
-**Key Methods**:
-
-```Rust
-impl KeyspaceQuotaManager {
-    /// Create a new quota manager with default configuration
-    pub fn new(
-        default_quota: KeyspaceCpuQuota,
-        pd_client: Arc<dyn PdClient>,
-    ) -> Self {
-        KeyspaceQuotaManager {
-            keyspace_quotas: Arc::new(DashMap::new()),
-            default_quota,
-            pd_client,
-            throttler_notifier: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// Get CPU quota for a keyspace
-    /// Returns configured quota, or default if not configured
-    pub fn get_quota(&self, keyspace_id: u32) -> KeyspaceCpuQuota {
-        self.keyspace_quotas
-            .get(&keyspace_id)
-            .map(|entry| entry.value().clone())
-            .unwrap_or_else(|| {
-                let mut quota = self.default_quota.clone();
-                quota.keyspace_id = keyspace_id;
-                quota
-            })
-    }
-
-    /// Update quota for a keyspace at runtime
-    /// - Persists to PD
-    /// - Notifies CPU throttler to adjust token bucket
-    pub async fn update_quota(
-        &self,
-        keyspace_id: u32,
-        new_quota: KeyspaceCpuQuota,
-    ) -> Result<()> {
-        // Validate quota
-        if new_quota.cpu_quota_ratio < 0.0 || new_quota.cpu_quota_ratio > 1.0 {
-            return Err(box_err!("Invalid CPU quota ratio"));
-        }
-        if new_quota.min_cpu_ratio > new_quota.cpu_quota_ratio {
-            return Err(box_err!("Min quota exceeds CPU quota"));
-        }
-        if new_quota.max_cpu_ratio < new_quota.cpu_quota_ratio {
-            return Err(box_err!("Max quota less than CPU quota"));
-        }
-
-        let mut updated_quota = new_quota;
-        updated_quota.updated_at = Instant::now();
-
-        // 1. Persist to PD
-        self.pd_client
-            .put_keyspace_cpu_quota(keyspace_id, &updated_quota)
-            .await?;
-
-        // 2. Update local cache
-        self.keyspace_quotas.insert(keyspace_id, updated_quota.clone());
-
-        // 3. Notify CPU throttler to update token bucket
-        if let Some(throttler) = self.throttler_notifier.lock().unwrap().as_ref() {
-            throttler.update_keyspace_quota(keyspace_id, updated_quota.cpu_quota_ratio);
-        }
-
-        info!("Updated keyspace CPU quota";
-            "keyspace_id" => keyspace_id,
-            "cpu_quota_ratio" => updated_quota.cpu_quota_ratio,
-            "min_cpu_ratio" => updated_quota.min_cpu_ratio,
-            "max_cpu_ratio" => updated_quota.max_cpu_ratio,
-            "priority" => updated_quota.priority
-        );
-
-        Ok(())
-    }
-
-    /// Load quotas from configuration file (on startup)
-    pub fn load_quotas_from_config(&self, config: &Config) -> Result<()> {
-        for quota_config in &config.static_keyspace_quotas {
-            let quota = quota_config.to_quota();
-            self.keyspace_quotas.insert(quota.keyspace_id, quota);
-        }
-        Ok(())
-    }
-
-    /// Load quotas from PD (on startup or periodic sync)
-    pub async fn load_quotas_from_pd(&self) -> Result<()> {
-        let quotas = self.pd_client.get_all_keyspace_cpu_quotas().await?;
-
-        for (keyspace_id, quota) in quotas {
-            // PD quotas override configuration file quotas
-            self.keyspace_quotas.insert(keyspace_id, quota);
-        }
-
-        info!("Loaded keyspace quotas from PD";
-            "count" => self.keyspace_quotas.len()
-        );
-
-        Ok(())
-    }
-
-    /// Periodically sync quotas from PD
-    pub async fn sync_quotas_loop(&self) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-
-            if let Err(e) = self.load_quotas_from_pd().await {
-                warn!("Failed to sync keyspace quotas from PD"; "error" => ?e);
-            }
-        }
-    }
-
-    /// Get all active keyspaces and their quotas
-    pub fn list_all_quotas(&self) -> Vec<(u32, KeyspaceCpuQuota)> {
-        self.keyspace_quotas
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect()
-    }
-
-    /// Register CPU throttler for quota change notifications
-    pub fn register_throttler(&self, throttler: Arc<KeyspaceCpuThrottler>) {
-        *self.throttler_notifier.lock().unwrap() = Some(throttler);
-    }
-
-    /// Calculate fair share quota based on total available CPU
-    /// Used when keyspace has not been explicitly assigned a quota
-    pub fn calculate_fair_share_quota(&self) -> f64 {
-        let active_keyspaces = self.keyspace_quotas.len();
-        if active_keyspaces == 0 {
-            return self.default_quota.cpu_quota_ratio;
-        }
-        1.0 / active_keyspaces as f64
-    }
-}
-```
-
-**Initialization Flow**:
-
-```Rust
-pub fn initialize_quota_manager(config: &Config, pd_client: Arc<dyn PdClient>)
-    -> Arc<KeyspaceQuotaManager>
-{
-    // Create quota manager with default quota
-    let manager = Arc::new(KeyspaceQuotaManager::new(
-        config.default_keyspace_quota.clone(),
-        pd_client,
-    ));
-
-    // Load static quotas from configuration file
-    if let Err(e) = manager.load_quotas_from_config(config) {
-        error!("Failed to load quotas from config"; "error" => ?e);
-    }
-
-    // Load dynamic quotas from PD (async)
-    let manager_clone = manager.clone();
-    tokio::spawn(async move {
-        // Load initial quotas from PD
-        if let Err(e) = manager_clone.load_quotas_from_pd().await {
-            warn!("Failed to load quotas from PD"; "error" => ?e);
-        }
-
-        // Start periodic sync with PD
-        manager_clone.sync_quotas_loop().await;
-    });
-
-    manager
-}
-```
+- Known keyspaces = config quotas + runtime discovered keyspaces from coprocessor DAG requests.
+- Keyspace name is resolved via `to_keyspace_name()` from the local cache; if missing, skip this
+  round and let the background PD fetch populate the cache.
+- If the cached keyspace state is `Archived` or `Tombstone`, the keyspace is removed from tracking
+  and its quota is cleared.
+- PD `service_limit` 404s are treated as deletions only after
+  `cpu-throttle-pd-service-limit-consecutive-404` or `cpu-throttle-pd-service-limit-ttl`.
 
 ## Key Component 3: Proportional Fair Allocation Algorithm
 
@@ -604,26 +275,24 @@ pub struct KeyspaceCpuTokenBucket {
 }
 
 pub struct CpuThrottlerConfig {
-    // Global CPU token bucket refill rate (CPU microseconds per second)
-    // e.g., 8 cores = 8,000,000 CPU-microseconds per second
-    pub global_cpu_refill_rate: f64,
-
-    // Per-keyspace base refill rate (as fraction of global)
-    pub keyspace_base_refill_ratio: f64,  // e.g., 0.25 (25% of global)
-    // Minimum refill rate per keyspace (CPU microseconds per second)
-    pub min_keyspace_refill_rate: f64,
-
     // Token bucket refill interval
     pub refill_interval: Duration,  // e.g., 100ms
     // Estimated CPU time per request (for token consumption)
     pub estimated_cpu_per_request_us: u64,  // e.g., 1000 (1ms)
-    // Low pressure threshold (0.0-1.0)
-    pub low_pressure_threshold: f64,  // e.g., 0.5 (50% CPU usage)
-    // Enable token bursting mechanism (for latency-sensitive OLTP)
-    pub enable_token_bursting: bool,
-
-    // Bursting threshold
-    pub bursting_threshold: f64,  // e.g., 0.4 (40% CPU)
+    // Dynamic adjustment based on watermarks
+    pub enable_dynamic_adjustment: bool,
+    pub high_watermark: f64,  // e.g., 0.8
+    pub low_watermark: f64,   // e.g., 0.5
+    // Fair allocation and burst
+    pub enable_fair_allocation: bool,
+    pub fair_allocation_threshold: f64,  // e.g., 0.7
+    pub enable_burst: bool,
+    pub burst_threshold: f64,  // e.g., 0.9
+    // Runtime token management
+    pub enable_runtime_token_management: bool,
+    pub runtime_check_interval_us: u64,
+    pub additional_allocation_threshold: f64,
+    pub per_allocation_us: u64,
 }
 ```
 
@@ -665,7 +334,7 @@ impl KeyspaceCpuThrottler {
             } else if global_wait == Duration::ZERO && keyspace_wait == Duration::ZERO {
                 // CASE 2: Both buckets have tokens (normal operation)
                 (Duration::ZERO, false)
-            } else if keyspace_cpu_ratio > self.config.keyspace_cpu_threshold {
+            } else if keyspace_cpu_ratio > keyspace_threshold {
                 // CASE 3: Keyspace using too much CPU (strict throttling)
                 let max_wait = global_wait.max(keyspace_wait);
                 (max_wait, false)
@@ -690,7 +359,7 @@ impl KeyspaceCpuThrottler {
     /// Check if keyspace can burst tokens from global bucket
     /// For latency-sensitive OLTP: zero-wait when system has capacity
     fn can_burst_tokens(&self, keyspace_id: u32) -> bool {
-        if !self.config.enable_token_bursting {
+        if !self.config.enable_burst {
             return false;
         }
 
@@ -703,38 +372,31 @@ impl KeyspaceCpuThrottler {
         // Bursting conditions (all must be true):
         // 1. Global CPU is low (system has capacity)
         // 2. Keyspace CPU is not excessive
-        global_cpu < self.config.bursting_threshold &&
-        keyspace_cpu < self.config.keyspace_cpu_threshold
+        global_cpu < self.config.burst_threshold &&
+        keyspace_cpu < keyspace_threshold  // derived from quota/usage policy
     }
 
     /// Update token bucket refill rates based on CPU usage (ADAPTIVE)
     pub fn update_refill_rates(&self, cpu_usage: &KeyspaceCpuUsage) {
-        // Update global bucket if global CPU is high
-        if cpu_usage.global_cpu_ratio > self.config.global_cpu_threshold {
-            let reduction_factor = 1.0 -
-                ((cpu_usage.global_cpu_ratio - self.config.global_cpu_threshold) * 0.5);
-            let new_rate = self.config.global_cpu_refill_rate * reduction_factor;
-            // Update refill rate
-            self.global_cpu_token_bucket.update_refill_rate(new_rate);
+        if !self.config.enable_dynamic_adjustment {
+            return;
         }
 
-        // Update per-keyspace buckets
+        // Update global bucket based on high/low watermarks.
+        if cpu_usage.global_cpu_ratio > self.config.high_watermark {
+            // Reduce global refill rate (throttling).
+        } else if cpu_usage.global_cpu_ratio < self.config.low_watermark {
+            // Restore global refill rate.
+        }
+
+        // Update per-keyspace buckets based on usage vs quota.
         for (keyspace_id, cpu_ratio) in &cpu_usage.keyspace_cpu_ratios {
             if let Some(bucket) = self.keyspace_token_buckets.get(keyspace_id) {
-                if cpu_ratio > self.config.keyspace_cpu_threshold {
-                    // Reduce refill rate (throttling)
-                    let reduction_factor = 1.0 -
-                        ((cpu_ratio - self.config.keyspace_cpu_threshold) * 0.5);
-                    let new_rate = self.calculate_new_rate(reduction_factor);
-                    bucket.update_refill_rate(new_rate);
-                } else if cpu_usage.global_cpu_ratio < self.config.low_pressure_threshold {
-                    // System under low pressure: increase keyspace refill rate
-                    let increase_factor = 1.0 +
-                        ((self.config.low_pressure_threshold - cpu_usage.global_cpu_ratio) * 2.0);
-                    let new_rate = self.calculate_increased_rate(increase_factor);
-                    bucket.update_refill_rate(new_rate);
+                if cpu_ratio > self.keyspace_quota_ratio(keyspace_id) * 0.9 {
+                    // Reduce refill rate.
+                    bucket.update_refill_rate(/* new_rate */);
                 } else {
-                    // Normal operation: restore to base rate
+                    // Restore base rate.
                     bucket.restore_base_rate();
                 }
             }
@@ -745,100 +407,112 @@ impl KeyspaceCpuThrottler {
 
   
 
+### Runtime token management and per-future CPU accounting
+
+- Initial token allocation uses a short wait-retry loop until the request deadline.
+  Wait duration and retry count are exported as metrics.
+- Request execution is wrapped by `CpuObserveFuture`, which measures CPU time per
+  future poll (not per thread) to avoid over-counting on shared executors.
+- When `cpu-throttle-enable-runtime-token-management` is enabled,
+  `CpuTokenCheckFuture` periodically checks consumed CPU
+  (`cpu-throttle-runtime-check-interval-us`). If consumption exceeds
+  `cpu-throttle-additional-allocation-threshold` of the current allocation, it
+  allocates `cpu-throttle-per-allocation-us` more tokens. Failure before the
+  deadline returns a throttled error.
+
+### Quota shrink and debt handling
+
+- Each keyspace tracks **inflight allocated tokens** (estimated CPU time not yet released).
+- When a quota is reduced at runtime, if `inflight > new_quota`, the bucket enters
+  a **debt** state (`available = 0`) until inflight drops below the new quota.
+- This avoids interrupting in-flight requests while preventing new ones from
+  overshooting the updated quota.
+
+### Estimated CPU per request (static + adaptive)
+
+- Default estimate: `cpu-throttle-estimated-cpu-per-request-us`.
+- Per-keyspace overrides: `cpu-throttle-keyspace-estimated-cpu-per-request-us`.
+- If `cpu-throttle-enable-adaptive-estimated-cpu-per-request-us` is enabled, each
+  keyspace estimate is updated once per `stats-interval` using an EMA over
+  observed per-request CPU time.
+
 # Configuration
 
 ```TOML
 [resource-control]
-# Enable CPU usage-based throttling for read operations
-# Applies to: coprocessor, get, batch-get
-enable-cpu-throttling = true
+enabled = true
+stats-interval = "1s"
+window-size = "1m"
+max-read-cpu-ratio = 0.6
+enable-qps-bytes-limiter = true
 
-[resource-control.cpu-throttling]
-# Global CPU usage threshold (0.0-1.0)
-# Adjust token refill rates when total TiKV CPU usage exceeds this threshold
-global-cpu-threshold = 0.8
+# CPU throttling
+cpu-throttle-enabled = true
+cpu-throttle-keyspace-cpu-quotas = "1:1000,2:2000"
+cpu-throttle-enforce-global-limit = false
 
-# Per-keyspace CPU usage threshold (0.0-1.0)
-# Adjust token refill rates when single keyspace CPU usage exceeds this percentage
-keyspace-cpu-threshold = 0.65  # 65% of total CPU
+# PD service_limit integration
+cpu-throttle-enable-pd-service-limit = false
+cpu-throttle-pd-service-limit-fetch-interval = "30s"
+cpu-throttle-pd-service-limit-request-timeout = "5s"
+cpu-throttle-pd-service-limit-ttl = "10m"
+cpu-throttle-pd-service-limit-consecutive-404 = 3
+cpu-throttle-pd-service-limit-update-threshold = 0.01
+cpu-throttle-pd-override-config = true
 
-# CPU measurement interval (how often to check CPU usage and adjust rates)
-measurement-interval = "2s"
+cpu-throttle-estimated-cpu-per-request-us = 1000
+cpu-throttle-keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
+cpu-throttle-enable-adaptive-estimated-cpu-per-request-us = false
+cpu-throttle-refill-interval = "100ms"
+cpu-throttle-enable-dynamic-adjustment = true
+cpu-throttle-high-watermark = 0.8
+cpu-throttle-low-watermark = 0.5
+cpu-throttle-enable-fair-allocation = true
+cpu-throttle-fair-allocation-threshold = 0.7
+cpu-throttle-enable-burst = true
+cpu-throttle-burst-threshold = 0.9
 
-# CPU measurement window (sliding window for averaging)
-measurement-window = "5s"
-
-# Global CPU token bucket refill rate (CPU microseconds per second)
-# Example: 8 cores = 8,000,000 CPU-microseconds per second
-global-cpu-refill-rate = 8000000.0
-
-# Per-keyspace base refill rate (as fraction of global)
-# Example: 0.25 means each keyspace gets 25% of global rate by default
-keyspace-base-refill-ratio = 0.25
-
-# Minimum refill rate per keyspace (CPU microseconds per second)
-min-keyspace-refill-rate = 100000.0  # 0.1 core minimum
-
-# Token bucket refill interval
-refill-interval = "100ms"
-
-# Estimated CPU time per request (microseconds)
-# Used when actual CPU time cannot be estimated
-estimated-cpu-per-request-us = 1000  # 1ms default
-
-# Low pressure threshold (0.0-1.0)
-# When global CPU < this threshold, system is considered under low pressure
-# Used for dynamic refill rate adjustment
-low-pressure-threshold = 0.5  # 50% CPU usage
-
-# Bursting threshold (0.0-1.0) - More conservative than low-pressure
-# When global CPU < this threshold, allow token bursting for zero-wait
-# Lower threshold = more capacity required before bursting (safer)
-bursting-threshold = 0.4  # 40% CPU usage (conservative for OLTP)
-
-# Enable token bursting mechanism (for latency-sensitive OLTP)
-# When enabled, keyspaces can immediately use global tokens when:
-# - Global bucket has tokens available
-# - Global CPU < bursting_threshold (system has capacity)
-# - Keyspace CPU < threshold (keyspace not excessive)
-# Result: Zero-wait for requests, no latency jitter
-enable-token-bursting = true
-
-# Enable gradual throttling (start mild, increase if CPU stays high)
-enable-gradual-throttling = true
-
-# Hysteresis: Different thresholds for enabling vs. disabling throttling
-# Prevents oscillation when CPU usage is near threshold
-throttle-enable-threshold = 0.65
-throttle-disable-threshold = 0.55
+# Runtime token management
+cpu-throttle-enable-runtime-token-management = true
+cpu-throttle-runtime-check-interval-us = 2000
+cpu-throttle-additional-allocation-threshold = 0.5
+cpu-throttle-per-allocation-us = 4000
 ```
+
+Global bucket capacity is derived as:
+`cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000`.
+Per-keyspace quotas are configured in millicores and converted to microseconds
+per refill interval.
 
 # Metrics
 
-```Rust
-// Global TiKV CPU usage (0.0-1.0)
-TIKV_COPROCESSOR_CPU_USAGE.set(global_cpu_ratio);
+Key CPU throttle metrics:
 
-// Per-keyspace CPU usage (0.0-1.0)
-KEYSPACE_COPROCESSOR_CPU_USAGE
-    .with_label_values(&[keyspace_id])
-    .set(keyspace_cpu_ratio);
-
-// Throttling decisions
-KEYSPACE_COPROCESSOR_THROTTLED_REQUESTS
-    .with_label_values(&[keyspace_id, "global_cpu_high"])
-    .inc();
-
-// Wait time for acquiring tokens
-KEYSPACE_COPROCESSOR_THROTTLE_WAIT_TIME
-    .with_label_values(&[keyspace_id])
-    .observe(wait_time.as_secs_f64());
-
-// Current concurrency limit
-KEYSPACE_COPROCESSOR_CONCURRENCY_LIMIT
-    .with_label_values(&[keyspace_id])
-    .set(current_concurrency_limit);
-```
+- `tikv_cpu_usage_monitor_global_ratio`
+- `tikv_cpu_usage_monitor_keyspace_ratio{keyspace_id}`
+- `tikv_cpu_throttle_allocations_total{result}`
+- `tikv_cpu_throttle_global_bucket_available_us`
+- `tikv_cpu_throttle_global_bucket_capacity_us`
+- `tikv_cpu_throttle_global_refill_rate_us_per_interval`
+- `tikv_cpu_throttle_keyspace_bucket_available_us{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_bucket_capacity_us{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_refill_rate_us_per_interval{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_inflight_us{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_debt_us{keyspace_id}`
+- `tikv_cpu_throttle_fair_allocations_total{keyspace_id}`
+- `tikv_cpu_throttle_burst_total{keyspace_id}`
+- `tikv_cpu_throttle_burst_tokens_used_total{keyspace_id}`
+- `tikv_cpu_token_wait_duration_seconds{keyspace_id,result}`
+- `tikv_cpu_token_allocation_retries_total{keyspace_id}`
+- `tikv_cpu_token_runtime_wait_duration_seconds{keyspace_id,result}`
+- `tikv_cpu_token_runtime_allocations_total{result}`
+- `tikv_cpu_throttle_request_cpu_time_seconds{keyspace_id}`
+- `tikv_cpu_throttle_request_actual_to_estimated_ratio{keyspace_id}`
+- `tikv_service_limit_fetch_total{result}`
+- `tikv_service_limit_fetch_duration_seconds`
+- `tikv_service_limit_last_success_timestamp`
+- `tikv_service_limit_keyspace_value{keyspace_id}`
+- `tikv_service_limit_keyspace_quota_us{keyspace_id}`
 
 # Behavior
 
@@ -882,7 +556,8 @@ When a single keyspace's CPU usage exceeds threshold (e.g., > 80% of total CPU, 
     
 - **Prevents monopolization**: Single keyspace cannot consume all CPU
     
-- **All read operations affected**: Coprocessor, get, batch-get all use same token bucket
+- **Current scope**: Only local coprocessor DAG requests are throttled
+- **Future**: Extend to other read requests (get/batch-get)
     
       
     
@@ -940,7 +615,7 @@ All must be true:
 
 ```Rust
 global_bucket_has_tokens &&           // Global tokens available
-global_cpu < bursting_threshold &&    // System has capacity (< 40%)
+global_cpu < burst_threshold &&    // System has capacity (< 40%)
 keyspace_cpu < keyspace_threshold     // Keyspace not excessive (< 65%)
 ```
 
@@ -1008,7 +683,7 @@ keyspace_cpu < keyspace_threshold     // Keyspace not excessive (< 65%)
     
 - Test recovery after load decreases
     
-- Test get/batch-get throttling
+- Test get/batch-get throttling (future)
     
 - Test mixed workload
     
