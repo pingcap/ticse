@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::Uri;
+use http::{StatusCode, Uri};
 use kvengine::{
     dfs,
     dfs::{Dfs, FileType, Options},
@@ -18,7 +18,7 @@ use kvproto::metapb::{Region, Store, StoreState};
 use pd_client::PdClient;
 use rand::seq::SliceRandom;
 use security::HttpClient;
-use tikv_util::{debug, error, time::Instant, warn, HandyRwLock};
+use tikv_util::{HandyRwLock, debug, error, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 const PD_CLIENT_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,9 +43,7 @@ impl BuiltinDfs {
             .build()
             .unwrap();
         let security_mgr = pd.get_security_mgr();
-        let http_client = security_mgr
-            .http_client(hyper::Client::builder())
-            .unwrap();
+        let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
         let scheme = match &http_client {
             HttpClient::Http(_) => "http",
             HttpClient::Https(_) => "https",
@@ -254,7 +252,12 @@ impl BuiltinDfs {
         Err(dfs::Error::Other("get region timed out".to_string()))
     }
 
-    async fn read_file_from_store(&self, file_id: u64, opts: Options, store_id: u64) -> dfs::Result<Bytes> {
+    async fn read_file_from_store(
+        &self,
+        file_id: u64,
+        opts: Options,
+        store_id: u64,
+    ) -> dfs::Result<Bytes> {
         let store_addr = self.get_store_addr(store_id).await?;
         let end_off = opts
             .end_off
@@ -271,7 +274,9 @@ impl BuiltinDfs {
         let resp = self.http_client.get(uri).await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap_or_default();
+            let body = hyper::body::to_bytes(resp.into_body())
+                .await
+                .unwrap_or_default();
             return Err(dfs::Error::Other(format!(
                 "read file failed: {status}: {}",
                 String::from_utf8_lossy(&body)
@@ -424,6 +429,54 @@ impl BuiltinDfs {
 
 #[async_trait]
 impl Dfs for BuiltinDfs {
+    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+        let mut stores = match self.get_region_stores(&opts, false).await {
+            Ok(stores) => stores,
+            Err(_) => self.get_all_stores(true).await?,
+        };
+        stores.shuffle(&mut rand::thread_rng());
+        let mut errors = Vec::new();
+
+        for store_id in stores {
+            let store_addr = self.get_store_addr(store_id).await?;
+            let uri = Uri::try_from(format!(
+                "http://{}/dfs/{}?file_type={}&check_exists_only=true",
+                store_addr, file_id, opts.file_type
+            ))
+            .unwrap();
+
+            match self.http_client.get(uri).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        // File exists on this store.
+                        return Ok(true);
+                    } else if status != StatusCode::NOT_FOUND {
+                        let err_msg = hyper::body::to_bytes(resp.into_body())
+                            .await
+                            .map(|b| String::from_utf8_lossy(&b).to_string())?;
+                        errors.push(dfs::Error::Other(format!(
+                            "check file existence failed: {}:{}",
+                            status, err_msg,
+                        )));
+                    }
+                }
+                Err(e) => {
+                    errors.push(dfs::Error::Other(format!(
+                        "check file existence failed: {}",
+                        e
+                    )));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(false)
+        } else {
+            return Err(errors.pop().unwrap());
+        }
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         self.read_file_inner(file_id, opts).await
     }

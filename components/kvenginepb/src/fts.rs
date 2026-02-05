@@ -2952,6 +2952,7 @@ pub struct DedFilePropBlock {
     pub is_int_handle: bool,
     pub table_id: i64,
     pub index_id: i64,
+    pub snap_version: u64,
     pub pk_total: u64,
     pub pk_live_unique: u64,
     pub smallest_key: ::std::vec::Vec<u8>,
@@ -3044,6 +3045,21 @@ impl DedFilePropBlock {
     // Param is passed by value, moved
     pub fn set_index_id(&mut self, v: i64) {
         self.index_id = v;
+    }
+
+    // uint64 snap_version = 5;
+
+
+    pub fn get_snap_version(&self) -> u64 {
+        self.snap_version
+    }
+    pub fn clear_snap_version(&mut self) {
+        self.snap_version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snap_version(&mut self, v: u64) {
+        self.snap_version = v;
     }
 
     // uint64 pk_total = 10;
@@ -3250,6 +3266,13 @@ impl ::protobuf::Message for DedFilePropBlock {
                     let tmp = is.read_int64()?;
                     self.index_id = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.snap_version = tmp;
+                },
                 10 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
@@ -3303,6 +3326,9 @@ impl ::protobuf::Message for DedFilePropBlock {
         if self.index_id != 0 {
             my_size += ::protobuf::rt::value_size(4, self.index_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.snap_version != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.snap_version, ::protobuf::wire_format::WireTypeVarint);
+        }
         if self.pk_total != 0 {
             my_size += ::protobuf::rt::value_size(10, self.pk_total, ::protobuf::wire_format::WireTypeVarint);
         }
@@ -3342,6 +3368,9 @@ impl ::protobuf::Message for DedFilePropBlock {
         }
         if self.index_id != 0 {
             os.write_int64(4, self.index_id)?;
+        }
+        if self.snap_version != 0 {
+            os.write_uint64(5, self.snap_version)?;
         }
         if self.pk_total != 0 {
             os.write_uint64(10, self.pk_total)?;
@@ -3429,6 +3458,11 @@ impl ::protobuf::Message for DedFilePropBlock {
                     |m: &mut DedFilePropBlock| { &mut m.index_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "snap_version",
+                    |m: &DedFilePropBlock| { &m.snap_version },
+                    |m: &mut DedFilePropBlock| { &mut m.snap_version },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "pk_total",
                     |m: &DedFilePropBlock| { &m.pk_total },
                     |m: &mut DedFilePropBlock| { &mut m.pk_total },
@@ -3489,6 +3523,7 @@ impl ::protobuf::Clear for DedFilePropBlock {
         self.is_int_handle = false;
         self.table_id = 0;
         self.index_id = 0;
+        self.snap_version = 0;
         self.pk_total = 0;
         self.pk_live_unique = 0;
         self.smallest_key.clear();
@@ -3509,6 +3544,7 @@ impl ::protobuf::PbPrint for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", buf);
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
+        ::protobuf::PbPrint::fmt(&self.snap_version, "snap_version", buf);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", buf);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", buf);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", buf);
@@ -3530,6 +3566,7 @@ impl ::std::fmt::Debug for DedFilePropBlock {
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_id, "table_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.snap_version, "snap_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_total, "pk_total", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_live_unique, "pk_live_unique", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest_key, "smallest_key", &mut s);
@@ -3582,15 +3619,16 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\
     \x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_\
     handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\
-    \x18\x05\x20\x03(\rB\0:\0\"\xb2\x02\n\x10DedFilePropBlock\x12\x10\n\x06l\
+    \x18\x05\x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06l\
     p_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\
     \x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index\
-    _id\x18\x04\x20\x01(\x03B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\
-    \x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmalle\
-    st_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\
-    \x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.Tant\
-    ivyIndexLayoutB\0\x12\x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04B\0\
-    \x12\x19\n\x0fpos_sub_offsets\x18\x20\x20\x03(\x04B\0:\0B\0b\x06proto3\
+    _id\x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\
+    \x04B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live\
+    _unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\
+    \x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0e\
+    tantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\
+    \x12\x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_s\
+    ub_offsets\x18\x20\x20\x03(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

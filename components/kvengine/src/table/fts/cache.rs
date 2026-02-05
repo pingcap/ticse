@@ -131,7 +131,8 @@ pub struct FtsCache(Option<Arc<FtsCacheCore>>);
 pub struct FtsCacheConfig {
     /// How often the cache scans and removes invalid entries.
     ///
-    /// Setting this to `ReadableDuration::ZERO` disables the background cleanup task.
+    /// Setting this to `ReadableDuration::ZERO` disables the background cleanup
+    /// task.
     pub cleanup_interval: ReadableDuration,
 
     /// Maximum capacity of the cache.

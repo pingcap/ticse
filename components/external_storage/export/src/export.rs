@@ -19,10 +19,9 @@ use external_storage::dylib_client;
 #[cfg(feature = "cloud-storage-grpc")]
 use external_storage::grpc_client;
 pub use external_storage::{
-    compression_reader_dispatcher, encrypt_wrap_reader, read_external_storage_info_buff,
-    read_external_storage_into_file, record_storage_create, BackendConfig, ExternalData,
-    ExternalStorage, HdfsStorage, LocalStorage, NoopStorage, RestoreConfig, UnpinReader,
-    MIN_READ_SPEED,
+    BackendConfig, ExternalData, ExternalStorage, HdfsStorage, LocalStorage, MIN_READ_SPEED,
+    NoopStorage, RestoreConfig, UnpinReader, compression_reader_dispatcher, encrypt_wrap_reader,
+    read_external_storage_info_buff, read_external_storage_into_file, record_storage_create,
 };
 #[cfg(feature = "cloud-gcp")]
 pub use gcp::{Config as GcsConfig, GcsStorage};
@@ -190,8 +189,6 @@ fn create_backend_inner(
         #[cfg(feature = "cloud-azure")]
         Backend::AzureBlobStorage(config) => blob_store(AzureStorage::from_input(config.clone())?),
         Backend::CloudDynamic(dyn_backend) => match dyn_backend.provider_name.as_str() {
-            #[cfg(feature = "cloud-aws")]
-            "aws" | "s3" => blob_store(S3Storage::from_cloud_dynamic(dyn_backend)?),
             #[cfg(feature = "cloud-gcp")]
             "gcp" | "gcs" => blob_store(GcsStorage::from_cloud_dynamic(dyn_backend)?),
             #[cfg(feature = "cloud-azure")]
@@ -254,35 +251,6 @@ pub fn make_cloud_backend(config: CloudDynamic) -> StorageBackend {
     let mut backend = StorageBackend::default();
     backend.set_cloud_dynamic(config);
     backend
-}
-
-#[cfg(test)]
-mod tests {
-    use tempfile::Builder;
-
-    use super::*;
-
-    #[test]
-    fn test_create_storage() {
-        let temp_dir = Builder::new().tempdir().unwrap();
-        let path = temp_dir.path();
-        let backend = make_local_backend(&path.join("not_exist"));
-        match create_storage(&backend, Default::default()) {
-            Ok(_) => panic!("must be NotFound error"),
-            Err(e) => {
-                assert_eq!(e.kind(), io::ErrorKind::NotFound);
-            }
-        }
-
-        let backend = make_local_backend(path);
-        create_storage(&backend, Default::default()).unwrap();
-
-        let backend = make_noop_backend();
-        create_storage(&backend, Default::default()).unwrap();
-
-        let backend = StorageBackend::default();
-        assert!(create_storage(&backend, Default::default()).is_err());
-    }
 }
 
 pub struct BlobStore<Blob: BlobStorage>(Blob);
@@ -382,5 +350,34 @@ impl<Blob: BlobStorage> ExternalStorage for BlobStore<Blob> {
 
     fn read_part(&self, name: &str, off: u64, len: u64) -> ExternalData<'_> {
         (**self).get_part(name, off, len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::Builder;
+
+    use super::*;
+
+    #[test]
+    fn test_create_storage() {
+        let temp_dir = Builder::new().tempdir().unwrap();
+        let path = temp_dir.path();
+        let backend = make_local_backend(&path.join("not_exist"));
+        match create_storage(&backend, Default::default()) {
+            Ok(_) => panic!("must be NotFound error"),
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            }
+        }
+
+        let backend = make_local_backend(path);
+        create_storage(&backend, Default::default()).unwrap();
+
+        let backend = make_noop_backend();
+        create_storage(&backend, Default::default()).unwrap();
+
+        let backend = StorageBackend::default();
+        assert!(create_storage(&backend, Default::default()).is_err());
     }
 }
