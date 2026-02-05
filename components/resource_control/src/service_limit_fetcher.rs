@@ -10,8 +10,9 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
+use kvproto::keyspacepb::KeyspaceState;
 use http::StatusCode;
-use pd_client::{keyspace::to_keyspace_name, PdClient};
+use pd_client::{keyspace::{get_keyspace_state, to_keyspace_name}, PdClient};
 use security::RestfulClient;
 use serde::Deserialize;
 use tikv_util::{info, warn};
@@ -192,6 +193,17 @@ impl ServiceLimitFetcher {
 
         let keyspace_ids: Vec<u32> = self.known_keyspaces.iter().map(|v| *v.key()).collect();
         for keyspace_id in keyspace_ids {
+            if let Some(state) = get_keyspace_state(keyspace_id) {
+                if matches!(state, KeyspaceState::Archived | KeyspaceState::Tombstone) {
+                    info!(
+                        "[ServiceLimitFetcher] keyspace is archived or tombstone, need to remove";
+                        "keyspace_id" => keyspace_id,
+                        "state" => ?state,
+                    );
+                    self.remove_keyspace(keyspace_id);
+                    continue;
+                }
+            }
             if !self.pd_override_config && self.config_keyspaces.contains(&keyspace_id) {
                 continue;
             }

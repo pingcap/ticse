@@ -73,7 +73,10 @@ fn inflight_sub(
     keyspace_id: u32,
     delta_us: u64,
 ) -> u64 {
-    let entry = inflight.entry(keyspace_id).or_insert_with(|| AtomicU64::new(0));
+    let entry = match inflight.get(&keyspace_id) {
+        Some(entry) => entry,
+        None => return 0, // Return 0 if keyspace does not exist.
+    };
     loop {
         let current = entry.load(Ordering::Acquire);
         let new_value = current.saturating_sub(delta_us);
