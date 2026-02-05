@@ -1938,7 +1938,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_before);
+        s3fs.get_runtime().spawn(f_size_before);
         assert!(rx_size_before.recv().unwrap());
 
         let fs = s3fs.clone();
@@ -1993,7 +1993,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_after);
+        s3fs.get_runtime().spawn(f_size_after);
         let (success, size) = rx_size_after.recv().unwrap();
         assert!(success);
         assert_eq!(size, expected_size);
