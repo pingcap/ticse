@@ -2555,10 +2555,7 @@ impl CloudColumnarReaders {
                 let info = self.0;
                 f.debug_struct("FtsQueryInfoRedacted")
                     .field("query_type", &info.get_query_type())
-                    .field(
-                        "index_id",
-                        &info.has_index_id().then_some(info.get_index_id()),
-                    )
+                    .field("index_id", &info.get_index_id())
                     .field("top_k", &info.get_top_k())
                     .field("tokenizer", &info.get_query_tokenizer())
                     .field("column_names", &info.get_column_names())
