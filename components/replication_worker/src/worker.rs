@@ -36,8 +36,11 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, peer_is_skippable};
+use merged_engine::{ForceStop, MergedEngine, MergedEngineContext};
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
+use raftstore::{
+    RegionInfoAccessor, coprocessor::RegionInfoProvider, store::util::is_region_initialized,
+};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
@@ -151,6 +154,20 @@ struct PendingWalsBatch {
     appended: bool,
 }
 
+struct ReportRegionsBatch {
+    regions: Vec<metapb::Region>,
+    next_start_key: Option<Vec<u8>>,
+    mismatch: Option<(u64, Option<u32>)>,
+}
+
+#[derive(Clone)]
+struct CollectRegionsState {
+    regions: Vec<metapb::Region>,
+    last_end_key: Option<Vec<u8>>,
+    hit_limit: bool,
+    reached_end: bool,
+}
+
 impl Drop for ReplicationWorker {
     fn drop(&mut self) {
         // Call shutdown again for safety (and handle the case of force stop).
@@ -241,14 +258,21 @@ impl ReplicationWorker {
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
-            let raft = merged_engine.get_raft();
-            let kv = merged_engine.get_kv();
+            let merged_store_id = ctx.config.merged_store_id;
+            let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
             let ks_feeds =
                 KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
             keyspaces_feeds.insert(keyspace_id, ks_feeds);
             ks.report_loop = Some(runtime.spawn(async move {
-                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
+                Self::report_regions_loop(
+                    keyspace_id,
+                    merged_store_id,
+                    region_info_accessor,
+                    rep_pd_cli,
+                    interval,
+                )
+                .await;
             }));
         }
         let safepoint_mgr = box_try!(ServiceSafepointManager::new(
@@ -1520,63 +1544,183 @@ impl ReplicationWorker {
             >= self.config.sync_interval.as_millis()
     }
 
+    fn collect_report_regions(
+        keyspace_id: u32,
+        start_enc: &[u8],
+        end_enc: &[u8],
+        region_info_accessor: &RegionInfoAccessor,
+        limit: usize,
+    ) -> ReportRegionsBatch {
+        if limit == 0 {
+            return ReportRegionsBatch {
+                regions: Vec::new(),
+                next_start_key: None,
+                mismatch: None,
+            };
+        }
+
+        // `seek_region` requires a `'static` callback, so collect via a shared buffer.
+        let end_key = end_enc.to_vec();
+        let collected = Arc::new(std::sync::Mutex::new(CollectRegionsState {
+            regions: Vec::with_capacity(limit),
+            last_end_key: None,
+            hit_limit: false,
+            reached_end: false,
+        }));
+        let collected_handle = Arc::clone(&collected);
+        if let Err(err) = region_info_accessor.seek_region(
+            start_enc,
+            Box::new(move |regions| {
+                let mut collected = collected_handle.lock().unwrap();
+                for info in regions {
+                    let region = &info.region;
+                    if !is_region_initialized(region) {
+                        continue;
+                    }
+                    if region.get_start_key() >= end_key.as_slice() {
+                        collected.reached_end = true;
+                        break;
+                    }
+                    collected.last_end_key = Some(region.get_end_key().to_vec());
+                    collected.regions.push(region.clone());
+                    if collected.regions.len() >= limit {
+                        collected.hit_limit = true;
+                        break;
+                    }
+                }
+            }),
+        ) {
+            warn!("report_regions_loop: seek_region failed"; "keyspace" => keyspace_id, "err" => ?err);
+            return ReportRegionsBatch {
+                regions: Vec::new(),
+                next_start_key: None,
+                mismatch: None,
+            };
+        }
+
+        let collected = match Arc::try_unwrap(collected) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
+            Err(arc) => arc.lock().unwrap().clone(),
+        };
+        let mut mismatch = None;
+        let mut report_regions = Vec::with_capacity(collected.regions.len());
+        for mut region in collected.regions {
+            let mut start_key = region.get_start_key();
+            let raw_start = match codec::bytes::decode_bytes(&mut start_key, false) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    if mismatch.is_none() {
+                        mismatch = Some((region.get_id(), None));
+                    }
+                    continue;
+                }
+            };
+            let raw_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start);
+            if raw_keyspace_id != Some(keyspace_id) {
+                if mismatch.is_none() {
+                    mismatch = Some((region.get_id(), raw_keyspace_id));
+                }
+                continue;
+            }
+
+            region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
+            region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+            report_regions.push(region);
+        }
+
+        let mut next_start_key = if collected.hit_limit {
+            collected.last_end_key
+        } else {
+            None
+        };
+        if collected.reached_end {
+            next_start_key = None;
+        }
+        if next_start_key.as_ref().is_some_and(|key| key.is_empty()) {
+            next_start_key = None;
+        }
+
+        ReportRegionsBatch {
+            regions: report_regions,
+            next_start_key,
+            mismatch,
+        }
+    }
+
     async fn report_regions_loop(
         keyspace_id: u32,
-        raft: RfEngine,
-        kv: Engine,
+        merged_store_id: u64,
+        region_info_accessor: RegionInfoAccessor,
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
-        let merged_store_id = raft.get_engine_id();
+        const REPORT_REGIONS_BATCH: usize = 512;
+
         let handle_heartbeat_resp =
             Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
         tikv_util::defer!({
             handle_heartbeat_resp.abort();
         });
 
+        let start_raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let end_raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1);
+        let start_enc = codec::bytes::encode_bytes(&start_raw);
+        let end_enc = codec::bytes::encode_bytes(&end_raw);
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
             let start = Instant::now();
-            let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
-            if keyspace_shards.is_empty() {
-                // keyspace shards not found means the keyspace is removed.
-                return;
-            }
-            for region_id in keyspace_shards.iter().map(|r| *r) {
-                let Some(mut region_local_state) =
-                    rfstore::store::load_last_peer_state(&raft, region_id)
-                else {
-                    // The region may have been merged.
-                    continue;
-                };
-                let tag = ShardTag::from_region(None, region_local_state.get_region());
-                if peer_is_skippable(&region_local_state) {
-                    debug!("{} report_region: skip", tag);
-                    continue;
+            let mut from = start_enc.clone();
+            let mut mismatch = None;
+            while from.as_slice() < end_enc.as_slice() {
+                let batch = Self::collect_report_regions(
+                    keyspace_id,
+                    &from,
+                    &end_enc,
+                    &region_info_accessor,
+                    REPORT_REGIONS_BATCH,
+                );
+                if mismatch.is_none() {
+                    mismatch = batch.mismatch;
                 }
-
-                let mut region = region_local_state.take_region();
-                region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-                region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-                debug!("{} report_region", tag; "region" => ?region);
-
-                let leader = region.get_peers()[0].clone();
-                let mut stats = RegionStat::default();
-                stats.approximate_kv_size = 100 * 1024 * 1024;
-                stats.approximate_keys = 1000000;
-                stats.approximate_size = 100 * 1024 * 1024;
-                let res = rep_pd_cli
-                    .region_heartbeat(1, region, leader, stats, None, None)
-                    .await;
-                if let Err(err) = res {
-                    if kv.get_keyspace_shards(keyspace_id).is_none() {
-                        // The keyspace has been removed.
-                        return;
+                for region in batch.regions {
+                    if region.get_peers().is_empty() {
+                        continue;
                     }
-                    warn!("{} report_region failed: {:?}", tag, err);
-                    continue;
+                    let tag = ShardTag::from_region(None, &region);
+                    debug!("{} report_region", tag; "region" => ?region);
+
+                    let leader = region.get_peers()[0].clone();
+                    let mut stats = RegionStat::default();
+                    stats.approximate_kv_size = 100 * 1024 * 1024;
+                    stats.approximate_keys = 1000000;
+                    stats.approximate_size = 100 * 1024 * 1024;
+                    let res = rep_pd_cli
+                        .region_heartbeat(1, region, leader, stats, None, None)
+                        .await;
+                    if let Err(err) = res {
+                        warn!("{} report_region failed: {:?}", tag, err);
+                    }
                 }
+
+                let Some(next_start_key) = batch.next_start_key else {
+                    break;
+                };
+                if next_start_key.as_slice() <= from.as_slice() {
+                    warn!("report_regions_loop: next_start_key did not advance";
+                        "keyspace" => keyspace_id,
+                        "from" => ?from,
+                        "next" => ?next_start_key);
+                    break;
+                }
+                from = next_start_key;
+            }
+            if let Some((region_id, found_keyspace_id)) = mismatch {
+                warn!("report_regions_loop: skip region with mismatched keyspace";
+                    "keyspace" => keyspace_id,
+                    "region" => region_id,
+                    "found_keyspace" => ?found_keyspace_id);
             }
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
@@ -1867,12 +2011,18 @@ impl ReplicationWorker {
 
         let states = task_service.get_states().marshal();
         let rep_pd_cli = task_service.get_pd_client();
-        let raft = self.merged_engine.get_raft();
-        let kv = self.merged_engine.get_kv();
+        let merged_store_id = self.ctx.config.merged_store_id;
+        let region_info_accessor = self.merged_engine.get_region_info_accessor();
         let interval = self.config.report_region_interval.0;
         let report_loop = self.runtime.spawn(async move {
-            Self::report_regions_loop(keyspace_id, raft.clone(), kv.clone(), rep_pd_cli, interval)
-                .await
+            Self::report_regions_loop(
+                keyspace_id,
+                merged_store_id,
+                region_info_accessor,
+                rep_pd_cli,
+                interval,
+            )
+            .await
         });
         let ks = Keyspace {
             service: task_service,
@@ -2564,6 +2714,9 @@ impl Keyspace {
 
 #[cfg(test)]
 mod tests {
+    use raft::StateRole;
+    use raftstore::RegionInfo;
+
     use super::*;
 
     #[test]
@@ -2606,5 +2759,133 @@ mod tests {
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#
             );
         }
+    }
+
+    fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw.extend_from_slice(suffix);
+        codec::bytes::encode_bytes(&raw)
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Vec<u8> {
+        let mut slice = encoded;
+        codec::bytes::decode_bytes(&mut slice, false).unwrap()
+    }
+
+    fn new_region(region_id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> metapb::Region {
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(1);
+        region.set_peers(vec![peer].into());
+        region
+    }
+
+    #[test]
+    fn test_collect_report_regions_trims_keyspace_prefix() {
+        let keyspace_id = 10;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    3,
+                    encode_keyspace_key(keyspace_id + 1, b"a"),
+                    encode_keyspace_key(keyspace_id + 1, b"b"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            16,
+        );
+        assert!(batch.mismatch.is_none());
+        assert!(batch.next_start_key.is_none());
+        let reported = batch.regions;
+        assert_eq!(reported.len(), 2);
+
+        let mut by_id = std::collections::HashMap::new();
+        for region in reported {
+            by_id.insert(region.get_id(), region);
+        }
+        let region1 = by_id.get(&1).unwrap();
+        assert_eq!(decode_encoded_key(region1.get_start_key()), b"a");
+        assert_eq!(decode_encoded_key(region1.get_end_key()), b"m");
+
+        let region2 = by_id.get(&2).unwrap();
+        assert_eq!(decode_encoded_key(region2.get_start_key()), b"m");
+        assert_eq!(decode_encoded_key(region2.get_end_key()), b"z");
+    }
+
+    #[test]
+    fn test_collect_report_regions_skips_mismatched_keyspace() {
+        let keyspace_id = 10;
+        let overlap_region = RegionInfo::new(
+            new_region(
+                4,
+                encode_keyspace_key(keyspace_id - 1, b"x"),
+                encode_keyspace_key(keyspace_id, b"a"),
+            ),
+            StateRole::Leader,
+            0,
+        );
+        let valid_region = RegionInfo::new(
+            new_region(
+                5,
+                encode_keyspace_key(keyspace_id, b"a"),
+                encode_keyspace_key(keyspace_id, b"b"),
+            ),
+            StateRole::Leader,
+            0,
+        );
+        let accessor =
+            RegionInfoAccessor::new_with_regions_for_test(vec![overlap_region, valid_region]);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            16,
+        );
+        assert_eq!(batch.regions.len(), 1);
+        let region = &batch.regions[0];
+        assert_eq!(region.get_id(), 5);
+        assert_eq!(decode_encoded_key(region.get_start_key()), b"a");
+        assert_eq!(decode_encoded_key(region.get_end_key()), b"b");
+        assert_eq!(batch.mismatch, Some((4, Some(keyspace_id - 1))));
+        assert!(batch.next_start_key.is_none());
     }
 }

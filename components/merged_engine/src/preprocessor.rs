@@ -107,6 +107,10 @@ impl Preprocessor {
         ShardTag::from_region(None, &self.region)
     }
 
+    pub(crate) fn region(&self) -> &metapb::Region {
+        &self.region
+    }
+
     pub(crate) fn as_ref(&mut self) -> PreprocessRef<'_> {
         PreprocessRef {
             region: &mut self.region,
@@ -126,10 +130,13 @@ impl Preprocessor {
         }
     }
 
-    pub(crate) fn sync_region(&mut self) {
+    pub(crate) fn sync_region(&mut self) -> bool {
         if let Some(new_region) = self.preprocessed_region.take() {
+            let changed = self.region != new_region;
             self.region = new_region;
+            return changed;
         }
+        false
     }
 
     pub(crate) fn mut_shard_meta(&mut self) -> Option<&mut ShardMeta> {
