@@ -423,7 +423,7 @@ pub struct MergedEngine {
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
-    coprocessor_host: CoprocessorHost,
+    cop_host: CoprocessorHost,
     region_info_accessor: RegionInfoAccessor,
     meta_packer: Option<MetaPacker>,
     closed: bool,
@@ -488,6 +488,8 @@ impl MergedEngine {
         };
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
+        let mut cop_host = CoprocessorHost::default();
+        let region_info_accessor = RegionInfoAccessor::new(&mut cop_host);
         let mut recover_txn_file_locks_ctx =
             RecoverTxnFileLocksContext::new(merged_store_id, &raft);
         for (region_id, _) in raft.get_region_peer_map() {
@@ -516,6 +518,11 @@ impl MergedEngine {
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
             box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
 
+            cop_host.on_region_changed(
+                processor.region(),
+                RegionChangeEvent::Create,
+                StateRole::Leader,
+            );
             preprocessors.insert(region_id, processor);
         }
         drop(recover_txn_file_locks_ctx);
@@ -562,16 +569,6 @@ impl MergedEngine {
         let delay_destroy_regions =
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
-        let mut coprocessor_host = CoprocessorHost::default();
-        let region_info_accessor = RegionInfoAccessor::new(&mut coprocessor_host);
-        for preprocessor in preprocessors.values() {
-            coprocessor_host.on_region_changed(
-                preprocessor.region(),
-                RegionChangeEvent::Create,
-                StateRole::Leader,
-            );
-        }
-
         let (store_sender, store_receiver) = mpsc::unbounded();
         let (peer_sender, peer_receiver) = mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -590,7 +587,7 @@ impl MergedEngine {
             _store_receiver: store_receiver,
             peer_receiver,
             router,
-            coprocessor_host,
+            cop_host,
             region_info_accessor,
             meta_packer,
             closed: false,
@@ -1531,7 +1528,7 @@ impl MergedEngine {
                 return Ok(SyncRegionResult::Dropped);
             };
             Self::notify_region_change(
-                &self.coprocessor_host,
+                &self.cop_host,
                 preprocessor.region(),
                 RegionChangeEvent::Create,
             );
@@ -1655,9 +1652,9 @@ impl MergedEngine {
             debug!("{} sync_merged_for_regions: skip apply", tag);
             if preprocessor.sync_region() {
                 Self::notify_region_change(
-                    &self.coprocessor_host,
+                    &self.cop_host,
                     preprocessor.region(),
-                    RegionChangeEvent::Update(RegionChangeReason::ChangePeer),
+                    RegionChangeEvent::Update(RegionChangeReason::Other),
                 );
             }
             ctx.skip_apply();
@@ -1703,9 +1700,9 @@ impl MergedEngine {
         }
         if preprocessor.sync_region() {
             Self::notify_region_change(
-                &self.coprocessor_host,
+                &self.cop_host,
                 preprocessor.region(),
-                RegionChangeEvent::Update(RegionChangeReason::ChangePeer),
+                RegionChangeEvent::Update(RegionChangeReason::Other),
             );
         }
 
@@ -1914,12 +1911,12 @@ impl MergedEngine {
             self.remove_shard(region_id);
             if let Some(preprocessor) = self.preprocessors.get(&region_id) {
                 Self::notify_region_change(
-                    &self.coprocessor_host,
+                    &self.cop_host,
                     preprocessor.region(),
                     RegionChangeEvent::Destroy,
                 );
+                self.preprocessors.remove(&region_id);
             }
-            self.preprocessors.remove(&region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();

@@ -130,7 +130,7 @@ impl Preprocessor {
         }
     }
 
-    pub(crate) fn sync_region(&mut self) -> bool {
+    pub(crate) fn sync_region(&mut self) -> bool /* changed */ {
         if let Some(new_region) = self.preprocessed_region.take() {
             let changed = self.region != new_region;
             self.region = new_region;

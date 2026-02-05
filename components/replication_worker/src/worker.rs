@@ -154,20 +154,6 @@ struct PendingWalsBatch {
     appended: bool,
 }
 
-struct ReportRegionsBatch {
-    regions: Vec<metapb::Region>,
-    next_start_key: Option<Vec<u8>>,
-    mismatch: Option<(u64, Option<u32>)>,
-}
-
-#[derive(Clone)]
-struct CollectRegionsState {
-    regions: Vec<metapb::Region>,
-    last_end_key: Option<Vec<u8>>,
-    hit_limit: bool,
-    reached_end: bool,
-}
-
 impl Drop for ReplicationWorker {
     fn drop(&mut self) {
         // Call shutdown again for safety (and handle the case of force stop).
@@ -257,8 +243,8 @@ impl ReplicationWorker {
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
-            let merged_store_id = ctx.config.merged_store_id;
             let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
             let ks_feeds =
@@ -1550,22 +1536,19 @@ impl ReplicationWorker {
         end_enc: &[u8],
         region_info_accessor: &RegionInfoAccessor,
         limit: usize,
-    ) -> ReportRegionsBatch {
+    ) -> CollectRegions {
         if limit == 0 {
-            return ReportRegionsBatch {
-                regions: Vec::new(),
-                next_start_key: None,
-                mismatch: None,
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
             };
         }
 
         // `seek_region` requires a `'static` callback, so collect via a shared buffer.
         let end_key = end_enc.to_vec();
-        let collected = Arc::new(std::sync::Mutex::new(CollectRegionsState {
+        let collected = Arc::new(std::sync::Mutex::new(CollectRegions {
             regions: Vec::with_capacity(limit),
             last_end_key: None,
-            hit_limit: false,
-            reached_end: false,
         }));
         let collected_handle = Arc::clone(&collected);
         if let Err(err) = region_info_accessor.seek_region(
@@ -1578,72 +1561,38 @@ impl ReplicationWorker {
                         continue;
                     }
                     if region.get_start_key() >= end_key.as_slice() {
-                        collected.reached_end = true;
                         break;
                     }
-                    collected.last_end_key = Some(region.get_end_key().to_vec());
-                    collected.regions.push(region.clone());
+
+                    let report_region = metapb::Region {
+                        id: region.get_id(),
+                        start_key: Self::trim_keyspace_prefix(&region.start_key),
+                        end_key: Self::trim_keyspace_prefix(&region.end_key),
+                        region_epoch: region.region_epoch.clone(),
+                        peers: region.peers.clone(),
+                        ..Default::default()
+                    };
+                    collected.regions.push(report_region);
+
                     if collected.regions.len() >= limit {
-                        collected.hit_limit = true;
+                        if !region.end_key.is_empty() {
+                            collected.last_end_key = Some(region.end_key.clone());
+                        }
                         break;
                     }
                 }
             }),
         ) {
             warn!("report_regions_loop: seek_region failed"; "keyspace" => keyspace_id, "err" => ?err);
-            return ReportRegionsBatch {
-                regions: Vec::new(),
-                next_start_key: None,
-                mismatch: None,
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
             };
         }
 
-        let collected = match Arc::try_unwrap(collected) {
+        match Arc::try_unwrap(collected) {
             Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
-            Err(arc) => arc.lock().unwrap().clone(),
-        };
-        let mut mismatch = None;
-        let mut report_regions = Vec::with_capacity(collected.regions.len());
-        for mut region in collected.regions {
-            let mut start_key = region.get_start_key();
-            let raw_start = match codec::bytes::decode_bytes(&mut start_key, false) {
-                Ok(raw) => raw,
-                Err(_) => {
-                    if mismatch.is_none() {
-                        mismatch = Some((region.get_id(), None));
-                    }
-                    continue;
-                }
-            };
-            let raw_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start);
-            if raw_keyspace_id != Some(keyspace_id) {
-                if mismatch.is_none() {
-                    mismatch = Some((region.get_id(), raw_keyspace_id));
-                }
-                continue;
-            }
-
-            region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-            region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-            report_regions.push(region);
-        }
-
-        let mut next_start_key = if collected.hit_limit {
-            collected.last_end_key
-        } else {
-            None
-        };
-        if collected.reached_end {
-            next_start_key = None;
-        }
-        if next_start_key.as_ref().is_some_and(|key| key.is_empty()) {
-            next_start_key = None;
-        }
-
-        ReportRegionsBatch {
-            regions: report_regions,
-            next_start_key,
-            mismatch,
+            Err(arc) => arc.lock().unwrap().clone(), // Should not happen.
         }
     }
 
@@ -1654,7 +1603,7 @@ impl ReplicationWorker {
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
-        const REPORT_REGIONS_BATCH: usize = 512;
+        const REPORT_REGIONS_BATCH: usize = 1024;
 
         let handle_heartbeat_resp =
             Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
@@ -1662,8 +1611,7 @@ impl ReplicationWorker {
             handle_heartbeat_resp.abort();
         });
 
-        let start_raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        let end_raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1);
+        let (start_raw, end_raw) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         let start_enc = codec::bytes::encode_bytes(&start_raw);
         let end_enc = codec::bytes::encode_bytes(&end_raw);
 
@@ -1672,7 +1620,6 @@ impl ReplicationWorker {
         loop {
             let start = Instant::now();
             let mut from = start_enc.clone();
-            let mut mismatch = None;
             while from.as_slice() < end_enc.as_slice() {
                 let batch = Self::collect_report_regions(
                     keyspace_id,
@@ -1681,11 +1628,11 @@ impl ReplicationWorker {
                     &region_info_accessor,
                     REPORT_REGIONS_BATCH,
                 );
-                if mismatch.is_none() {
-                    mismatch = batch.mismatch;
-                }
                 for region in batch.regions {
                     if region.get_peers().is_empty() {
+                        // Redundant check for safety.
+                        // collect_report_regions have filtered out uninitialized regions.
+                        debug_assert!(false);
                         continue;
                     }
                     let tag = ShardTag::from_region(None, &region);
@@ -1704,7 +1651,7 @@ impl ReplicationWorker {
                     }
                 }
 
-                let Some(next_start_key) = batch.next_start_key else {
+                let Some(next_start_key) = batch.last_end_key else {
                     break;
                 };
                 if next_start_key.as_slice() <= from.as_slice() {
@@ -1716,12 +1663,7 @@ impl ReplicationWorker {
                 }
                 from = next_start_key;
             }
-            if let Some((region_id, found_keyspace_id)) = mismatch {
-                warn!("report_regions_loop: skip region with mismatched keyspace";
-                    "keyspace" => keyspace_id,
-                    "region" => region_id,
-                    "found_keyspace" => ?found_keyspace_id);
-            }
+
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
         }
@@ -2339,6 +2281,12 @@ impl ReplicationWorker {
     }
 }
 
+#[derive(Clone)]
+struct CollectRegions {
+    regions: Vec<metapb::Region>,
+    last_end_key: Option<Vec<u8>>,
+}
+
 struct RegisterHandler {
     conn_id: ConnId,
     request_id: RequestId,
@@ -2828,8 +2776,7 @@ mod tests {
             &accessor,
             16,
         );
-        assert!(batch.mismatch.is_none());
-        assert!(batch.next_start_key.is_none());
+        assert!(batch.last_end_key.is_none());
         let reported = batch.regions;
         assert_eq!(reported.len(), 2);
 
@@ -2847,28 +2794,29 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_report_regions_skips_mismatched_keyspace() {
-        let keyspace_id = 10;
-        let overlap_region = RegionInfo::new(
-            new_region(
-                4,
-                encode_keyspace_key(keyspace_id - 1, b"x"),
-                encode_keyspace_key(keyspace_id, b"a"),
+    fn test_collect_report_regions_paginates_with_last_end_key() {
+        let keyspace_id = 11;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
             ),
-            StateRole::Leader,
-            0,
-        );
-        let valid_region = RegionInfo::new(
-            new_region(
-                5,
-                encode_keyspace_key(keyspace_id, b"a"),
-                encode_keyspace_key(keyspace_id, b"b"),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
             ),
-            StateRole::Leader,
-            0,
-        );
-        let accessor =
-            RegionInfoAccessor::new_with_regions_for_test(vec![overlap_region, valid_region]);
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
         let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
         let end_enc =
             codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
@@ -2878,14 +2826,13 @@ mod tests {
             &start_enc,
             &end_enc,
             &accessor,
-            16,
+            1,
         );
         assert_eq!(batch.regions.len(), 1);
-        let region = &batch.regions[0];
-        assert_eq!(region.get_id(), 5);
-        assert_eq!(decode_encoded_key(region.get_start_key()), b"a");
-        assert_eq!(decode_encoded_key(region.get_end_key()), b"b");
-        assert_eq!(batch.mismatch, Some((4, Some(keyspace_id - 1))));
-        assert!(batch.next_start_key.is_none());
+        assert_eq!(batch.regions[0].get_id(), 1);
+        assert_eq!(
+            batch.last_end_key,
+            Some(encode_keyspace_key(keyspace_id, b"m"))
+        );
     }
 }
