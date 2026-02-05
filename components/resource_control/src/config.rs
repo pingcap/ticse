@@ -62,6 +62,13 @@ pub struct Config {
     pub cpu_throttle_additional_allocation_threshold: f64,
     pub cpu_throttle_per_allocation_us: u64,
     pub cpu_throttle_enforce_global_limit: bool,
+    pub cpu_throttle_enable_pd_service_limit: bool,
+    pub cpu_throttle_pd_service_limit_fetch_interval: ReadableDuration,
+    pub cpu_throttle_pd_service_limit_request_timeout: ReadableDuration,
+    pub cpu_throttle_pd_service_limit_ttl: ReadableDuration,
+    pub cpu_throttle_pd_service_limit_consecutive_404: u64,
+    pub cpu_throttle_pd_service_limit_update_threshold: f64,
+    pub cpu_throttle_pd_override_config: bool,
 }
 
 impl Default for Config {
@@ -112,6 +119,13 @@ impl Default for Config {
             cpu_throttle_additional_allocation_threshold: 0.5,
             cpu_throttle_per_allocation_us: 2000,
             cpu_throttle_enforce_global_limit: false,
+            cpu_throttle_enable_pd_service_limit: false,
+            cpu_throttle_pd_service_limit_fetch_interval: ReadableDuration::secs(30),
+            cpu_throttle_pd_service_limit_request_timeout: ReadableDuration::secs(5),
+            cpu_throttle_pd_service_limit_ttl: ReadableDuration::minutes(10),
+            cpu_throttle_pd_service_limit_consecutive_404: 3,
+            cpu_throttle_pd_service_limit_update_threshold: 0.01,
+            cpu_throttle_pd_override_config: true,
         }
     }
 }
@@ -187,6 +201,40 @@ impl Config {
             if self.cpu_throttle_estimated_cpu_per_request_us == 0 {
                 return Err("cpu-throttle-estimated-cpu-per-request-us cannot be 0".into());
             }
+            if self.cpu_throttle_enable_pd_service_limit {
+                if self.cpu_throttle_pd_service_limit_fetch_interval.0 < Duration::from_millis(1)
+                {
+                    return Err(
+                        "cpu-throttle-pd-service-limit-fetch-interval cannot be less than 1 milliseconds"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle_pd_service_limit_request_timeout.0
+                    < Duration::from_millis(1)
+                {
+                    return Err(
+                        "cpu-throttle-pd-service-limit-request-timeout cannot be less than 1 milliseconds"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle_pd_service_limit_ttl.0 < Duration::from_millis(1) {
+                    return Err(
+                        "cpu-throttle-pd-service-limit-ttl cannot be less than 1 milliseconds"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle_pd_service_limit_consecutive_404 == 0 {
+                    return Err(
+                        "cpu-throttle-pd-service-limit-consecutive-404 cannot be 0".into(),
+                    );
+                }
+                if !(0.0..=1.0).contains(&self.cpu_throttle_pd_service_limit_update_threshold) {
+                    return Err(
+                        "cpu-throttle-pd-service-limit-update-threshold must be in range [0.0, 1.0]"
+                            .into(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -228,6 +276,17 @@ impl Config {
             per_allocation_us: self.cpu_throttle_per_allocation_us,
             debug: self.debug,
             enforce_global_limit: self.cpu_throttle_enforce_global_limit,
+            enable_pd_service_limit: self.cpu_throttle_enable_pd_service_limit,
+            pd_service_limit_fetch_interval_ms: self
+                .cpu_throttle_pd_service_limit_fetch_interval
+                .as_millis(),
+            pd_service_limit_request_timeout_ms: self
+                .cpu_throttle_pd_service_limit_request_timeout
+                .as_millis(),
+            pd_service_limit_ttl_ms: self.cpu_throttle_pd_service_limit_ttl.as_millis(),
+            pd_service_limit_consecutive_404: self.cpu_throttle_pd_service_limit_consecutive_404,
+            pd_service_limit_update_threshold: self.cpu_throttle_pd_service_limit_update_threshold,
+            pd_override_config: self.cpu_throttle_pd_override_config,
         }
     }
 }

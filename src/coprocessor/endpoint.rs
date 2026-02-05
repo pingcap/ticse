@@ -694,6 +694,7 @@ impl<E: Engine> Endpoint<E> {
             && matches!(request_type, RequestType::CoprocessorDag)
         {
             let keyspace_id = tracker.req_ctx.context.keyspace_id;
+            limiter.register_keyspace_for_service_limit(keyspace_id);
             let estimated_cpu_us = limiter.get_estimated_cpu_per_request_us(keyspace_id);
             let request_deadline = tracker.req_ctx.deadline.to_std_instant();
             let keyspace_id_str = keyspace_id.to_string();

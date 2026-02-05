@@ -1,0 +1,384 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use dashmap::{DashMap, DashSet};
+use http::StatusCode;
+use pd_client::{keyspace::to_keyspace_name, PdClient};
+use security::RestfulClient;
+use serde::Deserialize;
+use tikv_util::{info, warn};
+use tikv_util::sys::thread::StdThreadBuildWrapper;
+
+use crate::{
+    cpu_config::CpuThrottleConfig,
+    cpu_throttle::CpuThrottleManager,
+    metrics::{
+        SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
+        SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
+    },
+};
+
+#[derive(Debug, Deserialize)]
+struct ServiceLimitResponse {
+    service_limit: f64,
+}
+
+#[derive(Debug)]
+struct NotFoundState {
+    first_seen: Instant,
+    count: u64,
+}
+
+pub struct ServiceLimitFetcher {
+    pd_client: Arc<dyn PdClient>,
+    cpu_throttle_manager: Arc<CpuThrottleManager>,
+    fetch_interval: Duration,
+    request_timeout: Duration,
+    not_found_ttl: Duration,
+    not_found_consecutive: u64,
+    update_threshold: f64,
+    pd_override_config: bool,
+    fallback_endpoints: Vec<String>,
+    config_keyspaces: HashSet<u32>,
+    known_keyspaces: DashSet<u32>,
+    last_quota_us: DashMap<u32, u64>,
+    last_log_at: DashMap<u32, Instant>,
+    not_found_states: DashMap<u32, NotFoundState>,
+    stopped: AtomicBool,
+    sleep_mutex: Mutex<()>,
+    sleep_cond: Condvar,
+    thread_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ServiceLimitFetcher {
+    pub fn start(
+        pd_client: Arc<dyn PdClient>,
+        cpu_throttle_manager: Arc<CpuThrottleManager>,
+        config: CpuThrottleConfig,
+        fallback_endpoints: Vec<String>,
+    ) -> Arc<Self> {
+        let config_keyspaces = CpuThrottleConfig::parse_keyspace_quotas(
+            &config.keyspace_cpu_quotas,
+            config.refill_interval_ms,
+        )
+        .keys()
+        .copied()
+        .collect::<HashSet<_>>();
+
+        let fetcher = Arc::new(ServiceLimitFetcher {
+            pd_client,
+            cpu_throttle_manager,
+            fetch_interval: Duration::from_millis(config.pd_service_limit_fetch_interval_ms.max(1)),
+            request_timeout: Duration::from_millis(
+                config.pd_service_limit_request_timeout_ms.max(1),
+            ),
+            not_found_ttl: Duration::from_millis(config.pd_service_limit_ttl_ms.max(1)),
+            not_found_consecutive: config.pd_service_limit_consecutive_404.max(1),
+            update_threshold: config.pd_service_limit_update_threshold,
+            pd_override_config: config.pd_override_config,
+            fallback_endpoints,
+            config_keyspaces,
+            known_keyspaces: DashSet::new(),
+            last_quota_us: DashMap::new(),
+            last_log_at: DashMap::new(),
+            not_found_states: DashMap::new(),
+            stopped: AtomicBool::new(false),
+            sleep_mutex: Mutex::new(()),
+            sleep_cond: Condvar::new(),
+            thread_handle: Mutex::new(None),
+        });
+
+        for keyspace_id in fetcher.config_keyspaces.iter().copied() {
+            fetcher.known_keyspaces.insert(keyspace_id);
+        }
+
+        let thread_fetcher = fetcher.clone();
+        let handle = std::thread::Builder::new()
+            .name("pd-service-limit-fetcher".to_string())
+            .spawn_wrapper(move || {
+                thread_fetcher.run();
+            })
+            .expect("failed to spawn pd-service-limit-fetcher");
+        *fetcher.thread_handle.lock().unwrap() = Some(handle);
+
+        fetcher
+    }
+
+    pub fn register_keyspace(&self, keyspace_id: u32) {
+        self.known_keyspaces.insert(keyspace_id);
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.sleep_cond.notify_all();
+    }
+
+    pub fn stop_and_join(&self) {
+        self.stop();
+        if let Some(handle) = self.thread_handle.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn run(self: Arc<Self>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+
+            let _timer = SERVICE_LIMIT_FETCH_DURATION.start_timer();
+            let result = runtime.block_on(self.fetch_and_update());
+            match result {
+                Ok(()) => {
+                    SERVICE_LIMIT_FETCH_TOTAL
+                        .with_label_values(&["success"])
+                        .inc();
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64();
+                    SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP.set(ts);
+                }
+                Err(err) => {
+                    SERVICE_LIMIT_FETCH_TOTAL
+                        .with_label_values(&["error"])
+                        .inc();
+                    warn!(
+                        "[ServiceLimitFetcher] fetch failed";
+                        "error" => %err,
+                    );
+                }
+            }
+
+            let guard = self.sleep_mutex.lock().unwrap();
+            let _ = self
+                .sleep_cond
+                .wait_timeout(guard, self.fetch_interval)
+                .unwrap();
+        }
+    }
+
+    async fn fetch_and_update(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let client = match self.build_rest_client() {
+            Some(client) => client,
+            None => {
+                return Err(tikv_util::box_err!(
+                    "no PD endpoints available for service_limit fetch"
+                ));
+            }
+        };
+
+        let mut service_limits = std::collections::HashMap::new();
+
+        let keyspace_ids: Vec<u32> = self.known_keyspaces.iter().map(|v| *v.key()).collect();
+        for keyspace_id in keyspace_ids {
+            if !self.pd_override_config && self.config_keyspaces.contains(&keyspace_id) {
+                continue;
+            }
+
+            let name = match to_keyspace_name(keyspace_id) {
+                Some(name) => name,
+                None => continue,
+            };
+
+            let path = format!(
+                "resource-manager/api/v1/config/keyspace/service-limit/{}",
+                name.as_str()
+            );
+            match client.get_with_status::<ServiceLimitResponse>(&path).await {
+                Ok((status, resp)) => {
+                    if status == StatusCode::NOT_FOUND {
+                        self.on_not_found(keyspace_id);
+                        continue;
+                    }
+                    if !status.is_success() {
+                        warn!(
+                            "[ServiceLimitFetcher] request failed";
+                            "keyspace_id" => keyspace_id,
+                            "status" => ?status,
+                        );
+                        continue;
+                    }
+                    let resp = match resp {
+                        Some(resp) => resp,
+                        None => {
+                            warn!(
+                                "[ServiceLimitFetcher] request failed";
+                                "keyspace_id" => keyspace_id,
+                                "status" => ?status,
+                            );
+                            continue;
+                        }
+                    };
+                    self.not_found_states.remove(&keyspace_id);
+                    let limit = resp.service_limit.max(0.0);
+                    service_limits.insert(keyspace_id, limit);
+                    SERVICE_LIMIT_KEYSPACE_VALUE
+                        .with_label_values(&[&keyspace_id.to_string()])
+                        .set(limit);
+                    let log_interval = Duration::from_secs(60);
+                    let should_log = match self.last_log_at.get(&keyspace_id) {
+                        Some(last) => last.elapsed() >= log_interval,
+                        None => true,
+                    };
+                    if should_log {
+                        self.last_log_at.insert(keyspace_id, Instant::now());
+                        info!(
+                            "[ServiceLimitFetcher] fetched service_limit";
+                            "keyspace_id" => keyspace_id,
+                            "keyspace_name" => name.as_str(),
+                            "service_limit" => limit,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "[ServiceLimitFetcher] request failed";
+                        "keyspace_id" => keyspace_id,
+                        "error" => %err,
+                    );
+                }
+            }
+        }
+
+        self.apply_quotas(service_limits);
+        Ok(())
+    }
+
+    fn build_rest_client(&self) -> Option<RestfulClient> {
+        let mut endpoints = self.pd_client.get_leader_client_urls();
+        if endpoints.is_empty() {
+            endpoints = self.fallback_endpoints.clone();
+        }
+        if endpoints.is_empty() {
+            return None;
+        }
+        let mut client = RestfulClient::new(
+            "service_limit_fetcher",
+            endpoints,
+            self.pd_client.get_security_mgr(),
+        )
+        .ok()?;
+        client.set_retry_timeout(self.request_timeout);
+        Some(client)
+    }
+
+    fn on_not_found(&self, keyspace_id: u32) -> bool {
+        let now = Instant::now();
+        let mut entry = self
+            .not_found_states
+            .entry(keyspace_id)
+            .or_insert(NotFoundState {
+                first_seen: now,
+                count: 0,
+            });
+        entry.count = entry.count.saturating_add(1);
+        let should_remove = entry.count >= self.not_found_consecutive
+            || entry.first_seen.elapsed() >= self.not_found_ttl;
+        drop(entry);
+
+        if should_remove {
+            self.remove_keyspace(keyspace_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_keyspace(&self, keyspace_id: u32) {
+        self.known_keyspaces.remove(&keyspace_id);
+        self.last_quota_us.remove(&keyspace_id);
+        self.last_log_at.remove(&keyspace_id);
+        self.not_found_states.remove(&keyspace_id);
+        self.cpu_throttle_manager.remove_keyspace(keyspace_id);
+
+        let keyspace_id_str = keyspace_id.to_string();
+        let _ = SERVICE_LIMIT_KEYSPACE_VALUE.remove_label_values(&[&keyspace_id_str]);
+        let _ = SERVICE_LIMIT_KEYSPACE_QUOTA_US.remove_label_values(&[&keyspace_id_str]);
+    }
+
+    fn apply_quotas(&self, service_limits: std::collections::HashMap<u32, f64>) {
+        let mut limited_keyspaces = Vec::new();
+        for (keyspace_id, limit) in &service_limits {
+            if *limit > 0.0 {
+                limited_keyspaces.push((*keyspace_id, *limit));
+            }
+        }
+
+        let total_limit: f64 = limited_keyspaces.iter().map(|(_, limit)| *limit).sum();
+        let global_capacity_us = self.cpu_throttle_manager.global_capacity();
+
+        for (keyspace_id, limit) in service_limits {
+            if limit <= 0.0 && (self.pd_override_config || !self.config_keyspaces.contains(&keyspace_id)) {
+                self.cpu_throttle_manager.remove_keyspace(keyspace_id);
+                self.last_quota_us.remove(&keyspace_id);
+                SERVICE_LIMIT_KEYSPACE_QUOTA_US
+                    .with_label_values(&[&keyspace_id.to_string()])
+                    .set(0);
+            }
+        }
+
+        if total_limit <= 0.0 || global_capacity_us == 0 {
+            return;
+        }
+
+        for (keyspace_id, limit) in limited_keyspaces {
+            let ratio = limit / total_limit;
+            let mut quota_us = (global_capacity_us as f64 * ratio) as u64;
+            if quota_us == 0 {
+                quota_us = 1;
+            }
+
+            let should_update = self.should_update_quota(keyspace_id, quota_us);
+            let applied_quota = if should_update {
+                self.cpu_throttle_manager
+                    .update_keyspace_quota(keyspace_id, quota_us);
+                self.last_quota_us.insert(keyspace_id, quota_us);
+                quota_us
+            } else {
+                self.last_quota_us
+                    .get(&keyspace_id)
+                    .map(|v| *v)
+                    .unwrap_or(quota_us)
+            };
+            SERVICE_LIMIT_KEYSPACE_QUOTA_US
+                .with_label_values(&[&keyspace_id.to_string()])
+                .set(clamp_gauge_value(applied_quota));
+        }
+    }
+
+    fn should_update_quota(&self, keyspace_id: u32, new_quota_us: u64) -> bool {
+        if self.update_threshold <= 0.0 {
+            return true;
+        }
+        match self.last_quota_us.get(&keyspace_id) {
+            Some(old_quota) => {
+                let old = *old_quota as f64;
+                let base = old.max(1.0);
+                ((new_quota_us as f64 - old).abs() / base) > self.update_threshold
+            }
+            None => true,
+        }
+    }
+}
+
+
+fn clamp_gauge_value(value: u64) -> i64 {
+    if value > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        value as i64
+    }
+}

@@ -94,6 +94,27 @@ pub struct CpuThrottleConfig {
     /// Recommended: false for hard isolation between keyspaces
     /// Use true only when sum(keyspace_quotas) > global_quota and you want to enforce global limit
     pub enforce_global_limit: bool,
+
+    /// Enable periodic fetch of keyspace service_limit from PD
+    pub enable_pd_service_limit: bool,
+
+    /// PD service_limit fetch interval in milliseconds
+    pub pd_service_limit_fetch_interval_ms: u64,
+
+    /// PD service_limit request timeout in milliseconds
+    pub pd_service_limit_request_timeout_ms: u64,
+
+    /// TTL for handling keyspace 404 responses in milliseconds
+    pub pd_service_limit_ttl_ms: u64,
+
+    /// Consecutive 404 threshold to remove keyspace quota
+    pub pd_service_limit_consecutive_404: u64,
+
+    /// Update threshold for service_limit changes (0.0 - 1.0)
+    pub pd_service_limit_update_threshold: f64,
+
+    /// Whether PD values override config quotas when enabled
+    pub pd_override_config: bool,
 }
 
 impl Default for CpuThrottleConfig {
@@ -119,6 +140,13 @@ impl Default for CpuThrottleConfig {
             per_allocation_us: 4000, // 4ms (satisfies per_allocation >= check_interval * 2)
             debug: false,
             enforce_global_limit: false, // Default to hard isolation via keyspace quotas
+            enable_pd_service_limit: false,
+            pd_service_limit_fetch_interval_ms: 30_000,
+            pd_service_limit_request_timeout_ms: 5_000,
+            pd_service_limit_ttl_ms: 600_000,
+            pd_service_limit_consecutive_404: 3,
+            pd_service_limit_update_threshold: 0.01,
+            pd_override_config: true,
         }
     }
 }

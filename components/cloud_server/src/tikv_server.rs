@@ -322,7 +322,23 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let resource_controller = Self::init_resource_controller(&config);
+
+        let mut causal_ts_provider = None;
+        if config.storage.api_version() == ApiVersion::V2 {
+            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
+                pd_client.clone(),
+                config.causal_ts.renew_interval.0,
+                config.causal_ts.alloc_ahead_buffer.0,
+                config.causal_ts.renew_batch_min_size,
+                config.causal_ts.renew_batch_max_size,
+            ));
+            if let Err(e) = tso {
+                fatal!("Causal timestamp provider initialize failed: {:?}", e);
+            }
+            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
+            info!("Causal timestamp provider startup.");
+        }
+        let mut resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -331,6 +347,39 @@ impl TikvServer {
                 overload_protector_worker.run();
             })
             .unwrap();
+        init_keyspace_manager(pd_client.clone());
+        let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
+        if config.resource_control.get_cpu_throttle_enabled()
+            && config.resource_control.cpu_throttle_enable_pd_service_limit
+        {
+            if let Some(read_limiter) = resource_controller.get_read_limiter() {
+                if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
+                    let fetcher = resource_control::ServiceLimitFetcher::start(
+                        pd_client.clone(),
+                        manager,
+                        config.resource_control.to_cpu_throttle_config(),
+                        config.pd.endpoints.clone(),
+                    );
+                    read_limiter.set_service_limit_fetcher(fetcher.clone());
+                    to_stop.push(Box::new(fetcher));
+                    info!(
+                        "[CPU throttle] PD service_limit fetcher started";
+                        "fetch_interval_ms" => config
+                            .resource_control
+                            .cpu_throttle_pd_service_limit_fetch_interval
+                            .as_millis(),
+                        "override_config" => config.resource_control.cpu_throttle_pd_override_config,
+                    );
+                } else {
+                    warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");
+                }
+            } else {
+                warn!("[CPU throttle] PD service_limit fetcher skipped (read limiter unavailable)");
+            }
+        }
+        // Run check leader in a dedicate thread, because it is time sensitive
+        // and crucial to TiCDC replication lag.
+        let check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
         info!("created tikv server");
         TikvServer {
             config,
@@ -346,7 +395,7 @@ impl TikvServer {
             servers: None,
             region_info_accessor,
             coprocessor_host,
-            to_stop: vec![],
+            to_stop,
             lock_files: vec![],
             concurrency_manager,
             env,
@@ -1743,5 +1792,11 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
             .take()
             .unwrap()
             .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
+impl Stop for Arc<resource_control::ServiceLimitFetcher> {
+    fn stop(self: Box<Self>) {
+        self.stop_and_join();
     }
 }
