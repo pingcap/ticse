@@ -112,17 +112,13 @@ fn spawn_gc_background(
         return None;
     }
 
-    let dfsgc_config_path = if config.dfs_gc_interval_secs > Duration::ZERO {
-        let path = config.base_dir.join("dfsgc.toml");
-        match cluster.write_dfsgc_config(&path) {
-            Ok(()) => Some(path),
-            Err(err) => {
-                warn!("Failed to write dfsgc config"; "error" => ?err);
-                None
-            }
+    let path = config.base_dir.join("dfsgc.toml");
+    let dfsgc_config_path = match cluster.write_dfsgc_config(&path) {
+        Ok(()) => Some(path),
+        Err(err) => {
+            warn!("Failed to write dfsgc config"; "error" => ?err);
+            None
         }
-    } else {
-        None
     };
 
     Some(thread::spawn(move || {
@@ -318,6 +314,8 @@ fn write_worker_report(base_dir: &std::path::Path, report: &str) -> std::io::Res
     std::fs::write(path, report.as_bytes())
 }
 
+// Must be called before spawning any threads.
+// `set_var` is not thread-safe; concurrent env reads cause UB.
 fn init_worker_process_log(config: &StressConfig) -> Result<()> {
     if std::env::var("LOG_FILE").is_err() {
         std::fs::create_dir_all(&config.base_dir)?;
@@ -440,6 +438,56 @@ fn build_batch_keys(
         .collect()
 }
 
+/// Shared write path: pending flush → kv_mutate → refstore write → conditional
+/// sync.
+fn flush_mutate_and_sync(
+    mutations: Vec<Mutation>,
+    client: &mut test_cloud_server::client::ClusterClient,
+    refstore_write: impl FnOnce() -> Result<()>,
+    pending: &PendingTracker,
+    refstore: &RefStore,
+    ops_since_sync: &mut u64,
+    sync_threshold: u64,
+    timings: &mut WriteTimings,
+) -> Result<()> {
+    let t0 = Instant::now();
+    pending.flush();
+    timings.pending_flush += t0.elapsed();
+
+    let t1 = Instant::now();
+    client
+        .kv_mutate(mutations)
+        .with_context(|| "kv_mutate failed")?;
+    timings.kv_write += t1.elapsed();
+
+    let t2 = Instant::now();
+    refstore_write()?;
+    timings.refstore_write += t2.elapsed();
+
+    *ops_since_sync += 1;
+    if *ops_since_sync >= sync_threshold {
+        let t3 = Instant::now();
+        refstore.sync()?;
+        timings.refstore_sync += t3.elapsed();
+
+        let t4 = Instant::now();
+        pending.clear();
+        timings.pending_clear += t4.elapsed();
+
+        *ops_since_sync = 0;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct WriteTimings {
+    pending_flush: Duration,
+    kv_write: Duration,
+    refstore_write: Duration,
+    refstore_sync: Duration,
+    pending_clear: Duration,
+}
+
 fn run_thread(
     thread_id: u32,
     config: &StressConfig,
@@ -459,14 +507,8 @@ fn run_thread(
     let mut put_keys = 0u64;
     let mut delete_keys = 0u64;
     let mut op_time = Duration::ZERO;
-    let mut pending_flush_time = Duration::ZERO;
-    let mut kv_write_time = Duration::ZERO;
-    let mut refstore_write_time = Duration::ZERO;
-    let mut refstore_sync_time = Duration::ZERO;
-    let mut pending_clear_time = Duration::ZERO;
+    let mut timings = WriteTimings::default();
     let mut ops_since_refstore_sync = 0u64;
-
-    // RNG for generating unique values per batch key
     let mut value_rng = StdRng::seed_from_u64(config.workload_seed.wrapping_add(thread_id as u64));
 
     while Instant::now() < stop_at {
@@ -478,16 +520,10 @@ fn run_thread(
                 batch_size,
             } => {
                 let batch_keys = build_batch_keys(&key, batch_size, key_base, key_span);
-
-                // Mark all keys as pending
                 for k in &batch_keys {
                     pending.set(k);
                 }
-                let t0 = Instant::now();
-                pending.flush();
-                pending_flush_time += t0.elapsed();
 
-                // Generate unique values per key
                 let val_size = value.len();
                 let batch_kvs: Vec<_> = batch_keys
                     .iter()
@@ -497,7 +533,6 @@ fn run_thread(
                     })
                     .collect();
 
-                // Build mutations
                 let mutations: Vec<_> = batch_kvs
                     .iter()
                     .map(|(k, v)| {
@@ -509,44 +544,27 @@ fn run_thread(
                     })
                     .collect();
 
-                let t1 = Instant::now();
-                client
-                    .kv_mutate(mutations)
-                    .with_context(|| "kv_mutate put failed")?;
-                kv_write_time += t1.elapsed();
-
-                let t2 = Instant::now();
-                refstore.put_batch(&batch_kvs)?;
-                refstore_write_time += t2.elapsed();
-
-                ops_since_refstore_sync += 1;
-                if ops_since_refstore_sync >= config.ops_per_refstore_sync {
-                    let t3 = Instant::now();
-                    refstore.sync()?;
-                    refstore_sync_time += t3.elapsed();
-
-                    let t4 = Instant::now();
-                    pending.clear();
-                    pending_clear_time += t4.elapsed();
-
-                    ops_since_refstore_sync = 0;
-                }
+                let rs = &refstore;
+                flush_mutate_and_sync(
+                    mutations,
+                    &mut client,
+                    || rs.put_batch(&batch_kvs),
+                    &pending,
+                    &refstore,
+                    &mut ops_since_refstore_sync,
+                    config.ops_per_refstore_sync,
+                    &mut timings,
+                )?;
 
                 put_ops += 1;
                 put_keys += batch_size as u64;
             }
             Operation::Delete { key, batch_size } => {
                 let batch_keys = build_batch_keys(&key, batch_size, key_base, key_span);
-
-                // Mark all keys as pending
                 for k in &batch_keys {
                     pending.set(k);
                 }
-                let t0 = Instant::now();
-                pending.flush();
-                pending_flush_time += t0.elapsed();
 
-                // Build mutations
                 let mutations: Vec<_> = batch_keys
                     .iter()
                     .map(|k| {
@@ -558,28 +576,17 @@ fn run_thread(
                     })
                     .collect();
 
-                let t1 = Instant::now();
-                client
-                    .kv_mutate(mutations)
-                    .with_context(|| "kv_mutate delete failed")?;
-                kv_write_time += t1.elapsed();
-
-                let t2 = Instant::now();
-                refstore.delete_batch(&batch_keys)?;
-                refstore_write_time += t2.elapsed();
-
-                ops_since_refstore_sync += 1;
-                if ops_since_refstore_sync >= config.ops_per_refstore_sync {
-                    let t3 = Instant::now();
-                    refstore.sync()?;
-                    refstore_sync_time += t3.elapsed();
-
-                    let t4 = Instant::now();
-                    pending.clear();
-                    pending_clear_time += t4.elapsed();
-
-                    ops_since_refstore_sync = 0;
-                }
+                let rs = &refstore;
+                flush_mutate_and_sync(
+                    mutations,
+                    &mut client,
+                    || rs.delete_batch(&batch_keys),
+                    &pending,
+                    &refstore,
+                    &mut ops_since_refstore_sync,
+                    config.ops_per_refstore_sync,
+                    &mut timings,
+                )?;
 
                 delete_ops += 1;
                 delete_keys += batch_size as u64;
@@ -592,11 +599,11 @@ fn run_thread(
     if ops_since_refstore_sync > 0 {
         let t3 = Instant::now();
         refstore.sync()?;
-        refstore_sync_time += t3.elapsed();
+        timings.refstore_sync += t3.elapsed();
 
         let t4 = Instant::now();
         pending.clear();
-        pending_clear_time += t4.elapsed();
+        timings.pending_clear += t4.elapsed();
     }
 
     Ok(ThreadReport {
@@ -607,10 +614,10 @@ fn run_thread(
         put_keys,
         delete_keys,
         op_time,
-        pending_flush_time,
-        kv_write_time,
-        refstore_write_time,
-        refstore_sync_time,
-        pending_clear_time,
+        pending_flush_time: timings.pending_flush,
+        kv_write_time: timings.kv_write,
+        refstore_write_time: timings.refstore_write,
+        refstore_sync_time: timings.refstore_sync,
+        pending_clear_time: timings.pending_clear,
     })
 }

@@ -41,6 +41,8 @@ fn is_worker_process() -> bool {
     std::env::var(WORKER_ENV_VAR).is_ok()
 }
 
+// Must be called before spawning any threads.
+// `set_var` is not thread-safe; concurrent env reads cause UB.
 fn init_control_process_log(config: &StressConfig) -> Result<()> {
     if std::env::var("LOG_FILE").is_err() {
         fs::create_dir_all(&config.base_dir)?;

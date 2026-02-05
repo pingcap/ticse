@@ -192,59 +192,53 @@ impl StressConfig {
                 continue;
             }
             if let Some((key, value)) = arg.split_once('=') {
+                let parse_u64 = |v: &str, name: &str| -> u64 {
+                    v.parse::<u64>()
+                        .unwrap_or_else(|_| panic!("invalid value for --{}: {}", name, v))
+                };
+                let parse_u32 = |v: &str, name: &str| -> u32 {
+                    v.parse::<u32>()
+                        .unwrap_or_else(|_| panic!("invalid value for --{}: {}", name, v))
+                };
+                let parse_usize = |v: &str, name: &str| -> usize {
+                    v.parse::<usize>()
+                        .unwrap_or_else(|_| panic!("invalid value for --{}: {}", name, v))
+                };
                 match key {
                     "duration" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.duration_secs = Duration::from_secs(secs);
-                        }
+                        config.duration_secs = Duration::from_secs(parse_u64(value, key));
                     }
                     "threads" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.threads = n;
-                        }
+                        config.threads = parse_u32(value, key);
                     }
                     "key_range" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.key_range = n;
-                        }
+                        config.key_range = parse_u64(value, key);
                     }
                     "value_size" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.value_size_bytes = n;
-                        }
+                        config.value_size_bytes = parse_usize(value, key);
                     }
                     "ops_per_refstore_sync" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.ops_per_refstore_sync = n;
-                        }
+                        config.ops_per_refstore_sync = parse_u64(value, key);
                     }
                     "write_batch_min" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.write_batch_min = n;
-                        }
+                        config.write_batch_min = parse_usize(value, key);
                     }
                     "write_batch_max" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.write_batch_max = n;
-                        }
+                        config.write_batch_max = parse_usize(value, key);
                     }
                     "min_blackbox_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.min_blackbox_interval_secs = Duration::from_secs(secs);
-                        }
+                        config.min_blackbox_interval_secs =
+                            Duration::from_secs(parse_u64(value, key));
                     }
                     "max_blackbox_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.max_blackbox_interval_secs = Duration::from_secs(secs);
-                        }
+                        config.max_blackbox_interval_secs =
+                            Duration::from_secs(parse_u64(value, key));
                     }
                     "base_dir" => {
                         config.base_dir = PathBuf::from(value);
                     }
                     "init_seed" => {
-                        if let Ok(s) = value.parse::<u64>() {
-                            config.init_seed = Some(s);
-                        }
+                        config.init_seed = Some(parse_u64(value, key));
                     }
                     // Internal: passed from control to worker, not user-facing.
                     "workload_seed" => {
@@ -253,35 +247,26 @@ impl StressConfig {
                                 "--workload_seed is an internal argument, do not pass it directly"
                             );
                         }
-                        if let Ok(s) = value.parse::<u64>() {
-                            config.workload_seed = s;
-                        }
+                        config.workload_seed = parse_u64(value, key);
                     }
                     "dfs_gc_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.dfs_gc_interval_secs = Duration::from_secs(secs);
-                        }
+                        config.dfs_gc_interval_secs = Duration::from_secs(parse_u64(value, key));
                     }
                     "local_file_gc_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.local_file_gc_interval_secs = Duration::from_secs(secs);
-                        }
+                        config.local_file_gc_interval_secs =
+                            Duration::from_secs(parse_u64(value, key));
                     }
                     "local_file_gc_timeout" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.local_file_gc_timeout_secs = Duration::from_secs(secs);
-                        }
+                        config.local_file_gc_timeout_secs =
+                            Duration::from_secs(parse_u64(value, key));
                     }
                     "dfs_gc_start_time_safe_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.dfs_gc_start_time_safe_interval_secs = Duration::from_secs(secs);
-                        }
+                        config.dfs_gc_start_time_safe_interval_secs =
+                            Duration::from_secs(parse_u64(value, key));
                     }
                     "dfs_gc_lifetime" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.dfs_gc_lifetime_secs =
-                                (secs > 0).then(|| Duration::from_secs(secs));
-                        }
+                        let secs = parse_u64(value, key);
+                        config.dfs_gc_lifetime_secs = (secs > 0).then(|| Duration::from_secs(secs));
                     }
                     _ => {
                         panic!("unknown stress test argument: --{}={}", key, value);

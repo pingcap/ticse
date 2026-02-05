@@ -195,6 +195,7 @@ impl StressCluster {
         let (oss, dfs_config) = self.start_object_store()?;
         let cluster = self.build_cluster(pd_wrapper, dfs_config);
 
+        // Wait for recovered regions to heartbeat to PD.
         std::thread::sleep(std::time::Duration::from_secs(1));
         cluster.wait_pd_region_min_count(1);
 
