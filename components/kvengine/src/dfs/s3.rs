@@ -64,6 +64,14 @@ pub const OSS_STORAGE_CLASS_STANDARD: &str = "Standard";
 pub const OSS_STORAGE_CLASS_IA: &str = "IA";
 pub const OSS_STORAGE_CLASS_ARCHIVE: &str = "Archive";
 
+// Tencent COS storage classes for multi-availability zone buckets.
+// ref: https://www.tencentcloud.com/zh/document/product/436/30925
+pub const COS_STORAGE_CLASS_DEFAULT: &str = COS_STORAGE_CLASS_STANDARD;
+pub const COS_STORAGE_CLASS_STANDARD: &str = "MAZ_STANDARD";
+pub const COS_STORAGE_CLASS_STANDARD_IA: &str = "MAZ_STANDARD_IA";
+pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
+pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
+
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
@@ -80,10 +88,10 @@ pub enum StorageClass {
 impl StorageClass {
     fn from_str(s: &str) -> Self {
         match s.to_ascii_uppercase().as_str() {
-            "STANDARD" => Self::Standard,
-            "STANDARD_IA" | "IA" => Self::InfrequentAccess,
-            "GLACIER_IR" | "ARCHIVE" => Self::GlacierInstantRetrieval,
-            "INTELLIGENT_TIERING" => Self::IntelligentTiering,
+            "STANDARD" | "MAZ_STANDARD" => Self::Standard,
+            "STANDARD_IA" | "IA" | "MAZ_STANDARD_IA" => Self::InfrequentAccess,
+            "GLACIER_IR" | "ARCHIVE" | "MAZ_ARCHIVE" => Self::GlacierInstantRetrieval,
+            "INTELLIGENT_TIERING" | "MAZ_INTELLIGENT_TIERING" => Self::IntelligentTiering,
             _ => Self::Default,
         }
     }
@@ -94,6 +102,7 @@ impl StorageClass {
 pub enum CloudProvider {
     Aws,
     Aliyun,
+    Tencentcloud,
     Unknown,
 }
 
@@ -105,6 +114,8 @@ impl CloudProvider {
             CloudProvider::Aws
         } else if lower.contains(aliyun::DOMAIN_STRING) {
             CloudProvider::Aliyun
+        } else if lower.contains(tencentcloud::DOMAIN_STRING) {
+            CloudProvider::Tencentcloud
         } else {
             CloudProvider::Unknown
         }
@@ -115,6 +126,7 @@ impl CloudProvider {
         match self {
             CloudProvider::Aws => "x-amz-",
             CloudProvider::Aliyun => "x-oss-",
+            CloudProvider::Tencentcloud => "x-cos-",
             _ => "x-amz-",
         }
     }
@@ -150,6 +162,13 @@ impl CloudProvider {
                 StorageClass::InfrequentAccess => OSS_STORAGE_CLASS_IA,
                 StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
                 StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
+            },
+            CloudProvider::Tencentcloud => match storage_class {
+                StorageClass::Standard => COS_STORAGE_CLASS_STANDARD,
+                StorageClass::InfrequentAccess => COS_STORAGE_CLASS_STANDARD_IA,
+                StorageClass::GlacierInstantRetrieval => COS_STORAGE_CLASS_ARCHIVE,
+                StorageClass::IntelligentTiering => COS_STORAGE_CLASS_INTELLIGENT_TIERING,
+                StorageClass::Default => COS_STORAGE_CLASS_DEFAULT,
             },
             _ => match storage_class {
                 StorageClass::Standard => STORAGE_CLASS_STANDARD,
@@ -277,12 +296,16 @@ impl S3FsCore {
         http_connector.set_connect_timeout(Some(options.conn_timeout.0));
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
+            http_connector.enforce_http(false);
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
                     let ali_provider = aliyun::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(ali_provider, http_client)
+                } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
+                    let tc_provider = tencentcloud::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(tc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -295,6 +318,9 @@ impl S3FsCore {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
                     let ali_provider = aliyun::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(ali_provider, http_client)
+                } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
+                    let tc_provider = tencentcloud::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(tc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -372,6 +398,10 @@ impl S3FsCore {
 
     fn is_on_aliyun(&self) -> bool {
         self.provider == CloudProvider::Aliyun
+    }
+
+    fn is_on_tencentcloud(&self) -> bool {
+        self.provider == CloudProvider::Tencentcloud
     }
 
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
@@ -987,7 +1017,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() {
+                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1146,8 +1176,8 @@ impl S3FsCore {
     ///
     /// `target_tags`: replace tags if some, otherwise copy from source.
     ///
-    /// `target_storage_class`: copy to another storage class if some. Note than
-    /// only AWS S3 support storage class.
+    /// `target_storage_class`: copy to another storage class if some. Note that
+    /// only AWS S3 / OSS / COS support storage class.
     async fn copy_object(
         &self,
         source_key: &str,
@@ -1174,7 +1204,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() {
+                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1433,14 +1463,15 @@ impl Dfs for S3Fs {
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-        // Only AWS supports storage class.
-        let target_storage_class = if self.is_on_aws() || self.is_on_aliyun() {
-            let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
-            (new_storage_class != self.storage_class_str(StorageClass::Default))
-                .then_some(new_storage_class)
-        } else {
-            None
-        };
+        // Only AWS / OSS / COS supports storage class.
+        let target_storage_class =
+            if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
+                let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
+                (new_storage_class != self.storage_class_str(StorageClass::Default))
+                    .then_some(new_storage_class)
+            } else {
+                None
+            };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
         let _ = self
@@ -1456,9 +1487,9 @@ impl Dfs for S3Fs {
     /// Permanently remove the file on S3.
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-        if self.is_on_aws() || self.is_on_aliyun() {
+        if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS or alibaba cloud",
+                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud",
                 file_id
             )));
         }
