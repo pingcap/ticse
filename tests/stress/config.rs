@@ -99,6 +99,44 @@ impl StressConfig {
         self.min_blackbox_interval > Duration::ZERO || self.max_blackbox_interval > Duration::ZERO
     }
 
+    /// Auto-adjust blackbox intervals to fit within duration.
+    /// Blackbox needs duration > MIN_BLACKBOX_DURATION_SECS to allow at
+    /// least one crash cycle. When duration is long enough but intervals
+    /// exceed it, clamp them down.
+    pub fn auto_adjust_blackbox(&mut self) {
+        if !self.blackbox_enabled() {
+            return;
+        }
+        // Blackbox requires min_blackbox_interval >= 3s and
+        // max_blackbox_interval < duration, so duration must be > 3s.
+        const MIN_BLACKBOX_DURATION_SECS: u64 = 4;
+        if self.duration < Duration::from_secs(MIN_BLACKBOX_DURATION_SECS) {
+            eprintln!(
+                "warning: duration {}s too short for blackbox (need >= {}s), disabling blackbox",
+                self.duration.as_secs(),
+                MIN_BLACKBOX_DURATION_SECS
+            );
+            self.min_blackbox_interval = Duration::ZERO;
+            self.max_blackbox_interval = Duration::ZERO;
+            return;
+        }
+        // Clamp max to fit within duration.
+        let max_allowed = self.duration - Duration::from_secs(1);
+        if self.max_blackbox_interval > max_allowed {
+            eprintln!(
+                "warning: clamping max_blackbox_interval from {}s to {}s (must be < duration {}s)",
+                self.max_blackbox_interval.as_secs(),
+                max_allowed.as_secs(),
+                self.duration.as_secs()
+            );
+            self.max_blackbox_interval = max_allowed;
+        }
+        // Clamp min to not exceed max.
+        if self.min_blackbox_interval > self.max_blackbox_interval {
+            self.min_blackbox_interval = self.max_blackbox_interval;
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.threads == 0 {
             anyhow::bail!("threads must be >= 1");
@@ -131,6 +169,9 @@ impl StressConfig {
         }
         // When blackbox is enabled, enforce minimum intervals to ensure
         // cluster has time to initialize and create at least one region.
+        // Blackbox requires duration > MIN_CRASH_INTERVAL_SECS because
+        // max_blackbox_interval must be >= min (>= MIN_CRASH_INTERVAL_SECS)
+        // and max_blackbox_interval must be < duration.
         const MIN_CRASH_INTERVAL_SECS: u64 = 3;
         if self.blackbox_enabled() {
             if self.min_blackbox_interval < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {

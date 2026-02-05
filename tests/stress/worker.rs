@@ -365,7 +365,11 @@ fn worker_main(config: StressConfig) -> Result<()> {
     std::fs::create_dir_all(config.refstore_dir())?;
 
     let mut cluster = StressCluster::new(&config)?;
-    cluster.start()?;
+    if cluster.has_existing_data() {
+        cluster.start_for_restart()?;
+    } else {
+        cluster.start()?;
+    }
 
     let refstore = RefStore::open(&config.refstore_dir())?;
     let stop_at = Instant::now() + config.duration;

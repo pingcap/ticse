@@ -56,16 +56,16 @@ impl Clone for StressCluster {
     }
 }
 
-// Safety: ServerCluster is !Send/!Sync solely because trait objects in
-// TikvServer (Box<dyn Stop>) and ServerCluster (Box<dyn FnMut>) lack
-// `+ Send` bounds. The concrete types are all thread-safe.
+// Why: The GC background thread needs to own a StressCluster (Send) and
+// worker threads share &StressCluster via Arc (Sync). ServerCluster is
+// !Send/!Sync only because Box<dyn Stop> and Box<dyn FnMut> lack `+ Send`
+// bounds. Adding bounds requires changing test_cloud_server, which is out
+// of scope for stress tests.
 //
-// Send (safe to move across threads):
-// - `before_run_server` is always None; `Stop` impls are worker handles.
-// - No Rc, thread-local, or thread-affine state.
-//
-// Sync (safe to share via &T across threads):
-// - All cross-thread access goes through Arc<Mutex<..>> (see fields above), so
+// Safety:
+// - Send: `before_run_server` is always None; `Stop` impls are worker handles.
+//   No Rc, thread-local, or thread-affine state.
+// - Sync: all cross-thread access goes through Arc<Mutex<..>>, so
 //   &StressCluster never gives unsynchronized access to ServerCluster.
 unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
@@ -154,6 +154,16 @@ impl StressCluster {
             oss: Arc::new(Mutex::new(None)),
             config: config.clone(),
         })
+    }
+
+    /// Check if the cluster directory already has raft data from a previous
+    /// run.
+    pub fn has_existing_data(&self) -> bool {
+        let raft_dir = self.config.cluster_dir().join("raft");
+        raft_dir.exists()
+            && fs::read_dir(&raft_dir)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
     }
 
     pub fn start(&mut self) -> Result<()> {

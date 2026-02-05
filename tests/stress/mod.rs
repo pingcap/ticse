@@ -220,6 +220,20 @@ fn run_no_fault(config: &StressConfig) -> Result<RunReport> {
     })
 }
 
+/// Remove stale LOCK files so the next process can acquire fresh locks.
+///
+/// After validate_once, the control process's cluster.stop() may not fully
+/// release rfengine's flock because RfEngine uses Arc<RfEngineCore> — if any
+/// cloned Arc outlives stop(), the inner LockFile isn't dropped and the flock
+/// stays held. Deleting the LOCK file forces the next open to create a new
+/// inode, bypassing the stale flock on the old inode.
+fn remove_stale_lock_files(config: &StressConfig) {
+    let cluster_dir = config.cluster_dir();
+    for name in &["LOCK", "raft/LOCK"] {
+        let _ = fs::remove_file(cluster_dir.join(name));
+    }
+}
+
 fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
     let mut rng = StdRng::seed_from_u64(config.init_seed.unwrap_or(0));
     let start = Instant::now();
@@ -232,6 +246,7 @@ fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
         iterations += 1;
         info!("starting iteration"; "iteration" => iterations);
 
+        remove_stale_lock_files(config);
         let mut worker = spawn_worker(config)?;
 
         let remaining = stop_at.saturating_duration_since(Instant::now());
@@ -312,7 +327,7 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
     content.push_str(&format!("  key_range: {}\n", config.key_range));
     content.push_str(&format!("  value_size: {}\n", config.value_size));
     let crashes = if config.blackbox_enabled() {
-        report.iterations
+        report.iterations.saturating_sub(1)
     } else {
         0
     };
@@ -321,7 +336,7 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
         report.iterations, crashes
     ));
     if let Some(ref validation) = report.last_validation {
-        content.push_str("  validation:\n");
+        content.push_str("  last_validation:\n");
         content.push_str(&format!("    keys_checked: {}\n", validation.checked));
         content.push_str(&format!(
             "    extra_keys_checked: {}\n",
@@ -363,6 +378,7 @@ fn main() {
     if config.workload_seed == 0 {
         config.workload_seed = config.init_seed.unwrap_or(0);
     }
+    config.auto_adjust_blackbox();
     config
         .validate()
         .expect("invalid stress test configuration");
