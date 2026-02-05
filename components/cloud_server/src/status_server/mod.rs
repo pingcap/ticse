@@ -85,7 +85,7 @@ use tikv_util::{
     logger::set_log_level,
     metrics::{dump, dump_to},
     store::find_peer,
-    sys::thread::ThreadBuildWrapper,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };

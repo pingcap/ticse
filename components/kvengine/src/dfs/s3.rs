@@ -1584,7 +1584,7 @@ impl Dfs for S3Fs {
         let key = self.file_key(file_id, opts.file_type);
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
         let mut retry_cnt = 0;
-        let file_type = self.get_file_type_from_key(&key);
+        let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
