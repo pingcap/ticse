@@ -372,6 +372,27 @@ impl tikv_util::worker::Runnable for TestPdRunner {
     }
 }
 
+fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
+    let region_id = fsm.peer.region().get_id();
+    let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
+
+    let mut cs = kvengine::new_change_set(region_id, ver);
+    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
+    cs.set_property_value(vec![1, 2, 3]);
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_region_id(region_id);
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    req.mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    req.mut_header().set_term(fsm.peer.term());
+
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+    req.set_custom_request(custom_builder.build());
+    req
+}
+
 #[test]
 fn test_half_split_region() {
     test_util::init_log_for_test();
@@ -472,6 +493,57 @@ fn test_half_split_region() {
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 1, "expected a scheduled task");
     }
+}
+
+#[test]
+fn test_serialize_encryption_meta_proposals() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+
+    let req1 = build_encryption_meta_change_request(&fsm);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req1, TraceContext::default(), Callback::None, None);
+
+    let pending_idx = fsm.peer.pending_encryption_meta_change.unwrap();
+
+    let req2 = build_encryption_meta_change_request(&fsm);
+    let cb = Callback::write(Box::new(move |resp| {
+        let err = resp.response.get_header().get_error();
+        assert!(
+            !err.get_message().is_empty(),
+            "expected an error, got {:?}",
+            err
+        );
+        assert!(
+            err.get_message().contains("pending encryption meta change"),
+            "unexpected error: {}",
+            err.get_message()
+        );
+    }));
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req2, TraceContext::default(), cb, None);
+
+    // Simulate apply catching up to the pending encryption meta log.
+    fsm.peer.raft_group.raft.raft_log.commit_to(pending_idx);
+    let apply_state = RaftApplyState::new(pending_idx, fsm.peer.term());
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: Default::default(),
+        apply_state,
+        metrics: Default::default(),
+        bucket_stat: None,
+    };
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+    assert!(fsm.peer.pending_encryption_meta_change.is_none());
+
+    // After apply catches up, it should allow proposing again.
+    let req3 = build_encryption_meta_change_request(&fsm);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req3, TraceContext::default(), Callback::None, None);
+    assert!(fsm.peer.pending_encryption_meta_change.is_some());
 }
 
 #[test]
