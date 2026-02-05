@@ -2548,12 +2548,27 @@ impl CloudColumnarReaders {
         start_ts: u64,
         err: &crate::Error,
     ) {
-        let ranges_preview = table_ctx
-            .ranges
-            .iter()
-            .take(5)
-            .map(|r| (LogValue::key(r.get_low()), LogValue::key(r.get_high())))
-            .collect::<Vec<_>>();
+        struct FtsQueryInfoRedacted<'a>(&'a tipb::FtsQueryInfo);
+
+        impl std::fmt::Debug for FtsQueryInfoRedacted<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                let info = self.0;
+                f.debug_struct("FtsQueryInfoRedacted")
+                    .field("query_type", &info.get_query_type())
+                    .field(
+                        "index_id",
+                        &info.has_index_id().then_some(info.get_index_id()),
+                    )
+                    .field("top_k", &info.get_top_k())
+                    .field("tokenizer", &info.get_query_tokenizer())
+                    .field("column_names", &info.get_column_names())
+                    .field("query_text_len", &info.get_query_text().len())
+                    .field("query_func", &info.get_query_func())
+                    .field("match_expr", &info.get_match_expr())
+                    .finish()
+            }
+        }
+
         let columns_summary = columns
             .iter()
             .map(|c| (c.get_column_id(), c.get_tp(), c.get_pk_handle()))
@@ -2574,13 +2589,12 @@ impl CloudColumnarReaders {
                 vec_f32_len,
             )
         });
-        let fts_query_info = fts_query.as_ref().map(|q| q.info());
+        let fts_query_info = fts_query.as_ref().map(|q| FtsQueryInfoRedacted(q.info()));
         error!(
-            "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} ranges_preview={:?} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
+            "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
             tag,
             table_ctx.table_id,
             table_ctx.ranges.len(),
-            ranges_preview,
             start_ts,
             scan_ctx,
             columns.len(),
