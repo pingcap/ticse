@@ -20,6 +20,7 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
+use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use tidb_query_datatype::{
     FieldTypeFlag,
@@ -33,7 +34,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
     mpsc,
-    time::Instant,
+    time::{Instant, duration_to_sec},
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
@@ -448,6 +449,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -480,6 +483,8 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -503,6 +508,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -1179,6 +1186,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         };
 
         let mut rows = vec![];
@@ -2218,6 +2227,8 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
+    next_time: LocalHistogram,
+    seek_time: LocalHistogram,
 }
 
 impl Iterator {
@@ -2259,7 +2270,7 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.next.start_coarse_timer();
+        let timer = Instant::now();
 
         if self.all_versions
             && self.valid()
@@ -2271,6 +2282,9 @@ impl Iterator {
         }
         next!(self.inner).await;
         self.parse_item().await;
+
+        self.next_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     fn update_item(&mut self) {
@@ -2305,7 +2319,7 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_coarse_timer();
+        let timer = Instant::now();
 
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
@@ -2313,6 +2327,9 @@ impl Iterator {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
         self.parse_item().await;
+
+        self.seek_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
@@ -2321,7 +2338,7 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
-        let _t = ENGINE_SEEK_DURATION.seek.start_coarse_timer();
+        let timer = Instant::now();
 
         self.inner.rewind().await;
         if self.inner.valid() {
@@ -2337,6 +2354,9 @@ impl Iterator {
             }
         }
         self.parse_item().await;
+
+        self.seek_time
+            .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -2516,6 +2536,70 @@ impl CloudColumnarReaders {
             read_limit: None,
             finished: false,
         })
+    }
+
+    fn log_error_with_ctx(
+        tag: ShardTag,
+        table_ctx: &TableCtx,
+        scan_ctx: &TableScanCtx,
+        columns: &Arc<Vec<ColumnInfo>>,
+        ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
+        fts_query: &Option<clara_fts::Query>,
+        start_ts: u64,
+        err: &crate::Error,
+    ) {
+        struct FtsQueryInfoRedacted<'a>(&'a tipb::FtsQueryInfo);
+
+        impl std::fmt::Debug for FtsQueryInfoRedacted<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                let info = self.0;
+                f.debug_struct("FtsQueryInfoRedacted")
+                    .field("query_type", &info.get_query_type())
+                    .field("index_id", &info.get_index_id())
+                    .field("top_k", &info.get_top_k())
+                    .field("tokenizer", &info.get_query_tokenizer())
+                    .field("column_names", &info.get_column_names())
+                    .field("query_text_len", &info.get_query_text().len())
+                    .field("query_func", &info.get_query_func())
+                    .field("match_expr", &info.get_match_expr())
+                    .finish()
+            }
+        }
+
+        let columns_summary = columns
+            .iter()
+            .map(|c| (c.get_column_id(), c.get_tp(), c.get_pk_handle()))
+            .collect::<Vec<_>>();
+        let ann_summary = ann_query.as_ref().map(|q| {
+            let vec_bytes_len = q.get_ref_vec_f32().len();
+            let vec_f32_len = q
+                .get_ref_vec_f32()
+                .read_vector_float32()
+                .ok()
+                .map(|v| v.as_ref().len());
+            let vec_col_id = get_ann_vec_col_id(q.as_ref()).ok();
+            (
+                q.get_index_id(),
+                q.get_top_k(),
+                vec_col_id,
+                vec_bytes_len,
+                vec_f32_len,
+            )
+        });
+        let fts_query_info = fts_query.as_ref().map(|q| FtsQueryInfoRedacted(q.info()));
+        error!(
+            "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
+            tag,
+            table_ctx.table_id,
+            table_ctx.ranges.len(),
+            start_ts,
+            scan_ctx,
+            columns.len(),
+            columns_summary,
+            ann_summary,
+            fts_query_info,
+            err
+        );
     }
 
     fn need_concurrency(&self) -> bool {
@@ -2748,6 +2832,16 @@ impl CloudColumnarReaders {
         ) {
             Ok(reader) => reader,
             Err(err) => {
+                Self::log_error_with_ctx(
+                    snap_access.get_tag(),
+                    &table_ctx,
+                    scan_ctx,
+                    columns,
+                    ann_query,
+                    fts_query,
+                    start_ts,
+                    &err,
+                );
                 let err = crate::Error::from(crate::table::Error::Other(err.to_string()));
                 let _ = tx.send(ReadResult::Error(err));
                 return false;
@@ -2789,8 +2883,46 @@ impl CloudColumnarReaders {
                 return Ok(0);
             }
             let table_ctx = self.tables.remove(0);
-            self.reader = Some(
-                CloudColumnarReader::new(
+            let reader = match CloudColumnarReader::new(
+                self.runtime.clone(),
+                self.snap_access.clone(),
+                self.ia_ctx.clone(),
+                table_ctx.table_id,
+                table_ctx.ranges.clone(),
+                &self.columns,
+                &self.scan_ctx,
+                self.ann_query.clone(),
+                self.fts_query.clone(),
+                self.start_ts,
+            ) {
+                Ok(reader) => reader,
+                Err(err) => {
+                    Self::log_error_with_ctx(
+                        self.snap_access.get_tag(),
+                        &table_ctx,
+                        &self.scan_ctx,
+                        &self.columns,
+                        &self.ann_query,
+                        &self.fts_query,
+                        self.start_ts,
+                        &err,
+                    );
+                    return Err(crate::Error::from(crate::table::Error::Other(
+                        err.to_string(),
+                    )));
+                }
+            };
+            self.reader = Some(reader);
+        }
+
+        loop {
+            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
+            if read_count == 0 {
+                if self.tables.is_empty() {
+                    return Ok(0);
+                }
+                let table_ctx = self.tables.remove(0);
+                let reader = match CloudColumnarReader::new(
                     self.runtime.clone(),
                     self.snap_access.clone(),
                     self.ia_ctx.clone(),
@@ -2801,33 +2933,25 @@ impl CloudColumnarReaders {
                     self.ann_query.clone(),
                     self.fts_query.clone(),
                     self.start_ts,
-                )
-                .map_err(|e| crate::table::Error::Other(e.to_string()))?,
-            );
-        }
-
-        loop {
-            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
-            if read_count == 0 {
-                if self.tables.is_empty() {
-                    return Ok(0);
-                }
-                let table_ctx = self.tables.remove(0);
-                self.reader = Some(
-                    CloudColumnarReader::new(
-                        self.runtime.clone(),
-                        self.snap_access.clone(),
-                        self.ia_ctx.clone(),
-                        table_ctx.table_id,
-                        table_ctx.ranges.clone(),
-                        &self.columns,
-                        &self.scan_ctx,
-                        self.ann_query.clone(),
-                        self.fts_query.clone(),
-                        self.start_ts,
-                    )
-                    .map_err(|e| crate::table::Error::Other(e.to_string()))?,
-                );
+                ) {
+                    Ok(reader) => reader,
+                    Err(err) => {
+                        Self::log_error_with_ctx(
+                            self.snap_access.get_tag(),
+                            &table_ctx,
+                            &self.scan_ctx,
+                            &self.columns,
+                            &self.ann_query,
+                            &self.fts_query,
+                            self.start_ts,
+                            &err,
+                        );
+                        return Err(crate::Error::from(crate::table::Error::Other(
+                            err.to_string(),
+                        )));
+                    }
+                };
+                self.reader = Some(reader);
                 continue;
             }
             return Ok(read_count);

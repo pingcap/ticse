@@ -861,6 +861,13 @@ Why:
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
   - `pending_columnar_l0_ids` marks columnar L0s that are explicitly not covered (mainly after merge).
+- L2 DedicatedFile `snap_version`: a monotonic ordering key used by FTS read path for MVCC visibility checks across L2 files.
+  - Allocated when emitting a new L2 segment from L0/L1 merge.
+  - Allocated when emitting a new L2 segment from L2 merge compaction.
+  - Must be preserved for rewrites that do not introduce newer MVCC versions
+    (trim_over_bound / destroy_range / truncate_ts).
+  - L2 merge compaction must merge the file with the largest snap_version in the LP, because the
+    output file receives a fresh snap_version and becomes the newest file for that LP.
 
 Invariants:
 
@@ -869,6 +876,17 @@ Invariants:
 - Columnar L0 compaction must not compact away columnar L0 files that are not
   tracked by FTS yet (newer than watermark or explicitly pending), because the
   incremental indexer and read fallback rely on those L0 files.
+
+### 20.3 `safe_ts` Pruning And Full-L2 Compaction
+
+- FTS merges use `safe_ts` to prune old MVCC versions and delete markers.
+- When a logical partition (LP) already has L2 files, incremental pipelines may
+  keep tombstones below `safe_ts` temporarily to avoid resurrecting older live
+  versions that still exist in other L2 files.
+- Tombstones below `safe_ts` are reclaimed by a *full L2 compaction* that merges
+  all L2 files of an LP; it can be triggered by
+  `fts_build_options.l2_full_compact_dead_ratio` and
+  `fts_build_options.l2_full_compact_dead_bytes`.
 
 ## 21. TxnFile And Lock Handling
 
