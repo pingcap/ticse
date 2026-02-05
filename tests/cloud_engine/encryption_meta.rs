@@ -469,3 +469,199 @@ fn test_sync_latest_encryption_meta_api() {
     drop(cluster);
     oss.graceful_shutdown();
 }
+
+/// Test enabling CMEK for a previously unencrypted keyspace.
+///
+/// This test validates:
+/// 1. The keyspace region initially has no ENCRYPTION_META_KEY
+/// 2. `/encryption/gen-meta` with `enable_cmek` creates a new meta in S3
+/// 3. `/encryption/sync-latest` with `current_file_id=0` updates shard
+///    properties
+#[test]
+fn test_sync_latest_encryption_meta_initial_enable_cmek() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+
+    // Setup: start cluster with S3 mock
+    let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_sync_latest_encryption_meta_enable");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let node_id = nodes[0];
+    let status_addr = cluster.status_addr(node_id);
+    let pd_client = cluster.get_pd_client();
+
+    // Split keyspace and wait for region to be ready
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3); // default region + keyspace region + next region
+
+    let region_id = get_region_id_for_keyspace(pd_client.as_ref(), keyspace_id);
+
+    // Wait for shard to be created and ensure it has no encryption meta initially.
+    let ok = try_wait(
+        || {
+            let kvengine = cluster.get_kvengine(node_id);
+            kvengine
+                .get_shard(region_id)
+                .map(|s| s.get_property(kvengine::ENCRYPTION_META_KEY).is_none())
+                .unwrap_or(false)
+        },
+        30,
+    );
+    assert!(ok, "Shard should exist and have no encryption meta");
+
+    // Create HTTP client and runtime
+    let http_client: Client<HttpConnector> = Client::new();
+    let runtime = Runtime::new().unwrap();
+
+    // Step 1: Call `/encryption/gen-meta` to generate initial meta in S3
+    let gen_url = format!("http://{}/encryption/gen-meta", status_addr);
+    let gen_body = serde_json::json!({
+        "keyspace_id": keyspace_id,
+        "region_id": region_id,
+        "mode": "enable_cmek",
+        "cmek_id": "random",
+        "vendor": "test"
+    });
+    info!("Calling API: {} with body: {}", gen_url, gen_body);
+
+    let gen_resp = runtime.block_on(async {
+        let req = Request::post(&gen_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(gen_body.to_string()))
+            .unwrap();
+        http_client.request(req).await.unwrap()
+    });
+    assert_eq!(
+        gen_resp.status(),
+        StatusCode::OK,
+        "encryption/gen-meta should return 200 OK"
+    );
+
+    let gen_body_bytes = runtime
+        .block_on(hyper::body::to_bytes(gen_resp.into_body()))
+        .unwrap();
+    let gen_response: serde_json::Value =
+        serde_json::from_slice(&gen_body_bytes).expect("Failed to parse encryption/gen-meta resp");
+
+    let next_file_id = gen_response["file_id"]
+        .as_u64()
+        .expect("file_id should exist");
+    let next_data_key_id = gen_response["data_key_id"]
+        .as_u64()
+        .expect("data_key_id should exist");
+
+    // Read new encryption meta from S3 for verification.
+    let s3_fs = kvengine::dfs::S3Fs::new(
+        dfs_config.prefix.clone(),
+        dfs_config.s3_endpoint.clone(),
+        dfs_config.s3_key_id.clone(),
+        dfs_config.s3_secret_key.clone(),
+        dfs_config.s3_region.clone(),
+        dfs_config.s3_bucket.clone(),
+    );
+    let mut opts = Options::default();
+    opts.file_type = FileType::EncryptionDict;
+    let new_meta_bytes: Bytes = s3_fs
+        .get_runtime()
+        .block_on(s3_fs.read_file(next_file_id, opts))
+        .expect("Failed to read new encryption meta from S3");
+
+    // Step 2: Call `/encryption/sync-latest` to apply the new meta through
+    // raftstore.
+    let sync_url = format!("http://{}/encryption/sync-latest", status_addr);
+    let sync_body = serde_json::json!({
+        "keyspace_id": keyspace_id,
+        "region_id": region_id,
+        "current_file_id": 0u64,
+        "next_file_id": next_file_id
+    });
+    info!("Calling API: {} with body: {}", sync_url, sync_body);
+
+    let sync_resp = runtime.block_on(async {
+        let req = Request::post(&sync_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(sync_body.to_string()))
+            .unwrap();
+        http_client.request(req).await.unwrap()
+    });
+    assert_eq!(
+        sync_resp.status(),
+        StatusCode::OK,
+        "encryption/sync-latest should return 200 OK"
+    );
+
+    let sync_body_bytes = runtime
+        .block_on(hyper::body::to_bytes(sync_resp.into_body()))
+        .unwrap();
+    let sync_response: serde_json::Value = serde_json::from_slice(&sync_body_bytes)
+        .expect("Failed to parse encryption/sync-latest resp");
+
+    assert_eq!(
+        sync_response["file_id"].as_u64().unwrap(),
+        next_file_id,
+        "file_id should be updated to next_file_id"
+    );
+    assert_eq!(
+        sync_response["data_key_id"].as_u64().unwrap(),
+        next_data_key_id,
+        "data_key_id should match new meta current key"
+    );
+    assert!(
+        sync_response["synced"].as_bool().unwrap(),
+        "synced should be true on first sync"
+    );
+
+    // Verify shard property and in-memory key are updated.
+    let ok = try_wait(
+        || {
+            let kvengine = cluster.get_kvengine(node_id);
+            let Some(shard) = kvengine.get_shard(region_id) else {
+                return false;
+            };
+            let Some(meta_bytes) = shard.get_property(kvengine::ENCRYPTION_META_KEY) else {
+                return false;
+            };
+            let mut meta = EncryptionMeta::default();
+            if meta.merge_from_bytes(&meta_bytes).is_err() {
+                return false;
+            }
+            meta.get_current().get_file_id() == next_file_id
+        },
+        30,
+    );
+    assert!(ok, "Shard encryption meta should be updated after sync");
+
+    let kvengine = cluster.get_kvengine(node_id);
+    let shard = kvengine.get_shard(region_id).unwrap();
+    let synced_meta_bytes = shard
+        .get_property(kvengine::ENCRYPTION_META_KEY)
+        .expect("Shard should have encryption meta after sync");
+    assert_eq!(
+        synced_meta_bytes.as_ref(),
+        new_meta_bytes.as_ref(),
+        "Shard ENCRYPTION_META_KEY should match the meta in S3"
+    );
+    let encryption_key = shard
+        .get_encryption_key()
+        .expect("Shard should have encryption key after sync");
+    assert_eq!(
+        encryption_key.get_key_id() as u64,
+        next_data_key_id,
+        "In-memory encryption key should match new meta current key"
+    );
+
+    // Cleanup
+    drop(s3_fs);
+    drop(cluster);
+    oss.graceful_shutdown();
+}

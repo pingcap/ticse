@@ -65,6 +65,50 @@ fn validate_data_keys_subset(
     }
 }
 
+fn validate_master_key_match(
+    existing_meta: &kvenginepb::EncryptionMeta,
+    new_meta: &kvenginepb::EncryptionMeta,
+) -> Result<(), SyncLatestError> {
+    if !existing_meta.has_master_key() {
+        return Err(SyncLatestError::Internal(
+            "existing encryption meta missing master_key".to_string(),
+        ));
+    }
+    if !new_meta.has_master_key() {
+        return Err(SyncLatestError::BadRequest(
+            "new encryption meta missing master_key".to_string(),
+        ));
+    }
+
+    let old = existing_meta.get_master_key();
+    let new = new_meta.get_master_key();
+    let mut mismatch = Vec::new();
+    if old.get_vendor() != new.get_vendor() {
+        mismatch.push("vendor");
+    }
+    if old.get_cmek_id() != new.get_cmek_id() {
+        mismatch.push("cmek_id");
+    }
+    if old.get_region() != new.get_region() {
+        mismatch.push("region");
+    }
+    if old.get_endpoint() != new.get_endpoint() {
+        mismatch.push("endpoint");
+    }
+    if old.get_ciphertext() != new.get_ciphertext() {
+        mismatch.push("ciphertext");
+    }
+
+    if mismatch.is_empty() {
+        Ok(())
+    } else {
+        Err(SyncLatestError::BadRequest(format!(
+            "new encryption meta has incompatible master key: mismatch={:?}",
+            mismatch
+        )))
+    }
+}
+
 impl StatusServer {
     pub(super) async fn sync_latest_encryption_meta(
         req: Request<Body>,
@@ -88,7 +132,7 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
-        match Self::validate_request(&request, &shard, &existing_meta) {
+        match Self::validate_request(&request, &shard, existing_meta.as_ref()) {
             Ok(SyncLatestExistingMetaFileIdCheck::AlreadySynced {
                 file_id,
                 data_key_id,
@@ -114,7 +158,7 @@ impl StatusServer {
         };
 
         let new_current_data_key_id =
-            match Self::validate_new_meta(&request, &existing_meta, &new_meta) {
+            match Self::validate_new_meta(&request, existing_meta.as_ref(), &new_meta) {
                 Ok(id) => id,
                 Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
             };
@@ -174,15 +218,28 @@ impl StatusServer {
     fn get_shard_and_encryption_meta(
         engine: &kvengine::Engine,
         request: &EncryptionMetaSyncLatestRequest,
-    ) -> Result<(Arc<Shard>, kvenginepb::EncryptionMeta), SyncLatestError> {
+    ) -> Result<(Arc<Shard>, Option<kvenginepb::EncryptionMeta>), SyncLatestError> {
         let shard = engine.get_shard(request.region_id).ok_or_else(|| {
             SyncLatestError::NotFound(format!("shard {} not found", request.region_id))
         })?;
 
-        // Get existing encryption meta from shard
-        let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY).ok_or_else(|| {
-            SyncLatestError::NotFound("encryption meta not found in shard".to_string())
-        })?;
+        // Get existing encryption meta from shard. It may be missing when we
+        // enable CMEK for a previously unencrypted keyspace.
+        let existing_meta_bytes = match shard.get_property(ENCRYPTION_META_KEY) {
+            Some(b) => b,
+            None => return Ok((shard, None)),
+        };
+
+        if existing_meta_bytes.is_empty() {
+            warn!(
+                "sync_latest_encryption_meta: shard ENCRYPTION_META_KEY is empty bytes; treating as corruption";
+                "region_id" => request.region_id,
+                "keyspace_id" => request.keyspace_id,
+            );
+            return Err(SyncLatestError::Internal(
+                "encryption meta property is empty bytes".to_string(),
+            ));
+        }
 
         let mut existing_meta = kvenginepb::EncryptionMeta::default();
         existing_meta
@@ -191,19 +248,25 @@ impl StatusServer {
                 SyncLatestError::Internal(format!("failed to parse encryption meta: {}", e))
             })?;
 
-        Ok((shard, existing_meta))
+        Ok((shard, Some(existing_meta)))
     }
 
     fn validate_request(
         request: &EncryptionMetaSyncLatestRequest,
         shard: &Shard,
-        existing_meta: &kvenginepb::EncryptionMeta,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
     ) -> Result<SyncLatestExistingMetaFileIdCheck, SyncLatestError> {
         if request.next_file_id <= request.current_file_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "next_file_id {} must be greater than current_file_id {}",
                 request.next_file_id, request.current_file_id
             )));
+        }
+
+        if request.next_file_id == 0 {
+            return Err(SyncLatestError::BadRequest(
+                "next_file_id must be non-zero".to_string(),
+            ));
         }
 
         // Validate that region_id belongs to the specified keyspace_id
@@ -213,6 +276,16 @@ impl StatusServer {
                 request.region_id, shard.range.keyspace_id, request.keyspace_id
             )));
         }
+
+        let Some(existing_meta) = existing_meta else {
+            if request.current_file_id != 0 {
+                return Err(SyncLatestError::Conflict(format!(
+                    "no existing encryption meta in shard, expected current_file_id 0, got {}",
+                    request.current_file_id
+                )));
+            }
+            return Ok(SyncLatestExistingMetaFileIdCheck::ReadyToSync);
+        };
 
         if existing_meta.get_keyspace_id() != request.keyspace_id {
             return Err(SyncLatestError::BadRequest(format!(
@@ -267,7 +340,7 @@ impl StatusServer {
 
     fn validate_new_meta(
         request: &EncryptionMetaSyncLatestRequest,
-        existing_meta: &kvenginepb::EncryptionMeta,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
         new_meta: &kvenginepb::EncryptionMeta,
     ) -> Result<u32, SyncLatestError> {
         if new_meta.get_keyspace_id() != request.keyspace_id {
@@ -286,14 +359,6 @@ impl StatusServer {
             )));
         }
 
-        if new_meta.get_current().get_file_id() <= existing_meta.get_current().get_file_id() {
-            return Err(SyncLatestError::BadRequest(format!(
-                "new encryption meta current.file_id {} is not newer than current.file_id {}",
-                new_meta.get_current().get_file_id(),
-                existing_meta.get_current().get_file_id(),
-            )));
-        }
-
         let new_current_data_key_id = new_meta.get_current().get_data_key_id();
         if !new_meta
             .get_data_keys()
@@ -305,13 +370,31 @@ impl StatusServer {
             )));
         }
 
-        // Validate that all existing data keys exist in new meta, and their ciphertext
-        // matches.
-        if let Err(err) = validate_data_keys_subset(existing_meta, new_meta) {
-            return Err(SyncLatestError::BadRequest(format!(
-                "new encryption meta has incompatible data keys: missing={:?}, ciphertext_mismatch={:?}",
-                err.missing, err.ciphertext_mismatch
-            )));
+        if !new_meta.has_master_key() || new_meta.get_master_key().get_ciphertext().is_empty() {
+            return Err(SyncLatestError::BadRequest(
+                "new encryption meta missing master key ciphertext".to_string(),
+            ));
+        }
+
+        if let Some(existing_meta) = existing_meta {
+            if new_meta.get_current().get_file_id() <= existing_meta.get_current().get_file_id() {
+                return Err(SyncLatestError::BadRequest(format!(
+                    "new encryption meta current.file_id {} is not newer than current.file_id {}",
+                    new_meta.get_current().get_file_id(),
+                    existing_meta.get_current().get_file_id(),
+                )));
+            }
+
+            // Validate that all existing data keys exist in new meta, and their ciphertext
+            // matches.
+            if let Err(err) = validate_data_keys_subset(existing_meta, new_meta) {
+                return Err(SyncLatestError::BadRequest(format!(
+                    "new encryption meta has incompatible data keys: missing={:?}, ciphertext_mismatch={:?}",
+                    err.missing, err.ciphertext_mismatch
+                )));
+            }
+
+            validate_master_key_match(existing_meta, new_meta)?;
         }
 
         Ok(new_current_data_key_id)

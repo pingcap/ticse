@@ -294,21 +294,33 @@ impl Engine {
                 }
                 ENCRYPTION_META_KEY => {
                     if v.is_empty() {
+                        // NOTE: In the normal raft ChangeSet flow, empty encryption meta should
+                        // be rejected at preprocess stage
+                        warn!(
+                            "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
+                            shard.tag()
+                        );
                         shard.set_encryption_key(None);
                         self.encryption_key_manager
                             .deregister_current_key_for_shard(shard.id);
-                    } else if let Ok(key) = current_data_key_from_encryption_meta_bytes(
-                        self.encryption_key_manager.clone(),
-                        v.chunk(),
-                    ) {
-                        shard.set_encryption_key(Some(key.clone()));
-                        self.encryption_key_manager
-                            .register_current_key_for_shard(shard.id, key);
                     } else {
-                        info!(
-                            "{} kvengine::write: failed to update encryption key from encryption meta",
-                            shard.tag()
-                        );
+                        match current_data_key_from_encryption_meta_bytes(
+                            self.encryption_key_manager.clone(),
+                            v.chunk(),
+                        ) {
+                            Ok(key) => {
+                                shard.set_encryption_key(Some(key.clone()));
+                                self.encryption_key_manager
+                                    .register_current_key_for_shard(shard.id, key);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "{} kvengine::write: failed to update encryption key from encryption meta",
+                                    shard.tag();
+                                    "err" => ?e,
+                                );
+                            }
+                        }
                     }
                     shard.properties.set(k.as_str(), v.chunk());
                 }
