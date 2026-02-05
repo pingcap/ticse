@@ -179,6 +179,7 @@ mod tests {
             1,
             0,
             b"lp_test",
+            1,
         )?;
 
         // Add int PKs with multiple versions
@@ -252,6 +253,7 @@ mod tests {
             1,
             0,
             b"lp_common",
+            1,
         )?;
 
         // Add common PKs with multiple versions
@@ -313,7 +315,7 @@ mod tests {
         options.handle_block_size = 1; // Very small block size to force multiple blocks
 
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"lp_multi_block")?;
+            DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"lp_multi_block", 1)?;
 
         // Add multiple PKs that will be split across blocks
         for i in 1..10 {
