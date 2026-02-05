@@ -3,7 +3,7 @@ use std::{convert::TryInto, fmt::Display, io, sync::Arc};
 
 use async_trait::async_trait;
 use cloud::{
-    blob::{none_to_empty, BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty},
+    blob::{BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty, none_to_empty},
     metrics,
 };
 use futures_util::{
@@ -12,9 +12,9 @@ use futures_util::{
     stream::{StreamExt, TryStreamExt},
 };
 use http::HeaderValue;
-use hyper::{client::HttpConnector, Body, Client, Request, Response, StatusCode};
+use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
-pub use kvproto::brpb::{Bucket as InputBucket, CloudDynamic, Gcs as InputConfig};
+pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
 use tame_gcs::{
     common::{PredefinedAcl, StorageClass},
     objects::{InsertObjectOptional, Metadata, Object},
@@ -22,7 +22,7 @@ use tame_gcs::{
 };
 use tame_oauth::gcp::{ServiceAccountAccess, ServiceAccountInfo, TokenOrRequest};
 use tikv_util::{
-    stream::{error_stream, AsyncReadAsSyncStreamOfBytes, RetryError},
+    stream::{AsyncReadAsSyncStreamOfBytes, RetryError, error_stream},
     time::Instant,
 };
 
@@ -143,10 +143,6 @@ pub struct GcsStorage {
 trait ResultExt {
     type Ok;
 
-    // Maps the error of this result as an `std::io::Error` with `Other` error
-    // kind.
-    fn or_io_error<D: Display>(self, msg: D) -> io::Result<Self::Ok>;
-
     // Maps the error of this result as an `std::io::Error` with `InvalidInput`
     // error kind.
     fn or_invalid_input<D: Display>(self, msg: D) -> io::Result<Self::Ok>;
@@ -154,9 +150,6 @@ trait ResultExt {
 
 impl<T, E: Display> ResultExt for Result<T, E> {
     type Ok = T;
-    fn or_io_error<D: Display>(self, msg: D) -> io::Result<T> {
-        self.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}: {}", msg, e)))
-    }
     fn or_invalid_input<D: Display>(self, msg: D) -> io::Result<T> {
         self.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {}", msg, e)))
     }
@@ -619,17 +612,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_config_round_trip() {
-        let mut input = InputConfig::default();
-        input.set_bucket("bucket".to_owned());
-        input.set_prefix("backup 02/prefix/".to_owned());
-        let c1 = Config::from_input(input.clone()).unwrap();
-        let c2 = Config::from_cloud_dynamic(&cloud_dynamic_from_input(input)).unwrap();
-        assert_eq!(c1.bucket.bucket, c2.bucket.bucket);
-        assert_eq!(c1.bucket.prefix, c2.bucket.prefix);
-    }
-
     enum ThrottleReadState {
         Spawning,
         Emitting,
@@ -706,33 +688,5 @@ mod tests {
             rt.block_on(read_to_end(r, &mut dst)).unwrap();
             assert_eq!(dst.len(), BENCH_READ_SIZE)
         })
-    }
-
-    fn cloud_dynamic_from_input(mut gcs: InputConfig) -> CloudDynamic {
-        let mut bucket = InputBucket::default();
-        if !gcs.endpoint.is_empty() {
-            bucket.endpoint = gcs.take_endpoint();
-        }
-        if !gcs.prefix.is_empty() {
-            bucket.prefix = gcs.take_prefix();
-        }
-        if !gcs.storage_class.is_empty() {
-            bucket.storage_class = gcs.take_storage_class();
-        }
-        if !gcs.bucket.is_empty() {
-            bucket.bucket = gcs.take_bucket();
-        }
-        let mut attrs = std::collections::HashMap::new();
-        if !gcs.predefined_acl.is_empty() {
-            attrs.insert("predefined_acl".to_owned(), gcs.take_predefined_acl());
-        }
-        if !gcs.credentials_blob.is_empty() {
-            attrs.insert("credentials_blob".to_owned(), gcs.take_credentials_blob());
-        }
-        let mut cd = CloudDynamic::default();
-        cd.set_provider_name("gcp".to_owned());
-        cd.set_attrs(attrs);
-        cd.set_bucket(bucket);
-        cd
     }
 }

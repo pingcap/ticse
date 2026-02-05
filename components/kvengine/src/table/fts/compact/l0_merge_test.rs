@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 
-use super::{PackedFileMergeOpt, lp_key, merge_fts_l0_l1};
+use super::{
+    FtsDedSnapVersionAllocator, MergeOutputs, PackedFileMergeOpt, lp_key, merge_fts_l0_l1,
+};
 use crate::table::fts::{
     dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
     iter::{IntPk, OrderedPkIterator, PkReader, PkType},
@@ -40,11 +42,42 @@ fn search_doc_ids<Pk: PkType>(lp: &PackedFileLp<Pk>, term: &str) -> Result<Vec<u
     Ok(results.into_iter().map(|r| r.doc_id).collect())
 }
 
+#[derive(Default)]
+struct TestSnapVersionAllocator {
+    next: u64,
+}
+
+impl FtsDedSnapVersionAllocator for TestSnapVersionAllocator {
+    async fn alloc_snap_version(&mut self) -> Result<u64> {
+        self.next += 1;
+        Ok(self.next)
+    }
+}
+
+async fn merge_files(
+    files: &[PackedFile],
+    options: PackedFileMergeOpt,
+    safe_ts: u64,
+    existing_l2_lp_keys: &HashSet<Vec<u8>>,
+    tracked_indexes: &HashSet<(i64, i64)>,
+) -> Result<MergeOutputs> {
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    merge_fts_l0_l1(
+        files,
+        options,
+        safe_ts,
+        existing_l2_lp_keys,
+        tracked_indexes,
+        &mut snap_alloc,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn merge_empty_sources() -> Result<()> {
     let existing = HashSet::new();
     let tracked = HashSet::new();
-    let outputs = merge_fts_l0_l1(&[], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[], merge_opt(), 0, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert!(outputs.l2_files.is_empty());
     Ok(())
@@ -65,7 +98,7 @@ async fn merge_single_source() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(10, 1), (10, 2)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 0, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -106,7 +139,7 @@ async fn merge_skips_untracked_indexes() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(20, 1)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 0, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
 
     let super::L1FileOutput { data, .. } = &outputs.l1_files[0];
@@ -133,7 +166,7 @@ async fn merge_skips_untracked_even_if_large() -> Result<()> {
     let tracked = HashSet::new();
     let mut opt = merge_opt();
     opt.min_l2_lp_size = 0; // Would normally force L2 promotion.
-    let outputs = merge_fts_l0_l1(&[file], opt, 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], opt, 0, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert!(outputs.l2_files.is_empty());
     Ok(())
@@ -153,7 +186,7 @@ async fn merge_skips_untracked_even_if_existing_l2() -> Result<()> {
     existing.insert(lp.to_vec());
     let tracked = HashSet::new();
 
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 0, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert!(outputs.l2_files.is_empty());
     Ok(())
@@ -186,7 +219,7 @@ async fn merge_multiple_files_multiple_lps_preserve_order() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(1, 1), (1, 2), (1, 3), (2, 1)]);
-    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -236,7 +269,7 @@ async fn merge_multi_source_int_pk_merges_versions() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(1, 99)]);
-    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -291,7 +324,7 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 1)]);
-    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 200, &existing, &tracked).await?;
+    let outputs = merge_files(&[file1, file2], merge_opt(), 200, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -318,6 +351,53 @@ async fn merge_filters_tombstones_with_safe_ts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn merge_keeps_tombstone_below_safe_ts_when_lp_already_in_l2() -> Result<()> {
+    let lp = lp_key(3, 10);
+    let lp_vec = lp.to_vec();
+    let file = new_packed(12, 0)
+        .lp(3, 10, |d| {
+            d(69, 150, true, "pk69deleted");
+            d(70, 160, false, "pk70v160");
+        })
+        .finish_as_file();
+
+    let mut existing = HashSet::new();
+    existing.insert(lp_vec);
+    let tracked = tracked(&[(3, 10)]);
+
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let outputs = merge_fts_l0_l1(
+        &[file],
+        merge_opt(),
+        200,
+        &existing,
+        &tracked,
+        &mut snap_alloc,
+    )
+    .await?;
+    assert!(outputs.l1_files.is_empty());
+    assert_eq!(outputs.l2_files.len(), 1);
+
+    let l2 = &outputs.l2_files[0];
+    assert_eq!(l2.lp_key.as_slice(), lp.as_slice());
+
+    let dedicated = DedicatedFile::from_buffer(l2.data.as_ref())?;
+    let file = match dedicated {
+        EDedicatedFile::Int(file) => file,
+        _ => panic!("expected Int dedicated file"),
+    };
+
+    let mut iter = file.pk_iter()?;
+    let mut entries = Vec::new();
+    while let Some((_doc_id, pk, version, delete_mark)) = iter.next().await? {
+        entries.push((IntPk::decode(pk.as_ref())?, version, delete_mark != 0));
+    }
+
+    assert_eq!(entries, vec![(69, 150, true), (70, 160, false)]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
     let lp = lp_key(3, 2);
     let file = new_packed(7, 0)
@@ -335,7 +415,7 @@ async fn merge_preserves_last_alive_version_below_safe_ts() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 2)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 85, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 85, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -393,7 +473,7 @@ async fn merge_drops_versions_after_tombstone_below_safe_ts() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(3, 3)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 85, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 85, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -445,7 +525,7 @@ async fn merge_single_lp_partial_safe_ts_filter() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(4, 1)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 200, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 200, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -480,7 +560,7 @@ async fn merge_single_lp_all_filtered_by_safe_ts() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(4, 2)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 200, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 200, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert!(outputs.l2_files.is_empty());
     Ok(())
@@ -500,7 +580,7 @@ async fn merge_promotes_large_lp_to_l2() -> Result<()> {
     opt.min_l2_lp_size = 0; // Force promotion for any LP.
     let existing = HashSet::new();
     let tracked = tracked(&[(6, 1)]);
-    let outputs = merge_fts_l0_l1(&[file], opt, 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], opt, 0, &existing, &tracked).await?;
 
     assert!(outputs.l1_files.is_empty());
     assert_eq!(outputs.l2_files.len(), 1);
@@ -535,7 +615,7 @@ async fn merge_routes_existing_l2_lp_to_dedicated() -> Result<()> {
     existing.insert(lp.to_vec());
 
     let tracked = tracked(&[(6, 2)]);
-    let outputs = merge_fts_l0_l1(&[file], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file], merge_opt(), 0, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert_eq!(outputs.l2_files.len(), 1);
 
@@ -564,7 +644,7 @@ async fn merge_multi_source_common_pk_merges_lexicographically() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(2, 3)]);
-    let outputs = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
+    let outputs = merge_files(&[file1, file2], merge_opt(), 0, &existing, &tracked).await?;
     assert_eq!(outputs.l1_files.len(), 1);
     assert!(outputs.l2_files.is_empty());
 
@@ -612,7 +692,7 @@ async fn merge_splits_when_size_limit_reached() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(5, 0), (5, 1), (5, 2), (5, 3)]);
-    let outputs = merge_fts_l0_l1(
+    let outputs = merge_files(
         &[file],
         PackedFileMergeOpt {
             max_pack_file_size: 0,
@@ -660,7 +740,7 @@ async fn merge_errors_on_lp_property_mismatch() -> Result<()> {
 
     let existing = HashSet::new();
     let tracked = tracked(&[(8, 8)]);
-    let err = merge_fts_l0_l1(&[file1, file2], merge_opt(), 0, &existing, &tracked)
+    let err = merge_files(&[file1, file2], merge_opt(), 0, &existing, &tracked)
         .await
         .unwrap_err();
     assert!(

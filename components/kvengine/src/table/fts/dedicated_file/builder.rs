@@ -171,10 +171,14 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         table_id: i64,
         index_id: i64,
         lp_key: &[u8],
+        snap_version: u64,
     ) -> Result<Self> {
         // Check if LP key is empty as soon as it's provided
         if lp_key.is_empty() {
             bail!("Logical partition key cannot be empty");
+        }
+        if snap_version == 0 {
+            bail!("snap_version must be set for DedicatedFile");
         }
         if options.handle_rank_stride == 0 {
             bail!("handle_rank_stride must be greater than 0");
@@ -191,6 +195,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         props.set_lp_key(lp_key.to_vec());
         props.set_table_id(table_id);
         props.set_index_id(index_id);
+        props.set_snap_version(snap_version);
 
         let mut iblock = ftspb::DedFileIBlock::new();
         iblock.hblock_start_docid.push(0);
@@ -486,6 +491,8 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         mut self,
         tantivy_dir: &clara_fts::TrackedDirectory<D>,
     ) -> Result<DedicatedFileBuildSummary> {
+        debug_assert_ne!(self.props.get_snap_version(), 0);
+
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
@@ -768,7 +775,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             ..Default::default()
         };
-        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes(), 1).unwrap()
     }
 
     /// Create a test DedicatedFileBuilder for CommonPk
@@ -779,7 +786,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             ..Default::default()
         };
-        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes()).unwrap()
+        DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes(), 1).unwrap()
     }
 
     // ==================== Error handling tests ====================
@@ -793,7 +800,7 @@ mod tests {
             ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes(), 1)?;
 
         for i in 0..1000 {
             builder.add_pk(100, 2000 - i as u64, false)?;
@@ -822,7 +829,7 @@ mod tests {
             ..Default::default()
         };
         let mut builder: DedicatedFileBuilder<_, CommonPk> =
-            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes())?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key.as_bytes(), 1)?;
 
         for i in 0..1000 {
             builder.add_pk("common_bytes".as_bytes(), 2000 - i as u64, false)?;
@@ -952,7 +959,7 @@ mod tests {
             ..Default::default()
         };
         let res: Result<DedicatedFileBuilder<_, IntPk>> =
-            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key);
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key, 1);
         assert!(res.is_err());
 
         if let Err(err) = res {
@@ -969,7 +976,7 @@ mod tests {
         let writer = Vec::new();
         let options = DedicatedFileBuilderOptions::default();
         let mut builder: DedicatedFileBuilder<_, IntPk> =
-            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key)?;
+            DedicatedFileBuilder::new(writer, options, 1, 0, lp_key, 1)?;
 
         builder.add_pk(1, 10, false)?;
         builder.add_pk(1, 9, true)?;

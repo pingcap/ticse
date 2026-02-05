@@ -1,5 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use anyhow::Result;
+
 mod inplace;
 mod l0;
 mod l0_merge;
@@ -36,4 +38,11 @@ pub fn lp_key(table_id: i64, index_id: i64) -> [u8; 16] {
     NumberCodec::encode_i64(&mut key[..8], table_id);
     NumberCodec::encode_i64(&mut key[8..], index_id);
     key
+}
+
+#[allow(async_fn_in_trait)]
+pub trait FtsDedSnapVersionAllocator {
+    // Allocate a new version for FTS dedicated files, this must be monotically
+    // increasing.
+    async fn alloc_snap_version(&mut self) -> Result<u64>;
 }

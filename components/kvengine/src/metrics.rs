@@ -84,6 +84,12 @@ lazy_static! {
         &["limiter"]
     )
     .unwrap();
+    pub static ref ENGINE_LIMITER_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_limiter_throttle_action_counter",
+        "Counter when different throttling actions happen.",
+        &["limiter", "type"]
+    )
+    .unwrap();
     pub static ref ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_region_huge_mem_table_bytes",
         "Histogram of huge mem table bytes for regions",
@@ -217,6 +223,12 @@ lazy_static! {
         "Count of columnar fetch snapshot retry",
     )
     .unwrap();
+
+    pub static ref ENGINE_INGEST_LEVEL_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_ingest_level",
+        "Histogram of levels where tables are ingested",
+        vec![0.0, 1.0, 2.0, 3.0]
+    ).unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

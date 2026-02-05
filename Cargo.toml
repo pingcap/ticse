@@ -375,6 +375,10 @@ recovery = { path = "components/recovery" }
 resolved_ts = { path = "components/resolved_ts" }
 resource_control = { path = "components/resource_control" }
 resource_metering = { path = "components/resource_metering" }
+rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }

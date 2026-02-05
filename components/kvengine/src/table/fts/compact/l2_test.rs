@@ -5,11 +5,11 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
 
-use super::merge_fts_l2_files;
+use super::{FtsDedSnapVersionAllocator, merge_fts_l2_files};
 use crate::table::{
     file::{File, FileMmapGuard, InMemFile, MmapData},
     fts::{
-        FtsCache,
+        FtsCache, FtsIndexReader, FtsLevels,
         dedicated_file::{DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile},
         iter::{IntPk, PkReader, PkType},
         lp_key,
@@ -17,6 +17,18 @@ use crate::table::{
     },
     table,
 };
+
+#[derive(Default)]
+struct TestSnapVersionAllocator {
+    next: u64,
+}
+
+impl FtsDedSnapVersionAllocator for TestSnapVersionAllocator {
+    async fn alloc_snap_version(&mut self) -> Result<u64> {
+        self.next += 1;
+        Ok(self.next)
+    }
+}
 
 #[tokio::test]
 async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
@@ -36,9 +48,16 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
 
     let files = vec![file1, file2];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
-        .await?
-        .expect("should produce merged file");
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &files,
+        0,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+        false,
+    )
+    .await?
+    .expect("should produce merged file");
     assert_eq!(output.summary.props.get_table_id(), 100);
     assert_eq!(output.summary.props.get_pk_total(), 4);
     assert_eq!(output.summary.props.get_lp_key(), lp_key(100, 0));
@@ -153,9 +172,16 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     )?;
     let files = vec![file_slow, file_fast];
 
-    let output = merge_fts_l2_files(&files, 0, DedicatedFileBuilderOptions::default())
-        .await?
-        .expect("should produce merged file");
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &files,
+        0,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+        false,
+    )
+    .await?
+    .expect("should produce merged file");
 
     let merged = DedicatedFile::from_buffer(output.data.as_ref())?;
     let merged_int = merged.as_int().unwrap();
@@ -178,6 +204,155 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
         .await?
         .expect("doc should be visible");
     assert_eq!(IntPk::decode(pk_bytes.as_ref())?, 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_l2_keeps_tombstone_below_safe_ts() -> Result<()> {
+    const TABLE_ID: i64 = 100;
+    const INDEX_ID: i64 = 0;
+    const SAFE_TS: u64 = 200;
+
+    // Simulate a partial L2 compaction:
+    // - An older L2 file contains a live version of pk=1.
+    // - A newer L2 file contains a tombstone for pk=1, but it's < safe_ts.
+    // - If we drop that tombstone while still keeping the older file, pk=1 can be
+    //   resurrected during reads.
+    let old = new_ded(1)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 120, false, "alpha");
+        })
+        .finish_as_file();
+
+    let tombstone = new_ded(2)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 150, true, "alpha");
+        })
+        .finish_as_file();
+
+    // An extra file to make the merge set non-trivial; the old file is
+    // intentionally excluded from the merge input.
+    let other = new_ded(3)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(2, 160, false, "beta");
+        })
+        .finish_as_file();
+
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &[tombstone, other],
+        SAFE_TS,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+        false,
+    )
+    .await?
+    .expect("should produce merged file");
+
+    // In a real compaction, the output file gets a new (greater) file id.
+    // Preserve this ordering so the output shadows remaining older L2 files.
+    let merged = EDedicatedFile::new(
+        Arc::new(InMemFile::new(10, output.data.clone())),
+        FtsCache::disabled(),
+    )?;
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "alpha".into(),
+        index_id: INDEX_ID,
+        ..Default::default()
+    });
+
+    {
+        let mut levels = FtsLevels::default();
+        levels.track_index(TABLE_ID, INDEX_ID);
+        levels.insert_l2_file(old.clone());
+        let reader = FtsIndexReader::<IntPk>::new(
+            Arc::new(levels),
+            TABLE_ID,
+            u64::MAX,
+            None,
+            None,
+            query.clone(),
+        );
+        let hits = reader.search(&[]).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(IntPk::decode(hits[0].pk.as_ref())?, 1);
+        assert_eq!(hits[0].version, 120);
+    }
+
+    {
+        let mut levels = FtsLevels::default();
+        levels.track_index(TABLE_ID, INDEX_ID);
+        levels.insert_l2_file(old);
+        levels.insert_l2_file(merged);
+
+        let reader =
+            FtsIndexReader::<IntPk>::new(Arc::new(levels), TABLE_ID, u64::MAX, None, None, query);
+        let hits = reader.search(&[]).await?;
+        assert!(
+            hits.is_empty(),
+            "tombstone below safe_ts should shadow older live versions"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_l2_drops_tombstone_below_safe_ts_when_full_merge() -> Result<()> {
+    const TABLE_ID: i64 = 100;
+    const INDEX_ID: i64 = 0;
+    const SAFE_TS: u64 = 200;
+
+    // Simulate a full L2 compaction:
+    // - An older file contains a live version of pk=1.
+    // - A newer file contains a tombstone for pk=1, but it's < safe_ts.
+    // When we merge all L2 files for the LP, it's safe to drop that tombstone
+    // (and everything older), reclaiming space without resurrecting pk=1.
+    let old = new_ded(1)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 120, false, "alpha");
+            d(2, 140, false, "beta");
+        })
+        .finish_as_file();
+
+    let tombstone = new_ded(2)
+        .lp(TABLE_ID, INDEX_ID, |d| {
+            d(1, 150, true, "alpha");
+            d(3, 160, false, "gamma");
+        })
+        .finish_as_file();
+
+    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let output = merge_fts_l2_files(
+        &[old, tombstone],
+        SAFE_TS,
+        DedicatedFileBuilderOptions::default(),
+        &mut snap_alloc,
+        true,
+    )
+    .await?
+    .expect("should produce merged file");
+
+    let merged = DedicatedFile::from_buffer(output.data.as_ref())?;
+    let merged_int = merged.as_int().unwrap();
+    let reader = merged.cached_read_index().await?;
+
+    assert!(
+        search_doc_ids(&reader, "alpha")?.is_empty(),
+        "tombstone below safe_ts should be dropped in full merge"
+    );
+
+    let beta = search_doc_ids(&reader, "beta")?;
+    assert_eq!(beta.len(), 1);
+    let (pk_bytes, version, is_deleted) = merged_int
+        .async_at(beta[0] as usize, u64::MAX)
+        .await?
+        .expect("beta should exist");
+    assert_eq!(IntPk::decode(pk_bytes.as_ref())?, 2);
+    assert_eq!(version, 140);
+    assert_eq!(is_deleted, 0);
 
     Ok(())
 }

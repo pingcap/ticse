@@ -5,7 +5,10 @@ use std::{convert::TryFrom, io::Cursor};
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 
-use super::merge_utils::{compute_merge_mapping, merge_tantivy_indexes};
+use super::{
+    FtsDedSnapVersionAllocator,
+    merge_utils::{SafeTsPrunePolicy, compute_merge_mapping, merge_tantivy_indexes},
+};
 use crate::table::fts::{
     FtsBuildOptions, IntPk,
     dedicated_file::{
@@ -37,19 +40,25 @@ async fn merge_fts_l2_files_<Pk: PkType>(
     lp_n_docs: &[u32],
     tantivy_indexes: &[tantivy::Index],
     safe_ts: u64,
+    prune_policy: SafeTsPrunePolicy,
     builder_opt: DedicatedFileBuilderOptions,
     table_id: i64,
     lp_key: &[u8],
     index_id: i64,
+    snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
 ) -> Result<Option<super::L2FileOutput>> {
     let mut mapping_iters = Vec::with_capacity(files.len());
     for file in files {
         mapping_iters.push(file.pk_iter()?);
     }
-    let merge_mapping = compute_merge_mapping(mapping_iters, lp_n_docs, safe_ts).await?;
+    let merge_mapping =
+        compute_merge_mapping(mapping_iters, lp_n_docs, safe_ts, prune_policy).await?;
     if merge_mapping.doc_mapping.is_empty() {
         return Ok(None);
     }
+
+    let snap_version = snap_version_allocator.alloc_snap_version().await?;
+    debug_assert_ne!(snap_version, 0);
 
     let mut data_iters = Vec::with_capacity(files.len());
     for file in files {
@@ -64,6 +73,7 @@ async fn merge_fts_l2_files_<Pk: PkType>(
             table_id,
             index_id,
             lp_key,
+            snap_version,
         )?;
 
         for mapping in &merge_mapping.doc_mapping {
@@ -91,10 +101,18 @@ pub async fn merge_fts_l2_files(
     files: &[EDedicatedFile],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
+    snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
+    drop_delete_below_safe_ts: bool,
 ) -> Result<Option<super::L2FileOutput>> {
     if files.is_empty() {
         return Ok(None);
     }
+
+    let prune_policy = if drop_delete_below_safe_ts {
+        SafeTsPrunePolicy::DropDeleteBelowSafeTs
+    } else {
+        SafeTsPrunePolicy::KeepDeleteBelowSafeTs
+    };
 
     let props0 = files[0].props();
     for file in files {
@@ -147,10 +165,12 @@ pub async fn merge_fts_l2_files(
             &lp_n_docs,
             &tantivy_indexes,
             safe_ts,
+            prune_policy,
             builder_opt,
             props0.get_table_id(),
             props0.get_lp_key(),
             props0.get_index_id(),
+            snap_version_allocator,
         )
         .await
     } else {
@@ -163,10 +183,12 @@ pub async fn merge_fts_l2_files(
             &lp_n_docs,
             &tantivy_indexes,
             safe_ts,
+            prune_policy,
             builder_opt,
             props0.get_table_id(),
             props0.get_lp_key(),
             props0.get_index_id(),
+            snap_version_allocator,
         )
         .await
     }
@@ -178,6 +200,7 @@ pub struct LogMergeCandidate {
     pub id: u64,
     pub pk_total: u64,
     pub size: u64,
+    pub snap_version: u64,
 }
 
 /// Pick a set of L2 files (within the same LP) to merge, following a
@@ -189,6 +212,8 @@ pub fn pick_l2_merge_files(
     if files.len() < opts.l2_min_merge_files {
         return None;
     }
+
+    let newest_id = files.iter().max_by_key(|c| c.snap_version).map(|c| c.id)?;
 
     let mut files: Vec<_> = files
         .iter()
@@ -207,6 +232,9 @@ pub fn pick_l2_merge_files(
     if files.len() < opts.l2_min_merge_files {
         return None;
     }
+    if files.iter().all(|(c, _)| c.id != newest_id) {
+        return None;
+    }
 
     #[derive(Debug)]
     struct Plan {
@@ -215,11 +243,11 @@ pub fn pick_l2_merge_files(
         total_size: u64,
     }
 
-    // Sort descending by docs, tie by older id for determinism.
+    // Sort descending by docs, tie by older snap_version for determinism.
     files.sort_by(|a, b| {
         b.0.pk_total
             .cmp(&a.0.pk_total)
-            .then_with(|| a.0.id.cmp(&b.0.id))
+            .then_with(|| a.0.snap_version.cmp(&b.0.snap_version))
     });
 
     // Build levels dynamically: start a new level when log size drops by more than
@@ -244,12 +272,13 @@ pub fn pick_l2_merge_files(
 
         let mut level_by_size = level;
         level_by_size.sort_by(|a, b| match a.0.size.cmp(&b.0.size) {
-            std::cmp::Ordering::Equal => a.0.id.cmp(&b.0.id),
+            std::cmp::Ordering::Equal => a.0.snap_version.cmp(&b.0.snap_version),
             other => other,
         });
 
         let mut total_size = 0u64;
         let mut file_ids = Vec::new();
+        let mut includes_newest = false;
         let output_limit = opts.l2_max_output_file_size.0;
 
         for f in &level_by_size {
@@ -257,10 +286,13 @@ pub fn pick_l2_merge_files(
                 break;
             }
             total_size += f.0.size;
+            if f.0.id == newest_id {
+                includes_newest = true;
+            }
             file_ids.push(f.0.id);
         }
 
-        if file_ids.len() < opts.l2_min_merge_files {
+        if file_ids.len() < opts.l2_min_merge_files || !includes_newest {
             continue;
         }
 
@@ -307,16 +339,19 @@ mod tests {
                 id: 1,
                 pk_total: 1_000,
                 size: 10,
+                snap_version: 1,
             },
             LogMergeCandidate {
                 id: 2,
                 pk_total: 2_000,
                 size: 20,
+                snap_version: 2,
             },
             LogMergeCandidate {
                 id: 3,
                 pk_total: 3_000,
                 size: 30,
+                snap_version: 3,
             },
         ];
 
@@ -336,21 +371,25 @@ mod tests {
                 id: 10,
                 pk_total: 1_000_000,
                 size: 100,
+                snap_version: 110,
             },
             LogMergeCandidate {
                 id: 11,
                 pk_total: 900_000,
                 size: 90,
+                snap_version: 111,
             },
             LogMergeCandidate {
                 id: 12,
                 pk_total: 800_000,
                 size: 80,
+                snap_version: 112,
             },
             LogMergeCandidate {
                 id: 13,
                 pk_total: 750_000,
                 size: 70,
+                snap_version: 113,
             },
         ];
         // Level 1 (smaller docs, fewer segments) should not win because merge_len
@@ -360,16 +399,19 @@ mod tests {
                 id: 20,
                 pk_total: 50_000,
                 size: 30,
+                snap_version: 20,
             },
             LogMergeCandidate {
                 id: 21,
                 pk_total: 40_000,
                 size: 25,
+                snap_version: 21,
             },
             LogMergeCandidate {
                 id: 22,
                 pk_total: 30_000,
                 size: 20,
+                snap_version: 22,
             },
         ]);
 
@@ -391,16 +433,19 @@ mod tests {
                 id: 1,
                 pk_total: 100_000,
                 size: 30,
+                snap_version: 1,
             },
             LogMergeCandidate {
                 id: 2,
                 pk_total: 90_000,
                 size: 25,
+                snap_version: 3,
             },
             LogMergeCandidate {
                 id: 3,
                 pk_total: 80_000,
                 size: 10,
+                snap_version: 2,
             },
         ];
 
@@ -420,25 +465,54 @@ mod tests {
                 id: 1,
                 pk_total: 50_000,
                 size: 10,
+                snap_version: 1,
             },
             LogMergeCandidate {
                 id: 2,
                 pk_total: 45_000,
                 size: 15,
+                snap_version: 2,
             },
             LogMergeCandidate {
                 id: 3,
                 pk_total: 40_000,
                 size: 20,
+                snap_version: 3,
             },
             LogMergeCandidate {
                 id: 4,
                 pk_total: 35_000,
                 size: 25,
+                snap_version: 4,
             },
         ];
 
         let picked = pick_l2_merge_files(&files, &opts).unwrap();
         assert_eq!(ids_vec(&picked), ids_vec(&[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn tie_breaks_by_snap_version_not_id() {
+        let opts = FtsBuildOptions {
+            l2_min_merge_files: 2,
+            ..Default::default()
+        };
+        let files = vec![
+            LogMergeCandidate {
+                id: 10,
+                pk_total: 1_000,
+                size: 10,
+                snap_version: 2,
+            },
+            LogMergeCandidate {
+                id: 11,
+                pk_total: 1_000,
+                size: 10,
+                snap_version: 1,
+            },
+        ];
+
+        let picked = pick_l2_merge_files(&files, &opts).unwrap();
+        assert_eq!(ids_vec(&picked), ids_vec(&[11, 10]));
     }
 }

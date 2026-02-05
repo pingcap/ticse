@@ -11,7 +11,7 @@ use clap::{App, Arg};
 use tikv::config::TikvConfig;
 
 use crate::{
-    config::{make_tikv_config, ProxyConfig},
+    config::{ProxyConfig, make_tikv_config},
     fatal,
     setup::overwrite_config_with_cmd_args,
 };
@@ -93,11 +93,13 @@ pub unsafe fn run_proxy(
     // If FFI magic number or version compat.
     engine_store_server_helper.check();
 
+    let version_info = crate::proxy_version_info();
+
     let matches = App::new("RaftStore Proxy")
         .about("RaftStore proxy to connect TiKV cluster")
         .author("tongzhigao@pingcap.com;luorongzhen@pingcap.com")
-        .version(crate::proxy_version_info().as_ref())
-        .long_version(crate::proxy_version_info().as_ref())
+        .version(version_info.as_str())
+        .long_version(version_info.as_str())
         .arg(
             Arg::with_name("unips-enabled")
                 .long("unips-enabled")
