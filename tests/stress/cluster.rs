@@ -56,7 +56,11 @@ impl Clone for StressCluster {
     }
 }
 
-// Safety: All access to ServerCluster is serialized behind the inner Mutex.
+// Safety: ServerCluster is !Send only because of missing `+ Send` bounds
+// on trait objects (Box<dyn FnMut>, Box<dyn Stop>). The concrete types
+// behind these traits are all safe to transfer across threads.
+// StressCluster never sets before_run_server, and all Stop impls are
+// workers/schedulers that are inherently Send.
 unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
 

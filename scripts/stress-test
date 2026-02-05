@@ -16,19 +16,21 @@ Usage: ./scripts/stress-test [options]
 Options:
   -h, --help                      Show this help
   --no-fault                      Disable blackbox fault injection
-  --duration_secs=SECS            Total test duration in seconds (control process)
-  --threads=N                     Worker threads
-  --key_range=N                   Keys per thread
-  --value_size_bytes=BYTES        Value size in bytes
-  --ops_per_refstore_sync=N       Ops per RefStore WAL sync (per thread)
+  --duration_secs=SECS            Total test duration in seconds (default: 300)
+  --threads=N                     Worker threads (default: 4)
+  --key_range=N                   Keys per thread (default: 1000000)
+  --value_size_bytes=BYTES        Value size in bytes (default: 1024)
+  --ops_per_refstore_sync=N       Ops per RefStore WAL sync (default: 1000)
   --write_batch_min=N             Min KV pairs per write batch (default: 50)
   --write_batch_max=N             Max KV pairs per write batch (default: 100)
-  --min_blackbox_interval_secs=SECS    Min crash interval seconds (0 disables blackbox)
-  --max_blackbox_interval_secs=SECS    Max crash interval seconds (0 disables blackbox)
-  --dfs_gc_interval_secs=SECS          DFS GC interval seconds (0 disables)
-  --local_file_gc_interval_secs=SECS   Local file GC tick interval seconds
-  --local_file_gc_timeout_secs=SECS    Local file GC age threshold seconds
-  --base_dir=PATH                 Base directory for stress data
+  --min_blackbox_interval_secs=SECS    Min crash interval seconds (default: 5)
+  --max_blackbox_interval_secs=SECS    Max crash interval seconds (default: 15)
+  --dfs_gc_interval_secs=SECS          DFS GC interval seconds (default: 10, 0 disables)
+  --dfs_gc_start_time_safe_interval_secs=SECS  DFS GC start time safe interval (default: 10)
+  --dfs_gc_lifetime_secs=SECS          DFS GC lifetime for permanent deletion (default: 20, 0 disables)
+  --local_file_gc_interval_secs=SECS   Local file GC tick interval seconds (default: 10)
+  --local_file_gc_timeout_secs=SECS    Local file GC age threshold seconds (default: 10)
+  --base_dir=PATH                 Base directory for stress data (default: /tmp/stress_test)
   --init_seed=N                   Seed for reproducible runs
 
 Examples:

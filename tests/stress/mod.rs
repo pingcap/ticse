@@ -62,7 +62,7 @@ fn generate_seed() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| Duration::from_secs(0))
         .as_nanos();
-    (nanos & u64::MAX as u128) as u64
+    nanos as u64
 }
 
 fn build_worker_args(config: &StressConfig) -> Vec<String> {

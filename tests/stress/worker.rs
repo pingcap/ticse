@@ -51,7 +51,6 @@ impl GcStats {
 struct ThreadReport {
     elapsed: Duration,
     ops: u64,
-    errors: u64,
     put_ops: u64,
     delete_ops: u64,
     put_keys: u64,
@@ -164,7 +163,6 @@ fn format_worker_report(
 ) -> String {
     let mut elapsed = Duration::ZERO;
     let mut total_ops = 0u64;
-    let mut total_errors = 0u64;
     let mut put_ops = 0u64;
     let mut delete_ops = 0u64;
     let mut put_keys = 0u64;
@@ -181,7 +179,6 @@ fn format_worker_report(
             elapsed = report.elapsed;
         }
         total_ops += report.ops;
-        total_errors += report.errors;
         put_ops += report.put_ops;
         delete_ops += report.delete_ops;
         put_keys += report.put_keys;
@@ -232,7 +229,6 @@ fn format_worker_report(
         write_keys,
         keys_per_sec(write_keys)
     ));
-    lines.push(format!("  - errors: {}", total_errors));
     lines.push(format!("  - avg_op_ms: {:.3}", avg_op_ms));
     lines.push("throughput:".to_string());
     lines.push(format!(
@@ -607,7 +603,6 @@ fn run_thread(
     Ok(ThreadReport {
         elapsed: start.elapsed(),
         ops,
-        errors: 0, // Currently fail-fast on error, so always 0 if we reach here
         put_ops,
         delete_ops,
         put_keys,
