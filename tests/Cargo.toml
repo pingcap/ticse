@@ -66,6 +66,9 @@ path = "cloud_engine_benches/storage_class/mod.rs"
 
 [features]
 default = ["failpoints", "testexport", "cloud-aws", "cloud-gcp", "cloud-azure"]
+
+# Switch EXTRA_CF write-key encoding to TiKV-style `encode_u64_desc`.
+new_extra_cf_encoding = ["tikv/new_extra_cf_encoding"]
 failpoints = [
     "fail/failpoints",
     "tikv/failpoints",

@@ -44,6 +44,11 @@ debug-trace-txn-tasks = []
 # For jepsen testing debug logging
 jepsen-debug = ["tikv_util/jepsen-debug"]
 
+# Switch EXTRA_CF write-key encoding to TiKV-style `encode_u64_desc`.
+# Keep this OFF for a transitional build that can read both formats but still
+# writes the legacy format.
+new_extra_cf_encoding = ["kvengine/new_extra_cf_encoding"]
+
 [lib]
 name = "tikv"
 

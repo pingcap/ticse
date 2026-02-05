@@ -22,6 +22,9 @@ pprof-fp = ["tikv/pprof-fp"]
 
 jepsen-debug = ["tikv/jepsen-debug"]
 
+# Switch EXTRA_CF write-key encoding to TiKV-style `encode_u64_desc`.
+new_extra_cf_encoding = ["tikv/new_extra_cf_encoding"]
+
 [dependencies]
 clap = "2.32"
 cloud_server = { path = "../../components/cloud_server", default-features = false }
