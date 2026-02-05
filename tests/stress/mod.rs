@@ -170,6 +170,37 @@ fn validate_once(config: &StressConfig) -> Result<ValidationResult> {
     Ok(result)
 }
 
+fn format_mismatch(validation: &ValidationResult) -> String {
+    use crate::workload::parse_user_key_num;
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "validation failed: {} mismatch(es), checked={}, skipped={}, extra_keys_checked={}",
+        validation.mismatches.len(),
+        validation.checked,
+        validation.skipped,
+        validation.extra_keys_checked
+    ));
+    for (i, m) in validation.mismatches.iter().enumerate() {
+        let key_display = parse_user_key_num(&m.key)
+            .map(|n| format!("key_num={}", n))
+            .unwrap_or_else(|| format!("raw={}", log_wrappers::hex_encode_upper(&m.key)));
+        let expected = match &m.expected {
+            Some(v) => format!("Some({} bytes)", v.len()),
+            None => "None".to_string(),
+        };
+        let actual = match &m.actual {
+            Some(v) => format!("Some({} bytes)", v.len()),
+            None => "None".to_string(),
+        };
+        lines.push(format!(
+            "  mismatch[{}]: {} expected={} actual={}",
+            i, key_display, expected, actual
+        ));
+    }
+    lines.join("\n")
+}
+
 fn run_no_fault(config: &StressConfig) -> Result<RunReport> {
     info!("blackbox disabled; running worker to completion");
     let start = Instant::now();
@@ -180,7 +211,7 @@ fn run_no_fault(config: &StressConfig) -> Result<RunReport> {
     }
     let validation = validate_once(config)?;
     if !validation.mismatches.is_empty() {
-        return Err(anyhow::anyhow!("validation failed with mismatches"));
+        return Err(anyhow::anyhow!("{}", format_mismatch(&validation)));
     }
     Ok(RunReport {
         iterations: 1,
@@ -218,7 +249,11 @@ fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
 
         let validation = validate_once(config)?;
         if !validation.mismatches.is_empty() {
-            return Err(anyhow::anyhow!("validation failed with mismatches"));
+            return Err(anyhow::anyhow!(
+                "iteration {}: {}",
+                iterations,
+                format_mismatch(&validation)
+            ));
         }
         info!(
             "iteration validated";

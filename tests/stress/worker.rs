@@ -215,7 +215,6 @@ fn format_worker_report(
     let dfs_gc_triggers = stats.snapshot();
 
     let mut lines = Vec::new();
-    lines.push("stress_test_report".to_string());
     lines.push("summary:".to_string());
     lines.push(format!("  - duration_s: {:.1}", elapsed_s));
     lines.push(format!("  - threads: {}", config.threads));
