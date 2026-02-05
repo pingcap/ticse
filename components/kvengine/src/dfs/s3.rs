@@ -296,6 +296,7 @@ impl S3FsCore {
         http_connector.set_connect_timeout(Some(options.conn_timeout.0));
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
+            http_connector.enforce_http(false);
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
