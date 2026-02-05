@@ -132,7 +132,7 @@ impl StressConfig {
         }
         // When blackbox is enabled, enforce minimum intervals to ensure
         // cluster has time to initialize and create at least one region.
-        const MIN_CRASH_INTERVAL_SECS: u64 = 5;
+        const MIN_CRASH_INTERVAL_SECS: u64 = 3;
         if self.blackbox_enabled() {
             if self.min_blackbox_interval_secs < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
                 anyhow::bail!(
@@ -181,6 +181,10 @@ impl StressConfig {
         let mut config = Self::default();
 
         for arg in &args {
+            // Skip flags handled by the test harness, not by config.
+            if arg == "nocapture" {
+                continue;
+            }
             // Handle boolean flags without values
             if arg == "no-fault" || arg == "no_fault" {
                 config.min_blackbox_interval_secs = Duration::ZERO;
@@ -189,7 +193,7 @@ impl StressConfig {
             }
             if let Some((key, value)) = arg.split_once('=') {
                 match key {
-                    "duration" | "duration_secs" => {
+                    "duration" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.duration_secs = Duration::from_secs(secs);
                         }
@@ -204,7 +208,7 @@ impl StressConfig {
                             config.key_range = n;
                         }
                     }
-                    "value_size" | "value_size_bytes" => {
+                    "value_size" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size_bytes = n;
                         }
@@ -224,20 +228,12 @@ impl StressConfig {
                             config.write_batch_max = n;
                         }
                     }
-                    "crash_interval" => {
-                        if let Ok(secs) = value.parse::<u64>() {
-                            config.min_blackbox_interval_secs =
-                                Duration::from_secs(secs.saturating_sub(5));
-                            config.max_blackbox_interval_secs =
-                                Duration::from_secs(secs.saturating_add(5));
-                        }
-                    }
-                    "min_blackbox_interval" | "min_blackbox_interval_secs" => {
+                    "min_blackbox_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.min_blackbox_interval_secs = Duration::from_secs(secs);
                         }
                     }
-                    "max_blackbox_interval" | "max_blackbox_interval_secs" => {
+                    "max_blackbox_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.max_blackbox_interval_secs = Duration::from_secs(secs);
                         }
@@ -245,39 +241,54 @@ impl StressConfig {
                     "base_dir" => {
                         config.base_dir = PathBuf::from(value);
                     }
-                    "init_seed" | "seed" => {
+                    "init_seed" => {
                         if let Ok(s) = value.parse::<u64>() {
                             config.init_seed = Some(s);
                         }
                     }
-                    "dfs_gc_interval" | "dfs_gc_interval_secs" => {
+                    // Internal: passed from control to worker, not user-facing.
+                    "workload_seed" => {
+                        if std::env::var("STRESS_WORKER").is_err() {
+                            panic!(
+                                "--workload_seed is an internal argument, do not pass it directly"
+                            );
+                        }
+                        if let Ok(s) = value.parse::<u64>() {
+                            config.workload_seed = s;
+                        }
+                    }
+                    "dfs_gc_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.dfs_gc_interval_secs = Duration::from_secs(secs);
                         }
                     }
-                    "local_file_gc_interval" | "local_file_gc_interval_secs" => {
+                    "local_file_gc_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.local_file_gc_interval_secs = Duration::from_secs(secs);
                         }
                     }
-                    "local_file_gc_timeout" | "local_file_gc_timeout_secs" => {
+                    "local_file_gc_timeout" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.local_file_gc_timeout_secs = Duration::from_secs(secs);
                         }
                     }
-                    "dfs_gc_start_time_safe_interval" | "dfs_gc_start_time_safe_interval_secs" => {
+                    "dfs_gc_start_time_safe_interval" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.dfs_gc_start_time_safe_interval_secs = Duration::from_secs(secs);
                         }
                     }
-                    "dfs_gc_lifetime" | "dfs_gc_lifetime_secs" => {
+                    "dfs_gc_lifetime" => {
                         if let Ok(secs) = value.parse::<u64>() {
                             config.dfs_gc_lifetime_secs =
                                 (secs > 0).then(|| Duration::from_secs(secs));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        panic!("unknown stress test argument: --{}={}", key, value);
+                    }
                 }
+            } else {
+                panic!("unknown stress test flag: --{}", arg);
             }
         }
 

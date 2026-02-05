@@ -195,9 +195,8 @@ impl StressCluster {
         let (oss, dfs_config) = self.start_object_store()?;
         let cluster = self.build_cluster(pd_wrapper, dfs_config);
 
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(1));
         cluster.wait_pd_region_min_count(1);
-        std::thread::sleep(std::time::Duration::from_secs(2));
 
         info!("Cluster restarted"; "regions_recovered" => true);
         Self::ensure_default_keyspace(&cluster);

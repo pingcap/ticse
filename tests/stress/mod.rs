@@ -67,13 +67,10 @@ fn generate_seed() -> u64 {
 
 fn build_worker_args(config: &StressConfig) -> Vec<String> {
     let mut args = Vec::new();
-    args.push(format!(
-        "--duration_secs={}",
-        config.duration_secs.as_secs()
-    ));
+    args.push(format!("--duration={}", config.duration_secs.as_secs()));
     args.push(format!("--threads={}", config.threads));
     args.push(format!("--key_range={}", config.key_range));
-    args.push(format!("--value_size_bytes={}", config.value_size_bytes));
+    args.push(format!("--value_size={}", config.value_size_bytes));
     args.push(format!(
         "--ops_per_refstore_sync={}",
         config.ops_per_refstore_sync
@@ -81,11 +78,11 @@ fn build_worker_args(config: &StressConfig) -> Vec<String> {
     args.push(format!("--write_batch_min={}", config.write_batch_min));
     args.push(format!("--write_batch_max={}", config.write_batch_max));
     args.push(format!(
-        "--min_blackbox_interval_secs={}",
+        "--min_blackbox_interval={}",
         config.min_blackbox_interval_secs.as_secs()
     ));
     args.push(format!(
-        "--max_blackbox_interval_secs={}",
+        "--max_blackbox_interval={}",
         config.max_blackbox_interval_secs.as_secs()
     ));
     args.push(format!("--base_dir={}", config.base_dir.display()));
@@ -96,22 +93,22 @@ fn build_worker_args(config: &StressConfig) -> Vec<String> {
         args.push(format!("--workload_seed={}", config.workload_seed));
     }
     args.push(format!(
-        "--dfs_gc_interval_secs={}",
+        "--dfs_gc_interval={}",
         config.dfs_gc_interval_secs.as_secs()
     ));
     if let Some(lifetime) = config.dfs_gc_lifetime_secs {
-        args.push(format!("--dfs_gc_lifetime_secs={}", lifetime.as_secs()));
+        args.push(format!("--dfs_gc_lifetime={}", lifetime.as_secs()));
     }
     args.push(format!(
-        "--dfs_gc_start_time_safe_interval_secs={}",
+        "--dfs_gc_start_time_safe_interval={}",
         config.dfs_gc_start_time_safe_interval_secs.as_secs()
     ));
     args.push(format!(
-        "--local_file_gc_interval_secs={}",
+        "--local_file_gc_interval={}",
         config.local_file_gc_interval_secs.as_secs()
     ));
     args.push(format!(
-        "--local_file_gc_timeout_secs={}",
+        "--local_file_gc_timeout={}",
         config.local_file_gc_timeout_secs.as_secs()
     ));
     args
@@ -126,7 +123,7 @@ fn reproducing_command_from_args(config: &StressConfig) -> String {
     parts.push("--".to_string());
     parts.push(format!("--init_seed={}", config.init_seed.unwrap_or(0)));
     for a in args {
-        if a.starts_with("init_seed=") || a.starts_with("seed=") {
+        if a.starts_with("init_seed=") {
             continue;
         }
         if a == "nocapture" {
@@ -304,6 +301,10 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
     content.push_str("stress_test_report:\n");
     content.push_str(&format!("  init_seed: {}\n", config.init_seed.unwrap_or(0)));
     content.push_str(&format!(
+        "  total_run_time_secs: {}\n",
+        report.elapsed.as_secs()
+    ));
+    content.push_str(&format!(
         "  duration_secs: {}\n",
         config.duration_secs.as_secs()
     ));
@@ -317,10 +318,6 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
     content.push_str(&format!(
         "  iterations: {} ({} crashes)\n",
         report.iterations, crashes
-    ));
-    content.push_str(&format!(
-        "  total_run_time_secs: {}\n",
-        report.elapsed.as_secs()
     ));
     if let Some(ref validation) = report.last_validation {
         content.push_str("  validation:\n");

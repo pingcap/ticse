@@ -211,6 +211,48 @@ impl ScanContext {
         }
     }
 
+    /// Resolve committed-but-unresolved locks from previous iterations.
+    ///
+    /// After crash, committed 2PC transactions may leave stale locks.
+    /// A normal scan (with lock resolution) triggers TiKV to resolve them.
+    fn resolve_stale_locks(&mut self) -> Result<()> {
+        let (start_key, end_key) = ApiV2::get_txn_keyspace_range(DEFAULT_KEYSPACE_ID);
+        let mut cursor = start_key;
+        loop {
+            if cursor >= end_key {
+                break;
+            }
+            let advanced = self.runtime.block_on(async {
+                let ts = self.txn_client.inner.current_timestamp().await?;
+                let mut snapshot = self
+                    .txn_client
+                    .inner
+                    .snapshot(ts, TransactionOptions::new_pessimistic());
+                let range = cursor.clone()..end_key.clone();
+                let kvs: Vec<tikv_client::KvPair> =
+                    tokio::time::timeout(SCAN_TIMEOUT, snapshot.scan(range, SCAN_BATCH as u32))
+                        .await
+                        .map_err(|e| {
+                            tikv_client::Error::StringError(format!("resolve scan timeout: {e:?}"))
+                        })??
+                        .collect();
+                if kvs.is_empty() {
+                    return Ok::<Option<Vec<u8>>, tikv_client::Error>(None);
+                }
+                let last_key = normalize_api_v2_txn_key(kvs.last().unwrap().0.clone().into());
+                Ok(Some(keys::next_key(&last_key)))
+            });
+            match advanced {
+                Ok(Some(next)) => cursor = next,
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(anyhow::anyhow!("resolve_stale_locks scan failed: {:?}", e));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn scan_page_raw(
         &mut self,
         start_key: &[u8],
@@ -269,6 +311,12 @@ fn validate_by_merge(
     cluster: &StressCluster,
     pending_keys: &HashSet<Vec<u8>>,
 ) -> Result<ValidationResult> {
+    // Resolve committed-but-unresolved locks from previous iterations
+    // before the strict no_resolve_locks validation scan.
+    let mut resolve_ctx = ScanContext::new(cluster)?;
+    resolve_ctx.resolve_stale_locks()?;
+    drop(resolve_ctx);
+
     let mut skipped = 0usize;
     let mut checked = 0usize;
 
