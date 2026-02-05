@@ -51,6 +51,7 @@ pub struct ServiceLimitFetcher {
     known_keyspaces: DashSet<u32>,
     last_quota_us: DashMap<u32, u64>,
     last_log_at: DashMap<u32, Instant>,
+    apply_quota_log_at: DashMap<u32, Instant>,
     not_found_states: DashMap<u32, NotFoundState>,
     stopped: AtomicBool,
     sleep_mutex: Mutex<()>,
@@ -89,6 +90,7 @@ impl ServiceLimitFetcher {
             known_keyspaces: DashSet::new(),
             last_quota_us: DashMap::new(),
             last_log_at: DashMap::new(),
+            apply_quota_log_at: DashMap::new(),
             not_found_states: DashMap::new(),
             stopped: AtomicBool::new(false),
             sleep_mutex: Mutex::new(()),
@@ -113,6 +115,12 @@ impl ServiceLimitFetcher {
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32) {
+        if !self.known_keyspaces.contains(&keyspace_id) {
+            info!(
+                "[ServiceLimitFetcher] register keyspace";
+                "keyspace_id" => keyspace_id,
+            );
+        }
         self.known_keyspaces.insert(keyspace_id);
     }
 
@@ -298,9 +306,14 @@ impl ServiceLimitFetcher {
     }
 
     fn remove_keyspace(&self, keyspace_id: u32) {
+        info!(
+            "[ServiceLimitFetcher] remove keyspace";
+            "keyspace_id" => keyspace_id,
+        );
         self.known_keyspaces.remove(&keyspace_id);
         self.last_quota_us.remove(&keyspace_id);
         self.last_log_at.remove(&keyspace_id);
+        self.apply_quota_log_at.remove(&keyspace_id);
         self.not_found_states.remove(&keyspace_id);
         self.cpu_throttle_manager.remove_keyspace(keyspace_id);
 
@@ -334,6 +347,7 @@ impl ServiceLimitFetcher {
             return;
         }
 
+        let apply_log_interval = Duration::from_secs(60);
         for (keyspace_id, limit) in limited_keyspaces {
             let ratio = limit / total_limit;
             let mut quota_us = (global_capacity_us as f64 * ratio) as u64;
@@ -356,6 +370,23 @@ impl ServiceLimitFetcher {
             SERVICE_LIMIT_KEYSPACE_QUOTA_US
                 .with_label_values(&[&keyspace_id.to_string()])
                 .set(clamp_gauge_value(applied_quota));
+
+            let should_log = match self.apply_quota_log_at.get(&keyspace_id) {
+                Some(last) => last.elapsed() >= apply_log_interval,
+                None => true,
+            };
+            if should_log {
+                self.apply_quota_log_at.insert(keyspace_id, Instant::now());
+                info!(
+                    "[ServiceLimitFetcher] apply quota";
+                    "keyspace_id" => keyspace_id,
+                    "limit" => limit,
+                    "applied_quota_us" => applied_quota,
+                    "total_limit" => total_limit,
+                    "global_capacity_us" => global_capacity_us,
+                    "self ratio" => ratio,
+                );
+            }
         }
     }
 
