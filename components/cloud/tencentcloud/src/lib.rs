@@ -350,10 +350,7 @@ fn parse_expiration(
         match Utc.timestamp_opt(ts, 0).single() {
             Some(parsed) => return Ok(parsed),
             None => {
-                last_error = Some(format!(
-                    "invalid ExpiredTime {}{}",
-                    ts, request_id_suffix
-                ));
+                last_error = Some(format!("invalid ExpiredTime {}{}", ts, request_id_suffix));
             }
         }
     }
@@ -368,9 +365,12 @@ fn parse_expiration(
             }
         }
     }
-    Err(CredentialsError::new(last_error.unwrap_or_else(
-        || format!("sts response missing ExpiredTime/Expiration fields{}", request_id_suffix),
-    )))
+    Err(CredentialsError::new(last_error.unwrap_or_else(|| {
+        format!(
+            "sts response missing ExpiredTime/Expiration fields{}",
+            request_id_suffix
+        )
+    })))
 }
 
 fn read_env_required(name: &str) -> Result<String, CredentialsError> {
