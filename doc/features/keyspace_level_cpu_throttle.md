@@ -109,9 +109,9 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 
   
 
-## **Key Component 2:** **Keyspace Quota Source (Current + Future)**
+## **Key Component 2:** **Keyspace Quota Source (Config + PD service_limit)**
 
-**Current implementation**
+**Config quotas**
 
 - Per-keyspace quotas are configured via
   `cpu-throttle-keyspace-cpu-quotas = "keyspace_id:millicores,..."`.
@@ -120,11 +120,28 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 - Global bucket capacity is derived from `cpu_cores * max_read_cpu_ratio *
   refill_interval_ms * 1000`, so the global budget is tied to the read pool CPU budget.
 
-**Future (PD RU limit integration)**
+**PD service_limit (implemented)**
 
-- TiKV periodically fetches each keyspace's RU limit from PD.
-- RU limit is converted to a keyspace CPU quota (millicores) using a calibrated mapping.
-- The PD value is then used to update the keyspace bucket quota at runtime.
+- TiKV periodically fetches each keyspace's `service_limit` (RU/s) from PD.
+- `service_limit = 0` means unlimited: it does **not** participate in proportional allocation.
+  The per-keyspace quota is removed unless `cpu-throttle-pd-override-config = false` and the
+  keyspace has a static config quota.
+- `service_limit > 0` participates in proportional allocation:
+  `quota_us = global_capacity_us * (service_limit_i / sum(service_limit))`.
+  This uses **ratios only** (no RU-to-CPU calibration is needed).
+- Updates are applied only when relative change exceeds
+  `cpu-throttle-pd-service-limit-update-threshold`.
+- PD unreachable: keep last successful quotas.
+
+**Keyspace discovery and lifecycle**
+
+- Known keyspaces = config quotas + runtime discovered keyspaces from coprocessor DAG requests.
+- Keyspace name is resolved via `to_keyspace_name()` from the local cache; if missing, skip this
+  round and let the background PD fetch populate the cache.
+- If the cached keyspace state is `Archived` or `Tombstone`, the keyspace is removed from tracking
+  and its quota is cleared.
+- PD `service_limit` 404s are treated as deletions only after
+  `cpu-throttle-pd-service-limit-consecutive-404` or `cpu-throttle-pd-service-limit-ttl`.
 
 ## Key Component 3: Proportional Fair Allocation Algorithm
 
@@ -403,6 +420,14 @@ impl KeyspaceCpuThrottler {
   allocates `cpu-throttle-per-allocation-us` more tokens. Failure before the
   deadline returns a throttled error.
 
+### Quota shrink and debt handling
+
+- Each keyspace tracks **inflight allocated tokens** (estimated CPU time not yet released).
+- When a quota is reduced at runtime, if `inflight > new_quota`, the bucket enters
+  a **debt** state (`available = 0`) until inflight drops below the new quota.
+- This avoids interrupting in-flight requests while preventing new ones from
+  overshooting the updated quota.
+
 ### Estimated CPU per request (static + adaptive)
 
 - Default estimate: `cpu-throttle-estimated-cpu-per-request-us`.
@@ -425,6 +450,16 @@ enable-qps-bytes-limiter = true
 cpu-throttle-enabled = true
 cpu-throttle-keyspace-cpu-quotas = "1:1000,2:2000"
 cpu-throttle-enforce-global-limit = false
+
+# PD service_limit integration
+cpu-throttle-enable-pd-service-limit = false
+cpu-throttle-pd-service-limit-fetch-interval = "30s"
+cpu-throttle-pd-service-limit-request-timeout = "5s"
+cpu-throttle-pd-service-limit-ttl = "10m"
+cpu-throttle-pd-service-limit-consecutive-404 = 3
+cpu-throttle-pd-service-limit-update-threshold = 0.01
+cpu-throttle-pd-override-config = true
+
 cpu-throttle-estimated-cpu-per-request-us = 1000
 cpu-throttle-keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
 cpu-throttle-enable-adaptive-estimated-cpu-per-request-us = false
@@ -462,6 +497,8 @@ Key CPU throttle metrics:
 - `tikv_cpu_throttle_keyspace_bucket_available_us{keyspace_id}`
 - `tikv_cpu_throttle_keyspace_bucket_capacity_us{keyspace_id}`
 - `tikv_cpu_throttle_keyspace_refill_rate_us_per_interval{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_inflight_us{keyspace_id}`
+- `tikv_cpu_throttle_keyspace_debt_us{keyspace_id}`
 - `tikv_cpu_throttle_fair_allocations_total{keyspace_id}`
 - `tikv_cpu_throttle_burst_total{keyspace_id}`
 - `tikv_cpu_throttle_burst_tokens_used_total{keyspace_id}`
@@ -471,6 +508,11 @@ Key CPU throttle metrics:
 - `tikv_cpu_token_runtime_allocations_total{result}`
 - `tikv_cpu_throttle_request_cpu_time_seconds{keyspace_id}`
 - `tikv_cpu_throttle_request_actual_to_estimated_ratio{keyspace_id}`
+- `tikv_service_limit_fetch_total{result}`
+- `tikv_service_limit_fetch_duration_seconds`
+- `tikv_service_limit_last_success_timestamp`
+- `tikv_service_limit_keyspace_value{keyspace_id}`
+- `tikv_service_limit_keyspace_quota_us{keyspace_id}`
 
 # Behavior
 

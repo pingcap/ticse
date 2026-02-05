@@ -7369,6 +7369,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
+ "security",
  "serde",
  "serde_derive",
  "serde_json",

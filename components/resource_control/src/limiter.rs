@@ -12,7 +12,10 @@ use std::{
 use dashmap::DashMap;
 use tikv_util::{error, info};
 
-use crate::{AtomicDuration, AtomicTime, Config, CpuThrottleManager, ThrottleError, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES};
+use crate::{
+    AtomicDuration, AtomicTime, Config, CpuThrottleManager, ServiceLimitFetcher, ThrottleError,
+    TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
+};
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -39,6 +42,7 @@ pub struct ReadLimiterCore {
     pub(crate) max_wait_time: AtomicDuration,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
+    pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
 }
 
 impl Deref for ReadLimiter {
@@ -60,6 +64,7 @@ impl ReadLimiterCore {
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
             cpu_throttle_manager: RwLock::new(None),
+            service_limit_fetcher: RwLock::new(None),
         }
     }
 }
@@ -112,6 +117,21 @@ impl ReadLimiter {
         *guard = Some(manager);
     }
 
+    pub fn get_cpu_throttle_manager(&self) -> Option<Arc<CpuThrottleManager>> {
+        self.cpu_throttle_manager.read().unwrap().clone()
+    }
+
+    pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
+        let mut guard = self.service_limit_fetcher.write().unwrap();
+        *guard = Some(fetcher);
+    }
+
+    pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {
+        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
+            fetcher.register_keyspace(keyspace_id);
+        }
+    }
+
     pub fn try_allocate_cpu(
         &self,
         keyspace_id: u32,
@@ -135,6 +155,7 @@ impl ReadLimiter {
                     Duration::from_millis(100),
                 )),
                 keyspace_bucket: None,
+                keyspace_inflight_allocated_us: None,
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: true,
@@ -149,7 +170,8 @@ impl ReadLimiter {
     }
 
     /// Get the estimated CPU time per request for a keyspace
-    /// Returns the configured value if CPU throttling is enabled, otherwise returns default value
+    /// Returns the configured value if CPU throttling is enabled, otherwise
+    /// returns default value
     pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {

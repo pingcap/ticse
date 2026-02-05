@@ -72,6 +72,20 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_KEYSPACE_INFLIGHT_US: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_keyspace_inflight_us",
+        "Inflight CPU tokens allocated per keyspace (microseconds)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_KEYSPACE_DEBT_US: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_keyspace_debt_us",
+        "Keyspace CPU token debt when inflight exceeds quota (microseconds)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_FAIR_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_fair_allocations_total",
         "Total fair allocation triggers when global CPU > threshold",
@@ -150,4 +164,38 @@ lazy_static! {
             &["keyspace_id"]
         )
         .unwrap();
+
+    // PD service_limit fetcher metrics
+    pub static ref SERVICE_LIMIT_FETCH_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_service_limit_fetch_total",
+        "Total PD service_limit fetch attempts",
+        &["result"] // result: success, error
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_FETCH_DURATION: Histogram = register_histogram!(
+        "tikv_service_limit_fetch_duration_seconds",
+        "Histogram of PD service_limit fetch duration"
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP: Gauge = register_gauge!(
+        "tikv_service_limit_last_success_timestamp",
+        "Unix timestamp of last successful service_limit fetch"
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_KEYSPACE_VALUE: GaugeVec = register_gauge_vec!(
+        "tikv_service_limit_keyspace_value",
+        "Current keyspace service_limit value (RU/s)",
+        &["keyspace_id"]
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_KEYSPACE_QUOTA_US: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_service_limit_keyspace_quota_us",
+        "CPU quota derived from PD service_limit (microseconds per interval)",
+        &["keyspace_id"]
+    )
+    .unwrap();
 }
