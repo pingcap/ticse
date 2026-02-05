@@ -3,89 +3,51 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
 /// Configuration for minimal stress test.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct StressConfig {
     /// Total test duration (control process).
-    #[serde(with = "duration_secs", alias = "duration", alias = "duration_secs")]
     pub duration_secs: Duration,
-
     /// Number of worker threads.
     pub threads: u32,
-
     /// Number of keys per thread.
     pub key_range: u64,
-
     /// Fixed value size in bytes.
-    #[serde(alias = "value_size")]
     pub value_size_bytes: usize,
-
     /// Number of operations between RefStore WAL syncs and pending clear.
     ///
     /// Each operation still flushes the pending file before writing TiKV.
     /// RefStore writes are buffered, then synced every N operations (per
     /// thread).
     pub ops_per_refstore_sync: u64,
-
     /// Minimum number of KV pairs per write batch.
     pub write_batch_min: usize,
-
     /// Maximum number of KV pairs per write batch.
     pub write_batch_max: usize,
-
     /// Minimum interval between crashes.
-    #[serde(
-        with = "duration_secs",
-        alias = "min_blackbox_interval",
-        alias = "min_blackbox_interval_secs"
-    )]
     pub min_blackbox_interval_secs: Duration,
-
     /// Maximum interval between crashes.
-    #[serde(
-        with = "duration_secs",
-        alias = "max_blackbox_interval",
-        alias = "max_blackbox_interval_secs"
-    )]
     pub max_blackbox_interval_secs: Duration,
-
     /// Base directory for all stress test data.
     ///
     /// Contains: cluster/, pending/, refstore/, test_report.txt, tikv.log
     pub base_dir: PathBuf,
-
     /// Initial seed for the stress test run.
     pub init_seed: Option<u64>,
-
     /// Workload seed passed to workers for deterministic operation sequences.
     pub workload_seed: u64,
-
     /// Interval between DFS GC ticks (0 = disabled).
-    #[serde(
-        with = "duration_secs",
-        alias = "dfs_gc_interval",
-        alias = "dfs_gc_interval_secs"
-    )]
     pub dfs_gc_interval_secs: Duration,
-
     /// Interval between local file GC ticks.
-    #[serde(
-        with = "duration_secs",
-        alias = "local_file_gc_interval",
-        alias = "local_file_gc_interval_secs"
-    )]
     pub local_file_gc_interval_secs: Duration,
-
     /// Age threshold for local file GC.
-    #[serde(
-        with = "duration_secs",
-        alias = "local_file_gc_timeout",
-        alias = "local_file_gc_timeout_secs"
-    )]
     pub local_file_gc_timeout_secs: Duration,
+    /// DFS GC start time safe interval.
+    pub dfs_gc_start_time_safe_interval_secs: Duration,
+    /// DFS GC lifetime for permanently removing deleted files (None =
+    /// disabled).
+    pub dfs_gc_lifetime_secs: Option<Duration>,
 }
 
 impl Default for StressConfig {
@@ -103,9 +65,11 @@ impl Default for StressConfig {
             base_dir: PathBuf::from("/tmp/stress_test"),
             init_seed: None,
             workload_seed: 0,
-            dfs_gc_interval_secs: Duration::from_secs(60),
-            local_file_gc_interval_secs: Duration::from_secs(60),
-            local_file_gc_timeout_secs: Duration::from_secs(300),
+            dfs_gc_interval_secs: Duration::from_secs(10),
+            local_file_gc_interval_secs: Duration::from_secs(10),
+            local_file_gc_timeout_secs: Duration::from_secs(10),
+            dfs_gc_start_time_safe_interval_secs: Duration::from_secs(10),
+            dfs_gc_lifetime_secs: Some(Duration::from_secs(20)),
         }
     }
 }
@@ -197,6 +161,14 @@ impl StressConfig {
                 self.local_file_gc_timeout_secs,
                 self.local_file_gc_interval_secs
             );
+        }
+        if self.dfs_gc_start_time_safe_interval_secs.is_zero() {
+            anyhow::bail!("dfs_gc_start_time_safe_interval_secs must be > 0");
+        }
+        if let Some(lifetime) = self.dfs_gc_lifetime_secs {
+            if lifetime.is_zero() {
+                anyhow::bail!("dfs_gc_lifetime_secs must be > 0 when set");
+            }
         }
         Ok(())
     }
@@ -293,6 +265,17 @@ impl StressConfig {
                             config.local_file_gc_timeout_secs = Duration::from_secs(secs);
                         }
                     }
+                    "dfs_gc_start_time_safe_interval" | "dfs_gc_start_time_safe_interval_secs" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.dfs_gc_start_time_safe_interval_secs = Duration::from_secs(secs);
+                        }
+                    }
+                    "dfs_gc_lifetime" | "dfs_gc_lifetime_secs" => {
+                        if let Ok(secs) = value.parse::<u64>() {
+                            config.dfs_gc_lifetime_secs =
+                                (secs > 0).then(|| Duration::from_secs(secs));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -302,27 +285,6 @@ impl StressConfig {
     }
 
     // NOTE: Reproduction command is logged by the control process entry.
-}
-
-mod duration_secs {
-    use std::time::Duration;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_u64(duration.as_secs())
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let secs = u64::deserialize(deserializer)?;
-        Ok(Duration::from_secs(secs))
-    }
 }
 
 fn normalize_arg(arg: &str) -> String {

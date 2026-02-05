@@ -99,6 +99,13 @@ fn build_worker_args(config: &StressConfig) -> Vec<String> {
         "--dfs_gc_interval_secs={}",
         config.dfs_gc_interval_secs.as_secs()
     ));
+    if let Some(lifetime) = config.dfs_gc_lifetime_secs {
+        args.push(format!("--dfs_gc_lifetime_secs={}", lifetime.as_secs()));
+    }
+    args.push(format!(
+        "--dfs_gc_start_time_safe_interval_secs={}",
+        config.dfs_gc_start_time_safe_interval_secs.as_secs()
+    ));
     args.push(format!(
         "--local_file_gc_interval_secs={}",
         config.local_file_gc_interval_secs.as_secs()
@@ -282,12 +289,9 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
     ));
     if let Some(ref validation) = report.last_validation {
         content.push_str("  validation:\n");
+        content.push_str(&format!("    keys_checked: {}\n", validation.checked));
         content.push_str(&format!(
-            "    keys_checked (refstore -> tikv): {}\n",
-            validation.checked
-        ));
-        content.push_str(&format!(
-            "    extra_keys_checked (tikv -> refstore): {}\n",
+            "    extra_keys_checked: {}\n",
             validation.extra_keys_checked
         ));
         content.push_str(&format!(

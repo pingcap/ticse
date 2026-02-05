@@ -73,14 +73,18 @@ fn format_panic(panic: Box<dyn Any + Send>) -> String {
         .unwrap_or_else(|_| "unknown panic".to_string())
 }
 
-fn build_dfs_gc_args(config_path: &Path) -> DfsGcArgs {
+fn build_dfs_gc_args(config_path: &Path, config: &StressConfig) -> DfsGcArgs {
     DfsGcArgs {
         config: config_path.to_path_buf(),
         start: None,
-        gc_lifetime: None,
+        gc_lifetime: config
+            .dfs_gc_lifetime_secs
+            .map(|duration| ReadableDuration::secs(duration.as_secs())),
         interval: None,
         concurrency: 50,
-        start_time_safe_interval: ReadableDuration::secs(300),
+        start_time_safe_interval: ReadableDuration::secs(
+            config.dfs_gc_start_time_safe_interval_secs.as_secs(),
+        ),
         file_types_whitelist: vec!["sst".to_string()],
         pd: String::new(),
         cacert: PathBuf::new(),
@@ -90,8 +94,8 @@ fn build_dfs_gc_args(config_path: &Path) -> DfsGcArgs {
     }
 }
 
-fn run_dfs_gc(config_path: &Path) -> Result<()> {
-    let args = build_dfs_gc_args(config_path);
+fn run_dfs_gc(config_path: &Path, config: &StressConfig) -> Result<()> {
+    let args = build_dfs_gc_args(config_path, config);
     let result = catch_unwind(AssertUnwindSafe(|| execute_dfsgc(args)));
     match result {
         Ok(()) => Ok(()),
@@ -124,15 +128,18 @@ fn spawn_gc_background(
 
     Some(thread::spawn(move || {
         let mut last_dfs_gc = Instant::now();
+        let mut first_gc = true;
         loop {
             if Instant::now() >= stop_at {
                 break;
             }
 
             if let Some(config_path) = dfsgc_config_path.as_ref() {
-                if last_dfs_gc.elapsed() >= config.dfs_gc_interval_secs {
+                // Fire the first GC immediately, then respect the interval.
+                if first_gc || last_dfs_gc.elapsed() >= config.dfs_gc_interval_secs {
+                    first_gc = false;
                     info!("Triggering dfs-gc");
-                    match run_dfs_gc(config_path) {
+                    match run_dfs_gc(config_path, &config) {
                         Ok(()) => {
                             stats.record_dfs_gc();
                             last_dfs_gc = Instant::now();
@@ -195,7 +202,6 @@ fn format_worker_report(
     } else {
         op_time.as_secs_f64() * 1000.0 / total_ops as f64
     };
-    let _write_ops = put_ops + delete_ops;
     let write_keys = put_keys + delete_keys;
     let write_op_time = pending_flush_time
         + kv_write_time
@@ -289,6 +295,17 @@ fn format_worker_report(
     lines.push(format!(
         "  - dfs_gc_interval_secs: {}",
         config.dfs_gc_interval_secs.as_secs()
+    ));
+    lines.push(format!(
+        "  - dfs_gc_start_time_safe_interval_secs: {}",
+        config.dfs_gc_start_time_safe_interval_secs.as_secs()
+    ));
+    lines.push(format!(
+        "  - dfs_gc_lifetime_secs: {}",
+        config
+            .dfs_gc_lifetime_secs
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|| "None".to_string())
     ));
     lines.push(format!(
         "  - local_file_gc_interval_secs: {}",
