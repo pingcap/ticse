@@ -2,24 +2,23 @@
 use std::{cell::RefCell, convert::TryInto, sync::Arc};
 
 use encryption::DataKeyManager;
-use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
+use engine_rocks::{RocksSstIterator, RocksSstReader, get_env};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
-use kvengine::{CloudColumnarReaders, TableCtx, LOCK_CF, WRITE_CF};
-use protobuf::{parse_from_bytes, Message};
+use kvengine::{CloudColumnarReaders, LOCK_CF, TableCtx, WRITE_CF};
+use protobuf::{Message, parse_from_bytes};
 
 use super::{
+    CloudSstReader,
     interfaces_ffi::{
         BaseBuffView, ColumnFamilyType, ColumnarReaderErrorType, RaftStoreProxyPtr, RawVoidPtr,
         RustStrWithViewVec, SSTReaderInterfaces, SSTReaderPtr, SSTView,
     },
-    CloudSstReader,
 };
 use crate::{
-    build_from_string, build_from_vec_string,
+    RawRustPtrType, build_from_string, build_from_vec_string,
     interfaces_ffi::{
         ColumnarReaderPtr, EngineIteratorSeekType, RawRustPtr, RustStrWithView, SSTFormatKind,
     },
-    RawRustPtrType,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -230,7 +229,9 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         .unwrap();
 
     let mut fts_query_info_pb = tipb::FtsQueryInfo::default();
-    fts_query_info_pb.merge_from_bytes(fts_query_info.to_slice()).unwrap();
+    fts_query_info_pb
+        .merge_from_bytes(fts_query_info.to_slice())
+        .unwrap();
 
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let master_key = proxy_ptr.as_ref().master_key.clone();
@@ -254,8 +255,16 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     ptr.into()
 }
 
+// Returns the number of rows read, or `u64::MAX` if error occurs to keeps ffi
+// interface simple.
 pub unsafe extern "C" fn ffi_read_block(mut reader: ColumnarReaderPtr, limit: u64) -> u64 {
-    reader.as_mut().ffi_read_block(limit as usize).unwrap() as u64
+    match reader.as_mut().ffi_read_block(limit as usize) {
+        Ok(rows) => rows as u64,
+        Err(err) => {
+            tikv_util::error!("ffi_read_block failed, limit={}: {}", limit, err);
+            u64::MAX
+        }
+    }
 }
 
 pub unsafe extern "C" fn ffi_read_handle(mut reader: ColumnarReaderPtr) -> RustStrWithView {
