@@ -423,17 +423,16 @@ impl WalWriter {
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
+        let mut throttle_sleep = Duration::ZERO;
         if self.should_rotate() {
-            let mut total_throttle_dur = Duration::from_secs(0);
             while !self.safe_to_rotate() {
                 let throttle_once_duration = Duration::from_secs(1);
                 std::thread::sleep(throttle_once_duration);
-                total_throttle_dur += throttle_once_duration;
+                throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
             }
-            if !total_throttle_dur.is_zero() {
-                RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM
-                    .observe(total_throttle_dur.as_secs_f64());
+            if !throttle_sleep.is_zero() {
+                RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
             }
             self.rotate()?;
             // Writer epoch increased, also need update epoch_id in buf
@@ -443,6 +442,10 @@ impl WalWriter {
         if let Some(duration) = self.need_throttle() {
             RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
             std::thread::sleep(duration);
+            throttle_sleep += duration;
+        }
+        if throttle_sleep > Duration::ZERO {
+            ENGINE_WAL_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
         }
 
         let timer = Instant::now();

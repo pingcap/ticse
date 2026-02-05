@@ -29,7 +29,7 @@ use tikv_util::{
 };
 
 use crate::{
-    BackupTask, Error, Result, RfEngineConfig,
+    BackupTask, DfsStatistic, Error, Result, RfEngineConfig,
     compact_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
@@ -110,6 +110,8 @@ pub(crate) struct ServiceWorker {
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     dfs_worker_healthy: Healthy,
+    // Shared statistic across dfs worker and compact worker
+    statistics: Arc<DfsStatistic>,
 }
 
 impl ServiceWorker {
@@ -126,6 +128,8 @@ impl ServiceWorker {
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
+        // Create a shared statistic object for both compact worker and dfs worker.
+        let statistic = Arc::new(DfsStatistic::default());
         let engine_id = manifest.engine_id.clone();
         let epoch_id = manifest.epoch_id + 1;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
@@ -165,6 +169,7 @@ impl ServiceWorker {
                 dfs_worker_rx,
                 compact_worker_tx,
                 service_worker_epoch.clone(),
+                statistic.clone(),
             );
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
@@ -186,6 +191,15 @@ impl ServiceWorker {
             rx,
             compact_worker_handle,
             dfs_worker_healthy: healthy,
+            statistics: statistic,
+        }
+    }
+
+    pub(crate) fn dfs_statistic(&self) -> Option<Arc<DfsStatistic>> {
+        if self.is_lightweight_enabled() {
+            Some(self.statistics.clone())
+        } else {
+            None
         }
     }
 
