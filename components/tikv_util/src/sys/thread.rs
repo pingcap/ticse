@@ -192,7 +192,8 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(bad_style)]
+// `deprecated`: suppress warnings for libc::mach_* functions (libc recommends mach2 crate).
+#[allow(bad_style, deprecated)]
 mod imp {
     use std::{io, iter::FromIterator, mem::size_of, ptr::null_mut, slice};
 
