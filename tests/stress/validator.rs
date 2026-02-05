@@ -126,7 +126,10 @@ struct ScanContext {
 
 impl ScanContext {
     fn new(cluster: &StressCluster) -> Result<Self> {
-        let runtime = Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
         let txn_client = runtime.block_on(async { cluster.new_txn_client().await })?;
         Ok(Self {
             runtime,

@@ -56,11 +56,17 @@ impl Clone for StressCluster {
     }
 }
 
-// Safety: ServerCluster is !Send only because of missing `+ Send` bounds
-// on trait objects (Box<dyn FnMut>, Box<dyn Stop>). The concrete types
-// behind these traits are all safe to transfer across threads.
-// StressCluster never sets before_run_server, and all Stop impls are
-// workers/schedulers that are inherently Send.
+// Safety: ServerCluster is !Send/!Sync solely because trait objects in
+// TikvServer (Box<dyn Stop>) and ServerCluster (Box<dyn FnMut>) lack
+// `+ Send` bounds. The concrete types are all thread-safe.
+//
+// Send (safe to move across threads):
+// - `before_run_server` is always None; `Stop` impls are worker handles.
+// - No Rc, thread-local, or thread-affine state.
+//
+// Sync (safe to share via &T across threads):
+// - All cross-thread access goes through Arc<Mutex<..>> (see fields above), so
+//   &StressCluster never gives unsynchronized access to ServerCluster.
 unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
 
@@ -68,8 +74,8 @@ impl StressCluster {
     fn build_cluster(&self, pd_wrapper: PdWrapper, dfs_config: DFSConfig) -> ServerCluster {
         let cluster_dir = self.config.cluster_dir();
         let tikv_log = self.config.base_dir.join("tikv.log");
-        let local_file_gc_interval = self.config.local_file_gc_interval_secs;
-        let local_file_gc_timeout = self.config.local_file_gc_timeout_secs;
+        let local_file_gc_interval = self.config.local_file_gc_interval;
+        let local_file_gc_timeout = self.config.local_file_gc_timeout;
 
         ServerClusterBuilder::new(vec![NODE_ID], move |_node_id, conf: &mut TikvConfig| {
             let cluster_dir_str = cluster_dir.to_string_lossy().to_string();

@@ -28,7 +28,8 @@ use rocksdb::{DBOptions, SeekKey, Writable, DB};
 /// Reference store using RocksDB for persistence.
 ///
 /// Thread-safe (RocksDB handles concurrency internally).
-/// Each write is synced to disk to survive crashes.
+/// Writes are buffered in RocksDB WAL; call `sync()` periodically to ensure
+/// durability across crashes.
 #[derive(Clone)]
 pub struct RefStore {
     db: Arc<DB>,

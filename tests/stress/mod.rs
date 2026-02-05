@@ -69,10 +69,10 @@ fn generate_seed() -> u64 {
 
 fn build_worker_args(config: &StressConfig) -> Vec<String> {
     let mut args = Vec::new();
-    args.push(format!("--duration={}", config.duration_secs.as_secs()));
+    args.push(format!("--duration={}", config.duration.as_secs()));
     args.push(format!("--threads={}", config.threads));
     args.push(format!("--key_range={}", config.key_range));
-    args.push(format!("--value_size={}", config.value_size_bytes));
+    args.push(format!("--value_size={}", config.value_size));
     args.push(format!(
         "--ops_per_refstore_sync={}",
         config.ops_per_refstore_sync
@@ -81,11 +81,11 @@ fn build_worker_args(config: &StressConfig) -> Vec<String> {
     args.push(format!("--write_batch_max={}", config.write_batch_max));
     args.push(format!(
         "--min_blackbox_interval={}",
-        config.min_blackbox_interval_secs.as_secs()
+        config.min_blackbox_interval.as_secs()
     ));
     args.push(format!(
         "--max_blackbox_interval={}",
-        config.max_blackbox_interval_secs.as_secs()
+        config.max_blackbox_interval.as_secs()
     ));
     args.push(format!("--base_dir={}", config.base_dir.display()));
     if let Some(seed) = config.init_seed {
@@ -96,22 +96,22 @@ fn build_worker_args(config: &StressConfig) -> Vec<String> {
     }
     args.push(format!(
         "--dfs_gc_interval={}",
-        config.dfs_gc_interval_secs.as_secs()
+        config.dfs_gc_interval.as_secs()
     ));
-    if let Some(lifetime) = config.dfs_gc_lifetime_secs {
+    if let Some(lifetime) = config.dfs_gc_lifetime {
         args.push(format!("--dfs_gc_lifetime={}", lifetime.as_secs()));
     }
     args.push(format!(
         "--dfs_gc_start_time_safe_interval={}",
-        config.dfs_gc_start_time_safe_interval_secs.as_secs()
+        config.dfs_gc_start_time_safe_interval.as_secs()
     ));
     args.push(format!(
         "--local_file_gc_interval={}",
-        config.local_file_gc_interval_secs.as_secs()
+        config.local_file_gc_interval.as_secs()
     ));
     args.push(format!(
         "--local_file_gc_timeout={}",
-        config.local_file_gc_timeout_secs.as_secs()
+        config.local_file_gc_timeout.as_secs()
     ));
     args
 }
@@ -122,9 +122,11 @@ fn reproducing_command_from_args(config: &StressConfig) -> String {
     let args = config::stress_args_from_cmdline();
     let mut parts = Vec::with_capacity(args.len() + 4);
     parts.push("./scripts/stress-test".to_string());
-    parts.push("--".to_string());
     parts.push(format!("--init_seed={}", config.init_seed.unwrap_or(0)));
     for a in args {
+        if a.is_empty() {
+            continue;
+        }
         if a.starts_with("init_seed=") {
             continue;
         }
@@ -148,14 +150,13 @@ fn spawn_worker(config: &StressConfig) -> Result<Child> {
 
 fn kill_worker(child: &mut Child) -> Result<()> {
     if let Some(status) = child.try_wait().context("failed to poll worker")? {
-        warn!("worker exited before crash"; "status" => ?status);
-        return Ok(());
+        return Err(anyhow::anyhow!(
+            "worker exited before crash; status={:?}",
+            status
+        ));
     }
     child.kill().context("failed to SIGKILL worker")?;
-    let status = child.wait().context("failed to wait worker")?;
-    if !status.success() {
-        warn!("worker exited with non-zero status"; "status" => ?status);
-    }
+    let _ = child.wait().context("failed to wait worker")?;
     Ok(())
 }
 
@@ -222,7 +223,7 @@ fn run_no_fault(config: &StressConfig) -> Result<RunReport> {
 fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
     let mut rng = StdRng::seed_from_u64(config.init_seed.unwrap_or(0));
     let start = Instant::now();
-    let stop_at = start + config.duration_secs;
+    let stop_at = start + config.duration;
 
     let mut iterations = 0u64;
     let mut last_validation = None;
@@ -234,8 +235,8 @@ fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
         let mut worker = spawn_worker(config)?;
 
         let remaining = stop_at.saturating_duration_since(Instant::now());
-        let min_interval = config.min_blackbox_interval_secs.min(remaining);
-        let max_interval = config.max_blackbox_interval_secs.min(remaining);
+        let min_interval = config.min_blackbox_interval.min(remaining);
+        let max_interval = config.max_blackbox_interval.min(remaining);
         let crash_after = if max_interval <= min_interval {
             max_interval
         } else {
@@ -306,17 +307,15 @@ fn write_report(config: &StressConfig, report: &RunReport) -> Result<()> {
         "  total_run_time_secs: {}\n",
         report.elapsed.as_secs()
     ));
-    content.push_str(&format!(
-        "  duration_secs: {}\n",
-        config.duration_secs.as_secs()
-    ));
+    content.push_str(&format!("  duration: {}\n", config.duration.as_secs()));
     content.push_str(&format!("  threads: {}\n", config.threads));
     content.push_str(&format!("  key_range: {}\n", config.key_range));
-    content.push_str(&format!(
-        "  value_size_bytes: {}\n",
-        config.value_size_bytes
-    ));
-    let crashes = report.iterations.saturating_sub(1);
+    content.push_str(&format!("  value_size: {}\n", config.value_size));
+    let crashes = if config.blackbox_enabled() {
+        report.iterations
+    } else {
+        0
+    };
     content.push_str(&format!(
         "  iterations: {} ({} crashes)\n",
         report.iterations, crashes

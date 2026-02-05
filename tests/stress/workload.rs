@@ -13,15 +13,8 @@ pub const USER_KEY_PREFIX: &str = "stress_";
 /// Types of operations supported by the minimal stress test.
 #[derive(Debug, Clone)]
 pub enum Operation {
-    Put {
-        key: Vec<u8>,
-        value: Vec<u8>,
-        batch_size: usize,
-    },
-    Delete {
-        key: Vec<u8>,
-        batch_size: usize,
-    },
+    Put { key: Vec<u8>, batch_size: usize },
+    Delete { key: Vec<u8>, batch_size: usize },
 }
 
 pub fn make_user_key(key_num: u64) -> Vec<u8> {
@@ -43,7 +36,6 @@ pub struct WorkloadGenerator {
     rng: StdRng,
     key_base: u64,
     key_span: u64,
-    value_size_bytes: usize,
     write_batch_min: usize,
     write_batch_max: usize,
 }
@@ -58,7 +50,6 @@ impl WorkloadGenerator {
             rng: StdRng::seed_from_u64(thread_seed),
             key_base,
             key_span,
-            value_size_bytes: config.value_size_bytes,
             write_batch_min: config.write_batch_min,
             write_batch_max: config.write_batch_max,
         }
@@ -80,12 +71,7 @@ impl WorkloadGenerator {
 
         // Fixed mix: 70% Put, 30% Delete.
         if self.rng.gen_range(0u32..100) < 70 {
-            let value = generate_value_with_size(&mut self.rng, self.value_size_bytes);
-            Operation::Put {
-                key,
-                value,
-                batch_size,
-            }
+            Operation::Put { key, batch_size }
         } else {
             Operation::Delete { key, batch_size }
         }

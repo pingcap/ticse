@@ -77,12 +77,12 @@ fn build_dfs_gc_args(config_path: &Path, config: &StressConfig) -> DfsGcArgs {
         config: config_path.to_path_buf(),
         start: None,
         gc_lifetime: config
-            .dfs_gc_lifetime_secs
+            .dfs_gc_lifetime
             .map(|duration| ReadableDuration::secs(duration.as_secs())),
         interval: None,
         concurrency: 50,
         start_time_safe_interval: ReadableDuration::secs(
-            config.dfs_gc_start_time_safe_interval_secs.as_secs(),
+            config.dfs_gc_start_time_safe_interval.as_secs(),
         ),
         file_types_whitelist: vec!["sst".to_string()],
         pd: String::new(),
@@ -108,7 +108,7 @@ fn spawn_gc_background(
     stop_at: Instant,
     stats: Arc<GcStats>,
 ) -> Option<thread::JoinHandle<()>> {
-    if config.dfs_gc_interval_secs == Duration::ZERO {
+    if config.dfs_gc_interval == Duration::ZERO {
         return None;
     }
 
@@ -131,7 +131,7 @@ fn spawn_gc_background(
 
             if let Some(config_path) = dfsgc_config_path.as_ref() {
                 // Fire the first GC immediately, then respect the interval.
-                if first_gc || last_dfs_gc.elapsed() >= config.dfs_gc_interval_secs {
+                if first_gc || last_dfs_gc.elapsed() >= config.dfs_gc_interval {
                     first_gc = false;
                     info!("Triggering dfs-gc");
                     match run_dfs_gc(config_path, &config) {
@@ -268,7 +268,7 @@ fn format_worker_report(
     lines.push(format!("  - dfs_gc_triggers: {}", dfs_gc_triggers));
     lines.push("run_config:".to_string());
     lines.push(format!("  - key_range: {}", config.key_range));
-    lines.push(format!("  - value_size_bytes: {}", config.value_size_bytes));
+    lines.push(format!("  - value_size: {}", config.value_size));
     lines.push(format!(
         "  - ops_per_refstore_sync: {}",
         config.ops_per_refstore_sync
@@ -276,35 +276,35 @@ fn format_worker_report(
     lines.push(format!("  - write_batch_min: {}", config.write_batch_min));
     lines.push(format!("  - write_batch_max: {}", config.write_batch_max));
     lines.push(format!(
-        "  - min_blackbox_interval_secs: {}",
-        config.min_blackbox_interval_secs.as_secs()
+        "  - min_blackbox_interval: {}",
+        config.min_blackbox_interval.as_secs()
     ));
     lines.push(format!(
-        "  - max_blackbox_interval_secs: {}",
-        config.max_blackbox_interval_secs.as_secs()
+        "  - max_blackbox_interval: {}",
+        config.max_blackbox_interval.as_secs()
     ));
     lines.push(format!(
-        "  - dfs_gc_interval_secs: {}",
-        config.dfs_gc_interval_secs.as_secs()
+        "  - dfs_gc_interval: {}",
+        config.dfs_gc_interval.as_secs()
     ));
     lines.push(format!(
-        "  - dfs_gc_start_time_safe_interval_secs: {}",
-        config.dfs_gc_start_time_safe_interval_secs.as_secs()
+        "  - dfs_gc_start_time_safe_interval: {}",
+        config.dfs_gc_start_time_safe_interval.as_secs()
     ));
     lines.push(format!(
-        "  - dfs_gc_lifetime_secs: {}",
+        "  - dfs_gc_lifetime: {}",
         config
-            .dfs_gc_lifetime_secs
+            .dfs_gc_lifetime
             .map(|d| d.as_secs().to_string())
             .unwrap_or_else(|| "None".to_string())
     ));
     lines.push(format!(
-        "  - local_file_gc_interval_secs: {}",
-        config.local_file_gc_interval_secs.as_secs()
+        "  - local_file_gc_interval: {}",
+        config.local_file_gc_interval.as_secs()
     ));
     lines.push(format!(
-        "  - local_file_gc_timeout_secs: {}",
-        config.local_file_gc_timeout_secs.as_secs()
+        "  - local_file_gc_timeout: {}",
+        config.local_file_gc_timeout.as_secs()
     ));
     lines.join("\n")
 }
@@ -368,7 +368,7 @@ fn worker_main(config: StressConfig) -> Result<()> {
     cluster.start()?;
 
     let refstore = RefStore::open(&config.refstore_dir())?;
-    let stop_at = Instant::now() + config.duration_secs;
+    let stop_at = Instant::now() + config.duration;
     let gc_stats = Arc::new(GcStats::default());
     let gc_handle = spawn_gc_background(cluster.clone(), config.clone(), stop_at, gc_stats.clone());
 
@@ -514,21 +514,16 @@ fn run_thread(
     while Instant::now() < stop_at {
         let op_start = Instant::now();
         match generator.next_op() {
-            Operation::Put {
-                key,
-                value,
-                batch_size,
-            } => {
+            Operation::Put { key, batch_size } => {
                 let batch_keys = build_batch_keys(&key, batch_size, key_base, key_span);
                 for k in &batch_keys {
                     pending.set(k);
                 }
 
-                let val_size = value.len();
                 let batch_kvs: Vec<_> = batch_keys
                     .iter()
                     .map(|k| {
-                        let v = generate_value_with_size(&mut value_rng, val_size);
+                        let v = generate_value_with_size(&mut value_rng, config.value_size);
                         (k.clone(), v)
                     })
                     .collect();

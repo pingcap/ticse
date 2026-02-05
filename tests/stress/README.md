@@ -34,13 +34,12 @@ Run with defaults:
 
 Run with custom parameters:
 ```bash
-./scripts/stress-test -- --nocapture -- --duration_secs=60 --threads=4
+./scripts/stress-test --duration=60 --threads=4
 ```
 
 No-fault mode (perf benchmark, no crashes):
 ```bash
-./scripts/stress-test -- --nocapture -- \
-  --min_blackbox_interval_secs=0 --max_blackbox_interval_secs=0
+./scripts/stress-test --no-fault --duration=30
 ```
 
 Important:
@@ -289,28 +288,27 @@ base_dir/
 ## Config Parameters
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `duration_secs` | 300 | Total test time in seconds (control process) |
+| `duration` | 300 | Total test time in seconds (control process) |
 | `threads` | 4 | Number of worker threads |
 | `key_range` | 1,000,000 | Keys per thread |
-| `value_size_bytes` | 1024 | Fixed value size in bytes |
+| `value_size` | 1024 | Fixed value size in bytes |
 | `ops_per_refstore_sync` | 1000 | Ops per RefStore WAL sync (per thread) |
 | `write_batch_min` | 50 | Min keys per write batch |
 | `write_batch_max` | 100 | Max keys per write batch |
-| `min_blackbox_interval_secs` | 5 | Min sleep seconds before SIGKILL |
-| `max_blackbox_interval_secs` | 15 | Max sleep seconds before SIGKILL |
+| `min_blackbox_interval` | 5 | Min sleep seconds before SIGKILL |
+| `max_blackbox_interval` | 15 | Max sleep seconds before SIGKILL |
 | `base_dir` | /tmp/stress_test | Root data directory |
 | `init_seed` | (timestamp) | Seed for reproducibility |
-| `dfs_gc_interval_secs` | 60 | DFS GC interval (0 = off) |
-| `local_file_gc_interval_secs` | 60 | Local file GC interval |
-| `local_file_gc_timeout_secs` | 300 | Local file GC age threshold |
-
-Backward compatibility:
-- Old parameter names without `_secs` / `_bytes` are still accepted.
+| `dfs_gc_interval` | 10 | DFS GC interval (0 = off) |
+| `dfs_gc_start_time_safe_interval` | 10 | DFS GC start time safe interval |
+| `dfs_gc_lifetime` | 20 | DFS GC lifetime for permanent deletion (0 = off) |
+| `local_file_gc_interval` | 10 | Local file GC interval |
+| `local_file_gc_timeout` | 10 | Local file GC age threshold |
 
 ## Report
 After completion, `base_dir/test_report.txt` includes:
 - `stress_test_report`
-- `init_seed`, `duration_secs`, `threads`, `key_range`, `value_size_bytes`
+- `init_seed`, `duration`, `threads`, `key_range`, `value_size`
 - `iterations` and crash count
 - `total_run_time_secs`
 - Validation summary: `keys_checked`, `extra_keys_checked`, `pending_keys_skipped`, `mismatches`

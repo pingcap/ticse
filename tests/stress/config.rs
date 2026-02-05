@@ -8,13 +8,13 @@ use anyhow::Result;
 #[derive(Clone, Debug)]
 pub struct StressConfig {
     /// Total test duration (control process).
-    pub duration_secs: Duration,
+    pub duration: Duration,
     /// Number of worker threads.
     pub threads: u32,
     /// Number of keys per thread.
     pub key_range: u64,
     /// Fixed value size in bytes.
-    pub value_size_bytes: usize,
+    pub value_size: usize,
     /// Number of operations between RefStore WAL syncs and pending clear.
     ///
     /// Each operation still flushes the pending file before writing TiKV.
@@ -26,9 +26,9 @@ pub struct StressConfig {
     /// Maximum number of KV pairs per write batch.
     pub write_batch_max: usize,
     /// Minimum interval between crashes.
-    pub min_blackbox_interval_secs: Duration,
+    pub min_blackbox_interval: Duration,
     /// Maximum interval between crashes.
-    pub max_blackbox_interval_secs: Duration,
+    pub max_blackbox_interval: Duration,
     /// Base directory for all stress test data.
     ///
     /// Contains: cluster/, pending/, refstore/, test_report.txt, tikv.log
@@ -38,38 +38,38 @@ pub struct StressConfig {
     /// Workload seed passed to workers for deterministic operation sequences.
     pub workload_seed: u64,
     /// Interval between DFS GC ticks (0 = disabled).
-    pub dfs_gc_interval_secs: Duration,
+    pub dfs_gc_interval: Duration,
     /// Interval between local file GC ticks.
-    pub local_file_gc_interval_secs: Duration,
+    pub local_file_gc_interval: Duration,
     /// Age threshold for local file GC.
-    pub local_file_gc_timeout_secs: Duration,
+    pub local_file_gc_timeout: Duration,
     /// DFS GC start time safe interval.
-    pub dfs_gc_start_time_safe_interval_secs: Duration,
+    pub dfs_gc_start_time_safe_interval: Duration,
     /// DFS GC lifetime for permanently removing deleted files (None =
     /// disabled).
-    pub dfs_gc_lifetime_secs: Option<Duration>,
+    pub dfs_gc_lifetime: Option<Duration>,
 }
 
 impl Default for StressConfig {
     fn default() -> Self {
         Self {
-            duration_secs: Duration::from_secs(300),
+            duration: Duration::from_secs(300),
             threads: 4,
             key_range: 1_000_000,
-            value_size_bytes: 1024,
+            value_size: 1024,
             ops_per_refstore_sync: 1000,
             write_batch_min: 50,
             write_batch_max: 100,
-            min_blackbox_interval_secs: Duration::from_secs(5),
-            max_blackbox_interval_secs: Duration::from_secs(15),
+            min_blackbox_interval: Duration::from_secs(5),
+            max_blackbox_interval: Duration::from_secs(15),
             base_dir: PathBuf::from("/tmp/stress_test"),
             init_seed: None,
             workload_seed: 0,
-            dfs_gc_interval_secs: Duration::from_secs(10),
-            local_file_gc_interval_secs: Duration::from_secs(10),
-            local_file_gc_timeout_secs: Duration::from_secs(10),
-            dfs_gc_start_time_safe_interval_secs: Duration::from_secs(10),
-            dfs_gc_lifetime_secs: Some(Duration::from_secs(20)),
+            dfs_gc_interval: Duration::from_secs(10),
+            local_file_gc_interval: Duration::from_secs(10),
+            local_file_gc_timeout: Duration::from_secs(10),
+            dfs_gc_start_time_safe_interval: Duration::from_secs(10),
+            dfs_gc_lifetime: Some(Duration::from_secs(20)),
         }
     }
 }
@@ -96,8 +96,7 @@ impl StressConfig {
     }
 
     pub fn blackbox_enabled(&self) -> bool {
-        self.min_blackbox_interval_secs > Duration::ZERO
-            || self.max_blackbox_interval_secs > Duration::ZERO
+        self.min_blackbox_interval > Duration::ZERO || self.max_blackbox_interval > Duration::ZERO
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -107,8 +106,8 @@ impl StressConfig {
         if self.key_range == 0 {
             anyhow::bail!("key_range must be >= 1");
         }
-        if self.value_size_bytes == 0 {
-            anyhow::bail!("value_size_bytes must be >= 1");
+        if self.value_size == 0 {
+            anyhow::bail!("value_size must be >= 1");
         }
         if self.ops_per_refstore_sync == 0 {
             anyhow::bail!("ops_per_refstore_sync must be >= 1");
@@ -123,51 +122,58 @@ impl StressConfig {
                 self.write_batch_max
             );
         }
-        if self.min_blackbox_interval_secs > self.max_blackbox_interval_secs {
+        if self.min_blackbox_interval > self.max_blackbox_interval {
             anyhow::bail!(
-                "min_blackbox_interval_secs must be <= max_blackbox_interval_secs: min={:?}, max={:?}",
-                self.min_blackbox_interval_secs,
-                self.max_blackbox_interval_secs
+                "min_blackbox_interval must be <= max_blackbox_interval: min={:?}, max={:?}",
+                self.min_blackbox_interval,
+                self.max_blackbox_interval
             );
         }
         // When blackbox is enabled, enforce minimum intervals to ensure
         // cluster has time to initialize and create at least one region.
         const MIN_CRASH_INTERVAL_SECS: u64 = 3;
         if self.blackbox_enabled() {
-            if self.min_blackbox_interval_secs < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
+            if self.min_blackbox_interval < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
                 anyhow::bail!(
-                    "min_blackbox_interval_secs must be >= {}s when blackbox is enabled: {:?}",
+                    "min_blackbox_interval must be >= {}s when blackbox is enabled: {:?}",
                     MIN_CRASH_INTERVAL_SECS,
-                    self.min_blackbox_interval_secs
+                    self.min_blackbox_interval
                 );
             }
-            if self.duration_secs < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
+            if self.duration < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
                 anyhow::bail!(
-                    "duration_secs must be >= {}s when blackbox is enabled: {:?}",
+                    "duration must be >= {}s when blackbox is enabled: {:?}",
                     MIN_CRASH_INTERVAL_SECS,
-                    self.duration_secs
+                    self.duration
+                );
+            }
+            if self.max_blackbox_interval >= self.duration {
+                anyhow::bail!(
+                    "max_blackbox_interval must be < duration when blackbox is enabled: max={:?}, duration={:?}",
+                    self.max_blackbox_interval,
+                    self.duration
                 );
             }
         }
-        if self.local_file_gc_interval_secs.is_zero() {
-            anyhow::bail!("local_file_gc_interval_secs must be > 0");
+        if self.local_file_gc_interval.is_zero() {
+            anyhow::bail!("local_file_gc_interval must be > 0");
         }
-        if self.local_file_gc_timeout_secs.is_zero() {
-            anyhow::bail!("local_file_gc_timeout_secs must be > 0");
+        if self.local_file_gc_timeout.is_zero() {
+            anyhow::bail!("local_file_gc_timeout must be > 0");
         }
-        if self.local_file_gc_timeout_secs < self.local_file_gc_interval_secs {
+        if self.local_file_gc_timeout < self.local_file_gc_interval {
             anyhow::bail!(
-                "local_file_gc_timeout_secs must be >= local_file_gc_interval_secs: timeout={:?}, interval={:?}",
-                self.local_file_gc_timeout_secs,
-                self.local_file_gc_interval_secs
+                "local_file_gc_timeout must be >= local_file_gc_interval: timeout={:?}, interval={:?}",
+                self.local_file_gc_timeout,
+                self.local_file_gc_interval
             );
         }
-        if self.dfs_gc_start_time_safe_interval_secs.is_zero() {
-            anyhow::bail!("dfs_gc_start_time_safe_interval_secs must be > 0");
+        if self.dfs_gc_start_time_safe_interval.is_zero() {
+            anyhow::bail!("dfs_gc_start_time_safe_interval must be > 0");
         }
-        if let Some(lifetime) = self.dfs_gc_lifetime_secs {
+        if let Some(lifetime) = self.dfs_gc_lifetime {
             if lifetime.is_zero() {
-                anyhow::bail!("dfs_gc_lifetime_secs must be > 0 when set");
+                anyhow::bail!("dfs_gc_lifetime must be > 0 when set");
             }
         }
         Ok(())
@@ -187,8 +193,8 @@ impl StressConfig {
             }
             // Handle boolean flags without values
             if arg == "no-fault" || arg == "no_fault" {
-                config.min_blackbox_interval_secs = Duration::ZERO;
-                config.max_blackbox_interval_secs = Duration::ZERO;
+                config.min_blackbox_interval = Duration::ZERO;
+                config.max_blackbox_interval = Duration::ZERO;
                 continue;
             }
             if let Some((key, value)) = arg.split_once('=') {
@@ -206,7 +212,7 @@ impl StressConfig {
                 };
                 match key {
                     "duration" => {
-                        config.duration_secs = Duration::from_secs(parse_u64(value, key));
+                        config.duration = Duration::from_secs(parse_u64(value, key));
                     }
                     "threads" => {
                         config.threads = parse_u32(value, key);
@@ -215,7 +221,7 @@ impl StressConfig {
                         config.key_range = parse_u64(value, key);
                     }
                     "value_size" => {
-                        config.value_size_bytes = parse_usize(value, key);
+                        config.value_size = parse_usize(value, key);
                     }
                     "ops_per_refstore_sync" => {
                         config.ops_per_refstore_sync = parse_u64(value, key);
@@ -227,12 +233,10 @@ impl StressConfig {
                         config.write_batch_max = parse_usize(value, key);
                     }
                     "min_blackbox_interval" => {
-                        config.min_blackbox_interval_secs =
-                            Duration::from_secs(parse_u64(value, key));
+                        config.min_blackbox_interval = Duration::from_secs(parse_u64(value, key));
                     }
                     "max_blackbox_interval" => {
-                        config.max_blackbox_interval_secs =
-                            Duration::from_secs(parse_u64(value, key));
+                        config.max_blackbox_interval = Duration::from_secs(parse_u64(value, key));
                     }
                     "base_dir" => {
                         config.base_dir = PathBuf::from(value);
@@ -250,23 +254,21 @@ impl StressConfig {
                         config.workload_seed = parse_u64(value, key);
                     }
                     "dfs_gc_interval" => {
-                        config.dfs_gc_interval_secs = Duration::from_secs(parse_u64(value, key));
+                        config.dfs_gc_interval = Duration::from_secs(parse_u64(value, key));
                     }
                     "local_file_gc_interval" => {
-                        config.local_file_gc_interval_secs =
-                            Duration::from_secs(parse_u64(value, key));
+                        config.local_file_gc_interval = Duration::from_secs(parse_u64(value, key));
                     }
                     "local_file_gc_timeout" => {
-                        config.local_file_gc_timeout_secs =
-                            Duration::from_secs(parse_u64(value, key));
+                        config.local_file_gc_timeout = Duration::from_secs(parse_u64(value, key));
                     }
                     "dfs_gc_start_time_safe_interval" => {
-                        config.dfs_gc_start_time_safe_interval_secs =
+                        config.dfs_gc_start_time_safe_interval =
                             Duration::from_secs(parse_u64(value, key));
                     }
                     "dfs_gc_lifetime" => {
                         let secs = parse_u64(value, key);
-                        config.dfs_gc_lifetime_secs = (secs > 0).then(|| Duration::from_secs(secs));
+                        config.dfs_gc_lifetime = (secs > 0).then(|| Duration::from_secs(secs));
                     }
                     _ => {
                         panic!("unknown stress test argument: --{}={}", key, value);
@@ -298,5 +300,6 @@ pub fn stress_args_from_cmdline() -> Vec<String> {
         .skip(1)
         .filter(|a| a.starts_with("--"))
         .map(|a| normalize_arg(a))
+        .filter(|a| !a.is_empty())
         .collect()
 }
