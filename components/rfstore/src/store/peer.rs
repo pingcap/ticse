@@ -2895,8 +2895,8 @@ impl Peer {
         {
             if let Some(req) = self.pending_prepare_merge.take() {
                 // Normally we shouldn't see MergingRegion here; pending_prepare_merge is set
-                // before we propose locks. Defensively revert it (like TiKV's post_propose_fail)
-                // if we're not actually merging.
+                // before we propose locks. Defensively revert it (like TiKV's
+                // post_propose_fail) if we're not actually merging.
                 let is_merging = self.is_merging()
                     || self
                         .cmd_epoch_checker

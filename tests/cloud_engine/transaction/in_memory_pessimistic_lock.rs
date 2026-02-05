@@ -137,14 +137,21 @@ fn test_transfer_leader_with_in_memory_pessimistic_locks() {
         .expect("pessimistic lock should succeed");
     assert!(key_errors.is_empty(), "No key errors expected");
 
-    // Wait a bit for the lock to be processed
-    thread::sleep(Duration::from_millis(200));
+    let region_id = client.get_region_id(&key);
+    let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+    assert!(
+        txn_ext
+            .pessimistic_locks
+            .read()
+            .get(&Key::from_raw(&key))
+            .is_some(),
+        "lock should be visible in the in-memory lock table"
+    );
 
     // Step 2: Get region and transfer leader
     // Note: With in-memory locks, the lock may only be in memory, not in storage.
     // The MVCC query reads from storage, so we verify after leader transfer
     // when the lock should have been persisted.
-    let region_id = client.get_region_id(&key);
     let current_leader = cluster
         .leader_of_region(region_id)
         .expect("leader not found");
