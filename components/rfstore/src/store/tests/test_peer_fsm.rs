@@ -1077,7 +1077,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
     let header2 = (1u32 << 24) | meta2.get_current().get_data_key_id();
-    assert!(key1.switch_if_header_mismatch(header2).is_err());
+    key1.switch_if_header_mismatch(header2).unwrap_err();
 
     // Preprocess a ChangeSet that updates ENCRYPTION_META_KEY to meta2.
     let region_id = fsm.peer.region().get_id();
@@ -1106,7 +1106,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         fsm.peer.encryption_key.as_ref().unwrap().get_key_id(),
         meta2.get_current().get_data_key_id()
     );
-    assert!(key1.switch_if_header_mismatch(header2).is_ok());
+    key1.switch_if_header_mismatch(header2).unwrap();
 }
 
 #[test]
