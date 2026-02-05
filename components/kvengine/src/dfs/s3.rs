@@ -88,10 +88,10 @@ pub enum StorageClass {
 impl StorageClass {
     fn from_str(s: &str) -> Self {
         match s.to_ascii_uppercase().as_str() {
-            "STANDARD" => Self::Standard,
-            "STANDARD_IA" | "IA" => Self::InfrequentAccess,
-            "GLACIER_IR" | "ARCHIVE" => Self::GlacierInstantRetrieval,
-            "INTELLIGENT_TIERING" => Self::IntelligentTiering,
+            "STANDARD" | "MAZ_STANDARD" => Self::Standard,
+            "STANDARD_IA" | "IA" | "MAZ_STANDARD_IA" => Self::InfrequentAccess,
+            "GLACIER_IR" | "ARCHIVE" | "MAZ_ARCHIVE" => Self::GlacierInstantRetrieval,
+            "INTELLIGENT_TIERING" | "MAZ_INTELLIGENT_TIERING" => Self::IntelligentTiering,
             _ => Self::Default,
         }
     }
