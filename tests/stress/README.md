@@ -72,6 +72,8 @@ control process (top) and the worker process (bottom).
 │  │    3. SIGKILL worker  ◄─────────────────────┘         │  │
 │  │    4. validate_once()                                 │  │
 │  │       ├── start cluster (recovery mode)               │  │
+│  │       │     ├── create fresh PD Mock (bootstrap=true) │  │
+│  │       │     └── TiKV re-registers regions via heartbeat│  │
 │  │       ├── validate_all() (RefStore ↔ TiKV)            │  │
 │  │       ├── stop cluster                                │  │
 │  │       └── clear pending                               │  │
@@ -88,7 +90,8 @@ control process (top) and the worker process (bottom).
 │  Worker Process  (STRESS_WORKER=1)                          │
 │                                                             │
 │  worker_main()                                              │
-│    ├── start TiKV cluster                                   │
+│    ├── start TiKV cluster (embedded PD Mock + TiKV + OSS)   │
+│    │     └── PD Mock: in-memory, no persistent state        │
 │    ├── open RefStore (RocksDB)                              │
 │    ├── spawn GC background thread (optional)                │
 │    ├── spawn N workload threads                             │
@@ -113,6 +116,15 @@ Both paths end with `write_report()`.
 The worker process starts the TiKV cluster, opens the RefStore, optionally spawns
 a GC background thread, then spawns N workload threads. It either runs to
 completion (no-fault mode) or gets SIGKILLed mid-flight (blackbox mode).
+
+PD is an in-memory mock (`PdWrapper`) with no persistent state. The worker and
+control processes each create their own PD mock instance — they never run at the
+same time. When the worker is SIGKILLed, its PD mock dies with it. Later, the
+control process creates a fresh PD mock with the same `cluster_id` and marks it as
+already bootstrapped (`set_bootstrap(true)`). TiKV recovers region metadata from
+its persistent raft engine and re-registers regions with the new PD via heartbeats.
+This is why the restart path waits for at least one region to appear before
+proceeding with validation.
 
 On a fresh run (no `init_seed` provided), the control process cleans `base_dir`
 before starting. On a replay (`--init_seed=<seed>`), it keeps existing data so
