@@ -22,6 +22,25 @@ pub struct MergeMapping {
     pub src_alive_bitsets: Vec<Option<Vec<u8>>>,
 }
 
+/// Determines how MVCC tombstones below `safe_ts` are treated.
+///
+/// The default behavior is consistent with GC semantics: if the newest version
+/// below `safe_ts` is a tombstone, all versions below `safe_ts` can be dropped.
+///
+/// Some compaction pipelines (e.g. emitting new L2 files for an LP that already
+/// has existing L2 files) may still need to keep such tombstones temporarily to
+/// prevent older live versions in other levels from being resurrected before a
+/// full L2 merge happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafeTsPrunePolicy {
+    /// If the newest version below `safe_ts` is deleted, prune all versions
+    /// below `safe_ts` (drop the tombstone and everything older).
+    DropDeleteBelowSafeTs,
+    /// If the newest version below `safe_ts` is deleted, keep that tombstone
+    /// and prune older versions below `safe_ts`.
+    KeepDeleteBelowSafeTs,
+}
+
 /// Compute the merge mapping by determining the order of PKs across
 /// all input iterators. Returns a list of mappings indicating which iterator
 /// and which PK index each merged PK comes from.
@@ -29,6 +48,7 @@ pub async fn compute_merge_mapping<Iter>(
     mut lp_iters: Vec<Iter>,
     lp_n_docs: &[u32],
     safe_ts: u64,
+    prune_policy: SafeTsPrunePolicy,
 ) -> Result<MergeMapping>
 where
     Iter: OrderedPkIterator,
@@ -77,9 +97,9 @@ where
     }
 
     // safe_ts cleaning rule:
-    // For the first version < safe_ts, it should be kept if not deleted.
-    // For the remaining versions < safe_ts, they should be pruned.
-    // If the first version < safe_ts is deleted, all should be pruned.
+    // - For the first version < safe_ts: keep it unless it's a tombstone that the
+    //   prune policy allows dropping.
+    // - For remaining versions < safe_ts: always prune them.
     enum TailState {
         NeedLowerVersion,
         PruneRemaining,
@@ -140,7 +160,14 @@ where
             match tail_state {
                 TailState::NeedLowerVersion => {
                     tail_state = TailState::PruneRemaining;
-                    keep_doc = !is_deleted;
+                    keep_doc = if !is_deleted {
+                        true
+                    } else {
+                        match prune_policy {
+                            SafeTsPrunePolicy::DropDeleteBelowSafeTs => false,
+                            SafeTsPrunePolicy::KeepDeleteBelowSafeTs => true,
+                        }
+                    };
                 }
                 TailState::PruneRemaining => {
                     keep_doc = false;
