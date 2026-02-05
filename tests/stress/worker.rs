@@ -320,7 +320,7 @@ fn init_worker_process_log(config: &StressConfig) -> Result<()> {
     if std::env::var("LOG_FILE").is_err() {
         std::fs::create_dir_all(&config.base_dir)?;
         let log_path = config.base_dir.join("tikv.log");
-        std::env::set_var("LOG_FILE", &log_path);
+        std::env::set_var("LOG_FILE", log_path);
         std::env::set_var("LOG_APPEND", "1");
     }
     test_util::init_log_for_test();

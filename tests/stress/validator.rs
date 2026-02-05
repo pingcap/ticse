@@ -296,7 +296,7 @@ fn next_refstore_non_pending_user_kv(
     pending_keys: &HashSet<Vec<u8>>,
     skipped: &mut usize,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    while let Some((key, value)) = iter.next() {
+    for (key, value) in iter.by_ref() {
         if !is_user_key(&key) {
             continue;
         }
