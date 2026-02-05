@@ -688,11 +688,6 @@ impl Applier {
                 self.record_write_stat_txn_file(&lock_txn_file);
             }
         } else {
-            info!(
-                "apply exec txn_file, idx: {} is_prewrite: {}",
-                log_index,
-                txn_file_ref.user_meta.is_empty()
-            );
             // prepare for delete pessimistic lock data.
             if txn_file_ref.user_meta.is_empty() {
                 let lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
@@ -718,7 +713,7 @@ impl Applier {
                     let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
                     let mut checker = CollectPessimisticLockChecker::default();
                     txn_file.iter_check_entries(snap.data_bound(), &mut checker);
-                    info!("apply prepare txn_file, collect locks"; "len" => checker.locks.len());
+                    info!("apply prepare txn_file, collect pessimistic locks"; "count" => checker.locks.len());
                     for lock in checker.locks {
                         wb.delete(LOCK_CF, &lock, 0);
                     }

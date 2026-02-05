@@ -1172,7 +1172,6 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
 
     // Already exist.
     {
-        println!("Already exist.");
         let (muts0, txn_muts0) = make_insert_mutations("already_exist");
         let start_ts0 = client.get_ts();
         let for_update_ts0 = client.get_ts();
@@ -1270,7 +1269,6 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
 
     // Pessimistic lock conflict & duplicated commit.
     {
-        println!("Pessimistic lock conflict & duplicated commit.");
         let (muts0, txn_muts0) = make_mutations("write_conflict");
         let start_ts0 = client.get_ts();
         let for_update_ts0 = client.get_ts();
@@ -1333,9 +1331,7 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
 
     // Rollback
     {
-        println!("Rollback");
         let (muts, txn_muts) = make_mutations("rollback");
-
         // Rollback a not existed txn.
         let start_ts = client.get_ts();
         client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
