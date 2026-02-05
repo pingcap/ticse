@@ -212,13 +212,17 @@ impl ProvideAwsCredentials for AssumeRoleWithWebIdentityProvider {
                 request_id_suffix
             ))
         })?;
-        let expire_at = parse_expiration(response.data.expired_time, response.data.expiration);
+        let expire_at = parse_expiration(
+            response.data.expired_time,
+            response.data.expiration,
+            &request_id_suffix,
+        )?;
 
         Ok(AwsCredentials::new(
             creds.tmp_secret_id,
             creds.tmp_secret_key,
             Some(creds.token),
-            expire_at,
+            Some(expire_at),
         ))
     }
 }
@@ -339,16 +343,34 @@ async fn call_kms(
 fn parse_expiration(
     expired_time: Option<i64>,
     expiration: Option<String>,
-) -> Option<DateTime<Utc>> {
+    request_id_suffix: &str,
+) -> Result<DateTime<Utc>, CredentialsError> {
+    let mut last_error = None;
     if let Some(ts) = expired_time {
-        return Utc.timestamp_opt(ts, 0).single();
-    }
-    if let Some(exp) = expiration {
-        if let Ok(parsed) = DateTime::parse_from_rfc3339(&exp) {
-            return Some(parsed.with_timezone(&Utc));
+        match Utc.timestamp_opt(ts, 0).single() {
+            Some(parsed) => return Ok(parsed),
+            None => {
+                last_error = Some(format!(
+                    "invalid ExpiredTime {}{}",
+                    ts, request_id_suffix
+                ));
+            }
         }
     }
-    None
+    if let Some(exp) = expiration {
+        match DateTime::parse_from_rfc3339(&exp) {
+            Ok(parsed) => return Ok(parsed.with_timezone(&Utc)),
+            Err(err) => {
+                last_error = Some(format!(
+                    "invalid Expiration {}: {}{}",
+                    exp, err, request_id_suffix
+                ));
+            }
+        }
+    }
+    Err(CredentialsError::new(last_error.unwrap_or_else(
+        || format!("sts response missing ExpiredTime/Expiration fields{}", request_id_suffix),
+    )))
 }
 
 fn read_env_required(name: &str) -> Result<String, CredentialsError> {
