@@ -816,7 +816,14 @@ impl VectorIndexFile {
                 }
                 true
             })
-            .map_err(|e| Other(e.to_string()))?;
+            .map_err(|e| {
+                Other(format!(
+                    "vector index search error: {}, target length: {}, dimensions: {}",
+                    e,
+                    target.len(),
+                    index.dimensions()
+                ))
+            })?;
         if enable_distance_proj {
             // In distance proj, TableScan expects a distance column and expects no vector
             // column. Thus there is no need to read vector data.

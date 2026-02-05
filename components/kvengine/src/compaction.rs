@@ -779,6 +779,13 @@ pub struct FtsCompactL2Update {
     l2_file_ids: Vec<u64>,
     /// Build options snapshot (includes L2 merge knobs).
     build_options: FtsBuildOptions,
+    /// Whether to drop MVCC tombstones below `safe_ts`.
+    ///
+    /// This is only safe when the merge input covers all L2 files of the
+    /// logical partition; otherwise a dropped tombstone can resurrect older
+    /// live versions still present in remaining L2 files.
+    #[serde(default)]
+    drop_delete_below_safe_ts: bool,
 }
 
 /// Request payload for removing obsolete L1/L2 files that no longer correspond
@@ -904,7 +911,10 @@ impl Engine {
     pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
-            info!("Shard {} is not ready for compaction", tag);
+            info!("Shard {} is not ready for compaction", tag;
+                "active" => shard.is_active(),
+                "initial_flushed" => shard.get_initial_flushed(),
+            );
             return None;
         }
         store_bool(&shard.compacting, true);
@@ -1032,6 +1042,9 @@ impl Engine {
             Some(CompactionPriority::FtsCompactL0) => self.trigger_fts_l0_compact(&shard).await,
             Some(CompactionPriority::FtsCompactL2 { lp_key, file_ids }) => {
                 self.trigger_fts_l2_compact(&shard, lp_key, file_ids).await
+            }
+            Some(CompactionPriority::FtsFullCompactL2 { lp_key, .. }) => {
+                self.trigger_fts_l2_full_compact(&shard, lp_key).await
             }
             Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
                 self.trigger_fts_add_index(&shard, new_indexes).await
@@ -2569,6 +2582,7 @@ impl Engine {
             lp_key,
             l2_file_ids: file_ids.clone(),
             build_options: self.opts.fts_build_options,
+            drop_delete_below_safe_ts: false,
         };
 
         let mut req = self.new_compact_request_with_shard(shard);
@@ -2583,6 +2597,106 @@ impl Engine {
         );
 
         Some(self.comp_client.compact(req).await)
+    }
+
+    pub(crate) async fn trigger_fts_l2_full_compact(
+        &self,
+        shard: &Shard,
+        lp_key: Vec<u8>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+
+        let (file_ids, total_size) = {
+            let shard_data = shard.get_data();
+            let files = shard_data.fts_levels.l2().get(&lp_key)?;
+            if files.is_empty() {
+                return None;
+            }
+
+            // Best-effort guard: avoid compacting stale/untracked indexes.
+            let (table_id, index_id) = (
+                files[0].props().get_table_id(),
+                files[0].props().get_index_id(),
+            );
+            if !shard_data.fts_levels.has_tracked_index(table_id, index_id) {
+                return None;
+            }
+
+            let file_ids = files.iter().map(|f| f.id()).collect::<Vec<u64>>();
+            let total_size = files.iter().map(|f| f.file().size()).sum::<u64>();
+            (file_ids, total_size)
+        };
+
+        if file_ids.is_empty() {
+            return None;
+        }
+
+        let plan = FtsCompactL2Update {
+            lp_key: lp_key.clone(),
+            l2_file_ids: file_ids.clone(),
+            build_options: self.opts.fts_build_options,
+            drop_delete_below_safe_ts: true,
+        };
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::FtsCompactL2(plan.clone());
+
+        info!(
+            "{} trigger FTS L2 full compact", tag;
+            "lp_key" => ?hexhex::hex(&lp_key),
+            "file_ids" => ?file_ids,
+            "total_size" => total_size,
+        );
+
+        let res = self.comp_client.compact(req).await;
+        match res {
+            Ok(cs) => {
+                if !self.verify_fts_l2_full_compact_inputs(shard, &lp_key, &file_ids) {
+                    self.cleanup_discarded_fts_l2_full_compact(shard, &cs).await;
+                    warn!(
+                        "{} discard stale FTS L2 full compact result", tag;
+                        "lp_key" => ?hexhex::hex(&lp_key),
+                        "file_ids" => ?file_ids,
+                    );
+                    return None;
+                }
+                Some(Ok(cs))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn verify_fts_l2_full_compact_inputs(
+        &self,
+        shard: &Shard,
+        lp_key: &[u8],
+        input_ids: &[u64],
+    ) -> bool {
+        let data = shard.get_data();
+        let Some(files) = data.fts_levels.l2().get(lp_key) else {
+            return false;
+        };
+        let mut current_ids = files.iter().map(|f| f.id()).collect::<Vec<u64>>();
+        current_ids.sort_unstable();
+
+        let mut expected = input_ids.to_vec();
+        expected.sort_unstable();
+        current_ids == expected
+    }
+
+    async fn cleanup_discarded_fts_l2_full_compact(&self, shard: &Shard, cs: &pb::ChangeSet) {
+        let update = cs.get_fts_update();
+        if update.get_l2_add_files().is_empty() {
+            return;
+        }
+
+        let dfs_opts = dfs::Options::default()
+            .with_shard(shard.id, shard.ver)
+            .with_type(FileType::FtsDedicatedFile);
+        for f in update.get_l2_add_files() {
+            self.fs.remove(f.get_id(), None, dfs_opts).await;
+        }
     }
 
     pub(crate) async fn trigger_fts_cleanup(
@@ -3230,6 +3344,12 @@ pub(crate) enum CompactionPriority {
         lp_key: Vec<u8>,
         file_ids: Vec<u64>,
     },
+    /// Full-L2 compaction of a single logical partition, used to reclaim
+    /// tombstones below `safe_ts`.
+    FtsFullCompactL2 {
+        score: f64,
+        lp_key: Vec<u8>,
+    },
     FtsCleanup {
         l1_file_ids: Vec<u64>,
         l2_file_ids: Vec<u64>,
@@ -3258,6 +3378,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => 2.3,
             CompactionPriority::FtsCompactL0 => 1.9,
             CompactionPriority::FtsCompactL2 { .. } => 1.8,
+            CompactionPriority::FtsFullCompactL2 { score, .. } => *score,
             CompactionPriority::FtsCleanup { .. } => 1.7,
         }
     }
@@ -3283,6 +3404,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => 0,
             CompactionPriority::FtsCompactL0 => 0,
             CompactionPriority::FtsCompactL2 { .. } => 0,
+            CompactionPriority::FtsFullCompactL2 { .. } => 0,
             CompactionPriority::FtsCleanup { .. } => 0,
         }
     }
@@ -3308,6 +3430,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => -1,
             CompactionPriority::FtsCompactL0 => -1,
             CompactionPriority::FtsCompactL2 { .. } => -1,
+            CompactionPriority::FtsFullCompactL2 { .. } => -1,
             CompactionPriority::FtsCleanup { .. } => -1,
         }
     }
@@ -3582,6 +3705,12 @@ impl LocalIdAllocator {
         self.file_ids.pop().unwrap_or_else(|| {
             panic!("compaction runs out of file ids");
         })
+    }
+}
+
+impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
+    async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
+        Ok(self.alloc_id().await)
     }
 }
 
@@ -6719,12 +6848,14 @@ async fn fts_l0_compact(
         pack_opt: PackedFileBuilderOptions::default(),
         ded_opt: DedicatedFileBuilderOptions::default(),
     };
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
         &tracked_indexes,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
@@ -6772,9 +6903,6 @@ async fn fts_l2_compact(
         return Ok(ret);
     }
 
-    ret.mut_l2_remove_files()
-        .extend_from_slice(&req.l2_file_ids);
-
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsDedicatedFile);
@@ -6794,17 +6922,23 @@ async fn fts_l2_compact(
         dedicated_files.push(dedicated);
     }
 
-    if dedicated_files.len() < 2 {
+    if !req.drop_delete_below_safe_ts && dedicated_files.len() < 2 {
         return Ok(ret);
     }
 
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merged = merge_fts_l2_files(
         dedicated_files.as_slice(),
         ctx.req.safe_ts,
         DedicatedFileBuilderOptions::default(),
+        req.drop_delete_below_safe_ts,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge dedicated files: {}", e) })?;
+
+    ret.mut_l2_remove_files()
+        .extend_from_slice(&req.l2_file_ids);
 
     let Some(output) = merged else {
         return Ok(ret);

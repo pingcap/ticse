@@ -55,6 +55,13 @@ fn test_fts_trim_overbound() {
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    shard
+        .active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(shard.ready_to_compact());
 
     // Build a schema file so shard metadata looks consistent.
     let schema = SchemaBuilder::<IntPk>::new(table_id)
@@ -158,6 +165,13 @@ fn test_fts_truncate_ts() {
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
+    shard
+        .initial_flushed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    shard
+        .active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(shard.ready_to_compact());
 
     // Build a schema file so shard metadata looks consistent.
     let schema = SchemaBuilder::<IntPk>::new(table_id)
@@ -464,6 +478,108 @@ fn test_fts_intra_l2() {
 
     let missing_hits = search_l2(&merged_file, "nonexistent");
     assert!(missing_hits.is_empty(), "unrelated terms should not match");
+}
+
+#[test]
+fn test_fts_full_l2_compact_drops_tombstone_below_safe_ts() {
+    ::test_util::init_log_for_test();
+    let table_id = 61;
+    let index_id = 5;
+    let safe_ts = 200;
+
+    let (engine, _apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            // Make the full-L2 trigger easy to hit for unit tests.
+            opts.fts_build_options.l2_full_compact_dead_ratio = 0.1;
+            opts.fts_build_options.l2_full_compact_dead_bytes = ReadableSize(1);
+        });
+    engine.update_managed_safe_ts(safe_ts);
+
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard = engine.get_shard(1).unwrap();
+    assert!(shard.ready_to_compact());
+
+    // Build a schema file so shard metadata looks consistent.
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(1, FieldTypeTp::LongLong)
+        .column(2, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = put_schema_file(&engine, id(), &[&schema]);
+
+    let lp_key_bytes = lp_key(table_id, index_id).to_vec();
+
+    // Prepare two dedicated files for the same LP. The newer one contains a
+    // tombstone below `safe_ts` that can be dropped in a *full* merge.
+    let old_id = id();
+    let old_file = put_ded(
+        &engine,
+        old_id,
+        new_ded(old_id).lp(table_id, index_id, |d| {
+            d(1, 120, false, "alpha");
+            d(2, 140, false, "beta");
+        }),
+    );
+
+    let tombstone_id = id();
+    let tombstone_file = put_ded(
+        &engine,
+        tombstone_id,
+        new_ded(tombstone_id).lp(table_id, index_id, |d| {
+            d(1, 150, true, "alpha");
+            d(3, 160, false, "gamma");
+        }),
+    );
+
+    let mut levels = FtsLevels::default();
+    levels.track_index(table_id, index_id);
+    levels.insert_l2_file(old_file);
+    levels.insert_l2_file(tombstone_file);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_fts_levels(levels);
+    shard.set_data(builder.build());
+
+    engine.refresh_shard_states(&shard);
+    match shard.get_compaction_priority() {
+        Some(CompactionPriority::FtsFullCompactL2 { lp_key, .. }) => {
+            assert_eq!(lp_key.as_slice(), lp_key_bytes.as_slice());
+        }
+        other => panic!("unexpected priority {:?}", other),
+    }
+    engine.trigger_compact(shard.id_ver());
+    engine
+        .get_shard_with_ver(shard.id, shard.ver)
+        .expect("shard must still match id/ver after refresh");
+
+    let merged_ready = try_wait(
+        || {
+            let data = shard.get_data();
+            let Some(files) = data.fts_levels.l2().get(&lp_key_bytes) else {
+                return false;
+            };
+            if files.len() != 1 {
+                return false;
+            }
+            let new_file = &files[0];
+            if new_file.id() == old_id || new_file.id() == tombstone_id {
+                return false;
+            }
+            collect_dedicated_handles(new_file) == vec![2, 3]
+        },
+        20,
+    );
+    assert!(
+        merged_ready,
+        "fts full L2 compaction should drop tombstones below safe_ts"
+    );
 }
 
 #[test]

@@ -177,6 +177,7 @@ impl WriteBatch {
 
 const PEER_BATCH_HEADER_LEN: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
 
+#[derive(Clone)]
 /// `RegionBatch` is a batch of modifications in one region.
 pub(crate) struct PeerBatch {
     pub(crate) peer_id: u64,

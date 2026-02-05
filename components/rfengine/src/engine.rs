@@ -137,6 +137,9 @@ pub struct RfEngineCore {
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
+    /// DFS statistics collected by DFS worker.
+    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 
     #[cfg(any(test, feature = "testexport"))]
@@ -241,6 +244,7 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
+            dfs_statistics: Arc::default(),
             _lock: lock,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
@@ -309,6 +313,9 @@ impl RfEngineCore {
                 compact_force_stop,
                 peer_rlog_files,
             );
+            if let Some(dfs_statistic) = service_worker.dfs_statistic() {
+                en.dfs_statistics = dfs_statistic
+            }
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
@@ -355,11 +362,10 @@ impl RfEngineCore {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1,
+                cache_wb_for_compact: true,
             });
         }
-        if self.is_async_wal_enabled() {
-            self.try_send_task(ServiceTask::Write { wb });
-        }
+        self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         if rotated {
             return Ok(4096);
@@ -495,6 +501,10 @@ impl RfEngineCore {
             .set(total_offloaded_entries as i64);
         ENGINE_TOTAL_WALS_GAUGE.set(num_files as i64);
 
+        let dfs = self.dfs_statistics.record_and_reset();
+        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
+        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
+
         EngineStats {
             total_mem_size,
             total_mem_entries,
@@ -502,6 +512,9 @@ impl RfEngineCore {
             num_files,
             pending_compaction_wals,
             top_10_size_peers: peers_stats,
+
+            dfs_requests: dfs.request_count,
+            dfs_uploaded_bytes: dfs.uploaded_bytes,
         }
     }
 
@@ -1120,6 +1133,9 @@ pub struct EngineStats {
     pub disk_size: u64,
     pub pending_compaction_wals: u8,
     pub top_10_size_peers: Vec<PeerStats>,
+
+    pub dfs_uploaded_bytes: u64,
+    pub dfs_requests: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]

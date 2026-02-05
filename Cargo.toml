@@ -232,6 +232,7 @@ members = [
     "components/cloud/aws",
     "components/cloud/azure",
     "components/cloud/gcp",
+    "components/cloud/tencentcloud",
     "components/cloud_encryption",
     "components/cloud_server",
     "components/cloud_worker",
@@ -302,6 +303,7 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
+tencentcloud = { path = "components/cloud/tencentcloud" }
 backup = { path = "components/backup", default-features = false }
 case_macros = { path = "components/case_macros" }
 check_table = { path = "components/check_table" }
@@ -383,7 +385,7 @@ slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debu
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { version = "0.4.0", git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }
-kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "438649d89ee7940cacfefef830ad8222e0c5dfac" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 

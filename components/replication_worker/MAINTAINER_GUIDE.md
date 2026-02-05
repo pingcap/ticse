@@ -321,6 +321,9 @@
   endpoint `/rfengine/wal_chunk`.
 - The request includes `start_off` and `end_off`, where `end_off` may be zero
   (read to end) depending on epoch.
+- Store WAL downloads can be throughput-limited via `wal.store-fetch-max-throughput`
+  (per-store independent limiters). This protects store backends when
+  replication_worker runs with high fetch concurrency.
 - Store responses are streamed directly into temporary spool files under the
   worker directory (spool writes run on a blocking thread to avoid blocking the
   async runtime) to avoid large in-memory buffers.
@@ -329,6 +332,11 @@
 ### Fetching WAL from DFS
 - DFS retrieval is used when the store is unavailable, the epoch is too old, or
   the store explicitly returns `GONE`.
+- DFS WAL downloads can be throughput-limited via `dfs.max-read-throughput`.
+  - The limiter is per-DFS-client-instance (shared by all callers using the same
+    `Arc<dyn Dfs>`).
+  - In cloud_worker, subsystems typically share a single DFS instance, so this
+    behaves like a process-wide cap in the common deployment.
 - The WAL fetcher assembles a full epoch into an in-memory `WalCache` and then
   slices ranges using `range_reader`.
 - `WalCache` reduces repeated downloads when multiple ranges are needed.

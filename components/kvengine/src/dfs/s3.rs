@@ -30,13 +30,19 @@ use rusoto_s3::{
     CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
     ListObjectsV2Error, PutObjectError,
 };
-use tikv_util::{box_join_err, errors::BoxError, sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    box_join_err,
+    config::ReadableSize,
+    errors::BoxError,
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
     self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
-    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
-    MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
+    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
     get_file_type_from_key,
 };
@@ -58,6 +64,14 @@ pub const OSS_STORAGE_CLASS_STANDARD: &str = "Standard";
 pub const OSS_STORAGE_CLASS_IA: &str = "IA";
 pub const OSS_STORAGE_CLASS_ARCHIVE: &str = "Archive";
 
+// Tencent COS storage classes for multi-availability zone buckets.
+// ref: https://www.tencentcloud.com/zh/document/product/436/30925
+pub const COS_STORAGE_CLASS_DEFAULT: &str = COS_STORAGE_CLASS_STANDARD;
+pub const COS_STORAGE_CLASS_STANDARD: &str = "MAZ_STANDARD";
+pub const COS_STORAGE_CLASS_STANDARD_IA: &str = "MAZ_STANDARD_IA";
+pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
+pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
+
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
@@ -74,10 +88,10 @@ pub enum StorageClass {
 impl StorageClass {
     fn from_str(s: &str) -> Self {
         match s.to_ascii_uppercase().as_str() {
-            "STANDARD" => Self::Standard,
-            "STANDARD_IA" | "IA" => Self::InfrequentAccess,
-            "GLACIER_IR" | "ARCHIVE" => Self::GlacierInstantRetrieval,
-            "INTELLIGENT_TIERING" => Self::IntelligentTiering,
+            "STANDARD" | "MAZ_STANDARD" => Self::Standard,
+            "STANDARD_IA" | "IA" | "MAZ_STANDARD_IA" => Self::InfrequentAccess,
+            "GLACIER_IR" | "ARCHIVE" | "MAZ_ARCHIVE" => Self::GlacierInstantRetrieval,
+            "INTELLIGENT_TIERING" | "MAZ_INTELLIGENT_TIERING" => Self::IntelligentTiering,
             _ => Self::Default,
         }
     }
@@ -88,6 +102,7 @@ impl StorageClass {
 pub enum CloudProvider {
     Aws,
     Aliyun,
+    Tencentcloud,
     Unknown,
 }
 
@@ -99,6 +114,8 @@ impl CloudProvider {
             CloudProvider::Aws
         } else if lower.contains(aliyun::DOMAIN_STRING) {
             CloudProvider::Aliyun
+        } else if lower.contains(tencentcloud::DOMAIN_STRING) {
+            CloudProvider::Tencentcloud
         } else {
             CloudProvider::Unknown
         }
@@ -109,6 +126,7 @@ impl CloudProvider {
         match self {
             CloudProvider::Aws => "x-amz-",
             CloudProvider::Aliyun => "x-oss-",
+            CloudProvider::Tencentcloud => "x-cos-",
             _ => "x-amz-",
         }
     }
@@ -145,6 +163,13 @@ impl CloudProvider {
                 StorageClass::GlacierInstantRetrieval => OSS_STORAGE_CLASS_ARCHIVE,
                 StorageClass::Default => OSS_STORAGE_CLASS_DEFAULT,
             },
+            CloudProvider::Tencentcloud => match storage_class {
+                StorageClass::Standard => COS_STORAGE_CLASS_STANDARD,
+                StorageClass::InfrequentAccess => COS_STORAGE_CLASS_STANDARD_IA,
+                StorageClass::GlacierInstantRetrieval => COS_STORAGE_CLASS_ARCHIVE,
+                StorageClass::IntelligentTiering => COS_STORAGE_CLASS_INTELLIGENT_TIERING,
+                StorageClass::Default => COS_STORAGE_CLASS_DEFAULT,
+            },
             _ => match storage_class {
                 StorageClass::Standard => STORAGE_CLASS_STANDARD,
                 StorageClass::InfrequentAccess => STORAGE_CLASS_STANDARD_IA,
@@ -173,22 +198,32 @@ impl S3Fs {
         read_only: bool,
     ) -> Self {
         let core = Arc::new(S3FsCore::new(
-            endpoint, key_id, secret_key, region, bucket, prefix, options, read_only,
+            endpoint,
+            key_id,
+            secret_key,
+            region,
+            bucket,
+            prefix,
+            options,
+            read_only,
+            ReadableSize(0),
         ));
         Self { core }
     }
 
     pub fn new_from_config(conf: Config) -> Self {
-        Self::new(
-            conf.prefix,
+        let core = Arc::new(S3FsCore::new(
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
             conf.s3_region,
             conf.s3_bucket,
+            conf.prefix,
             conf.conn_options,
             conf.read_only,
-        )
+            conf.max_read_throughput,
+        ));
+        Self { core }
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -229,6 +264,7 @@ pub struct S3FsCore {
     use_http: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
+    read_speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
 }
 
@@ -242,6 +278,7 @@ impl S3FsCore {
         prefix: String,
         options: ConnOptions,
         read_only: bool,
+        max_read_throughput: ReadableSize,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -259,12 +296,16 @@ impl S3FsCore {
         http_connector.set_connect_timeout(Some(options.conn_timeout.0));
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
+            http_connector.enforce_http(false);
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
                     let ali_provider = aliyun::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(ali_provider, http_client)
+                } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
+                    let tc_provider = tencentcloud::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(tc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -277,6 +318,9 @@ impl S3FsCore {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
                     let ali_provider = aliyun::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(ali_provider, http_client)
+                } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
+                    let tc_provider = tencentcloud::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(tc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -284,7 +328,10 @@ impl S3FsCore {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only)
+        let mut core =
+            Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only);
+        core.read_speed_limiter = super::build_read_speed_limiter(max_read_throughput);
+        core
     }
 
     pub fn new_with_s3_client(
@@ -336,6 +383,7 @@ impl S3FsCore {
             use_http,
             opts: options,
             read_only,
+            read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
         }
     }
@@ -350,6 +398,10 @@ impl S3FsCore {
 
     fn is_on_aliyun(&self) -> bool {
         self.provider == CloudProvider::Aliyun
+    }
+
+    fn is_on_tencentcloud(&self) -> bool {
+        self.provider == CloudProvider::Tencentcloud
     }
 
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
@@ -447,7 +499,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -512,7 +564,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -568,7 +620,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp).await;
+                let body_res = self.read_body(&mut resp, false).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -752,9 +804,13 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
-        let (writer, _) = self
-            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()))
+    async fn read_body(
+        &self,
+        resp: &mut Response,
+        need_throttle: bool,
+    ) -> Result<Bytes, HttpDispatchError> {
+        let (writer, ..) = self
+            .read_body_to_writer(resp, &|| Ok(BytesMut::new().writer()), need_throttle)
             .await?;
         Ok(writer.into_inner().freeze())
     }
@@ -763,7 +819,8 @@ impl S3FsCore {
         &self,
         resp: &mut Response,
         build_writer: &F,
-    ) -> Result<(W, u64 /* read_len */), HttpDispatchError>
+        need_throttle: bool,
+    ) -> Result<(W, u64 /* read_len */, Duration /* throttled */), HttpDispatchError>
     where
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
@@ -781,6 +838,7 @@ impl S3FsCore {
             writer.reserve_capacity(cap);
         }
         let mut read_len = 0;
+        let mut throttled = Duration::from_secs(0);
         while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
@@ -790,13 +848,22 @@ impl S3FsCore {
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
+            if let Some(read_speed_limiter) = self.read_speed_limiter.as_ref()
+                && need_throttle
+            {
+                let sleep_dur = read_speed_limiter.consume_duration(chunk.len());
+                if !sleep_dur.is_zero() {
+                    tokio::time::sleep(sleep_dur).await;
+                    throttled += sleep_dur;
+                }
+            }
         }
         if cap > 0 && read_len != cap {
             warn!("content length mismatch";
                 "content_length" => cap, "read_len" => read_len);
             debug_assert!(false);
         }
-        Ok((writer, read_len))
+        Ok((writer, read_len, throttled))
     }
 
     pub async fn get_object(
@@ -835,9 +902,11 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let res = self.read_body_to_writer(&mut resp, &build_writer).await;
+                let res = self
+                    .read_body_to_writer(&mut resp, &build_writer, true)
+                    .await;
                 match res {
-                    Ok((writer, object_len)) => {
+                    Ok((writer, object_len, throttled)) => {
                         info!(
                             "read file {}, size {}, takes {:?}, retry {}",
                             &file_name,
@@ -856,6 +925,12 @@ impl S3FsCore {
                             .get
                             .get(MetricsFileType::from(file_type))
                             .observe(duration.as_secs_f64());
+                        if !throttled.is_zero() {
+                            KVENGINE_DFS_THROTTLED
+                                .s3
+                                .get
+                                .observe(throttled.as_secs_f64());
+                        }
                         let duration_with_retry = start_time_with_retry.saturating_elapsed();
                         KVENGINE_DFS_LATENCY_WITH_RETRY
                             .get
@@ -942,7 +1017,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() {
+                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1101,8 +1176,8 @@ impl S3FsCore {
     ///
     /// `target_tags`: replace tags if some, otherwise copy from source.
     ///
-    /// `target_storage_class`: copy to another storage class if some. Note than
-    /// only AWS S3 support storage class.
+    /// `target_storage_class`: copy to another storage class if some. Note that
+    /// only AWS S3 / OSS / COS support storage class.
     async fn copy_object(
         &self,
         source_key: &str,
@@ -1129,7 +1204,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() {
+                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1388,14 +1463,15 @@ impl Dfs for S3Fs {
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-        // Only AWS supports storage class.
-        let target_storage_class = if self.is_on_aws() || self.is_on_aliyun() {
-            let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
-            (new_storage_class != self.storage_class_str(StorageClass::Default))
-                .then_some(new_storage_class)
-        } else {
-            None
-        };
+        // Only AWS / OSS / COS supports storage class.
+        let target_storage_class =
+            if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
+                let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
+                (new_storage_class != self.storage_class_str(StorageClass::Default))
+                    .then_some(new_storage_class)
+            } else {
+                None
+            };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
         let _ = self
@@ -1411,9 +1487,9 @@ impl Dfs for S3Fs {
     /// Permanently remove the file on S3.
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-        if self.is_on_aws() || self.is_on_aliyun() {
+        if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS or alibaba cloud",
+                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud",
                 file_id
             )));
         }
