@@ -14,15 +14,17 @@ use std::{
 
 use crossbeam::channel::RecvTimeoutError;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
+use memory::MEMTRACE_APPLY_INFLIGHT;
 use raft_proto::eraftpb::MessageType;
 use raftstore::store::{
     metrics::{
-        STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
-        STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
+        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
     },
     util,
 };
 use rfengine::WriteBatch;
+use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
@@ -31,8 +33,8 @@ use tikv_util::{
     warn,
 };
 
-use super::{metrics::*, *};
-use crate::RaftRouter;
+use super::*;
+use crate::{RaftRouter, store::metrics::IDLE_PEER_COUNT};
 
 #[derive(Clone)]
 pub(crate) struct PeerStates {
@@ -98,12 +100,16 @@ impl PeerInbox {
         let handle_ready_duration = handle_ready_start.saturating_elapsed();
         if !ctx.apply_msgs.msgs.is_empty() {
             peer_fsm.may_change_apply_worker();
+            let msgs = mem::take(&mut ctx.apply_msgs.msgs);
+            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
             let peer_batch = ApplyBatch {
-                msgs: mem::take(&mut ctx.apply_msgs.msgs),
+                msgs,
+                estimated_size,
                 applier: self.peer.applier.clone(),
                 applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
             };
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -308,6 +314,7 @@ impl RaftWorker {
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
             self.try_send_aux_task(&mut inboxes_vec);
+            let process_start = tikv_util::time::Instant::now();
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(
                     &mut self.ctx,
@@ -326,7 +333,7 @@ impl RaftWorker {
                 info!("{}:{}: region is idle", store_id, idle_region);
                 self.ctx.idle_regions.insert(idle_region);
             }
-            let process_inbox_duration = loop_start.saturating_elapsed();
+            let process_inbox_duration = process_start.saturating_elapsed();
             if process_inbox_duration > SLOW_LOG_DURATION {
                 inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(
@@ -387,26 +394,11 @@ impl RaftWorker {
     }
 
     fn sync_aux_worker(&mut self) {
-        let timer = if self.active_aux_count != 0 {
-            Some(tikv_util::time::Instant::now_coarse())
-        } else {
-            None
-        };
         for i in 0..self.ctx.cfg.aux_worker_count {
             if self.sent_aux_task[i] {
                 self.aux_res_receivers[i].recv().unwrap();
                 self.sent_aux_task[i] = false;
             }
-        }
-        if let Some(timer) = timer {
-            let elapsed = timer.saturating_elapsed();
-            if elapsed > Duration::from_millis(100) {
-                warn!(
-                    "raft worker sync aux worker takes too long";
-                    "duration" => ?elapsed,
-                );
-            }
-            STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM.observe(duration_to_sec(elapsed));
         }
     }
 
@@ -575,12 +567,16 @@ impl RaftWorker {
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &mut PeerFsm) {
         if !self.ctx.apply_msgs.msgs.is_empty() {
             peer_fsm.may_change_apply_worker();
+            let msgs = mem::take(&mut self.ctx.apply_msgs.msgs);
+            let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
             let peer_batch = ApplyBatch {
-                msgs: mem::take(&mut self.ctx.apply_msgs.msgs),
+                msgs,
+                estimated_size,
                 applier: applier.clone(),
                 applying_cnt: peer_fsm.applying_cnt.clone(),
                 send_time: tikv_util::time::Instant::now(),
             };
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Add(estimated_size));
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -648,20 +644,35 @@ impl RaftAuxWorker {
     }
 
     fn run(&mut self) {
+        let store_id = self.ctx.store_id();
+        let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         while let Ok(inboxes) = self.task_rx.recv() {
             if inboxes.is_empty() {
                 return;
             }
-            let loop_start = tikv_util::time::Instant::now();
+            let process_start = tikv_util::time::Instant::now();
             for mut inbox in inboxes {
-                inbox.process(&mut self.ctx, &self.apply_senders, None);
+                inbox.process(
+                    &mut self.ctx,
+                    &self.apply_senders,
+                    Some(&mut inbox_peer_stats),
+                );
             }
+            let process_inbox_duration = process_start.saturating_elapsed();
+            if process_inbox_duration > Duration::from_millis(50) {
+                inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+                warn!(
+                    "store_id: {} raft aux worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
+                    store_id, process_inbox_duration, PEER_INBOX_STATISTIC_COUNT, inbox_peer_stats
+                );
+            }
+            inbox_peer_stats.fill(InboxPeerStat::default());
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
             persist_states(&mut self.ctx, &self.io_sender);
             self.result_tx.send(()).unwrap();
-            batch_end(&mut self.ctx, loop_start.saturating_elapsed());
+            batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }
     }
 }
@@ -684,6 +695,7 @@ impl ApplyWorker {
     pub(crate) fn run(&mut self) {
         let mut loop_cnt = 0u64;
         while let Ok(Some(mut batch)) = self.receiver.recv() {
+            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Sub(batch.estimated_size));
             let timer = tikv_util::time::Instant::now();
             self.ctx.apply_wait.observe(duration_to_sec(
                 timer.saturating_duration_since(batch.send_time),
@@ -846,7 +858,9 @@ impl IoWorker {
         let end_time = tikv_util::time::Instant::now();
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
-            std::thread::sleep(self.min_write_duration - handle_time);
+            let duration = self.min_write_duration - handle_time;
+            std::thread::sleep(duration);
+            STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
