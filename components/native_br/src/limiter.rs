@@ -25,7 +25,32 @@ const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
 /// Used to estimate table file size based on meta offset.
 ///
 /// 16MB / (16MB - 360KB) = 1.022
-const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+pub(crate) const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+
+/// A generic bytes throughput limiter based on a token bucket.
+///
+/// Note: This only shapes **client-side scheduling** (when to start work).
+/// It does not guarantee server-side bandwidth usage.
+pub struct ByteLimiter {
+    limiter: Limiter,
+}
+
+impl ByteLimiter {
+    pub fn new(max_throughput_bytes_per_sec: u64) -> Self {
+        let limiter = <Limiter>::builder(max_throughput_bytes_per_sec as f64)
+            .refill(Duration::from_millis(10))
+            .build();
+        Self { limiter }
+    }
+
+    pub async fn consume(&self, bytes: u64) {
+        self.limiter.consume(bytes as usize).await;
+    }
+
+    pub fn unconsume(&self, bytes: u64) {
+        self.limiter.unconsume(bytes as usize);
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -56,7 +81,7 @@ impl Default for RateLimitConfig {
 }
 
 pub struct ThroughputLimiter {
-    limiter: Limiter,
+    bytes: ByteLimiter,
     calibrate_threshold: u64,
     stores_files: StoresFiles,
 }
@@ -79,9 +104,7 @@ impl ThroughputLimiter {
             "create throughput limiter: {} MiB/sec",
             config.max_throughput.as_mb_f64()
         );
-        let limiter = <Limiter>::builder(config.max_throughput.0 as f64)
-            .refill(Duration::from_millis(10))
-            .build();
+        let bytes = ByteLimiter::new(config.max_throughput.0);
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
             config.store_req_timeout.0,
@@ -89,7 +112,7 @@ impl ThroughputLimiter {
             runtime,
         ));
         Ok(Self {
-            limiter,
+            bytes,
             calibrate_threshold: config.calibrate_restore_size_threshold.0,
             stores_files,
         })
@@ -194,11 +217,11 @@ impl ThroughputLimiter {
     }
 
     pub async fn consume_restore_size(&self, restore_size: u64) {
-        self.limiter.consume(restore_size as usize).await;
+        self.bytes.consume(restore_size).await;
     }
 
     pub fn unconsume(&self, restore_size: u64) {
-        self.limiter.unconsume(restore_size as usize);
+        self.bytes.unconsume(restore_size);
     }
 }
 

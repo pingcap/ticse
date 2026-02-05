@@ -2016,7 +2016,12 @@ fn test_restore_packed_backup(
         let copy_env = runtime
             .block_on(MigratePackEnv::load_exotic(s3fs_mid.clone(), &packed_path))
             .unwrap();
-        let mut run = CopyPackedRun::new(copy_env, "/the-land-between", Arc::new(NoopReporter));
+        let mut run = CopyPackedRun::new(
+            copy_env,
+            "/the-land-between",
+            Arc::new(NoopReporter),
+            ReadableSize(0),
+        );
         let copied = runtime.block_on(run.execute()).unwrap();
         packed_path = copied.new_exotic_path;
     }
@@ -2045,7 +2050,8 @@ fn test_restore_packed_backup(
         .unwrap();
     let packed_path = runtime
         .block_on(
-            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
+            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter), ReadableSize(0))
+                .execute(),
         )
         .unwrap();
 

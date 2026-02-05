@@ -6,6 +6,7 @@ use clap::Args;
 use kvengine::dfs::Dfs;
 use native_br::packing::{MigratePackEnv, NoopReporter, UnpackRun};
 use tikv_util::info;
+use tikv_util::config::ReadableSize;
 
 use crate::common::CommonConfig;
 
@@ -36,6 +37,10 @@ pub struct UnpackBackupArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+
+    /// Max throughput for unpack copy process, e.g. 500MiB. 0 to disable the limit.
+    #[clap(long, default_value = "0")]
+    pub max_throughput: ReadableSize,
 }
 
 pub fn execute_unpack_backup(args: UnpackBackupArgs) {
@@ -68,7 +73,12 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
         info!("Loading exotic packed backup from: {}", args.exotic_path);
 
         let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path).await?;
-        let mut unpack_run = UnpackRun::new(migrate_env, pd_client, Arc::new(NoopReporter));
+        let mut unpack_run = UnpackRun::new(
+            migrate_env,
+            pd_client,
+            Arc::new(NoopReporter),
+            args.max_throughput,
+        );
         let result = unpack_run.execute().await?;
         Ok::<String, native_br::error::Error>(result)
     };

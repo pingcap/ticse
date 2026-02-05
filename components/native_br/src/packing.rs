@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Display,
     path::{Path, PathBuf},
     sync::Arc,
@@ -26,7 +26,7 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
 use tempdir::TempDir;
-use tikv_util::{box_err, box_try, info, warn};
+use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
 use tokio::runtime::RuntimeFlavor;
 use uuid::Uuid;
 
@@ -36,7 +36,7 @@ use crate::{
     backup::packed_backup_prefixed,
     common::{create_pd_client, PACKED_META_NAME_FORMAT},
     error::Error,
-    limiter::ThroughputLimiter,
+    limiter::{ByteLimiter, ThroughputLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
@@ -47,6 +47,81 @@ use crate::{
 };
 
 const WORKING_PATH_PREFIX: &str = "pack";
+
+const DEFAULT_SCHEMA_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
+const DEFAULT_ENCRYPTION_DICT_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
+const DEFAULT_TXN_CHUNK_SIZE_BYTES: u64 = 64 * 1024 * 1024; // 64MiB
+const DEFAULT_VECTOR_INDEX_SIZE_BYTES: u64 = 64 * 1024 * 1024; // 64MiB
+const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 16 * 1024 * 1024; // 16MiB
+
+fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
+    let mut sizes = HashMap::new();
+    for cs in packed.get_shards() {
+        if !cs.has_snapshot() {
+            continue;
+        }
+        let snap = cs.get_snapshot();
+
+        for l0 in snap.get_l0_creates() {
+            sizes.insert(l0.id, l0.size as u64);
+        }
+        for table in snap.get_table_creates() {
+            let size = (table.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(table.id, size);
+            }
+        }
+        for blob in snap.get_blob_creates() {
+            let size = blob.meta_offset as u64;
+            if size > 0 {
+                sizes.insert(blob.id, size);
+            }
+        }
+        for col in snap.get_columnar_creates() {
+            let size = (col.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(col.id, size);
+            }
+        }
+
+        if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
+            sizes
+                .entry(snap.get_schema_meta().get_file_id())
+                .or_insert(DEFAULT_SCHEMA_SIZE_BYTES);
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            for vfile in vec_idx.get_files() {
+                sizes
+                    .entry(vfile.id)
+                    .or_insert(DEFAULT_VECTOR_INDEX_SIZE_BYTES);
+            }
+        }
+
+        let properties = kvengine::shard::Properties::new().apply_pb(snap.get_properties());
+        if let Ok(helper) = TxnFileRefPropertyHelper::from_property(properties.get(TXN_FILE_REF)) {
+            for chunk_id in helper.get_all_chunk_ids() {
+                sizes
+                    .entry(chunk_id)
+                    .or_insert(DEFAULT_TXN_CHUNK_SIZE_BYTES);
+            }
+        }
+    }
+    sizes
+}
+
+fn estimate_file_size(file_sizes: &HashMap<u64, u64>, file: &FileRef) -> u64 {
+    if let Some(size) = file_sizes.get(&file.file_id) {
+        return *size;
+    }
+
+    match FileType::from_u8(file.file_type as u8) {
+        Some(FileType::Schema) => DEFAULT_SCHEMA_SIZE_BYTES,
+        Some(FileType::EncryptionDict) => DEFAULT_ENCRYPTION_DICT_SIZE_BYTES,
+        Some(FileType::TxnChunk) => DEFAULT_TXN_CHUNK_SIZE_BYTES,
+        Some(FileType::VectorIndex) => DEFAULT_VECTOR_INDEX_SIZE_BYTES,
+        Some(_) | None => DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
+    }
+}
 
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
@@ -541,6 +616,8 @@ pub struct CopyPackedRun {
     target_prefix: String,
     new_name: String,
     reporter: Arc<dyn ReportCopyStepTrait>,
+    limiter: Option<Arc<ByteLimiter>>,
+    file_sizes: HashMap<u64, u64>,
 }
 
 impl CopyPackedRun {
@@ -548,12 +625,17 @@ impl CopyPackedRun {
         menv: MigratePackEnv,
         target_prefix: impl ToString,
         reporter: Arc<dyn ReportCopyStepTrait>,
+        max_throughput: ReadableSize,
     ) -> Self {
+        let file_sizes = build_file_size_map(menv.get_packed_backup());
         Self {
             menv,
             target_prefix: target_prefix.to_string(),
             new_name: Utc::now().format("_meta/%Y%d%m/%H%M%S.meta").to_string(),
             reporter,
+            limiter: (max_throughput.0 > 0)
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0))),
+            file_sizes,
         }
     }
 
@@ -611,7 +693,12 @@ impl CopyPackedRun {
             );
             let target_key = self.prefixed(file_key);
             let mut new_file = file.clone();
+            let file_size = estimate_file_size(&self.file_sizes, file);
+            let limiter = self.limiter.clone();
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 self.menv
                     .dfs
                     .raw_copy_object(&source_key, &target_key, None, None)
@@ -665,6 +752,8 @@ pub struct UnpackRun {
     pd_client: Arc<dyn PdClient>,
     id_remap: BTreeMap<u64, u64>,
     reporter: Arc<dyn ReportUnpackStepTrait>,
+    limiter: Option<Arc<ByteLimiter>>,
+    file_sizes: HashMap<u64, u64>,
 }
 
 impl UnpackRun {
@@ -672,12 +761,17 @@ impl UnpackRun {
         env: MigratePackEnv,
         pd_client: Arc<dyn PdClient>,
         reporter: Arc<dyn ReportUnpackStepTrait>,
+        max_throughput: ReadableSize,
     ) -> Self {
+        let file_sizes = build_file_size_map(env.get_packed_backup());
         Self {
             menv: env,
             pd_client,
             id_remap: BTreeMap::new(),
             reporter,
+            limiter: (max_throughput.0 > 0)
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0))),
+            file_sizes,
         }
     }
 
@@ -783,6 +877,7 @@ impl UnpackRun {
                 self.menv.packed.content_bucket,
                 file.get_file_abs_path()
             );
+            let file_size = estimate_file_size(&self.file_sizes, file);
             let new_id = if file.file_type == FileType::Blob as u32 {
                 file.file_id
             } else {
@@ -796,7 +891,11 @@ impl UnpackRun {
                 })?,
             );
             let dfs = self.menv.dfs.as_ref();
+            let limiter = self.limiter.clone();
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 dfs.raw_copy_object(&source_key, &target_key, None, None)
                     .await?;
                 Result::Ok(())

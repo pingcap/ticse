@@ -1362,7 +1362,7 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{box_err, defer, info, warn, HandyRwLock};
+    use tikv_util::{box_err, config::ReadableSize, defer, info, warn, HandyRwLock};
     use tokio::task::spawn_blocking;
 
     use crate::{
@@ -1755,7 +1755,7 @@ pub mod v1x {
         }
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     #[serde(tag = "type")]
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
@@ -1803,7 +1803,12 @@ pub mod v1x {
                 reporter.report_step(CopyStep::FetchMeta);
                 let mig_env =
                     MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
-                let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
+                let mut copy_run = CopyPackedRun::new(
+                    mig_env,
+                    &req.copy_to,
+                    reporter.clone(),
+                    req.max_throughput,
+                );
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
             };
@@ -1844,7 +1849,12 @@ pub mod v1x {
                     cx: br_cx.clone(),
                     id: req.id,
                 });
-                let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
+                let mut run = UnpackRun::new(
+                    mig_env,
+                    pd_cli.clone(),
+                    reporter.clone(),
+                    ReadableSize(0),
+                );
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
                 restore_cfg.restore_packed_backup = true;
@@ -2022,7 +2032,7 @@ pub mod v1x {
         point_in_time: Option<DateTime<Utc>>,
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -2035,6 +2045,9 @@ pub mod v1x {
         exotic_backup: String,
         /// Copy the backup to the specified prefix.
         copy_to: String,
+        /// Max throughput for the copy process, e.g. 500MiB. 0 to disable the limit.
+        #[serde(default)]
+        max_throughput: ReadableSize,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
