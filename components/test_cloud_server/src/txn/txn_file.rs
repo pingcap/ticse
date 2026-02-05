@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cloud_worker::CreateTxnChunkResp;
 use hyper::Method;
 use kvengine::table::search;
-use kvproto::kvrpcpb;
+use kvproto::kvrpcpb::{self, PrewriteRequestPessimisticAction};
 use log_wrappers::Value;
 use security::{RestfulClient, SecurityManager};
 
@@ -45,7 +45,11 @@ impl TxnFileHelper {
 
 impl TxnFileHelper {
     // `muts` should contain keyspace prefix.
-    pub async fn build_txn_chunks(&self, muts: Vec<Mutation>) -> Result<Vec<TxnFileChunk>> {
+    pub async fn build_txn_chunks(
+        &self,
+        muts: Vec<Mutation>,
+        pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
+    ) -> Result<Vec<TxnFileChunk>> {
         if muts.is_empty() {
             return Ok(vec![]);
         }
@@ -62,7 +66,7 @@ impl TxnFileHelper {
         let mut keys = vec![];
         let mut ops = vec![];
 
-        for m in muts {
+        for (m, action) in muts.into_iter().zip(pessimistic_actions) {
             let key = m.key.slice(DEFAULT_INNER_KEY_OFFSET..);
             if !buf.is_empty()
                 && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
@@ -84,6 +88,7 @@ impl TxnFileHelper {
             buf.put_u16_le(key.len() as u16);
             buf.put(key);
             buf.put_u8(m.op as u8);
+            buf.put_u8(action as u8);
             buf.put_u32_le(m.value.len() as u32);
             buf.put(m.value);
         }
@@ -108,7 +113,7 @@ impl TxnFileHelper {
         let checksum = crc32fast::hash(buf.as_slice());
         buf.put_u32_le(checksum);
 
-        let path = format!("txn_chunk?keyspace_id={keyspace_id}");
+        let path = format!("txn_chunk?keyspace_id={keyspace_id}&api_version=2");
         let data = buf.freeze();
         let _enter = self.runtime.enter(); // For hyper.
         let resp = self.cli.request(path, Method::POST, Some(data)).await?;

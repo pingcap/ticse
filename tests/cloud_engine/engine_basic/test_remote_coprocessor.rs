@@ -2151,6 +2151,7 @@ impl<'a> Insert<'a> {
         };
         let txn_muts = block_on(TxnMutations::build(
             mutations,
+            vec![],
             write_method,
             self.client.txn_file_helper(),
         ))
@@ -2329,7 +2330,7 @@ impl<'a> Txn<'a> {
     fn prewrite_execute(&self, dml: &mut Dml<'a>, row_cache: RowCache<'_>) -> Vec<Mutation> {
         match dml {
             Dml::Ins(inserter) => match inserter.prewrite(self.start_ts, row_cache) {
-                TxnMutations::Muts { muts } => muts,
+                TxnMutations::Muts { muts, .. } => muts,
                 TxnMutations::Chunks { .. } => unreachable!(),
             },
             Dml::Del(deleter) => deleter.prewrite(self.start_ts, row_cache),

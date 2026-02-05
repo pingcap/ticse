@@ -17,7 +17,7 @@ use kvproto::{
     kvrpcpb,
     kvrpcpb::{
         BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
-        ResolveLockRequest, TxnHeartBeatRequest,
+        PrewriteRequestPessimisticAction, ResolveLockRequest, TxnHeartBeatRequest,
     },
     tikvpb::TikvClient,
 };
@@ -27,7 +27,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
     client::{
         ClusterClient, ClusterClientOptions, CommitAction, Error as ClientError, MutateOptions,
-        RequestOptions, TxnMutations, TxnWriteMethod,
+        PrewriteExt, RequestOptions, TxnMutations, TxnWriteMethod,
     },
     must_wait,
     oss::prepare_dfs,
@@ -276,12 +276,16 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        // size_factor, write_method, enable_encryption
-        (10, TxnWriteMethod::FileBased, false),
-        (10, TxnWriteMethod::FileBased, true),
+        // size_factor, write_method, enable_encryption, is_pessimistic_txn
+        (10, TxnWriteMethod::FileBased, false, false),
+        (10, TxnWriteMethod::FileBased, true, false),
+        (10, TxnWriteMethod::FileBased, false, true),
+        (10, TxnWriteMethod::FileBased, true, true),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased, false),
-        (1, TxnWriteMethod::Normal, false),
+        (1, TxnWriteMethod::FileBased, false, false),
+        (1, TxnWriteMethod::Normal, false, false),
+        (1, TxnWriteMethod::FileBased, false, true),
+        (1, TxnWriteMethod::Normal, false, true),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -291,9 +295,14 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, enable_encryption) in cases {
+    for (size_factor, txn_write_method, enable_encryption, is_pessimistic) in cases {
         handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, enable_encryption)
+            test_txn_file_basic_impl(
+                size_factor,
+                txn_write_method,
+                enable_encryption,
+                is_pessimistic,
+            );
         }));
     }
     rt.block_on(join_all(handles));
@@ -303,6 +312,7 @@ fn test_txn_file_basic_impl(
     size_factor: usize,
     write_method: TxnWriteMethod,
     enable_encryption: bool,
+    is_pessimistic: bool,
 ) {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -313,7 +323,9 @@ fn test_txn_file_basic_impl(
         "size_factor" => size_factor,
         "enable_encryption" => enable_encryption,
         "write_method" => ?write_method,
-        "cluster_id" => cluster_id);
+        "cluster_id" => cluster_id,
+        "is_pessimistic" => is_pessimistic,
+    );
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
     })
@@ -377,7 +389,7 @@ fn test_txn_file_basic_impl(
 
     {
         client
-            .try_put_kv(
+            .try_put_kv_with_txn(
                 0..10 * size_factor,
                 &gen_key,
                 i_to_val_opt("value0_", 3),
@@ -386,6 +398,7 @@ fn test_txn_file_basic_impl(
                     write_method,
                     ..Default::default()
                 },
+                is_pessimistic,
             )
             .unwrap();
         verify_data(None, 10 * size_factor).unwrap();
@@ -394,7 +407,7 @@ fn test_txn_file_basic_impl(
     {
         // Verify locks of committed txn.
         client
-            .try_put_kv(
+            .try_put_kv_with_txn(
                 size_factor..11 * size_factor,
                 &gen_key,
                 i_to_val_opt("value1_", 3),
@@ -403,6 +416,7 @@ fn test_txn_file_basic_impl(
                     write_method,
                     ..Default::default()
                 },
+                is_pessimistic,
             )
             .unwrap();
         // Verify on non-primary txn file when there are more than one.
@@ -416,7 +430,7 @@ fn test_txn_file_basic_impl(
     {
         // Verify rollback & resolve locks.
         client
-            .try_put_kv(
+            .try_put_kv_with_txn(
                 2 * size_factor..12 * size_factor,
                 &gen_key,
                 i_to_val_opt("value2_", 3),
@@ -425,6 +439,7 @@ fn test_txn_file_basic_impl(
                     write_method,
                     ..Default::default()
                 },
+                is_pessimistic,
             )
             .unwrap();
         let start = Instant::now_coarse();
@@ -1034,6 +1049,498 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 }
 
 #[test]
+fn test_txn_file_abnormal_pessimistic() {
+    test_util::init_log_for_test();
+
+    let cases = vec![10];
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-txn-file-abnormal-pessimistic")
+        .worker_threads(cases.len())
+        .enable_all()
+        .build()
+        .unwrap();
+    let handles = cases
+        .into_iter()
+        .map(|data_count| {
+            rt.spawn_blocking(move || test_txn_file_abnormal_pessimistic_impl(data_count))
+        })
+        .collect::<Vec<_>>();
+    rt.block_on(join_all(handles));
+}
+
+fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
+    let write_method = TxnWriteMethod::FileBased;
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
+    info!("test_txn_file_abnormal_pessimistic"; "data_count" => data_count, "cluster_id" => cluster_id);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-abnormal-pessimistic-process")
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    client.try_split(&gen_key(data_count / 2), 5).unwrap();
+    {
+        // To work around that data not existed in ref store will not be checked.
+        let guard = client.ref_store();
+        let mut ref_store = guard.lock().unwrap();
+        for k in 0..data_count {
+            ref_store.del_kv(gen_key(k));
+        }
+    }
+
+    let txn_file_helper = client.txn_file_helper();
+    let make_mutations_impl = |value, insert: bool| {
+        let op_fn = if insert {
+            |_: usize| kvrpcpb::Op::Insert
+        } else {
+            |_: usize| kvrpcpb::Op::Put
+        };
+        make_pessimistic_txn_mutations(
+            value,
+            0,
+            data_count,
+            &gen_key,
+            op_fn,
+            write_method,
+            txn_file_helper.clone(),
+        )
+    };
+    let make_mutations = |value| make_mutations_impl(value, false);
+    let make_insert_mutations = |value| make_mutations_impl(value, true);
+    let lock_keys = |muts: &[Mutation]| {
+        muts.iter()
+            .filter_map(|m| {
+                if m.op == kvrpcpb::Op::Put {
+                    Some(m.key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let lock_ttl = Duration::from_secs(20);
+    let pessimistic_lock = |client: &mut ClusterClient,
+                            primary: Bytes,
+                            keys: Vec<Bytes>,
+                            start_ts,
+                            for_update_ts|
+     -> client::Result<Vec<kvrpcpb::KeyError>> {
+        let mut key_errors = vec![];
+        for key in keys {
+            let (_results, errs) = client.kv_pessimistic_lock(
+                primary.clone(),
+                vec![key],
+                start_ts,
+                lock_ttl.as_millis() as u64,
+                for_update_ts,
+                None,
+            )?;
+            key_errors.extend(errs);
+        }
+
+        Ok(key_errors)
+    };
+    let pessimistic_prewrite =
+        |client: &mut ClusterClient, muts: TxnMutations, start_ts, for_update_ts| {
+            let mut txn = client.begin_transaction(Some(start_ts));
+            let mut ext = PrewriteExt::with_for_update_ts(for_update_ts);
+            ext.lock_ttl = lock_ttl;
+            client.kv_prewrite_ext(muts.primary(), None, muts, &mut txn, ext)
+        };
+
+    // Already exist.
+    {
+        println!("Already exist.");
+        let (muts0, txn_muts0) = make_insert_mutations("already_exist");
+        let start_ts0 = client.get_ts();
+        let for_update_ts0 = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts0.primary(),
+            lock_keys(&muts0),
+            start_ts0,
+            for_update_ts0,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts0.clone(), start_ts0, for_update_ts0).unwrap();
+        let commit_ts0 = client.get_ts();
+        client
+            .kv_commit(txn_muts0.clone(), start_ts0, commit_ts0, false)
+            .unwrap();
+        client.put_kv_in_ref_store(muts0);
+        client.verify_data_with_ref_store();
+
+        let (muts1, txn_muts1) = make_insert_mutations("already_exist_1");
+        let start_ts1 = client.get_ts();
+        let for_update_ts1 = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts1.primary(),
+            lock_keys(&muts1),
+            start_ts1,
+            for_update_ts1,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        let err =
+            pessimistic_prewrite(&mut client, txn_muts1, start_ts1, for_update_ts1).unwrap_err();
+        assert_matches!(err, ClientError::WriteConflict(_));
+        client.verify_data_with_ref_store();
+    }
+
+    // Commit without prewrite:
+    {
+        let (_, txn_muts) = make_mutations("with_prewrite");
+        let start_ts = client.get_ts();
+        let commit_ts = client.get_ts();
+        let err = client
+            .kv_commit(txn_muts, start_ts, commit_ts, false)
+            .unwrap_err();
+        expect_err_msg(&err, "TxnLockNotFound");
+        client.verify_data_with_ref_store();
+    }
+
+    // Commit after rollback.
+    {
+        let (muts0, txn_muts0) = make_mutations("after_rollback");
+        let start_ts0 = client.get_ts();
+        let for_update_ts0 = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts0.primary(),
+            lock_keys(&muts0),
+            start_ts0,
+            for_update_ts0,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts0.clone(), start_ts0, for_update_ts0).unwrap();
+        client.kv_rollback(txn_muts0.clone(), start_ts0).unwrap();
+
+        let commit_ts0 = client.get_ts();
+        let err = client
+            .kv_commit(txn_muts0.clone(), start_ts0, commit_ts0, false)
+            .unwrap_err();
+        expect_err_msg(&err, "TxnLockNotFound");
+
+        let (muts1, txn_muts1) = make_mutations("after_rollback_1");
+        let start_ts1 = client.get_ts();
+        let for_update_ts1 = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts1.primary(),
+            lock_keys(&muts1),
+            start_ts1,
+            for_update_ts1,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts1.clone(), start_ts1, for_update_ts1).unwrap();
+
+        let commit_ts1 = client.get_ts();
+        client
+            .kv_commit(txn_muts1.clone(), start_ts1, commit_ts1, false)
+            .unwrap();
+        client.put_kv_in_ref_store(muts1);
+        client.verify_data_with_ref_store();
+    }
+
+    // Pessimistic lock conflict & duplicated commit.
+    {
+        println!("Pessimistic lock conflict & duplicated commit.");
+        let (muts0, txn_muts0) = make_mutations("write_conflict");
+        let start_ts0 = client.get_ts();
+        let for_update_ts0 = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts0.primary(),
+            lock_keys(&muts0),
+            start_ts0,
+            for_update_ts0,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts0.clone(), start_ts0, for_update_ts0).unwrap();
+
+        let commit_ts0 = client.get_ts();
+        let txn_muts0_clone = txn_muts0.clone();
+        let mut client_clone = client.clone();
+        // let (tx, rx) = std::sync::mpsc::channel();
+        let txn0 = rt.spawn_blocking(move || {
+            thread::sleep(Duration::from_secs(1));
+            let new_commit_ts = client_clone
+                .kv_commit(txn_muts0_clone.clone(), start_ts0, commit_ts0, false)
+                .unwrap();
+            assert!(
+                new_commit_ts > commit_ts0,
+                "commit_ts0: {}, new_commit_ts: {}",
+                commit_ts0,
+                new_commit_ts
+            );
+            new_commit_ts
+        });
+
+        // do another parallel conflict prewrite to renew the commit ts.
+        let (_, txn_muts1) = make_mutations("write_conflict_1");
+        let start_ts1 = client.get_ts();
+        let err = client
+            .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
+            .unwrap_err();
+        assert_matches!(err, ClientError::WriteConflict(_));
+
+        let _new_commit_ts0 = rt.block_on(txn0).unwrap();
+        client.put_kv_in_ref_store(muts0);
+        client.verify_data_with_ref_store();
+
+        // Duplicated commit.
+        // Note: commit for secondary keys would fail for TxnLockNotFound error, when
+        // there is no key in the region.
+        let dup_commit_ts = client
+            .kv_commit_ext(
+                txn_muts0,
+                start_ts0,
+                commit_ts0,
+                CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
+            )
+            .unwrap();
+        // Will return the commit_ts in request other than of committed record.
+        assert_eq!(dup_commit_ts, commit_ts0);
+        client.verify_data_with_ref_store();
+    }
+
+    // Rollback
+    {
+        println!("Rollback");
+        let (muts, txn_muts) = make_mutations("rollback");
+
+        // Rollback a not existed txn.
+        let start_ts = client.get_ts();
+        client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts.primary(),
+            lock_keys(&muts),
+            start_ts,
+            for_update_ts,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
+        client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
+
+        // Duplicated rollback.
+        client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
+
+        // Commit after rollback.
+        let commit_ts = client.get_ts();
+        let err = client
+            .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
+            .unwrap_err();
+        expect_err_msg(&err, "TxnLockNotFound");
+
+        client.verify_data_with_ref_store();
+
+        // Committed.
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts.primary(),
+            lock_keys(&muts),
+            start_ts,
+            for_update_ts,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
+        let commit_ts = client.get_ts();
+        client
+            .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
+            .unwrap();
+        // Rollback after committed.
+        let err = client.kv_rollback(txn_muts, start_ts).unwrap_err();
+        expect_err_msg(&err, "Committed");
+
+        client.put_kv_in_ref_store(muts);
+        client.verify_data_with_ref_store();
+    }
+
+    // Resolve lock
+    {
+        let (muts, txn_muts) = make_mutations("resolve_lock");
+
+        // Resolve a not existed txn.
+        let start_ts = client.get_ts();
+        client
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts.primary(),
+            lock_keys(&muts),
+            start_ts,
+            for_update_ts,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
+        // Rollback the not committed txn.
+        client
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .unwrap();
+
+        // Duplicated resolve lock.
+        client
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .unwrap();
+
+        // Commit after rollback.
+        let commit_ts = client.get_ts();
+        let err = client
+            .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
+            .unwrap_err();
+        expect_err_msg(&err, "TxnLockNotFound");
+
+        client.verify_data_with_ref_store();
+
+        // Committed.
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts.primary(),
+            lock_keys(&muts),
+            start_ts,
+            for_update_ts,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
+        let commit_ts = client.get_ts();
+        client
+            .kv_commit(txn_muts.clone(), start_ts, commit_ts, false)
+            .unwrap();
+        // Rollback after committed.
+        let err = client
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .unwrap_err();
+        expect_err_msg(&err, "Committed");
+
+        // Duplicated commit.
+        client
+            .kv_resolve_lock_for_mutations(
+                start_ts.into_inner(),
+                Some(commit_ts.into_inner()),
+                muts.clone(),
+                true,
+            )
+            .unwrap();
+        let commit_ts = client.get_ts();
+        client
+            .kv_resolve_lock_for_mutations(
+                start_ts.into_inner(),
+                Some(commit_ts.into_inner()),
+                muts.clone(),
+                true,
+            )
+            .unwrap();
+
+        client.put_kv_in_ref_store(muts);
+        client.verify_data_with_ref_store();
+    }
+
+    // Check txn status
+    {
+        let (muts, txn_muts) = make_mutations("check_txn_status");
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let key_errors = pessimistic_lock(
+            &mut client,
+            txn_muts.primary(),
+            lock_keys(&muts),
+            start_ts,
+            for_update_ts,
+        )
+        .unwrap();
+        assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+        pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
+        {
+            // primary mismatch.
+            let second_key = muts[1].key.clone();
+            let resp = client
+                .kv_check_txn_status(
+                    &second_key,
+                    start_ts,
+                    start_ts,
+                    start_ts,
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+                .unwrap();
+            assert!(resp.has_error());
+            assert!(resp.get_error().has_primary_mismatch());
+        }
+
+        {
+            let resp = client
+                .kv_check_txn_status(
+                    &txn_muts.primary(),
+                    start_ts,
+                    start_ts,
+                    start_ts,
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+                .unwrap();
+            assert!(!resp.has_error());
+            assert_eq!(resp.commit_version, 0);
+            assert_eq!(resp.get_lock_info().lock_version, start_ts.into_inner());
+            assert_eq!(
+                resp.get_lock_info().get_primary_lock(),
+                txn_muts.primary().as_ref()
+            );
+        }
+    }
+
+    client.verify_data_with_ref_store();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
 fn test_txn_file_move_down() {
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
@@ -1293,6 +1800,47 @@ where
     }
     let txn_muts = block_on(TxnMutations::build(
         mutations.clone(),
+        vec![],
+        write_method,
+        txn_file_helper,
+    ))
+    .unwrap();
+    (mutations, txn_muts)
+}
+
+fn make_pessimistic_txn_mutations<KeyF, OpF>(
+    value: &str,
+    start: usize,
+    end: usize,
+    gen_key: KeyF,
+    gen_op: OpF,
+    write_method: TxnWriteMethod,
+    txn_file_helper: Option<Arc<TxnFileHelper>>,
+) -> (Vec<Mutation>, TxnMutations)
+where
+    KeyF: Fn(usize) -> Vec<u8>,
+    OpF: Fn(usize) -> kvrpcpb::Op,
+{
+    let gen_val = i_to_val_opt(value, 3);
+    let mut mutations = vec![];
+    let mut pessimistic_actions = vec![];
+    for i in start..end {
+        let mut m = Mutation::default();
+        let op = gen_op(i);
+        m.set_op(op);
+        m.set_key(gen_key(i));
+        m.set_value(gen_val(i));
+        mutations.push(m);
+        let action = if op == kvrpcpb::Op::Insert {
+            PrewriteRequestPessimisticAction::DoConstraintCheck
+        } else {
+            PrewriteRequestPessimisticAction::DoPessimisticCheck
+        };
+        pessimistic_actions.push(action);
+    }
+    let txn_muts = block_on(TxnMutations::build(
+        mutations.clone(),
+        pessimistic_actions,
         write_method,
         txn_file_helper,
     ))
@@ -1301,13 +1849,29 @@ where
 }
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
+    build_txn_file_with_pessimistic_action(dfs, start_ts, start, end, |_| 0)
+}
+
+fn build_txn_file_with_pessimistic_action(
+    dfs: &Arc<dyn Dfs>,
+    start_ts: u64,
+    start: usize,
+    end: usize,
+    mut pessimistic_actions_fn: impl FnMut(usize) -> u8,
+) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;
     let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
     for i in start..end {
         let key = i_to_tidb_key(i);
         let val = i_to_val(i);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &val);
+        let pessimistic_action = pessimistic_actions_fn(i);
+        txn_chunk_builder.add_entry(
+            InnerKey::from_outer_key(&key),
+            OP_PUT,
+            pessimistic_action,
+            &val,
+        );
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);

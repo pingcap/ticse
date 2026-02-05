@@ -262,8 +262,8 @@ mod tests {
     use kvengine::{
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
-            InnerKey, OP_PUT, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFileId, file::InMemFile,
-            sstable::BlockCache,
+            InnerKey, OP_PUT, PessimisticAction, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFileId,
+            file::InMemFile, sstable::BlockCache,
         },
         util::test_util::KeyBuilder,
     };
@@ -399,7 +399,12 @@ mod tests {
         let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
         for i in start..end {
             let key = kb.i_to_key(i);
-            txn_chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &key);
+            txn_chunk_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck as u8,
+                &key,
+            );
         }
         let mut buf = vec![];
         txn_chunk_builder.finish(&mut buf);

@@ -3469,8 +3469,8 @@ mod tests {
         read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId,
+            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TxnChunk, TxnChunkBuilder,
+            TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -3913,6 +3913,7 @@ mod tests {
                             builder.add_entry(
                                 InnerKey::from_outer_key(&kb.i_to_key(i)),
                                 OP_PUT,
+                                PessimisticAction::SkipCheck as u8,
                                 val.as_bytes(),
                             );
                             ref_store.put(key, commit_ts, val.clone());

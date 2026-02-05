@@ -54,6 +54,7 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
+        vec![],
         write_method,
         client.txn_file_helper(),
     ))
@@ -208,6 +209,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
+        vec![],
         write_method,
         client.txn_file_helper(),
     ))
@@ -326,6 +328,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         let mutation = make_insert(key.clone(), val.clone());
         let txn_muts = block_on(TxnMutations::build(
             vec![mutation.clone()],
+            vec![],
             write_method,
             client.txn_file_helper(),
         ))
@@ -343,6 +346,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         let mutation = make_insert(key.clone(), val.clone());
         let txn_muts = block_on(TxnMutations::build(
             vec![mutation.clone()],
+            vec![],
             write_method,
             client.txn_file_helper(),
         ))

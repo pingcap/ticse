@@ -623,7 +623,7 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{InnerKey, OP_PUT, TxnChunkBuilder, sstable::BlockCacheType},
+        table::{InnerKey, OP_PUT, PessimisticAction, TxnChunkBuilder, sstable::BlockCacheType},
     };
 
     #[rstest]
@@ -738,6 +738,7 @@ mod tests {
             chunk_builder.add_entry(
                 InnerKey::from_outer_key(key.as_bytes()),
                 OP_PUT,
+                PessimisticAction::SkipCheck as u8,
                 key.as_bytes(),
             );
         }

@@ -596,6 +596,7 @@ fn execute_single_operation(
                     resolve_lock: false,
                     lock_ttl: Duration::from_millis(ttl),
                     for_update_ts: for_update_ts.unwrap_or(TimeStamp::zero()),
+                    ..Default::default()
                 },
             ) {
                 Ok(_) => ExpectedResult::Success,

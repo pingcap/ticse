@@ -19,7 +19,11 @@ use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
     TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WriteBatch,
-    encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
+    encode_extra_txn_status_key, get_shard_property, mvcc,
+    table::{
+        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnCtx, TxnFile, TxnFileId,
+    },
+    util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -614,6 +618,7 @@ impl Applier {
 
     pub(crate) fn exec_txn_file_ref(
         &mut self,
+        log_index: u64,
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
@@ -681,6 +686,43 @@ impl Applier {
 
             if txn_file_um.is_commit() {
                 self.record_write_stat_txn_file(&lock_txn_file);
+            }
+        } else {
+            info!(
+                "apply exec txn_file, idx: {} is_prewrite: {}",
+                log_index,
+                txn_file_ref.user_meta.is_empty()
+            );
+            // prepare for delete pessimistic lock data.
+            if txn_file_ref.user_meta.is_empty() {
+                let lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
+                if !lock.for_update_ts.is_zero() {
+                    let snap = engine
+                        .get_shard(self.region_id())
+                        .unwrap()
+                        .new_snap_access();
+                    let txn_chunk_manager = engine.get_txn_chunk_manager();
+                    // this is a pessimistic txn, need to delete the pessimistic locks in this write
+                    // batch.
+                    let mut txn_chunks = vec![];
+                    for &chunk_id in &txn_file_ref.chunk_ids {
+                        let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
+                        txn_chunks.push(txn_chunk);
+                    }
+                    let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
+                    let id = TxnFileId::new(
+                        self.region_id(),
+                        txn_file_ref.shard_ver,
+                        txn_file_ref.start_ts,
+                    );
+                    let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
+                    let mut checker = CollectPessimisticLockChecker::default();
+                    txn_file.iter_check_entries(snap.data_bound(), &mut checker);
+                    info!("apply prepare txn_file, collect locks"; "len" => checker.locks.len());
+                    for lock in checker.locks {
+                        wb.delete(LOCK_CF, &lock, 0);
+                    }
+                }
             }
         }
         let mut txn_file_refs = TxnFileRefs::new();
@@ -838,7 +880,7 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                self.exec_txn_file_ref(engine, wb, txn_file_ref);
+                self.exec_txn_file_ref(log_index, engine, wb, txn_file_ref);
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -2666,6 +2708,22 @@ impl PausedApplyQueue {
     pub fn sort_and_dedup_paused_seqs(&mut self) {
         self.paused_sequences.sort();
         self.paused_sequences.dedup();
+    }
+}
+
+#[derive(Default)]
+struct CollectPessimisticLockChecker {
+    locks: Vec<Vec<u8>>,
+}
+
+#[maybe_async::async_trait]
+impl EntryChecker for CollectPessimisticLockChecker {
+    #[maybe_async]
+    async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
+        if action == PessimisticAction::DoCheck as u8 {
+            self.locks.push(key.to_vec());
+        }
+        true
     }
 }
 

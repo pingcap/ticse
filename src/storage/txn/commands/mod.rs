@@ -193,6 +193,7 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 secondary_keys,
                 req.get_try_one_pc(),
                 req.get_assertion_level(),
+                req.get_txn_file_chunks().into(),
                 req.take_context(),
             )
         }

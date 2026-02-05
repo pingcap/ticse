@@ -26,6 +26,13 @@ use crate::{
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
+// the initial API version.
+const TXN_CHUNK_API_V0: u32 = 0;
+// version 1, change the entry format from (op, key, value) to (op,
+// pessimistic_action(1byte), key, value); the extra 1 byte "pessimistic_action"
+// is used for pessimistic txn mutation.
+const TXN_CHUNK_API_V1: u32 = 1;
+
 /// Txn Chunk API
 ///
 /// * GET /txn_chunk?keyspace_id=<keyspace_id>: query txn file is available for
@@ -33,8 +40,8 @@ pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 ///
 ///   Return: { "available": true/false }
 ///
-/// * POST /txn_chunk?keyspace_id=<keyspace_id>: submit data for creating txn
-///   chunk.
+/// * POST /txn_chunk?keyspace_id=<keyspace_id>&api_version=<version>: submit
+///   data for creating txn chunk.
 ///
 ///   Return: { "chunk_id": <chunk_id> }
 pub(crate) async fn handle_txn_chunk(
@@ -54,6 +61,7 @@ pub(crate) async fn handle_txn_chunk(
         }
         Some(keyspace_id) => keyspace_id,
     };
+    let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V0);
     let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
         return Ok(make_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -100,6 +108,7 @@ pub(crate) async fn handle_txn_chunk(
         body,
         &keyspace_info,
         ctx.txn_chunk_handler.target_block_size,
+        api_version,
     )
     .await
 }
@@ -123,6 +132,7 @@ pub(crate) async fn create_txn_chunk(
     body: Bytes,
     keyspace_info: &KeyspaceInfo,
     target_block_size: usize,
+    api_version: u32,
 ) -> hyper::Result<Response<Body>> {
     if parts.method != http::Method::POST {
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
@@ -146,10 +156,16 @@ pub(crate) async fn create_txn_chunk(
         let key = &body_buf[..key_len];
         body_buf.advance(key_len);
         let op = body_buf.get_u8();
+        let pessimistic_action = if api_version >= TXN_CHUNK_API_V1 {
+            body_buf.get_u8()
+        } else {
+            // for legacy client that does not contains pessimistic action.
+            0
+        };
         let val_len = body_buf.get_u32_le() as usize;
         let val = &body_buf[..val_len];
         body_buf.advance(val_len);
-        txn_chunk_builder.add_entry(InnerKey::from_outer_key(key), op, val);
+        txn_chunk_builder.add_entry(InnerKey::from_outer_key(key), op, pessimistic_action, val);
     }
     drop(body);
     let mut txn_chunk_buf = vec![];
@@ -282,6 +298,7 @@ mod tests {
                 body,
                 &keyspace_info,
                 TARGET_BLOCK_SIZE_DEF,
+                super::TXN_CHUNK_API_V0,
             ))
             .unwrap();
         assert!(res.status().is_success());

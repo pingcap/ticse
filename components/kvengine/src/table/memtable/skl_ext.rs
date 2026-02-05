@@ -215,7 +215,7 @@ mod tests {
     use crate::{
         GLOBAL_SHARD_END_KEY, UserMeta, WRITE_CF,
         table::{
-            InnerKey,
+            InnerKey, PessimisticAction,
             file::InMemFile,
             memtable::{SkipList, WriteBatch, skl_ext::SkipListExt},
             sstable::BlockCache,
@@ -257,7 +257,12 @@ mod tests {
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, val.as_bytes());
+            batch_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck as u8,
+                val.as_bytes(),
+            );
         }
         let mut data_buf = vec![];
         batch_builder.finish(&mut data_buf);

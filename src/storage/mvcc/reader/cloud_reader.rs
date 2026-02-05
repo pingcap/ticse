@@ -96,7 +96,15 @@ impl CloudReader {
 
     pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
-        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
+        self.get_extra_with_raw_key(&raw_key, start_ts)
+    }
+
+    pub fn get_extra_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Option<(TimeStamp, Write)> {
+        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
         if item.user_meta_len() == 0 {
             return None;
@@ -114,7 +122,11 @@ impl CloudReader {
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<Lock>> {
         let raw_key = key.to_raw().unwrap();
-        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
+        self.load_lock_with_raw_key(&raw_key)
+    }
+
+    pub fn load_lock_with_raw_key(&mut self, raw_key: &[u8]) -> Result<Option<Lock>> {
+        let item = self.snapshot.get(LOCK_CF, raw_key, 0);
         self.statistics.lock.get += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
@@ -196,7 +208,16 @@ impl CloudReader {
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
+        self.seek_write_with_raw_key(&raw_key, ts).await
+    }
+
+    #[maybe_async::both]
+    pub async fn seek_write_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        let item = self.snapshot.get(WRITE_CF, raw_key, ts.into_inner()).await;
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
