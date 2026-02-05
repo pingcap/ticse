@@ -70,7 +70,7 @@ impl Default for FtsBuildOptions {
             l2_level_log_size: 0.75,
             l2_max_docs_before_merge: 10_000_000,
             l2_full_compact_dead_ratio: 0.5,
-            l2_full_compact_dead_bytes: ReadableSize::gb(1),
+            l2_full_compact_dead_bytes: ReadableSize::mb(256),
         }
     }
 }
