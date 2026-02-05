@@ -2,8 +2,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -577,10 +577,7 @@ impl CpuTokenHandle {
 
             if bucket.try_allocate(additional_us) {
                 // Keyspace allocation succeeded
-                let enforce_global = self
-                    .config
-                    .as_ref()
-                    .map_or(false, |c| c.enforce_global_limit);
+                let enforce_global = self.config.as_ref().is_some_and(|c| c.enforce_global_limit);
                 let mut global_tracked = false;
                 if enforce_global {
                     if !self.global_bucket.try_allocate(additional_us) {

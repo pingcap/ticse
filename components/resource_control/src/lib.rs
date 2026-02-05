@@ -26,7 +26,6 @@ pub use cpu_token_check_future::{CpuTokenCheckFuture, CpuTokenError};
 pub use event::{Metric, ResourceEvent, Scope, Severity, SeverityThreshold};
 use hub::{EventHub, ResourceHub};
 pub use limiter::{KeyspaceReadLimiter, ReadLimiter, TransferLeaderLimiter};
-pub use service_limit_fetcher::ServiceLimitFetcher;
 pub use metrics::{
     ACTIVE_KEYSPACE_READ_BYTES, CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT,
     CPU_THROTTLE_BURST_TOKENS_USED, CPU_THROTTLE_FAIR_ALLOCATIONS,
@@ -44,6 +43,7 @@ pub use metrics::{
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};
+pub use service_limit_fetcher::ServiceLimitFetcher;
 pub use subscriber::{ReadSubscriber, ResourceSubscriber, TransferLeaderSubscriber};
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};

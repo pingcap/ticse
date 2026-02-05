@@ -11,9 +11,10 @@ use std::{
 
 use dashmap::DashMap;
 use tikv_util::{error, info};
+
 use crate::{
-    AtomicDuration, AtomicTime, Config, CpuThrottleManager, ServiceLimitFetcher, ThrottleError,
-    TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
+    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
+    ServiceLimitFetcher, ThrottleError, TimeUnit,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);

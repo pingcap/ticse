@@ -1517,6 +1517,30 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn get_all_keyspaces(
+        &self,
+        start_id: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Vec<keyspacepb::KeyspaceMeta>> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["get_all_keyspace"])
+            .start_coarse_timer();
+        let mut req = keyspacepb::GetAllKeyspacesRequest::default();
+        req.set_header(self.header());
+        if let Some(start_id) = start_id {
+            req.set_start_id(start_id);
+        }
+        if let Some(limit) = limit {
+            req.set_limit(limit);
+        }
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.get_all_keyspaces_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        Ok(resp.take_keyspaces().into())
+    }
+
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_all_keyspace"])

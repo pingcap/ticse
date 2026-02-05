@@ -10,8 +10,8 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -211,7 +211,7 @@ pub fn get_keyspace_state(keyspace_id: u32) -> Option<KeyspaceState> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{atomic::AtomicU32, Mutex};
+    use std::sync::{Mutex, atomic::AtomicU32};
 
     use kvproto::keyspacepb::KeyspaceMeta;
     use security::{GetSecurityManager, SecurityManager};

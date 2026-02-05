@@ -17,7 +17,7 @@ use std::{
 use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
-use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
+use hyper::{Body, Uri, client::HttpConnector, server::conn::AddrIncoming};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
 use rustls::{
     SignatureScheme,
@@ -26,7 +26,7 @@ use rustls::{
     sign::{CertifiedKey, any_supported_type},
 };
 use rustls_pemfile::Item;
-use tikv_util::{Either, debug, error, time::Instant};
+use tikv_util::{Either, box_err, debug, error, time::Instant};
 
 use crate::{SecurityConfig, SecurityManager, metrics::HYPER_RELOAD_CERT_COUNTER};
 

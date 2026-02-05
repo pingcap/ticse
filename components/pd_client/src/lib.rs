@@ -11,6 +11,7 @@ extern crate serde_derive;
 pub mod client;
 mod client_v2;
 mod feature_gate;
+pub mod keyspace;
 pub mod metrics;
 mod tso;
 pub mod util;
@@ -746,6 +747,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _end_key: Vec<u8>,
         _limit: usize,
     ) -> PdFuture<Vec<pdpb::Region>> {
+        unimplemented!();
+    }
+
+    fn get_all_keyspaces(
+        &self,
+        _start_id: Option<u32>,
+        _limit: Option<u32>,
+    ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
         unimplemented!();
     }
 

@@ -47,7 +47,8 @@ use kvproto::{
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
+    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
@@ -323,21 +324,6 @@ impl TikvServer {
             config.quota.enable_auto_tune,
         ));
 
-        let mut causal_ts_provider = None;
-        if config.storage.api_version() == ApiVersion::V2 {
-            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
-                config.causal_ts.renew_interval.0,
-                config.causal_ts.alloc_ahead_buffer.0,
-                config.causal_ts.renew_batch_min_size,
-                config.causal_ts.renew_batch_max_size,
-            ));
-            if let Err(e) = tso {
-                fatal!("Causal timestamp provider initialize failed: {:?}", e);
-            }
-            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
-            info!("Causal timestamp provider startup.");
-        }
         let mut resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
@@ -379,7 +365,7 @@ impl TikvServer {
         }
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
-        let check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
+        let _check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
         info!("created tikv server");
         TikvServer {
             config,

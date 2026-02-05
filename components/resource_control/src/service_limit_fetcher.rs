@@ -3,8 +3,8 @@
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -13,8 +13,8 @@ use dashmap::{DashMap, DashSet};
 use http::StatusCode;
 use kvproto::keyspacepb::KeyspaceState;
 use pd_client::{
-    keyspace::{get_keyspace_state, to_keyspace_name},
     PdClient,
+    keyspace::{get_keyspace_state, to_keyspace_name},
 };
 use security::RestfulClient;
 use serde::Deserialize;
@@ -293,7 +293,7 @@ impl ServiceLimitFetcher {
             self.pd_client.get_security_mgr(),
         )
         .ok()?;
-        client.set_retry_timeout(self.request_timeout);
+        client.set_timeout(self.request_timeout, self.request_timeout);
         Some(client)
     }
 
