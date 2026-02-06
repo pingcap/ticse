@@ -217,7 +217,10 @@ impl ServiceLimitFetcher {
                     continue;
                 }
             };
-            if matches!(meta.state, KeyspaceState::Archived | KeyspaceState::Tombstone) {
+            if matches!(
+                meta.state,
+                KeyspaceState::Archived | KeyspaceState::Tombstone
+            ) {
                 info!(
                     "[ServiceLimitFetcher] keyspace is archived or tombstone, need to remove";
                     "keyspace_id" => keyspace_id,

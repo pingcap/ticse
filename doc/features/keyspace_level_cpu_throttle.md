@@ -471,6 +471,7 @@ cpu-throttle-enable-fair-allocation = true
 cpu-throttle-fair-allocation-threshold = 0.7
 cpu-throttle-enable-burst = true
 cpu-throttle-burst-threshold = 0.9
+cpu-throttle-keyspace-burst-enabled = "1:true,2:false"
 
 # Runtime token management
 cpu-throttle-enable-runtime-token-management = true

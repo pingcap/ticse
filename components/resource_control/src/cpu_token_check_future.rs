@@ -319,6 +319,7 @@ mod tests {
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_secs(5),
             skip_throttle: false,
+            keyspace_burst_allowed: true,
             cpu_usage_monitor: None,
             config: None,
             adaptive_estimator: None,
@@ -370,6 +371,7 @@ mod tests {
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_millis(100), // Short deadline
             skip_throttle: false,
+            keyspace_burst_allowed: true,
             cpu_usage_monitor: None,
             config: None,
             adaptive_estimator: None,

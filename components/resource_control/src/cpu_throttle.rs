@@ -518,6 +518,8 @@ pub struct CpuTokenHandle {
     pub(crate) request_deadline: Instant,
     /// Whether to skip throttle for this keyspace (no quota configured)
     pub(crate) skip_throttle: bool,
+    /// Whether burst is allowed for this keyspace
+    pub(crate) keyspace_burst_allowed: bool,
     /// CPU usage monitor for dynamic burst decision
     pub(crate) cpu_usage_monitor: Option<Arc<RwLock<CpuUsageMonitor>>>,
     /// CPU throttle config for burst decision
@@ -552,6 +554,9 @@ impl CpuTokenHandle {
         let is_burst = self.is_burst.load(Ordering::Acquire);
 
         if is_burst {
+            if !self.can_dynamic_burst() {
+                return false;
+            }
             // Burst mode: allocate from global only
             if !self.global_bucket.try_allocate(additional_us) {
                 return false;
@@ -678,6 +683,10 @@ impl CpuTokenHandle {
             (Some(m), Some(c)) => (m, c),
             _ => return false,
         };
+
+        if !self.keyspace_burst_allowed {
+            return false;
+        }
 
         if !config.enable_burst {
             return false;
@@ -920,6 +929,8 @@ pub struct CpuThrottleManager {
     config: Arc<CpuThrottleConfig>,
     /// Keyspace overrides for estimated CPU time per request
     keyspace_estimated_cpu_per_request_us: Arc<std::collections::HashMap<u32, u64>>,
+    /// Keyspace-specific burst enable flags
+    keyspace_burst_enabled: Arc<std::collections::HashMap<u32, bool>>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
@@ -997,6 +1008,9 @@ impl CpuThrottleManager {
         };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
+        let keyspace_burst_enabled = Arc::new(CpuThrottleConfig::parse_keyspace_burst_enabled(
+            &config.keyspace_burst_enabled,
+        ));
 
         // Check for quota oversubscription
         let sum_quotas_us: u64 = keyspace_cpu_us.values().sum();
@@ -1052,6 +1066,7 @@ impl CpuThrottleManager {
             refill_interval_ms,
             config: Arc::new(config),
             keyspace_estimated_cpu_per_request_us,
+            keyspace_burst_enabled,
             adaptive_estimator,
             last_global_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_keyspace_exhausted_log: Arc::new(RwLock::new(Instant::now())),
@@ -1103,6 +1118,13 @@ impl CpuThrottleManager {
         Some(fair_share_us)
     }
 
+    fn is_keyspace_burst_allowed(&self, keyspace_id: u32) -> bool {
+        self.keyspace_burst_enabled
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or(true)
+    }
+
     /// Check if burst is allowed for a keyspace
     ///
     /// # Arguments
@@ -1110,8 +1132,12 @@ impl CpuThrottleManager {
     ///
     /// # Returns
     /// `true` if burst is allowed, `false` otherwise
-    fn can_burst(&self, _keyspace_id: u32) -> bool {
+    fn can_burst(&self, keyspace_id: u32) -> bool {
         if !self.config.enable_burst {
+            return false;
+        }
+
+        if !self.is_keyspace_burst_allowed(keyspace_id) {
             return false;
         }
 
@@ -1146,6 +1172,8 @@ impl CpuThrottleManager {
             bucket.refill();
         }
 
+        let keyspace_burst_allowed = self.is_keyspace_burst_allowed(keyspace_id);
+
         // 0. Skip throttle for keyspaces without configured quotas
         if !self.keyspace_quotas.contains_key(&keyspace_id) {
             CPU_THROTTLE_ALLOCATIONS
@@ -1164,6 +1192,7 @@ impl CpuThrottleManager {
                     is_burst: AtomicBool::new(false),
                     request_deadline,
                     skip_throttle: true,
+                    keyspace_burst_allowed,
                     cpu_usage_monitor: None,
                     config: None,
                     adaptive_estimator: None,
@@ -1234,6 +1263,7 @@ impl CpuThrottleManager {
                     is_burst: AtomicBool::new(false),
                     request_deadline,
                     skip_throttle: false,
+                    keyspace_burst_allowed,
                     cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
                     config: Some(self.config.clone()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
@@ -1393,6 +1423,7 @@ impl CpuThrottleManager {
                     is_burst: AtomicBool::new(true),
                     request_deadline,
                     skip_throttle: false,
+                    keyspace_burst_allowed,
                     cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
                     config: Some(self.config.clone()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
@@ -1477,6 +1508,7 @@ impl CpuThrottleManager {
                 is_burst: AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: false,
+                keyspace_burst_allowed,
                 cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
                 config: Some(self.config.clone()),
                 adaptive_estimator: self.adaptive_estimator.clone(),
@@ -1905,6 +1937,7 @@ mod tests {
                 is_burst: AtomicBool::new(false),
                 request_deadline: Instant::now() + std::time::Duration::from_secs(5),
                 skip_throttle: false,
+                keyspace_burst_allowed: true,
                 cpu_usage_monitor: None,
                 config: Some(Arc::new(config)),
                 adaptive_estimator: None,
@@ -2090,6 +2123,74 @@ mod tests {
         let _handle = manager.try_allocate(1, 9000, deadline).unwrap();
 
         // Try to allocate more - should fail since burst is not allowed
+        let result = manager.try_allocate_with_burst(1, 2000, deadline);
+        assert!(matches!(
+            result,
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+        ));
+    }
+
+    #[test]
+    fn test_burst_allocate_more_respects_threshold() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_burst = true;
+        config.burst_threshold = 0.9;
+
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            10000,
+            10000,
+            Duration::from_millis(100),
+        ));
+        let cpu_usage_monitor = Arc::new(RwLock::new(CpuUsageMonitor {
+            global_usage_ratio: 0.95,
+            ..CpuUsageMonitor::default()
+        }));
+
+        let handle = CpuTokenHandle {
+            keyspace_id: 1,
+            allocated_us: AtomicU64::new(0),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(0),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket,
+            keyspace_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(true),
+            request_deadline: Instant::now() + Duration::from_secs(5),
+            skip_throttle: false,
+            keyspace_burst_allowed: true,
+            cpu_usage_monitor: Some(cpu_usage_monitor),
+            config: Some(Arc::new(config)),
+            adaptive_estimator: None,
+            burst_usage_token: None,
+            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+        };
+
+        assert!(!handle.allocate_more(1000));
+    }
+
+    #[test]
+    fn test_burst_disabled_for_keyspace() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_fair_allocation = false;
+        config.enable_burst = true;
+        config.burst_threshold = 0.9;
+        config.keyspace_burst_enabled = "1:false".to_string();
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 10000); // 10ms per interval
+
+        let manager = CpuThrottleManager::new(config, 100000, keyspace_quotas);
+
+        // CPU usage below burst threshold, but keyspace is explicitly disabled.
+        manager.update_usage(0.85, std::collections::HashMap::new());
+
+        // Exhaust keyspace quota
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let _handle = manager.try_allocate(1, 9000, deadline).unwrap();
+
+        // Try to allocate more - should fail since burst is disabled for keyspace
         let result = manager.try_allocate_with_burst(1, 2000, deadline);
         assert!(matches!(
             result,

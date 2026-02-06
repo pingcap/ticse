@@ -67,6 +67,10 @@ pub struct CpuThrottleConfig {
     /// Burst is allowed when global CPU usage is below this threshold
     pub burst_threshold: f64,
 
+    /// Keyspace-specific burst enable flags in format
+    /// "keyspace_id:true/false,..." Example: "1:true,2:false"
+    pub keyspace_burst_enabled: String,
+
     /// Enable runtime CPU token management
     /// When enabled, tokens will be dynamically allocated during request
     /// execution
@@ -142,6 +146,7 @@ impl Default for CpuThrottleConfig {
             fair_allocation_threshold: 0.7,
             enable_burst: true,
             burst_threshold: 0.9,
+            keyspace_burst_enabled: String::new(),
             enable_runtime_token_management: true,
             runtime_check_interval_us: 2000, // 2ms
             additional_allocation_threshold: 0.5, // Allocate more when 50% used
@@ -286,6 +291,49 @@ impl CpuThrottleConfig {
         Self::parse_keyspace_estimated_cpu_per_request_us(
             &self.keyspace_estimated_cpu_per_request_us,
         )
+    }
+
+    /// Parse keyspace burst enabled flags from string format
+    ///
+    /// # Arguments
+    /// * `burst_str` - Format "keyspace_id:true/false,..."
+    pub fn parse_keyspace_burst_enabled(burst_str: &str) -> HashMap<u32, bool> {
+        let mut overrides = HashMap::new();
+
+        if burst_str.is_empty() {
+            return overrides;
+        }
+
+        for entry in burst_str.split(',') {
+            let parts: Vec<&str> = entry.trim().split(':').collect();
+            if parts.len() != 2 {
+                warn!(
+                    "Invalid keyspace burst enabled format: {}. Expected 'keyspace_id:true/false'",
+                    entry
+                );
+                continue;
+            }
+
+            let enabled = match parts[1].trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            };
+
+            match (parts[0].parse::<u32>(), enabled) {
+                (Ok(keyspace_id), Some(enabled)) => {
+                    overrides.insert(keyspace_id, enabled);
+                }
+                _ => {
+                    warn!(
+                        "Failed to parse keyspace burst enabled entry: {}. Expected 'keyspace_id:true/false'",
+                        entry
+                    );
+                }
+            }
+        }
+
+        overrides
     }
 
     /// Validate configuration
@@ -471,6 +519,7 @@ mod tests {
         assert_eq!(config.fair_allocation_threshold, 0.7);
         assert!(config.enable_burst);
         assert_eq!(config.burst_threshold, 0.9);
+        assert!(config.keyspace_burst_enabled.is_empty());
         assert!(config.enable_runtime_token_management);
         assert_eq!(config.runtime_check_interval_us, 2000);
         assert_eq!(config.additional_allocation_threshold, 0.5);
@@ -532,5 +581,29 @@ mod tests {
         assert_eq!(overrides.len(), 2);
         assert_eq!(overrides.get(&1), Some(&1000));
         assert_eq!(overrides.get(&3), Some(&2000));
+    }
+
+    #[test]
+    fn test_parse_keyspace_burst_enabled() {
+        let overrides =
+            CpuThrottleConfig::parse_keyspace_burst_enabled("1:true,2:false,3:1,4:0,5:on,6:off");
+
+        assert_eq!(overrides.len(), 6);
+        assert_eq!(overrides.get(&1), Some(&true));
+        assert_eq!(overrides.get(&2), Some(&false));
+        assert_eq!(overrides.get(&3), Some(&true));
+        assert_eq!(overrides.get(&4), Some(&false));
+        assert_eq!(overrides.get(&5), Some(&true));
+        assert_eq!(overrides.get(&6), Some(&false));
+    }
+
+    #[test]
+    fn test_parse_keyspace_burst_enabled_invalid() {
+        let overrides =
+            CpuThrottleConfig::parse_keyspace_burst_enabled("1:true,invalid,2:maybe,3:false");
+
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides.get(&1), Some(&true));
+        assert_eq!(overrides.get(&3), Some(&false));
     }
 }

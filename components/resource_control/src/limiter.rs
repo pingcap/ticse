@@ -159,6 +159,7 @@ impl ReadLimiter {
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: true,
+                keyspace_burst_allowed: true,
                 cpu_usage_monitor: None,
                 config: None,
                 adaptive_estimator: None,

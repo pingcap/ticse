@@ -1353,6 +1353,10 @@
 ## Burst is allowed when global CPU usage is below this threshold.
 # cpu-throttle-burst-threshold = 0.9
 
+## Keyspace-specific burst enable flags in format "keyspace_id:true/false,..."
+## Example: "1:true,2:false"
+# cpu-throttle-keyspace-burst-enabled = ""
+
 ## ============ Runtime CPU Token Management ============
 
 ## Enable runtime CPU token management.
