@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{
+    ApiV2,
+    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
+};
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
@@ -1546,7 +1549,7 @@ impl ReplicationWorker {
         }
 
         // `seek_region` requires a `'static` callback, so collect via a shared buffer.
-        let end_key = end_enc.to_vec();
+        let range_end_key = end_enc.to_vec();
         let collected = Arc::new(std::sync::Mutex::new(CollectRegions {
             regions: Vec::with_capacity(limit),
             last_end_key: None,
@@ -1555,20 +1558,48 @@ impl ReplicationWorker {
         if let Err(err) = region_info_accessor.seek_region(
             start_enc,
             Box::new(move |regions| {
+                const MAX_WARN_LOG: usize = 10;
                 let mut collected = collected_handle.lock().unwrap();
+                let mut err_count = 0;
                 for info in regions {
                     let region = &info.region;
                     if !is_region_initialized(region) {
                         continue;
                     }
-                    if region.get_start_key() >= end_key.as_slice() {
+                    if region.get_start_key() >= range_end_key.as_slice() {
                         break;
                     }
 
+                    let (start_key, end_key) = match Self::trim_keyspace_prefix_range(
+                        &region.start_key,
+                        &region.end_key,
+                    ) {
+                        Ok((got_keyspace_id, start_key, end_key))
+                            if got_keyspace_id == keyspace_id =>
+                        {
+                            (start_key, end_key)
+                        }
+                        Ok(_) => {
+                            // Skip keyspace mismatch.
+                            continue;
+                        }
+                        Err(err) => {
+                            if err_count < MAX_WARN_LOG {
+                                err_count += 1;
+                                warn!(
+                                    "report_regions_loop: invalid region keys";
+                                    "keyspace" => keyspace_id,
+                                    "region" => ?region,
+                                    "err" => ?err,
+                                );
+                            }
+                            continue;
+                        }
+                    };
                     let report_region = metapb::Region {
                         id: region.get_id(),
-                        start_key: Self::trim_keyspace_prefix(&region.start_key),
-                        end_key: Self::trim_keyspace_prefix(&region.end_key),
+                        start_key,
+                        end_key,
                         region_epoch: region.region_epoch.clone(),
                         peers: region.peers.clone(),
                         ..Default::default()
@@ -1753,18 +1784,68 @@ impl ReplicationWorker {
 
         let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id)?;
         let mut region = region_local_state.take_region();
-        region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-        region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+        let (start_key, end_key) =
+            match Self::trim_keyspace_prefix_range(region.get_start_key(), region.get_end_key()) {
+                Ok((_keyspace_id, start_key, end_key)) => (start_key, end_key),
+                Err(err) => {
+                    warn!(
+                        "get_region_for_rep: trim_keyspace_prefix_range failed";
+                        "region" => ?region,
+                        "err" => ?err,
+                    );
+                    return None;
+                }
+            };
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
         Some(region)
     }
 
-    fn trim_keyspace_prefix(mut region_key: &[u8]) -> Vec<u8> {
-        let raw_key = codec::bytes::decode_bytes(&mut region_key, false).unwrap();
-        if raw_key.len() == 4 {
+    fn trim_keyspace_prefix(mut region_key: &[u8]) -> Result<(u32 /* keyspace_id */, Vec<u8>)> {
+        let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
+            return Ok((DEFAULT_KEYSPACE_ID, region_key.to_vec()));
+        };
+
+        let raw_key = codec::bytes::decode_bytes(&mut region_key, false)
+            .map_err(|err| -> Error { box_err!("decode failed: {:?}", err) })?;
+        let encoded_key = if raw_key.len() == KEYSPACE_PREFIX_LEN {
             vec![]
         } else {
-            codec::bytes::encode_bytes(&raw_key[4..])
+            codec::bytes::encode_bytes(&raw_key[KEYSPACE_PREFIX_LEN..])
+        };
+        Ok((keyspace_id, encoded_key))
+    }
+
+    fn trim_keyspace_prefix_end(region_key: &[u8]) -> Result<(u32 /* keyspace_id */, Vec<u8>)> {
+        let (keyspace_id, key) = Self::trim_keyspace_prefix(region_key)?;
+        Ok(if key.is_empty() {
+            if keyspace_id == DEFAULT_KEYSPACE_ID {
+                (keyspace_id, key)
+            } else {
+                let prev_keyspace_id = keyspace_id
+                    .checked_sub(1)
+                    .ok_or_else(|| -> Error { box_err!("invalid keyspace: {}", keyspace_id) })?;
+                (prev_keyspace_id, key)
+            }
+        } else {
+            (keyspace_id, key)
+        })
+    }
+
+    fn trim_keyspace_prefix_range(
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<(u32 /* keyspace_id */, Vec<u8>, Vec<u8>)> {
+        let (start_keyspace_id, trim_start_key) = Self::trim_keyspace_prefix(start_key)?;
+        let (end_keyspace_id, trim_end_key) = Self::trim_keyspace_prefix_end(end_key)?;
+        if start_keyspace_id != end_keyspace_id {
+            return Err(box_err!(
+                "keyspace id mismatch between start & end key: {} vs {}",
+                LogValue::key(start_key),
+                LogValue::key(end_key)
+            ));
         }
+        Ok((start_keyspace_id, trim_start_key, trim_end_key))
     }
 
     fn handle_add_keyspace(
@@ -2835,5 +2916,229 @@ mod tests {
             batch.last_end_key,
             Some(encode_keyspace_key(keyspace_id, b"m"))
         );
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed: Vec<u8>,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let unprefixed = codec::bytes::encode_bytes(b"t123");
+        let cases = vec![
+            Case {
+                name: "non_default_keyspace_suffix",
+                input: encode_keyspace_key(12, b"a"),
+                expected_keyspace_id: 12,
+                expected_trimmed: codec::bytes::encode_bytes(b"a"),
+                expected_trimmed_raw: b"a".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_suffix_multi_bytes",
+                input: encode_keyspace_key(14, b"abc"),
+                expected_keyspace_id: 14,
+                expected_trimmed: codec::bytes::encode_bytes(b"abc"),
+                expected_trimmed_raw: b"abc".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_prefix_only",
+                input: encode_keyspace_key(14, b""),
+                expected_keyspace_id: 14,
+                expected_trimmed: vec![],
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "unprefixed_key_defaults_to_keyspace_0",
+                input: unprefixed.clone(),
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed: unprefixed,
+                expected_trimmed_raw: b"t123".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) =
+                ReplicationWorker::trim_keyspace_prefix(&case.input)
+                    .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            assert_eq!(got_trimmed, case.expected_trimmed, "case {}", case.name);
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_end_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let default_end =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID));
+        let keyspace_id = 13;
+        let non_default_end =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id));
+        let cases = vec![
+            Case {
+                name: "default_keyspace_end_boundary",
+                input: default_end,
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "non_default_keyspace_end_boundary",
+                input: non_default_end,
+                expected_keyspace_id: keyspace_id,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "regular_end_key",
+                input: encode_keyspace_key(7, b"k"),
+                expected_keyspace_id: 7,
+                expected_trimmed_raw: b"k".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) =
+                ReplicationWorker::trim_keyspace_prefix_end(&case.input)
+                    .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_range_cases() {
+        enum Expected {
+            Ok {
+                keyspace_id: u32,
+                start_raw: Vec<u8>,
+                end_raw: Vec<u8>,
+            },
+            ErrContains(&'static str),
+        }
+
+        struct Case {
+            name: &'static str,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            expected: Expected,
+        }
+
+        fn expected_trimmed(raw: &[u8]) -> Vec<u8> {
+            if raw.is_empty() {
+                vec![]
+            } else {
+                codec::bytes::encode_bytes(raw)
+            }
+        }
+
+        let keyspace_id = 15;
+        let cases = vec![
+            Case {
+                name: "accepts_keyspace_end_boundary",
+                start_key: encode_keyspace_key(keyspace_id, b"a"),
+                end_key: codec::bytes::encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id)),
+                expected: Expected::Ok {
+                    keyspace_id,
+                    start_raw: b"a".to_vec(),
+                    end_raw: vec![],
+                },
+            },
+            Case {
+                name: "accepts_same_keyspace",
+                start_key: encode_keyspace_key(16, b"a"),
+                end_key: encode_keyspace_key(16, b"b"),
+                expected: Expected::Ok {
+                    keyspace_id: 16,
+                    start_raw: b"a".to_vec(),
+                    end_raw: b"b".to_vec(),
+                },
+            },
+            Case {
+                name: "rejects_keyspace_mismatch",
+                start_key: encode_keyspace_key(20, b"a"),
+                end_key: encode_keyspace_key(21, b"b"),
+                expected: Expected::ErrContains("keyspace id mismatch"),
+            },
+        ];
+
+        for case in cases {
+            let got = ReplicationWorker::trim_keyspace_prefix_range(&case.start_key, &case.end_key);
+            match (got, case.expected) {
+                (
+                    Ok((got_keyspace_id, got_start, got_end)),
+                    Expected::Ok {
+                        keyspace_id,
+                        start_raw,
+                        end_raw,
+                    },
+                ) => {
+                    assert_eq!(got_keyspace_id, keyspace_id, "case {}", case.name);
+                    assert_eq!(
+                        got_start,
+                        expected_trimmed(&start_raw),
+                        "case {}",
+                        case.name
+                    );
+                    assert_eq!(got_end, expected_trimmed(&end_raw), "case {}", case.name);
+
+                    assert_eq!(
+                        decode_encoded_key(&got_start),
+                        start_raw,
+                        "case {}",
+                        case.name
+                    );
+                    if end_raw.is_empty() {
+                        assert!(got_end.is_empty(), "case {}", case.name);
+                    } else {
+                        assert_eq!(decode_encoded_key(&got_end), end_raw, "case {}", case.name);
+                    }
+                }
+                (Err(err), Expected::ErrContains(expected)) => {
+                    assert!(
+                        err.to_string().contains(expected),
+                        "case {}: err: {:?}",
+                        case.name,
+                        err
+                    );
+                }
+                (Ok(got), _expected) => panic!("case {}: unexpected Ok({:?})", case.name, got),
+                (Err(err), _expected) => panic!("case {}: unexpected Err({:?})", case.name, err),
+            }
+        }
     }
 }

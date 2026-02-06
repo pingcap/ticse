@@ -1532,10 +1532,10 @@ impl MergedEngine {
                 preprocessor.region(),
                 RegionChangeEvent::Create,
             );
-            self.preprocessors.insert(updated_region, preprocessor);
-            self.preprocessors
-                .get_mut(&updated_region)
-                .expect("preprocessor just inserted")
+            match self.preprocessors.entry(updated_region) {
+                HashMapEntry::Occupied(e) => e.into_mut(),
+                HashMapEntry::Vacant(e) => e.insert(preprocessor),
+            }
         };
         let mut preprocessor_ref = preprocessor.as_ref();
         tag = preprocessor_ref.tag();
