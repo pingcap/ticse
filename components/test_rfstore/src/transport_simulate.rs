@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     mem,
-    sync::{Arc, Mutex, RwLock, atomic::*, mpsc::Sender},
+    sync::{atomic::*, mpsc::Sender, Arc, Mutex, RwLock},
     thread, time,
     time::Duration,
     usize,
@@ -15,15 +15,15 @@ use kvproto::{
 };
 use raft::eraftpb::MessageType;
 use rfstore::{
-    DiscardReason, Error, Result,
     router::{LocalReadRouter, RaftStoreRouter},
     store::{
         Callback, CasualMessage, CasualRouter, PeerMsg, ProposalRouter, RaftCommand,
         SignificantMsg, StoreMsg, StoreRouter, Transport,
     },
+    DiscardReason, Error, Result,
 };
 use tikv_util::{
-    Either, HandyRwLock, error, spawn_anonymous_thread_with, time::ThreadReadId, warn,
+    error, spawn_anonymous_thread_with, time::ThreadReadId, warn, Either, HandyRwLock,
 };
 
 pub type SharedFilters = Arc<RwLock<Vec<Box<dyn Filter>>>>;

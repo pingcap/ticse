@@ -29,10 +29,6 @@ pub use self::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
         cleanup::{cleanup, cleanup_async},
         commit::{commit, commit_async},
-        flashback_to_version::{
-            FLASHBACK_BATCH_SIZE, flashback_to_version_read_lock, flashback_to_version_read_write,
-            flashback_to_version_write, rollback_locks,
-        },
         gc::gc,
         prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async},
     },

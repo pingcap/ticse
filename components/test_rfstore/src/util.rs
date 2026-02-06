@@ -3,8 +3,8 @@ use std::{
     fmt::Write,
     path::Path,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
     thread,
     time::Duration,
@@ -13,8 +13,8 @@ use std::{
 use cloud_encryption::MasterKey;
 use cloud_server::TikvServer;
 use file_system::IoRateLimiter;
-use futures::{StreamExt, future::BoxFuture};
-use kvengine::{WRITE_CF, dfs::Dfs};
+use futures::{future::BoxFuture, StreamExt};
+use kvengine::{dfs::Dfs, WRITE_CF};
 use kvproto::{
     metapb::{self, RegionEpoch},
     raft_cmdpb::{CmdType, CustomRequest, RaftCmdRequest, RaftCmdResponse},
@@ -23,14 +23,14 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::RngCore;
-use rfengine::{REGION_META_KEY_BYTE, RfEngine};
+use rfengine::{RfEngine, REGION_META_KEY_BYTE};
 use rfstore::{
+    store::{rlog, Callback, CustomBuilder, Engines, ExtCallback, ReadResponse, WriteResponse},
     Result,
-    store::{Callback, CustomBuilder, Engines, ExtCallback, ReadResponse, WriteResponse, rlog},
 };
 use security::SecurityManager;
-use test_raftstore::{Config, new_get_cmd, new_request};
-use tikv_util::{HandyRwLock, debug, escape, mpsc::future, warn};
+use test_raftstore::{new_get_cmd, new_request, Config};
+use tikv_util::{debug, escape, mpsc::future, warn, HandyRwLock};
 use txn_types::Key;
 
 use crate::{Cluster, Simulator};
@@ -54,6 +54,7 @@ pub fn create_test_engine(
     let mut cfg: Config = cfg.clone();
     cfg.storage.data_dir = dir.to_str().unwrap().to_string();
     cfg.rfengine.wal_sync_dir = format!("{}/wal", dir.display());
+    cfg.rfengine.wal_secondary_dir = format!("{}/wal2", dir.display());
 
     let rfengine_dir = dir.join("rfengine");
     let data_dir = Path::new(&cfg.storage.data_dir);
@@ -136,7 +137,7 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback, future::Receiver<RaftCmdRespo
     let (tx, rx) = future::bounded(1, future::WakePolicy::Immediately);
     let mut detector = CallbackLeakDetector::default();
     let cb = if is_read {
-        Callback::Read(Box::new(move |resp: ReadResponse| {
+        Callback::read(Box::new(move |resp: ReadResponse| {
             detector.called = true;
             // we don't care error actually.
             let _ = tx.send(resp.response);
@@ -309,7 +310,7 @@ pub fn async_read_on_peer<T: Simulator>(
     );
     request.mut_header().set_peer(peer);
     let (tx, mut rx) = future::bounded(1, future::WakePolicy::Immediately);
-    let cb = Callback::Read(Box::new(move |resp| drop(tx.send(resp.response))));
+    let cb = Callback::read(Box::new(move |resp| drop(tx.send(resp.response))));
     cluster.sim.wl().async_read(node_id, None, request, cb);
     Box::pin(async move {
         let fut = rx.next();

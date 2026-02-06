@@ -211,16 +211,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref CDC_ROCKSDB_PERF_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_cdc_rocksdb_perf",
-        "Total number of RocksDB internal operations from PerfContext",
-        &["metric"]
-    )
-    .unwrap();
-
-    pub static ref CDC_ROCKSDB_PERF_COUNTER_STATIC: PerfCounter =
-        auto_flush_from!(CDC_ROCKSDB_PERF_COUNTER, PerfCounter);
-
     pub static ref CDC_EVENTS_PENDING_DURATION: Histogram = register_histogram!(
         "tikv_cdc_events_pending_duration",
         "Pending duration for all events, in seconds",

@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU64, sync::Arc};
 
-use kvengine::SnapAccess;
+use kvengine::{SnapAccess, ValueCache};
 use kvproto::{kvrpcpb::ExtraOp as TxnExtraOp, metapb::Region};
 use pd_client::BucketMeta;
 use raftstore::store::TxnExt;
@@ -14,6 +14,7 @@ use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_
 #[derive(Debug)]
 pub struct RegionSnapshot {
     pub snap: SnapAccess,
+    pub value_cache: Option<ValueCache>,
     // TODO: should we remove the Option?
     pub region: Option<Arc<Region>>,
     // `None` means the snapshot does not provide peer related transaction extensions.
@@ -26,12 +27,13 @@ pub struct RegionSnapshot {
 impl RegionSnapshot {
     pub fn from_raw(db: &kvengine::Engine, region: &Region) -> RegionSnapshot {
         let snap = db.get_snap_access(region.get_id()).unwrap();
-        RegionSnapshot::from_snapshot(snap, Some(Arc::new(region.clone())))
+        RegionSnapshot::from_snapshot(snap, db.get_value_cache(), Some(Arc::new(region.clone())), )
     }
 
-    pub fn from_snapshot(snap: SnapAccess, region: Option<Arc<Region>>) -> RegionSnapshot {
+    pub fn from_snapshot(snap: SnapAccess, value_cache: Option<&ValueCache>, region: Option<Arc<Region>>) -> RegionSnapshot {
         RegionSnapshot {
             snap,
+            value_cache: value_cache.cloned(),
             region,
             txn_ext: None,
             term: None,
@@ -65,6 +67,7 @@ impl Clone for RegionSnapshot {
     fn clone(&self) -> Self {
         RegionSnapshot {
             snap: self.snap.clone(),
+            value_cache: self.value_cache.clone(),
             region: self.region.clone(),
             txn_ext: self.txn_ext.clone(),
             term: self.term,

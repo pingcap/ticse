@@ -3,13 +3,13 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use kvengine::{Item, SnapAccess, UserMeta, read};
+use kvengine::{Item, SnapAccess, UserMeta, ValueCacheValue, read};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::txn_debug;
 use txn_types::{
-    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
-    is_short_value,
+    is_short_value, Key, Lock, LockType, OldValue, TimeStamp, TsSet, Value, Write, WriteType,
+    SHORT_VALUE_MAX_LEN,
 };
 
 use crate::storage::{
@@ -21,6 +21,7 @@ use crate::storage::{
 pub struct CloudStore<S: Snapshot> {
     marker: PhantomData<S>,
     snapshot: kvengine::SnapAccess,
+    value_cache: Option<kvengine::ValueCache>,
     start_ts: u64,
     bypass_locks: TsSet,
     fill_cache: bool,
@@ -49,6 +50,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.start_ts,
             &self.bypass_locks,
             statistics,
+            self.value_cache.as_ref(),
         )
         .await?;
 
@@ -85,6 +87,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.start_ts,
             &self.bypass_locks,
             stat,
+            self.value_cache.as_ref(),
         )
         .await?;
 
@@ -185,6 +188,11 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     fn get_read_ts(&self) -> u64 {
         self.start_ts
     }
+
+    #[inline]
+    fn is_check_has_newer_ts_data(&self) -> bool {
+        false
+    }
 }
 
 impl<S: Snapshot> CloudStore<S> {
@@ -192,6 +200,7 @@ impl<S: Snapshot> CloudStore<S> {
         Self {
             marker: PhantomData,
             snapshot: snapshot.get_kvengine_snap().unwrap().clone(),
+            value_cache: snapshot.get_value_cache().cloned(),
             start_ts,
             bypass_locks,
             fill_cache,
@@ -206,16 +215,22 @@ impl<S: Snapshot> CloudStore<S> {
         start_ts: u64,
         bypass_locks: &TsSet,
         statistics: &mut Statistics,
+        value_cache: Option<&'a kvengine::ValueCache>,
     ) -> mvcc::Result<Item<'a>> {
         tikv_util::set_current_region(snap.get_id());
 
         let raw_key = user_key.to_raw()?;
-        let item = snap.get(LOCK_CF, &raw_key, snap.get_mem_table_version());
+        let item = snap.get(
+            LOCK_CF,
+            &raw_key,
+            snap.get_mem_table_snap_version().into_inner(),
+        );
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
         statistics.lock.processed_keys += 1;
-        if item.value_len() > 0 {
+        let has_lock = item.value_len() > 0;
+        if has_lock {
             let lock = Lock::parse(item.get_value()).unwrap();
             Lock::check_ts_conflict(
                 Cow::Borrowed(&lock),
@@ -236,7 +251,52 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
-        let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+        let item = if let Some(cache) = value_cache {
+            if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
+                let hit_item = if cache.is_double_check() {
+                    let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+                    if origin_item.version != val.version
+                        || origin_item.get_value() != val.value.chunk()
+                    {
+                        error!(
+                            "value cache mismatch: read missing or invalid";
+                            "key" => log_wrappers::Value::key(&raw_key),
+                            "region_id" => snap.get_id(),
+                            "shard_ver" => snap.get_version(),
+                            "keyspace_id" => snap.get_keyspace_id(),
+                            "start_ts" => start_ts,
+                            "cached_version" => val.version,
+                            "read_version" => origin_item.version,
+                        );
+                        debug_assert!(false);
+                    }
+                    origin_item
+                } else {
+                    Item::from_cached_value(&val)
+                };
+                return Ok(hit_item);
+            }
+            // We use the u64::MAX to get first to fill the cache, if version is newer,
+            // use start_ts to get again. If the we use start_ts first to get the value,
+            // we do not know if the value can be cached, because the value may be updated
+            // after the start_ts.
+            let mut item = snap.get(WRITE_CF, &raw_key, u64::MAX).await;
+            if item.version > start_ts {
+                item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+            } else if item.user_meta_len() > 0 && !has_lock {
+                let um = UserMeta::from_slice(item.user_meta());
+                let val = ValueCacheValue::new(
+                    Bytes::copy_from_slice(item.get_value()),
+                    um.start_ts,
+                    item.version,
+                    snap.get_mem_table_snap_version(),
+                );
+                cache.set(snap, &raw_key, val);
+            }
+            item
+        } else {
+            snap.get(WRITE_CF, &raw_key, start_ts).await
+        };
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
@@ -285,6 +345,21 @@ impl<S: Snapshot> CloudStore<S> {
             output_delete,
         )
         .await
+    }
+
+    #[cfg(test)]
+    pub fn get_start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    #[cfg(test)]
+    pub fn get_by_pass_locks(&self) -> TsSet {
+        self.bypass_locks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn is_fill_cache(&self) -> bool {
+        self.fill_cache
     }
 }
 
@@ -360,7 +435,7 @@ fn range_error(
     }))
 }
 
-/// DeltaScanner scans a key range and yields all MVCC versions of each key
+// DeltaScanner scans a key range and yields all MVCC versions of each key
 /// after (but excluded) `start_ts` with representing:
 /// - committed versions (from Write CF) as `TxnEntry::Commit` (including
 ///   deletes),
@@ -626,7 +701,7 @@ impl CloudDeltaScanner {
                 self.stats.write.next += 1;
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
-                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
+                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {Collapse commentComment on line R630glorv commented on Sep 24, 2025 glorvon Sep 24, 2025AuthorMore actionsnext() moves to the next key instead of the current key's older version.ReactWrite a replyResolve comment
                     let old_value = if self.filter_by_ts {
                         self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
                             .await

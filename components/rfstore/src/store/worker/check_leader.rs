@@ -162,7 +162,7 @@ mod tests {
         }
 
         let meta = Arc::new(Mutex::new(StoreMeta::new(0)));
-        let coprocessor_host = CoprocessorHost::<KvTestEngine>::default();
+        let coprocessor_host = CoprocessorHost::default();
         let runner = Runner::new(meta.clone(), coprocessor_host);
         assert_eq!(0, runner.get_range_safe_ts(key_range(b"", b"")));
         add_region(&meta, 1, key_range(b"", b"k1"), 100);
