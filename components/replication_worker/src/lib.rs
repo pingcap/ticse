@@ -98,6 +98,9 @@ pub struct ReplicationWorkerConfig {
     /// The address keywords of stores to be skipped during replication.
     pub skip_store_addr_keywords: Vec<String>,
 
+    /// Whether to resolve locks in `kv_scan_lock`.
+    pub enable_resolve_lock: bool,
+
     pub wal: WalConfig,
     pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
@@ -117,6 +120,7 @@ impl Default for ReplicationWorkerConfig {
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::minutes(10),
             skip_store_addr_keywords: vec![],
+            enable_resolve_lock: false,
             wal: Default::default(),
             safepoint: Default::default(),
             merged_engine: Default::default(),
@@ -323,6 +327,7 @@ struct ReplicationService {
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
+    enable_resolve_lock: bool,
 }
 
 impl ReplicationService {
@@ -332,6 +337,7 @@ impl ReplicationService {
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
+        enable_resolve_lock: bool,
     ) -> Result<Self> {
         const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
 
@@ -361,6 +367,7 @@ impl ReplicationService {
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
             txn_client: Arc::new(txn_client),
+            enable_resolve_lock,
         })
     }
 
@@ -816,6 +823,17 @@ impl Tikv for ReplicationService {
     ) {
         let tag = ShardTag::from_pb_ctx(req.get_context());
         info!("{} kv_scan_lock", tag; "req" => ?req);
+        if !self.enable_resolve_lock {
+            let fut = async move {
+                sink.success(ScanLockResponse::default())
+                    .await
+                    .unwrap_or_else(|e| {
+                        error!("{} kv_scan_lock failed", tag; "error" => ?e);
+                    });
+            };
+            ctx.spawn(fut);
+            return;
+        }
         let task = Self::kv_scan_lock_impl(
             self.runtime.clone(),
             self.kv.clone(),
