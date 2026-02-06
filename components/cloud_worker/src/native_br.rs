@@ -1803,12 +1803,8 @@ pub mod v1x {
                 reporter.report_step(CopyStep::FetchMeta);
                 let mig_env =
                     MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
-                let mut copy_run = CopyPackedRun::new(
-                    mig_env,
-                    &req.copy_to,
-                    reporter.clone(),
-                    req.max_throughput,
-                );
+                let mut copy_run =
+                    CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone(), req.max_throughput);
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
             };
@@ -1853,7 +1849,7 @@ pub mod v1x {
                     mig_env,
                     pd_cli.clone(),
                     reporter.clone(),
-                    ReadableSize(0),
+                    req.max_throughput,
                 );
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
@@ -2030,6 +2026,8 @@ pub mod v1x {
         keyspace: String,
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
+        #[serde(default)]
+        max_throughput: ReadableSize,
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2045,7 +2043,8 @@ pub mod v1x {
         exotic_backup: String,
         /// Copy the backup to the specified prefix.
         copy_to: String,
-        /// Max throughput for the copy process, e.g. 500MiB. 0 to disable the limit.
+        /// Max throughput for the copy process, e.g. 500MiB. 0 to disable the
+        /// limit.
         #[serde(default)]
         max_throughput: ReadableSize,
     }
