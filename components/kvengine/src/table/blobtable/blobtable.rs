@@ -196,7 +196,10 @@ impl BlobTable {
             .as_ref()
             .unwrap_or_else(|| panic!("file is not set"));
         let data = file
-            .read_async(blob_ref.offset as u64, blob_ref.len as usize + BLOB_ENTRY_META_SIZE)
+            .read_async(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )
             .await?;
         self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }

@@ -50,7 +50,10 @@ use crate::{
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
-        blobtable::blobtable::{BlobPrefetcher, BlobTable},
+        blobtable::{
+            BlobRef,
+            blobtable::{BlobPrefetcher, BlobTable},
+        },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
@@ -541,9 +544,7 @@ impl SnapAccessCore {
     }
 
     #[maybe_async::both]
-    async fn fetch_blob(&self, key: InnerKey<'_>, val: &table::Value) -> Vec<u8> {
-        assert!(val.is_blob_ref());
-        let blob_ref = val.get_blob_ref();
+    async fn fetch_blob(&self, key: InnerKey<'_>, blob_ref: BlobRef) -> Vec<u8> {
         let blob_table = self
             .data
             .blob_tbl_map
@@ -553,7 +554,7 @@ impl SnapAccessCore {
                     "[{}] blob table not found {:?}, blob table id: {}",
                     self.tag, key, blob_ref.fid
                 )
-        });
+            });
         // TODO: avoid reallocation
         let mut decryption_buf = vec![];
         blob_table
@@ -588,7 +589,7 @@ impl SnapAccessCore {
             )
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val).await);
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -1304,7 +1305,7 @@ impl SnapAccessCore {
             .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val).await);
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item

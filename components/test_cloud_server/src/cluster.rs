@@ -20,7 +20,7 @@ use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{Body, Request, http};
 use kvengine::{
-    ShardStats, LOCK_CF, WRITE_CF, dfs,
+    LOCK_CF, ShardStats, WRITE_CF, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
