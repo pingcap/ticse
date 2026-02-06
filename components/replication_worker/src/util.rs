@@ -410,7 +410,7 @@ pub(crate) fn keyspace_prefix_len(keyspace_id: u32) -> usize {
     }
 }
 
-pub(crate) fn trim_keyspace_prefix(
+pub(crate) fn trim_keyspace_prefix_for_encoded_key(
     mut region_key: &[u8],
 ) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
     let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
@@ -427,10 +427,10 @@ pub(crate) fn trim_keyspace_prefix(
     Ok((keyspace_id, encoded_key))
 }
 
-pub(crate) fn trim_keyspace_prefix_end(
+pub(crate) fn trim_keyspace_prefix_for_encoded_end_key(
     region_key: &[u8],
 ) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
-    let (keyspace_id, key) = trim_keyspace_prefix(region_key)?;
+    let (keyspace_id, key) = trim_keyspace_prefix_for_encoded_key(region_key)?;
     Ok(if key.is_empty() {
         if keyspace_id == DEFAULT_KEYSPACE_ID {
             (keyspace_id, key)
@@ -447,12 +447,12 @@ pub(crate) fn trim_keyspace_prefix_end(
     })
 }
 
-pub(crate) fn trim_keyspace_prefix_range(
+pub(crate) fn trim_keyspace_prefix_for_encoded_range(
     start_key: &[u8],
     end_key: &[u8],
 ) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>, Vec<u8>)> {
-    let (start_keyspace_id, trim_start_key) = trim_keyspace_prefix(start_key)?;
-    let (end_keyspace_id, trim_end_key) = trim_keyspace_prefix_end(end_key)?;
+    let (start_keyspace_id, trim_start_key) = trim_keyspace_prefix_for_encoded_key(start_key)?;
+    let (end_keyspace_id, trim_end_key) = trim_keyspace_prefix_for_encoded_end_key(end_key)?;
     if start_keyspace_id != end_keyspace_id {
         return Err(box_err!(
             "keyspace id mismatch between start & end key: {} vs {}",
@@ -802,7 +802,7 @@ mod tests {
         ];
 
         for case in cases {
-            let (got_keyspace_id, got_trimmed) = trim_keyspace_prefix(&case.input)
+            let (got_keyspace_id, got_trimmed) = trim_keyspace_prefix_for_encoded_key(&case.input)
                 .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
             assert_eq!(
                 got_keyspace_id, case.expected_keyspace_id,
@@ -857,8 +857,9 @@ mod tests {
         ];
 
         for case in cases {
-            let (got_keyspace_id, got_trimmed) = trim_keyspace_prefix_end(&case.input)
-                .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            let (got_keyspace_id, got_trimmed) =
+                trim_keyspace_prefix_for_encoded_end_key(&case.input)
+                    .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
             assert_eq!(
                 got_keyspace_id, case.expected_keyspace_id,
                 "case {}",
@@ -934,7 +935,7 @@ mod tests {
         ];
 
         for case in cases {
-            let got = trim_keyspace_prefix_range(&case.start_key, &case.end_key);
+            let got = trim_keyspace_prefix_for_encoded_range(&case.start_key, &case.end_key);
             match (got, case.expected) {
                 (
                     Ok((got_keyspace_id, got_start, got_end)),

@@ -73,7 +73,7 @@ use crate::{
     ticdc_util::TiCdcError,
     util::{
         DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_range,
+        keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
     },
     wal_fetcher::{
         FetchedWalData, FetchedWalItem, FetchedWalsBatch, WalFetcherHandle, WalFetcherRequest,
@@ -1567,30 +1567,32 @@ impl ReplicationWorker {
                         break;
                     }
 
-                    let (start_key, end_key) =
-                        match trim_keyspace_prefix_range(&region.start_key, &region.end_key) {
-                            Ok((got_keyspace_id, start_key, end_key))
-                                if got_keyspace_id == keyspace_id =>
-                            {
-                                (start_key, end_key)
+                    let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+                        &region.start_key,
+                        &region.end_key,
+                    ) {
+                        Ok((got_keyspace_id, start_key, end_key))
+                            if got_keyspace_id == keyspace_id =>
+                        {
+                            (start_key, end_key)
+                        }
+                        Ok(_) => {
+                            // Skip keyspace mismatch.
+                            continue;
+                        }
+                        Err(err) => {
+                            if err_count < MAX_WARN_LOG {
+                                err_count += 1;
+                                warn!(
+                                    "report_regions_loop: invalid region keys";
+                                    "keyspace" => keyspace_id,
+                                    "region" => ?region,
+                                    "err" => ?err,
+                                );
                             }
-                            Ok(_) => {
-                                // Skip keyspace mismatch.
-                                continue;
-                            }
-                            Err(err) => {
-                                if err_count < MAX_WARN_LOG {
-                                    err_count += 1;
-                                    warn!(
-                                        "report_regions_loop: invalid region keys";
-                                        "keyspace" => keyspace_id,
-                                        "region" => ?region,
-                                        "err" => ?err,
-                                    );
-                                }
-                                continue;
-                            }
-                        };
+                            continue;
+                        }
+                    };
                     let report_region = metapb::Region {
                         id: region.get_id(),
                         start_key,
@@ -1779,18 +1781,20 @@ impl ReplicationWorker {
 
         let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id)?;
         let mut region = region_local_state.take_region();
-        let (start_key, end_key) =
-            match trim_keyspace_prefix_range(region.get_start_key(), region.get_end_key()) {
-                Ok((_keyspace_id, start_key, end_key)) => (start_key, end_key),
-                Err(err) => {
-                    warn!(
-                        "get_region_for_rep: trim_keyspace_prefix_range failed";
-                        "region" => ?region,
-                        "err" => ?err,
-                    );
-                    return None;
-                }
-            };
+        let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+            region.get_start_key(),
+            region.get_end_key(),
+        ) {
+            Ok((_keyspace_id, start_key, end_key)) => (start_key, end_key),
+            Err(err) => {
+                warn!(
+                    "get_region_for_rep: trim_keyspace_prefix_range failed";
+                    "region" => ?region,
+                    "err" => ?err,
+                );
+                return None;
+            }
+        };
         region.set_start_key(start_key);
         region.set_end_key(end_key);
         Some(region)
