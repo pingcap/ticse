@@ -3,19 +3,18 @@
   "repo_root": "..",
   "agent_root": ".",
   "policy": {
-    "architect_backend": "codex",
-    "investigator_backend": "codex",
+    "architect_backend": "claude",
+    "investigator_backend": "claude",
     "test_owner_backend": "claude",
     "fixer_backend": "claude",
     "runner_backend": "claude",
-    "reviewer_backend": "codex",
+    "reviewer_backend": "claude",
     "review_backends": [
-      "codex",
       "claude"
     ],
     "pk_rounds": 1,
     "pk_escalate_on_diverge": true,
-    "default_timeout_sec": 600
+    "default_timeout_sec": 3600
   },
   "commands": {
     "codex": {

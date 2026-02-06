@@ -53,6 +53,12 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _append_log_line(message: str) -> None:
+    log_path = Path("/tmp/agent-test.log")
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(message + "\n")
+
+
 def _write_text_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -288,8 +294,12 @@ def run_codex(
         stdout = e.stdout or ""
         stderr = f"TIMEOUT after {timeout}s\n{e.stderr or ''}"
 
-    (run_dir / "stdout.txt").write_text(stdout, encoding="utf-8")
-    (run_dir / "stderr.txt").write_text(stderr, encoding="utf-8")
+    if stdout:
+        _append_log_line(f"[{run_id}][{task_id}][{role}][stdout]")
+        _append_log_line(stdout.rstrip("\n"))
+    if stderr:
+        _append_log_line(f"[{run_id}][{task_id}][{role}][stderr]")
+        _append_log_line(stderr.rstrip("\n"))
 
     return RunResult(
         backend="codex",
@@ -352,8 +362,12 @@ def run_claude(
         stdout = e.stdout or ""
         stderr = f"TIMEOUT after {timeout}s\n{e.stderr or ''}"
 
-    (run_dir / "stdout.txt").write_text(stdout, encoding="utf-8")
-    (run_dir / "stderr.txt").write_text(stderr, encoding="utf-8")
+    if stdout:
+        _append_log_line(f"[{run_id}][{task_id}][{role}][stdout]")
+        _append_log_line(stdout.rstrip("\n"))
+    if stderr:
+        _append_log_line(f"[{run_id}][{task_id}][{role}][stderr]")
+        _append_log_line(stderr.rstrip("\n"))
 
     return RunResult(
         backend="claude",
@@ -545,6 +559,98 @@ def cmd_task_new(args: argparse.Namespace) -> int:
     save_prd(prd)
 
     print(f"Added task {args.id} -> {rel_card}")
+    return 0
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].startswith("```"):
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def _task_builder_prompt_path() -> Path:
+    path = agent_root() / "prompts" / "task_builder.md"
+    if not path.exists():
+        die(f"Missing task builder prompt template: {path}")
+    return path
+
+
+def compose_task_builder_prompt(*, objective: str) -> str:
+    role_prompt = _read_text(_task_builder_prompt_path()).strip()
+    return "\n".join(
+        [
+            role_prompt,
+            "",
+            "## Objective",
+            objective.strip(),
+            "",
+            "## Output",
+            "Return ONLY the markdown task card. No extra text.",
+        ]
+    )
+
+
+def _default_title_from_objective(objective: str) -> str:
+    title = objective.strip().splitlines()[0].strip()
+    return title if title else "Task"
+
+
+def _generate_task_id() -> str:
+    ts = datetime.now().strftime("%Y%m%d")
+    suffix = f"{random.randint(0, 9999):04d}"
+    return f"TASK-{ts}-{suffix}"
+
+
+def cmd_task_from_objective(args: argparse.Namespace) -> int:
+    prd = load_prd()
+    task_id = args.task_id or _generate_task_id()
+    if any(t.get("id") == task_id for t in prd.get("tasks", [])):
+        die(f"Task already exists: {task_id}")
+
+    rel_card = f"tasks/{task_id}.md"
+    card_path = agent_root() / rel_card
+    if card_path.exists():
+        die(f"Task card already exists: {card_path}")
+
+    cfg = load_config()
+    prompt = compose_task_builder_prompt(objective=args.task)
+
+    rr = run_claude(cfg, role="task_builder", task_id=task_id, prompt=prompt)
+
+    if rr.exit_code != 0:
+        die(f"Task builder failed for {task_id} (exit {rr.exit_code})")
+
+    card_content = _strip_code_fence(rr.stdout)
+    if not card_content:
+        die("Task builder produced empty output")
+
+    card_path.parent.mkdir(parents=True, exist_ok=True)
+    card_path.write_text(card_content + "\n", encoding="utf-8")
+
+    task = {
+        "id": task_id,
+        "title": _default_title_from_objective(args.task),
+        "category": args.category,
+        "priority": args.priority,
+        "role": args.role or "architect",
+        "status": "TODO",
+        "passes": False,
+        "task_card": rel_card,
+        "validate_cmds": args.validate_cmd or [],
+        "failure_history": [],
+        "gates": {
+            "requires_test_addition": bool(args.requires_test_addition),
+            "dual_review": bool(args.dual_review),
+        },
+    }
+
+    prd.setdefault("tasks", []).append(task)
+    save_prd(prd)
+
+    print(f"Added task {task_id} -> {rel_card}")
     return 0
 
 
@@ -1628,6 +1734,18 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--requires-test-addition", action="store_true")
     new.add_argument("--dual-review", action="store_true")
 
+    build = tsub.add_parser("build", help="Create a task card using task_builder agent")
+    build.add_argument("--id", required=True)
+    build.add_argument("--objective", required=True)
+    build.add_argument("--title")
+    build.add_argument("--category", default="misc")
+    build.add_argument("--priority", default="P2")
+    build.add_argument("--role")
+    build.add_argument("--validate-cmd", action="append", help="repeatable")
+    build.add_argument("--requires-test-addition", action="store_true")
+    build.add_argument("--dual-review", action="store_true")
+    build.add_argument("--backend", choices=["codex", "claude"], help="override task_builder backend")
+
     run = sub.add_parser("run", help="Run a task with its assigned role")
     run.add_argument("id")
     run.add_argument("--role", help="override task.role")
@@ -1675,6 +1793,8 @@ def main(argv: list[str]) -> int:
             return cmd_task_show(args)
         if args.task_cmd == "new":
             return cmd_task_new(args)
+        if args.task_cmd == "build":
+            return cmd_task_build(args)
 
     if args.cmd == "run":
         return cmd_run(args)

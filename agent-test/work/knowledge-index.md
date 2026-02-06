@@ -13,6 +13,7 @@
 
 ## Architecture Maps (existing)
 - kvengine: `.ai/doc/architecture/kvengine_arch_map.md`
+- cse engine chain map (kvengine/rfengine/rfstore): `.ai/doc/architecture/cse_engine_chain_map.md`
 - async apply (rfstore): `.ai/doc/architecture/async-apply-architecture.md`
 - async apply flow: `.ai/doc/architecture/async-apply-flow.md`
 - rf WAL recovery: `.ai/doc/architecture/rf_wal_recovery_map.md`
