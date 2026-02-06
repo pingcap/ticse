@@ -319,6 +319,7 @@ impl ReplicationWorker {
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
+            worker.config.enable_resolve_lock,
         )?;
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
