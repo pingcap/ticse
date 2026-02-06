@@ -1081,7 +1081,7 @@ impl BackupCluster {
             cluster
                 .shards
                 .iter()
-                .filter(|(_, shard)| shard.meta.max_ts >= dbg!(cluster.truncate_ts))
+                .filter(|(_, shard)| shard.meta.max_ts >= cluster.truncate_ts)
                 .map(|(&shard_id, _)| shard_id),
         );
 
