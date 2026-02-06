@@ -9,6 +9,8 @@ use test_cloud_server::ServerCluster;
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
+use crate::cases::i_to_key;
+
 // Test the case that cache is compacted when one node down to check
 // if it goes well after the node is back online which triggers async fetch.
 // This test mirrors the failpoints/test_node_async_fetch test.
@@ -32,21 +34,13 @@ fn test_node_async_fetch() {
     let mut client = cluster.new_client();
 
     // Initial data
-    client.put_kv(
-        1..2,
-        |i| format!("k{i}").into_bytes(),
-        |i| format!("v{i}").into_bytes(),
-    );
+    client.put_kv(1..2, i_to_key, |i| format!("v{i}").into_bytes());
 
     // Stop one node to cause log lag
     cluster.stop_node(stopped_node_id);
 
     // Generate more entries while node is down.
-    client.put_kv(
-        2..60,
-        |i| format!("k{i}").into_bytes(),
-        |i| format!("v{i}").into_bytes(),
-    );
+    client.put_kv(2..60, i_to_key, |i| format!("v{i}").into_bytes());
 
     // Set up callback to detect async fetch completion
     let (sender, receiver) = mpsc::channel();
