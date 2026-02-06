@@ -160,9 +160,6 @@ pub struct Shard {
     pub(crate) checked_schema_ver: AtomicI64,
     pub(crate) last_transit_storage_class_instant_sec: AtomicI64,
 
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) max_used_gc_safe_point: RwLock<TimeStamp>,
-
     /// Tracks files that are being processed but not yet applied. The key is
     /// the raft log sequence number, and the value contains file type
     /// (ChangeSet/TxnFile) and file IDs.
@@ -308,8 +305,6 @@ impl Shard {
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
-            #[cfg(any(test, feature = "testexport"))]
-            max_used_gc_safe_point: RwLock::new(0.into()),
             unapplied_pending_files: Mutex::new(BTreeMap::new()),
         };
         {
