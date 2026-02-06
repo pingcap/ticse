@@ -464,7 +464,7 @@ impl RaftPeers {
                 let entry = peer_data.get(i).ok_or(crate::Error::EntriesUnavailable)?;
                 total_size += entry.compute_size() as usize;
                 buf.push(entry);
-                if max_size.map_or(false, |s| total_size >= s) {
+                if max_size.is_some_and(|s| total_size >= s) {
                     // At least return one entry regardless of size limit.
                     break;
                 }

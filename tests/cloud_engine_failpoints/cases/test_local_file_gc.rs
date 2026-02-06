@@ -103,7 +103,7 @@ fn test_no_mistakenly_delete_files_when_region_split() {
     let sst_count: usize = std::fs::read_dir(&db_dir)
         .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
         .count();
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 }
@@ -182,7 +182,7 @@ fn test_no_mistakenly_delete_txn_files() {
     let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
         .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().map_or(false, |ext| ext == "txn"))
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txn"))
         .collect();
     assert!(
         !txn_files.is_empty(),
@@ -293,7 +293,7 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
     let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
         .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().map_or(false, |ext| ext == "txn"))
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txn"))
         .collect();
     assert!(
         !txn_files.is_empty(),
@@ -361,7 +361,7 @@ fn test_no_mistakenly_delete_files_when_node_restart() {
     let sst_count: usize = std::fs::read_dir(&db_dir)
         .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
         .count();
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 }
@@ -449,7 +449,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     let sst_files: Vec<_> = std::fs::read_dir(&db_dir)
         .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
         .map(|e| e.path())
         .collect();
     for sst_file in sst_files {
@@ -462,7 +462,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
         .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "txn"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
         .map(|e| e.path())
         .collect();
     for txn_file in txn_files {
@@ -487,7 +487,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     let sst_count: usize = std::fs::read_dir(&db_dir)
         .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "sst"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
         .count();
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 
@@ -495,7 +495,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     let txn_count: usize = std::fs::read_dir(&txn_dir)
         .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map_or(false, |ext| ext == "txn"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
         .count();
     assert_ne!(txn_count, 0, "the number of Txn files should not be 0");
 

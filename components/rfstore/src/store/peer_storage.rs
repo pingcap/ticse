@@ -279,7 +279,7 @@ impl raft::Storage for PeerStorage {
                             fail_point!("on_async_fetch_return");
                             return Ok(fetched_ents);
                         } else if hit_size_limit
-                            && max_size_bytes.map_or(true, |max_size| max_size <= res_max_size)
+                            && max_size_bytes.is_none_or(|max_size| max_size <= res_max_size)
                         {
                             // async fetch res doesn't cover [low, high) due to hit size limit
                             if let Some(max_size) = max_size_bytes {
