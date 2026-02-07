@@ -333,7 +333,7 @@ impl ReplicationScheduler {
             return Self::error_response(
                 StatusCode::CONFLICT,
                 &format!("keyspace {keyspace_id} add already in progress"),
-                "CDC:ErrKeyspaceAddInProgress",
+                "CDC:ErrAddKeyspaceInProgress",
             );
         }
         let (orig_cb, fut) = paired_future_callback();
@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::CONFLICT);
         let body_bytes = hyper::body::to_bytes(resp2.into_body()).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(v["error_code"], "CDC:ErrKeyspaceAddInProgress");
+        assert_eq!(v["error_code"], "CDC:ErrAddKeyspaceInProgress");
 
         // Unblock the first request and ensure it succeeds.
         gate_tx.send(()).unwrap();
