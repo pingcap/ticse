@@ -328,14 +328,16 @@ impl ReplicationScheduler {
     }
 
     async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
-        info!("handle add keyspace"; "keyspace" => keyspace_id);
         if !self.add_keyspace_inflight.insert(keyspace_id) {
+            info!("handle add keyspace: reject duplicated"; "keyspace" => keyspace_id);
             return Self::error_response(
                 StatusCode::CONFLICT,
                 &format!("keyspace {keyspace_id} add already in progress"),
                 "CDC:ErrAddKeyspaceInProgress",
             );
         }
+
+        info!("handle add keyspace"; "keyspace" => keyspace_id);
         let (orig_cb, fut) = paired_future_callback();
         let inflight = self.add_keyspace_inflight.clone();
         let cb = Box::new(move |res| {
