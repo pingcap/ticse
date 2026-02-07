@@ -968,7 +968,7 @@ impl<'a> PeerMsgHandler<'a> {
             // `inconsistent_encryption_key` will always be false.
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    "shards have inconsistent encryption meta/key, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))

@@ -38,7 +38,8 @@ pub struct CheckMergeResult {
     pub source_require_empty: bool,
     pub target_require_empty: bool,
 
-    // source and target shards belong to same keyspace but with different encryption key.
+    // source and target shards belong to same keyspace but with different encryption properties
+    // (`ENCRYPTION_META_KEY` bytes and/or encryption key).
     pub inconsistent_encryption_key: bool,
     // source and target shards belong to same keyspace but with different specified storage
     // class.
@@ -293,8 +294,8 @@ impl Engine {
         // keyspace restoration. In such cases, merging should be avoided.
         // If the source and target shards are from different keyspaces, the encryption
         // key property will be removed in `commit_merge`.
-        let inconsistent_encryption_key = belongs_to_same_keyspace
-            && source_shard
+        let inconsistent_encryption_key = if belongs_to_same_keyspace {
+            let encryption_key_mismatch = source_shard
                 .get_encryption_key()
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
@@ -302,6 +303,21 @@ impl Engine {
                     .get_encryption_key()
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
+
+            // If shards have different encryption meta (even within the same keyspace), merging
+            // could drop the newer meta and effectively roll back encryption state/config.
+            let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
+            let target_meta = target_shard.get_property(ENCRYPTION_META_KEY);
+            let encryption_meta_mismatch = match (&source_meta, &target_meta) {
+                (None, None) => false,
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a != b,
+                (Some(_), Some(_)) => true, // empty encryption meta is invalid
+                (Some(_), None) | (None, Some(_)) => true,
+            };
+            encryption_key_mismatch || encryption_meta_mismatch
+        } else {
+            false
+        };
 
         let inconsistent_storage_class = if belongs_to_same_keyspace {
             if !source_storage_class.is_specified() && !target_storage_class.is_specified() {
@@ -410,6 +426,12 @@ impl Engine {
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
+            // Cross-keyspace commit-merge keeps the merge *target* shard id but removes its
+            // encryption properties, so deregister the current encryption key for the merge
+            // target shard to avoid leaving a stale `shard_id -> key` mapping in memory.
+            // The merge *source* shard id will be deregistered when raftstore destroys it.
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard_id);
         }
 
         let (clear_source, clear_target) =
@@ -689,6 +711,9 @@ pub fn need_clear_region_data_on_merge(
 #[cfg(test)]
 mod tests {
     use std::iter::Iterator;
+    use std::sync::Arc;
+
+    use protobuf::Message;
 
     use super::*;
 
@@ -726,5 +751,56 @@ mod tests {
             let res = need_clear_region_data_on_merge(source_outer_start, target_outer_start);
             assert_eq!(res, expected, "case {}", idx);
         }
+    }
+
+    #[test]
+    fn test_check_merge_rejects_inconsistent_encryption_meta() {
+        ::test_util::init_log_for_test();
+
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+        let key_builder = engine.key_builder().clone();
+
+        let inner_key_off = engine.get_shard(1).unwrap().get_data().inner_key_off;
+        let master_key = engine.get_master_key();
+        let encryption_key_manager = engine.get_encryption_key_manager();
+
+        let make_shard = |id: u64, start: Vec<u8>, end: Vec<u8>| -> Arc<Shard> {
+            let mut props = pb::Properties::new();
+            props.shard_id = id;
+            let shard = Shard::new(
+                engine.get_engine_id(),
+                &props,
+                1,
+                ShardRange::new(&start, &end),
+                inner_key_off,
+                engine.core.opts.clone(),
+                &master_key,
+                encryption_key_manager.clone(),
+            );
+            store_bool(&shard.active, true);
+            store_bool(&shard.initial_flushed, true);
+            Arc::new(shard)
+        };
+
+        let shard2 = make_shard(2, key_builder.i_to_outer_key(0), key_builder.i_to_outer_key(10));
+        let shard3 = make_shard(3, key_builder.i_to_outer_key(10), key_builder.i_to_outer_key(20));
+        engine.insert_shard(shard2.clone());
+        engine.insert_shard(shard3.clone());
+
+        let meta_bytes = |file_id: u64| -> Vec<u8> {
+            let mut meta = pb::EncryptionMeta::default();
+            meta.set_keyspace_id(shard2.keyspace_id);
+            let mut epoch = pb::EncryptionEpoch::default();
+            epoch.set_file_id(file_id);
+            epoch.set_data_key_id(1);
+            meta.set_current(epoch);
+            meta.write_to_bytes().unwrap()
+        };
+
+        shard2.set_property(ENCRYPTION_META_KEY, &meta_bytes(10));
+        shard3.set_property(ENCRYPTION_META_KEY, &meta_bytes(11));
+
+        let res = engine.check_merge(2, 1, 3, 1).unwrap();
+        assert!(res.inconsistent_encryption_key);
     }
 }
