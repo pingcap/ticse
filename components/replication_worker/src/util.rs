@@ -2,26 +2,36 @@
 
 use std::{sync::Arc, time::Duration};
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::{
+    ApiV2,
+    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
 use kvproto::cdcpb::ChangeDataRequest;
+use log_wrappers::Value as LogValue;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use tikv_util::{box_err, codec::bytes::decode_bytes, debug, error, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    codec::bytes::{decode_bytes, encode_bytes},
+    debug, error, info,
+    time::{Instant, Limiter},
+    warn,
+};
 use txn_types::TimeStamp;
 
 use crate::{Error, ticdc_util, ticdc_util::TiCdcError};
 
 pub(crate) const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub(crate) enum WriterWritePolicy {
     Inline,
-    Blocking,
+    Blocking(Option<Limiter>),
 }
 
 const INLINE_WRITE_YIELD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -61,6 +71,7 @@ async fn read_hyper_body_to_writer_blocking<W>(
     mut body: Body,
     timeout: Duration,
     writer: W,
+    speed_limiter: Option<Limiter>,
     timeout_err: String,
 ) -> crate::Result<(W, u64 /* read_len */)>
 where
@@ -76,6 +87,9 @@ where
             writer
                 .write_all(&chunk)
                 .map_err(|e| -> Error { box_err!("write response body failed: {:?}", e) })?;
+            if let Some(speed_limiter) = speed_limiter.as_ref() {
+                speed_limiter.blocking_consume(chunk.len());
+            }
         }
         writer
             .flush()
@@ -148,8 +162,9 @@ where
         WriterWritePolicy::Inline => {
             read_hyper_body_to_writer_inline(body, timeout, writer, timeout_err).await
         }
-        WriterWritePolicy::Blocking => {
-            read_hyper_body_to_writer_blocking(body, timeout, writer, timeout_err).await
+        WriterWritePolicy::Blocking(speed_limiter) => {
+            read_hyper_body_to_writer_blocking(body, timeout, writer, speed_limiter, timeout_err)
+                .await
         }
     }
 }
@@ -395,6 +410,59 @@ pub(crate) fn keyspace_prefix_len(keyspace_id: u32) -> usize {
     }
 }
 
+pub(crate) fn trim_keyspace_prefix_for_encoded_key(
+    mut region_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
+    let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
+        return Ok((DEFAULT_KEYSPACE_ID, region_key.to_vec()));
+    };
+
+    let raw_key = decode_bytes(&mut region_key, false)
+        .map_err(|err| -> Error { box_err!("decode failed: {:?}", err) })?;
+    let encoded_key = if raw_key.len() == KEYSPACE_PREFIX_LEN {
+        vec![]
+    } else {
+        encode_bytes(&raw_key[KEYSPACE_PREFIX_LEN..])
+    };
+    Ok((keyspace_id, encoded_key))
+}
+
+pub(crate) fn trim_keyspace_prefix_for_encoded_end_key(
+    region_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
+    let (keyspace_id, key) = trim_keyspace_prefix_for_encoded_key(region_key)?;
+    Ok(if key.is_empty() {
+        if keyspace_id == DEFAULT_KEYSPACE_ID {
+            (keyspace_id, key)
+        } else {
+            // For a keyspace end boundary, ApiV2 encodes it as the next keyspace's prefix,
+            // i.e. end(keyspace=13) has keyspace_id=14 with empty suffix. Adjust it back.
+            let prev_keyspace_id = keyspace_id
+                .checked_sub(1)
+                .ok_or_else(|| -> Error { box_err!("invalid keyspace: {}", keyspace_id) })?;
+            (prev_keyspace_id, key)
+        }
+    } else {
+        (keyspace_id, key)
+    })
+}
+
+pub(crate) fn trim_keyspace_prefix_for_encoded_range(
+    start_key: &[u8],
+    end_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>, Vec<u8>)> {
+    let (start_keyspace_id, trim_start_key) = trim_keyspace_prefix_for_encoded_key(start_key)?;
+    let (end_keyspace_id, trim_end_key) = trim_keyspace_prefix_for_encoded_end_key(end_key)?;
+    if start_keyspace_id != end_keyspace_id {
+        return Err(box_err!(
+            "keyspace id mismatch between start & end key: {} vs {}",
+            LogValue::key(start_key),
+            LogValue::key(end_key)
+        ));
+    }
+    Ok((start_keyspace_id, trim_start_key, trim_end_key))
+}
+
 #[derive(Default)]
 pub(crate) struct ResolvedTsStats {
     pub(crate) resolved_regions: usize,
@@ -429,6 +497,7 @@ mod tests {
         time::Duration,
     };
 
+    use api_version::{ApiV2, api_v2::DEFAULT_KEYSPACE_ID};
     use bytes::{BufMut, Bytes, BytesMut};
     use futures::stream;
     use hyper::{
@@ -437,8 +506,9 @@ mod tests {
     };
     use kvengine::dfs::ReservableWriter;
     use native_br::common::TempLocalObjectWriter;
+    use tikv_util::codec::bytes::{decode_bytes, encode_bytes};
 
-    use super::{WriterWritePolicy, read_hyper_body_to_writer, send_request_to_store_with_writer};
+    use super::*;
     use crate::Error;
 
     fn start_test_server(
@@ -510,7 +580,7 @@ mod tests {
             Duration::from_millis(50),
             writer,
             "read response body".to_string(),
-            WriterWritePolicy::Blocking,
+            WriterWritePolicy::Blocking(None),
         )
         .await;
         assert!(matches!(res, Err(Error::StoreTimeout(_))));
@@ -519,7 +589,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_network_error(
         #[case] write_policy: WriterWritePolicy,
@@ -541,7 +611,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_timeout(
         #[case] write_policy: WriterWritePolicy,
@@ -579,7 +649,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_write_error(
         #[case] write_policy: WriterWritePolicy,
@@ -610,7 +680,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case(WriterWritePolicy::Inline)]
-    #[case(WriterWritePolicy::Blocking)]
+    #[case(WriterWritePolicy::Blocking(None))]
     #[tokio::test]
     async fn test_send_request_to_store_with_writer_success(
         #[case] write_policy: WriterWritePolicy,
@@ -655,7 +725,7 @@ mod tests {
             req,
             &client,
             Duration::from_secs(5),
-            WriterWritePolicy::Blocking,
+            WriterWritePolicy::Blocking(None),
             || {
                 Ok(TempLocalObjectWriter::new(
                     native_br::common::TempLocalObject::create(path.clone()).unwrap(),
@@ -676,5 +746,237 @@ mod tests {
         assert_eq!(std::fs::read(obj.path.as_ref()).unwrap(), b"abcdef");
         drop(obj);
         assert!(!path.exists());
+    }
+
+    fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw.extend_from_slice(suffix);
+        encode_bytes(&raw)
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Vec<u8> {
+        let mut slice = encoded;
+        decode_bytes(&mut slice, false).unwrap()
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed: Vec<u8>,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let unprefixed = encode_bytes(b"t123");
+        let cases = vec![
+            Case {
+                name: "non_default_keyspace_suffix",
+                input: encode_keyspace_key(12, b"a"),
+                expected_keyspace_id: 12,
+                expected_trimmed: encode_bytes(b"a"),
+                expected_trimmed_raw: b"a".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_suffix_multi_bytes",
+                input: encode_keyspace_key(14, b"abc"),
+                expected_keyspace_id: 14,
+                expected_trimmed: encode_bytes(b"abc"),
+                expected_trimmed_raw: b"abc".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_prefix_only",
+                input: encode_keyspace_key(14, b""),
+                expected_keyspace_id: 14,
+                expected_trimmed: vec![],
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "unprefixed_key_defaults_to_keyspace_0",
+                input: unprefixed.clone(),
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed: unprefixed,
+                expected_trimmed_raw: b"t123".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) = trim_keyspace_prefix_for_encoded_key(&case.input)
+                .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            assert_eq!(got_trimmed, case.expected_trimmed, "case {}", case.name);
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_end_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID));
+        let keyspace_id = 13;
+        let non_default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id));
+        let cases = vec![
+            Case {
+                name: "default_keyspace_end_boundary",
+                input: default_end,
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "non_default_keyspace_end_boundary",
+                input: non_default_end,
+                expected_keyspace_id: keyspace_id,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "regular_end_key",
+                input: encode_keyspace_key(7, b"k"),
+                expected_keyspace_id: 7,
+                expected_trimmed_raw: b"k".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) =
+                trim_keyspace_prefix_for_encoded_end_key(&case.input)
+                    .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_range_cases() {
+        enum Expected {
+            Ok {
+                keyspace_id: u32,
+                start_raw: Vec<u8>,
+                end_raw: Vec<u8>,
+            },
+            ErrContains(&'static str),
+        }
+
+        struct Case {
+            name: &'static str,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            expected: Expected,
+        }
+
+        fn expected_trimmed(raw: &[u8]) -> Vec<u8> {
+            if raw.is_empty() {
+                vec![]
+            } else {
+                encode_bytes(raw)
+            }
+        }
+
+        let keyspace_id = 15;
+        let cases = vec![
+            Case {
+                name: "accepts_keyspace_end_boundary",
+                start_key: encode_keyspace_key(keyspace_id, b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id)),
+                expected: Expected::Ok {
+                    keyspace_id,
+                    start_raw: b"a".to_vec(),
+                    end_raw: vec![],
+                },
+            },
+            Case {
+                name: "accepts_same_keyspace",
+                start_key: encode_keyspace_key(16, b"a"),
+                end_key: encode_keyspace_key(16, b"b"),
+                expected: Expected::Ok {
+                    keyspace_id: 16,
+                    start_raw: b"a".to_vec(),
+                    end_raw: b"b".to_vec(),
+                },
+            },
+            Case {
+                name: "rejects_keyspace_mismatch",
+                start_key: encode_keyspace_key(20, b"a"),
+                end_key: encode_keyspace_key(21, b"b"),
+                expected: Expected::ErrContains("keyspace id mismatch"),
+            },
+        ];
+
+        for case in cases {
+            let got = trim_keyspace_prefix_for_encoded_range(&case.start_key, &case.end_key);
+            match (got, case.expected) {
+                (
+                    Ok((got_keyspace_id, got_start, got_end)),
+                    Expected::Ok {
+                        keyspace_id,
+                        start_raw,
+                        end_raw,
+                    },
+                ) => {
+                    assert_eq!(got_keyspace_id, keyspace_id, "case {}", case.name);
+                    assert_eq!(
+                        got_start,
+                        expected_trimmed(&start_raw),
+                        "case {}",
+                        case.name
+                    );
+                    assert_eq!(got_end, expected_trimmed(&end_raw), "case {}", case.name);
+
+                    assert_eq!(
+                        decode_encoded_key(&got_start),
+                        start_raw,
+                        "case {}",
+                        case.name
+                    );
+                    if end_raw.is_empty() {
+                        assert!(got_end.is_empty(), "case {}", case.name);
+                    } else {
+                        assert_eq!(decode_encoded_key(&got_end), end_raw, "case {}", case.name);
+                    }
+                }
+                (Err(err), Expected::ErrContains(expected)) => {
+                    assert!(
+                        err.to_string().contains(expected),
+                        "case {}: err: {:?}",
+                        case.name,
+                        err
+                    );
+                }
+                (Ok(got), _expected) => panic!("case {}: unexpected Ok({:?})", case.name, got),
+                (Err(err), _expected) => panic!("case {}: unexpected Err({:?})", case.name, err),
+            }
+        }
     }
 }

@@ -208,6 +208,8 @@ pub async fn rewrite_dedicated_file(
         let table_id = file.props().get_table_id();
         let index_id = file.props().get_index_id();
         let lp_key = file.props().get_lp_key();
+        let snap_version = file.props().get_snap_version();
+        debug_assert_ne!(snap_version, 0);
         let mut iter = file.pk_iter()?;
         let total_docs_u64 = file.props().get_pk_total();
         let mut alive = BitSet::with_max_value_and_full(
@@ -221,13 +223,15 @@ pub async fn rewrite_dedicated_file(
         while let Some((doc_id, pk_encoded, version, is_deleted)) = iter.next().await? {
             if should_keep_entry::<Pk>(spec, table_id, pk_encoded.as_ref(), version, is_deleted)? {
                 if builder.is_none() {
-                    builder = Some(DedicatedFileBuilder::new(
+                    let b = DedicatedFileBuilder::new(
                         Cursor::new(&mut buffer),
                         *options,
                         table_id,
                         index_id,
                         lp_key,
-                    )?);
+                        snap_version,
+                    )?;
+                    builder = Some(b);
                 }
                 let pk = Pk::decode(pk_encoded.as_ref())?;
                 builder
