@@ -167,6 +167,7 @@ fn test_random_replication() {
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
+    rep_config.enable_resolve_lock = true;
     rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();

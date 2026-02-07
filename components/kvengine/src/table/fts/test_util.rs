@@ -874,15 +874,25 @@ impl TestPackedFileBuilder {
 ///     .finish_as_file();
 /// ```
 pub fn new_ded(file_id: u64) -> TestDedicatedFileBuilder {
-    TestDedicatedFileBuilder { file_id, lp: None }
+    TestDedicatedFileBuilder {
+        file_id,
+        snap_version: file_id,
+        lp: None,
+    }
 }
 
 pub struct TestDedicatedFileBuilder {
     file_id: u64,
+    snap_version: u64,
     lp: Option<Lp>,
 }
 
 impl TestDedicatedFileBuilder {
+    pub fn snap_version(mut self, snap_version: u64) -> Self {
+        self.snap_version = snap_version;
+        self
+    }
+
     #[allow(private_bounds)]
     pub fn lp_with_docs(mut self, table_id: i64, index_id: i64, docs: impl Into<DocSet>) -> Self {
         self.set_lp(table_id, index_id, docs.into());
@@ -921,17 +931,27 @@ impl TestDedicatedFileBuilder {
     }
 
     fn into_bytes(self) -> (Bytes, u64) {
-        let TestDedicatedFileBuilder { file_id, lp } = self;
+        let TestDedicatedFileBuilder {
+            file_id,
+            snap_version,
+            lp,
+        } = self;
         let lp = lp.expect("Dedicated file must contain exactly one LP");
         let mut buffer = Vec::new();
 
-        fn inner<Pk: PkType>(buffer: &mut Vec<u8>, lp: &Lp, docs: &Vec<Doc<Pk>>) {
+        fn inner<Pk: PkType>(
+            buffer: &mut Vec<u8>,
+            lp: &Lp,
+            docs: &Vec<Doc<Pk>>,
+            snap_version: u64,
+        ) {
             let mut builder: DedicatedFileBuilder<_, Pk> = DedicatedFileBuilder::new(
                 Cursor::new(buffer),
                 DedicatedFileBuilderOptions::default(),
                 lp.table_id,
                 lp.index_id,
                 &crate::table::fts::compact::lp_key(lp.table_id, lp.index_id),
+                snap_version,
             )
             .unwrap();
             for doc in docs {
@@ -944,10 +964,10 @@ impl TestDedicatedFileBuilder {
 
         match &lp.docs {
             DocSet::Int(docs) => {
-                inner::<IntPk>(&mut buffer, &lp, docs);
+                inner::<IntPk>(&mut buffer, &lp, docs, snap_version);
             }
             DocSet::Common(docs) => {
-                inner::<CommonPk>(&mut buffer, &lp, docs);
+                inner::<CommonPk>(&mut buffer, &lp, docs, snap_version);
             }
         }
         (Bytes::from(buffer), file_id)

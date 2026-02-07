@@ -362,12 +362,11 @@ impl RfEngineCore {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1,
+                cache_wb_for_compact: true,
             });
         }
         tikv_util::debug!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.get_file_off());
-        if self.is_async_wal_enabled() {
-            self.try_send_task(ServiceTask::Write { wb });
-        }
+        self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         if rotated {
             return Ok(4096);

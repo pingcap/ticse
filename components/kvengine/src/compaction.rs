@@ -3708,6 +3708,12 @@ impl LocalIdAllocator {
     }
 }
 
+impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
+    async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
+        Ok(self.alloc_id().await)
+    }
+}
+
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
@@ -6842,12 +6848,14 @@ async fn fts_l0_compact(
         pack_opt: PackedFileBuilderOptions::default(),
         ded_opt: DedicatedFileBuilderOptions::default(),
     };
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
         &tracked_indexes,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
@@ -6918,11 +6926,13 @@ async fn fts_l2_compact(
         return Ok(ret);
     }
 
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merged = merge_fts_l2_files(
         dedicated_files.as_slice(),
         ctx.req.safe_ts,
         DedicatedFileBuilderOptions::default(),
         req.drop_delete_below_safe_ts,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge dedicated files: {}", e) })?;

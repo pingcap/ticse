@@ -861,6 +861,13 @@ Why:
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
   - `pending_columnar_l0_ids` marks columnar L0s that are explicitly not covered (mainly after merge).
+- L2 DedicatedFile `snap_version`: a monotonic ordering key used by FTS read path for MVCC visibility checks across L2 files.
+  - Allocated when emitting a new L2 segment from L0/L1 merge.
+  - Allocated when emitting a new L2 segment from L2 merge compaction.
+  - Must be preserved for rewrites that do not introduce newer MVCC versions
+    (trim_over_bound / destroy_range / truncate_ts).
+  - L2 merge compaction must merge the file with the largest snap_version in the LP, because the
+    output file receives a fresh snap_version and becomes the newest file for that LP.
 
 Invariants:
 
