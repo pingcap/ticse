@@ -325,6 +325,7 @@ impl ReplicationWorker {
         let security_mgr = worker.ctx.pd.get_security_mgr();
         let service = ReplicationService::new(
             worker.merged_engine.get_kv(),
+            worker.merged_engine.get_region_info_accessor(),
             tx.clone(),
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),

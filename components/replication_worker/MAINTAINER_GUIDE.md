@@ -417,10 +417,17 @@
 - The store heartbeat is also periodically sent to keep the merged store alive.
 
 ## Read RPCs (kv_get / kv_scan)
-- The gRPC `Tikv` service reads from merged_engine snapshots.
-- It verifies region epoch using merged_engine shard metadata.
-- It prepends keyspace prefixes for internal reads and strips them for replies.
-- It does not resolve locks; callers must tolerate stale or locked data.
+- The gRPC `Tikv` service proxies `kv_get`/`kv_scan` to upstream TiKV using
+  `tikv-client` snapshot reads (API V2 no-prefix mode).
+- It validates `context.region_id` and `context.region_epoch.version` against
+  merged region metadata (via `RegionInfoAccessor`) and returns `RegionNotFound`
+  or `EpochNotMatch` on mismatch.
+- It derives `keyspace_id` from the region's `start_key` (from
+  `RegionInfoAccessor`), because `kv_get`/`kv_scan` request keys do **not**
+  include keyspace prefixes.
+- It generates upstream keys/ranges with keyspace prefixes and strips keyspace
+  prefixes for reply keys.
+- It does not resolve locks; lock errors are surfaced to callers as-is.
 - This is a deliberate simplification because replication_worker is not a full
   transactional read path.
 
