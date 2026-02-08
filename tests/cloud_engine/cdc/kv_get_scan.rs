@@ -23,7 +23,7 @@ use test_cloud_server::{
 };
 use test_util::{alloc_port, init_log_for_test};
 use tikv::config::TikvConfig;
-use tikv_util::config::ReadableDuration;
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration};
 
 const KEYSPACE_ID: u32 = 1;
 const TABLE_ID: i64 = 42;
@@ -118,8 +118,14 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
     let mut ctx = Context::default();
     ctx.set_api_version(ApiVersion::V2);
     ctx.set_keyspace_id(KEYSPACE_ID);
-    // Use a fake region id to ensure we don't rely on local shards.
-    ctx.set_region_id(987654321);
+    let region = pd_client
+        .get_region(&encode_bytes(&full_key(0)))
+        .expect("get region from pd");
+    ctx.set_region_id(region.get_id());
+    ctx.mut_region_epoch()
+        .set_version(region.get_region_epoch().get_version());
+    ctx.mut_region_epoch()
+        .set_conf_ver(region.get_region_epoch().get_conf_ver());
 
     // kv_get should read from upstream and not require local shards.
     let mut get_req = GetRequest::default();
@@ -128,7 +134,7 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
     get_req.set_version(committed_read_ts);
     let get_resp = tikv.kv_get(&get_req).unwrap();
     assert!(
-        get_resp.get_region_error().get_message().is_empty(),
+        !get_resp.has_region_error(),
         "region_error: {:?}",
         get_resp.get_region_error()
     );
@@ -146,7 +152,7 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
     scan_req.set_version(committed_read_ts);
     let scan_resp = tikv.kv_scan(&scan_req).unwrap();
     assert!(
-        scan_resp.get_region_error().get_message().is_empty(),
+        !scan_resp.has_region_error(),
         "region_error: {:?}",
         scan_resp.get_region_error()
     );
@@ -169,10 +175,7 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
     scan_key_only_req.set_key_only(true);
     let scan_key_only_resp = tikv.kv_scan(&scan_key_only_req).unwrap();
     assert!(
-        scan_key_only_resp
-            .get_region_error()
-            .get_message()
-            .is_empty(),
+        !scan_key_only_resp.has_region_error(),
         "region_error: {:?}",
         scan_key_only_resp.get_region_error()
     );
@@ -225,7 +228,7 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
         break resp;
     };
     assert!(
-        locked_get_resp.get_region_error().get_message().is_empty(),
+        !locked_get_resp.has_region_error(),
         "region_error: {:?}",
         locked_get_resp.get_region_error()
     );
@@ -258,7 +261,7 @@ fn test_replication_worker_kv_get_and_scan_no_local_shards() {
         break resp;
     };
     assert!(
-        locked_scan_resp.get_region_error().get_message().is_empty(),
+        !locked_scan_resp.has_region_error(),
         "region_error: {:?}",
         locked_scan_resp.get_region_error()
     );
