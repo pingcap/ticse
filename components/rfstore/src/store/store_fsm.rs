@@ -1522,7 +1522,7 @@ impl<'a> StoreMsgHandler<'a> {
             );
             true
         });
-        write_peer_state(raft_wb, peer_id, &region, PeerState::Tombstone, None);
+        write_peer_state(raft_wb, peer_id, region, PeerState::Tombstone, None);
         raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
     }
 
