@@ -2,6 +2,7 @@
 
 use prometheus::*;
 use prometheus_static_metric::*;
+use tracker::with_tls_tracker;
 
 make_auto_flush_static_metric! {
     pub label_enum ExecutorName {
@@ -244,6 +245,9 @@ pub fn record_executor_input_rows(tp: ExecutorName, rows: u64) {
 
 #[inline]
 pub fn record_executor_iterations(tp: ExecutorName, iters: u64) {
+    if iters == 0 {
+        return;
+    }
     match tp {
         ExecutorName::batch_table_scan => {
             EXECUTOR_ITERATIONS_METRICS.batch_table_scan.inc_by(iters)
@@ -283,6 +287,12 @@ pub fn record_executor_iterations(tp: ExecutorName, iters: u64) {
             .batch_index_lookup_table_scan
             .inc_by(iters),
     }
+    with_tls_tracker(|tracker| {
+        tracker.metrics.coprocessor_executor_iterations = tracker
+            .metrics
+            .coprocessor_executor_iterations
+            .saturating_add(iters);
+    });
 }
 
 #[inline]
@@ -332,6 +342,9 @@ pub fn record_executor_scan_kv_bytes(tp: ExecutorName, bytes: u64) {
 
 #[inline]
 pub fn record_executor_work(tp: ExecutorName, work: u64) {
+    if work == 0 {
+        return;
+    }
     match tp {
         ExecutorName::batch_table_scan => EXECUTOR_WORK_METRICS.batch_table_scan.inc_by(work),
         ExecutorName::batch_index_scan => EXECUTOR_WORK_METRICS.batch_index_scan.inc_by(work),
@@ -359,4 +372,49 @@ pub fn record_executor_work(tp: ExecutorName, work: u64) {
             .batch_index_lookup_table_scan
             .inc_by(work),
     }
+    with_tls_tracker(|tracker| match tp {
+        ExecutorName::batch_index_scan => {
+            tracker.metrics.executor_work_batch_index_scan = tracker
+                .metrics
+                .executor_work_batch_index_scan
+                .saturating_add(work);
+        }
+        ExecutorName::batch_table_scan => {
+            tracker.metrics.executor_work_batch_table_scan = tracker
+                .metrics
+                .executor_work_batch_table_scan
+                .saturating_add(work);
+        }
+        ExecutorName::batch_selection => {
+            tracker.metrics.executor_work_batch_selection = tracker
+                .metrics
+                .executor_work_batch_selection
+                .saturating_add(work);
+        }
+        ExecutorName::batch_top_n => {
+            tracker.metrics.executor_work_batch_top_n = tracker
+                .metrics
+                .executor_work_batch_top_n
+                .saturating_add(work);
+        }
+        ExecutorName::batch_limit => {
+            tracker.metrics.executor_work_batch_limit = tracker
+                .metrics
+                .executor_work_batch_limit
+                .saturating_add(work);
+        }
+        ExecutorName::batch_simple_aggr => {
+            tracker.metrics.executor_work_batch_simple_aggr = tracker
+                .metrics
+                .executor_work_batch_simple_aggr
+                .saturating_add(work);
+        }
+        ExecutorName::batch_fast_hash_aggr => {
+            tracker.metrics.executor_work_batch_fast_hash_aggr = tracker
+                .metrics
+                .executor_work_batch_fast_hash_aggr
+                .saturating_add(work);
+        }
+        _ => {}
+    });
 }

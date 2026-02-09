@@ -693,6 +693,12 @@ impl<E: Engine> Endpoint<E> {
         let mut resp = match result {
             Ok(resp) => {
                 COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
+                with_tls_tracker(|tracker| {
+                    tracker.metrics.coprocessor_response_bytes = tracker
+                        .metrics
+                        .coprocessor_response_bytes
+                        .saturating_add(resp.data.len() as u64);
+                });
                 resp
             }
             Err(e) => make_error_response(e).into(),
@@ -983,6 +989,12 @@ impl<E: Engine> Endpoint<E> {
                     Ok((None, _)) => break,
                     Ok((Some(mut resp), finished)) => {
                         COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
+                        with_tls_tracker(|tracker| {
+                            tracker.metrics.coprocessor_response_bytes = tracker
+                                .metrics
+                                .coprocessor_response_bytes
+                                .saturating_add(resp.data.len() as u64);
+                        });
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         yield resp;
@@ -1360,6 +1372,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
+    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
 }

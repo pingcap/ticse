@@ -15,6 +15,7 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
+use tracker::with_tls_tracker;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
@@ -1115,7 +1116,13 @@ impl BlockCache {
 
     fn report_cache_miss(&self) {
         match self {
-            Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
+            Self::Quick(_) => {
+                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+                with_tls_tracker(|tracker| {
+                    tracker.metrics.kv_engine_cache_miss =
+                        tracker.metrics.kv_engine_cache_miss.saturating_add(1);
+                });
+            }
             Self::None => {}
         }
     }

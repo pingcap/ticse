@@ -50,6 +50,10 @@ use tikv_util::{
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
     time::Instant,
 };
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, TrackerToken, get_tls_tracker_token,
+    set_tls_tracker_token,
+};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -1621,13 +1625,15 @@ fn future_get<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let start = Instant::now();
-    let v = storage.get(
-        req.take_context(),
-        Key::from_raw(req.get_key()),
-        req.get_version().into(),
-    );
-
+    let storage = storage.clone();
     async move {
+        let tracker_guard =
+            TrackerGuard::new(req.get_context(), RequestType::KvGet, req.get_version());
+        let v = storage.get(
+            req.take_context(),
+            Key::from_raw(req.get_key()),
+            req.get_version().into(),
+        );
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
@@ -1640,6 +1646,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
+                    tracker_guard.fill_ru_v2(exec_detail_v2);
                     match val {
                         Some(val) => resp.set_value(val),
                         None => resp.set_not_found(true),
@@ -1671,6 +1678,34 @@ fn set_time_detail(
     time_detail_v2.set_kv_read_wall_time_ns(duration_ns);
     time_detail_v2.set_wait_wall_time_ns(stats.wait_wall_time_ns);
     time_detail_v2.set_process_wall_time_ns(stats.process_wall_time_ns);
+}
+
+struct TrackerGuard {
+    token: TrackerToken,
+    prev: TrackerToken,
+}
+
+impl TrackerGuard {
+    fn new(ctx: &Context, request_type: RequestType, start_ts: u64) -> Self {
+        let token =
+            GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(ctx, request_type, start_ts)));
+        let prev = get_tls_tracker_token();
+        set_tls_tracker_token(token);
+        TrackerGuard { token, prev }
+    }
+
+    fn fill_ru_v2(&self, exec_detail_v2: &mut ExecDetailsV2) {
+        let _ = GLOBAL_TRACKERS.with_tracker(self.token, |tracker| {
+            tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
+        });
+    }
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        set_tls_tracker_token(self.prev);
+        GLOBAL_TRACKERS.remove(self.token);
+    }
 }
 
 fn future_scan<L: LockManager, F: KvFormat>(
@@ -1744,10 +1779,15 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
     let start = Instant::now();
-    let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
-    let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
-
+    let storage = storage.clone();
     async move {
+        let tracker_guard = TrackerGuard::new(
+            req.get_context(),
+            RequestType::KvBatchGet,
+            req.get_version(),
+        );
+        let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+        let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1761,6 +1801,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
+                    tracker_guard.fill_ru_v2(exec_detail_v2);
                     resp.set_pairs(pairs.into());
                 }
                 Err(e) => {
@@ -1892,14 +1933,62 @@ macro_rules! txn_command_future {
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp) {{
+macro_rules! txn_command_future_with_ru {
+    (
+        $fn_name:ident,
+        $req_ty:ident,
+        $resp_ty:ident,
+        $req_type:expr,
+        $start_ts_method:ident,($v:ident, $resp:ident) { $else_branch:expr }
+    ) => {
+        fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
+            storage: &Storage<E, L, F>,
+            req: $req_ty,
+        ) -> impl Future<Output = ServerResult<$resp_ty>> {
+            let storage = storage.clone();
+            async move {
+                let start_ts = req.$start_ts_method();
+                let tracker_guard = TrackerGuard::new(req.get_context(), $req_type, start_ts);
+                let (cb, f) = paired_future_callback();
+                let res = storage.sched_txn_command(req.into(), cb);
+
+                let $v = match res {
+                    Err(e) => Err(e),
+                    Ok(_) => f.await?,
+                };
+                let mut $resp = $resp_ty::default();
+                if let Some(err) = extract_region_error(&$v) {
+                    $resp.set_region_error(err);
+                } else {
+                    $else_branch;
+                }
+                tracker_guard.fill_ru_v2($resp.mut_exec_details_v2());
+                Ok($resp)
+            }
+        }
+    };
+}
+
+txn_command_future_with_ru!(
+    future_prewrite,
+    PrewriteRequest,
+    PrewriteResponse,
+    RequestType::KvPrewrite,
+    get_start_version,
+    (v, resp) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_acquire_pessimistic_lock,
+    PessimisticLockRequest,
+    PessimisticLockResponse,
+    RequestType::KvPessimisticLock,
+    get_start_version,
+    (v, resp) {
     match v {
         Ok(Ok(res)) => {
             let (values, not_founds) = res.into_legacy_values_and_not_founds();
@@ -1909,20 +1998,44 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_pessimistic_rollback,
+    PessimisticRollbackRequest,
+    PessimisticRollbackResponse,
+    RequestType::KvPessimisticRollback,
+    get_start_version,
+    (v, resp) {
     resp.set_errors(extract_key_errors(v).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_batch_rollback,
+    BatchRollbackRequest,
+    BatchRollbackResponse,
+    RequestType::KvRollback,
+    get_start_version,
+    (v, resp) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_resolve_lock,
+    ResolveLockRequest,
+    ResolveLockResponse,
+    RequestType::KvResolveLock,
+    get_start_version,
+    (v, resp) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_commit,
+    CommitRequest,
+    CommitResponse,
+    RequestType::KvCommit,
+    get_start_version,
+    (v, resp) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
@@ -1940,7 +2053,13 @@ txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp) {
+txn_command_future_with_ru!(
+    future_txn_heart_beat,
+    TxnHeartBeatRequest,
+    TxnHeartBeatResponse,
+    RequestType::KvTxnHeartBeat,
+    get_start_version,
+    (v, resp) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -1952,7 +2071,12 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
+txn_command_future_with_ru!(
+    future_check_txn_status,
+    CheckTxnStatusRequest,
+    CheckTxnStatusResponse,
+    RequestType::KvCheckTxnStatus,
+    get_lock_ts,
     (v, resp) {
         match v {
             Ok(txn_status) => match txn_status {
@@ -1976,7 +2100,13 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
             Err(e) => resp.set_error(extract_key_error(&e)),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp) {
+txn_command_future_with_ru!(
+    future_check_secondary_locks,
+    CheckSecondaryLocksRequest,
+    CheckSecondaryLocksResponse,
+    RequestType::KvCheckSecondaryLocks,
+    get_start_version,
+    (status, resp) {
     match status {
         Ok(SecondaryLocksStatus::Locked(locks)) => {
             resp.set_locks(locks.into());

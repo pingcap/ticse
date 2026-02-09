@@ -643,6 +643,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     metrics::KV_COMMAND_PROCESSED_KEYS
                         .with_label_values(&["get"])
                         .inc_by(1); // 1 key per get request
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.storage_processed_keys_get =
+                            tracker.metrics.storage_processed_keys_get.saturating_add(1);
+                    });
                 }
                 metrics::KV_COMMAND_PROCESSED_BYTES
                     .with_label_values(&["get"])
@@ -1049,6 +1053,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     metrics::KV_COMMAND_PROCESSED_KEYS
                         .with_label_values(&["batch_get"])
                         .inc_by(requested_keys);
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.storage_processed_keys_batch_get = tracker
+                            .metrics
+                            .storage_processed_keys_batch_get
+                            .saturating_add(requested_keys);
+                    });
                     metrics::KV_COMMAND_PROCESSED_BYTES
                         .with_label_values(&["batch_get"])
                         .inc_by(stats.processed_size as u64);
@@ -1607,6 +1617,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         with_tls_tracker(|tracker| {
             tracker.req_info.start_ts = cmd.ts().into_inner();
             tracker.req_info.request_type = cmd.request_type();
+            if !cmd.readonly() {
+                tracker.metrics.resource_manager_write_cnt =
+                    tracker.metrics.resource_manager_write_cnt.saturating_add(1);
+                tracker.metrics.raftstore_store_write_trigger_wb_bytes = tracker
+                    .metrics
+                    .raftstore_store_write_trigger_wb_bytes
+                    .saturating_add(cmd.write_bytes() as u64);
+            }
         });
 
         fail_point!("storage_drop_message", |_| Ok(()));
