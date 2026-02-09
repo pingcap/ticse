@@ -300,9 +300,7 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
-                        shard.set_encryption_key(None);
-                        self.encryption_key_manager
-                            .deregister_current_key_for_shard(shard.id);
+                        continue;
                     } else {
                         match current_data_key_from_encryption_meta_bytes(
                             self.encryption_key_manager.clone(),

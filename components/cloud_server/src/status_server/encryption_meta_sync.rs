@@ -17,7 +17,7 @@ use super::{
 
 type SyncLatestError = super::encryption_meta::DeriveError;
 
-enum SyncLatestExistingMetaFileIdCheck {
+enum SyncCheck {
     AlreadySynced { file_id: u64, data_key_id: u32 },
     ReadyToSync,
 }
@@ -133,7 +133,7 @@ impl StatusServer {
         };
 
         match Self::validate_request(&request, &shard, existing_meta.as_ref()) {
-            Ok(SyncLatestExistingMetaFileIdCheck::AlreadySynced {
+            Ok(SyncCheck::AlreadySynced {
                 file_id,
                 data_key_id,
             }) => {
@@ -148,7 +148,7 @@ impl StatusServer {
                     .body(Body::from(serde_json::to_string(&response).unwrap()))
                     .unwrap());
             }
-            Ok(SyncLatestExistingMetaFileIdCheck::ReadyToSync) => {}
+            Ok(SyncCheck::ReadyToSync) => {}
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
@@ -255,7 +255,7 @@ impl StatusServer {
         request: &EncryptionMetaSyncLatestRequest,
         shard: &Shard,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
-    ) -> Result<SyncLatestExistingMetaFileIdCheck, SyncLatestError> {
+    ) -> Result<SyncCheck, SyncLatestError> {
         if request.next_file_id <= request.current_file_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "next_file_id {} must be greater than current_file_id {}",
@@ -284,7 +284,7 @@ impl StatusServer {
                     request.current_file_id
                 )));
             }
-            return Ok(SyncLatestExistingMetaFileIdCheck::ReadyToSync);
+            return Ok(SyncCheck::ReadyToSync);
         };
 
         if existing_meta.get_keyspace_id() != request.keyspace_id {
@@ -298,7 +298,7 @@ impl StatusServer {
         let current_file_id = existing_meta.get_current().get_file_id();
 
         if current_file_id == request.next_file_id {
-            return Ok(SyncLatestExistingMetaFileIdCheck::AlreadySynced {
+            return Ok(SyncCheck::AlreadySynced {
                 file_id: current_file_id,
                 data_key_id: existing_meta.get_current().get_data_key_id(),
             });
@@ -311,7 +311,7 @@ impl StatusServer {
             )));
         }
 
-        Ok(SyncLatestExistingMetaFileIdCheck::ReadyToSync)
+        Ok(SyncCheck::ReadyToSync)
     }
 
     async fn get_new_meta(
