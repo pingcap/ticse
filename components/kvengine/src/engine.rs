@@ -342,7 +342,6 @@ impl Engine {
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
-        let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
 
         let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
@@ -364,7 +363,7 @@ impl Engine {
                 )?;
                 Ok(())
             };
-            runtime.spawn_blocking(move || {
+            spawn_anonymous_thread_with!(move || {
                 let _ = result_tx.send(tikv_util::init_task_local_sync(task));
             });
             if msg_count < concurrency {

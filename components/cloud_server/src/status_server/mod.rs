@@ -621,8 +621,9 @@ impl StatusServer {
         };
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
+        let table_prefix_end_key = next_key(&table_prefix_key);
         let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
-        let encoded_table_prefix_end_key = next_key(&encoded_table_prefix_key);
+        let encoded_table_prefix_end_key = encode_bytes(&table_prefix_end_key);
         let ids = ctx
             .region_info_accessor
             .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
@@ -3556,5 +3557,35 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_collect_columnar_status_table_prefix_range_covers_row_keys() {
+        let keyspace_id = 1u32;
+        let table_id = 120i64;
+
+        let mut raw_table_row_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_table_row_prefix.extend_from_slice(
+            &tidb_query_datatype::codec::table::encode_row_key_prefix(table_id),
+        );
+        let raw_table_row_prefix_next = keys::next_key(&raw_table_row_prefix);
+
+        let encoded_start = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix);
+        let encoded_end = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix_next);
+
+        let mut raw_row_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_row_key.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key(
+            table_id, 42,
+        ));
+        let encoded_row_key = tikv_util::codec::bytes::encode_bytes(&raw_row_key);
+
+        assert!(encoded_start <= encoded_row_key);
+        assert!(encoded_row_key < encoded_end);
+
+        // Regression: using `next_key` on `encode_bytes(prefix)` produces a too-small
+        // end key when `prefix.len() % 8 != 0`, which would exclude almost all row
+        // keys.
+        let encoded_wrong_end = keys::next_key(&encoded_start);
+        assert!(encoded_row_key >= encoded_wrong_end);
     }
 }
