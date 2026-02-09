@@ -645,6 +645,7 @@ impl RestoreProgressReporter {
             RestoreStep::SplitRegions => (55, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
+            RestoreStep::RestoreSnapshotsFinished => (85, "restore snapshots finished"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
@@ -689,6 +690,7 @@ pub(crate) struct BrContext {
     #[allow(dead_code)]
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
 }
 
 impl BrContext {
@@ -817,6 +819,7 @@ impl BrContext {
             truncate_ts,
             progress_reporter,
             self.object_cache.clone(),
+            self.limiter.clone(),
         )?)
     }
 
@@ -1026,6 +1029,8 @@ pub struct NativeBrConfig {
 
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
+
+    pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
 impl Default for NativeBrConfig {
@@ -1054,6 +1059,7 @@ impl Default for NativeBrConfig {
             restore_cache_for_decompressed_wal_chunks: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             lower_memory: false,
+            restore_rate_limit: native_br::limiter::RateLimitConfig::default(),
         }
     }
 }
@@ -1118,6 +1124,18 @@ impl NativeBrManager {
                 config.native_br.object_cache_average_item_size(),
             )
         });
+        let limiter = if config.native_br.restore_rate_limit.enable {
+            Some(Arc::new(
+                native_br::limiter::ThroughputLimiter::new(
+                    &config.native_br.restore_rate_limit,
+                    pd_client.clone(),
+                    runtime.handle().clone(),
+                )
+                .expect("create restore rate limiter failed"),
+            ))
+        } else {
+            None
+        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1130,6 +1148,7 @@ impl NativeBrManager {
             v1x_tasks: Default::default(),
             restore_concurrency,
             object_cache,
+            limiter,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1854,6 +1873,7 @@ pub mod v1x {
                         truncate_ts.map(|v| v.into_inner()),
                         reporter,
                         object_cache,
+                        br_cx.limiter.clone(),
                     )
                 })
                 .await
@@ -2578,9 +2598,11 @@ pub mod v1x {
         });
 
         let sec = pdc.get_security_mgr();
+        let client = sec.http_client(hyper::Client::builder())?;
         let mut store_requests = vec![];
         for store in stores {
-            let sec = &sec;
+            let sec = sec.clone();
+            let client = client.clone();
             store_requests.push(async move {
                 let req = {
                     let uri = sec
@@ -2591,7 +2613,7 @@ pub mod v1x {
                 let (status_code, _) = send_request_to_store(
                     req,
                     &store,
-                    sec,
+                    &client,
                     std::time::Duration::from_secs(600),
                 )
                 .await?;
