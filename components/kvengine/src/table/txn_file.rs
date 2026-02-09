@@ -1666,7 +1666,7 @@ impl TxnChunkBuilder {
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
             let pessimistic_action = PessimisticAction::from(self.block.tmp_pessimistic_actions[i]);
-            if pessimistic_action != PessimisticAction::DoCheck {
+            if pessimistic_action != PessimisticAction::SkipCheck {
                 match pessimistic_action {
                     PessimisticAction::DoCheck => {
                         self.pessimistic_lock_count += 1;

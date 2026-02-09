@@ -1276,6 +1276,8 @@ impl TxnFilePessimisticActionChecker {
                         }
                         .into());
                     } else if action == DoConstraintCheck {
+                        // has short value means it's not a delete entry.
+                        // CSE always put value in the `short_value` field.
                         if write.short_value.is_some() {
                             // has a valid write on DoConstraintCheck.
                             return Err(ErrorInner::AlreadyExist {
