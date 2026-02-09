@@ -1547,6 +1547,7 @@ impl Shard {
             .or_else(|| self.get_fts_l0_compact_priority(data))
             .or_else(|| self.get_fts_l2_compact_priority(data))
             .or_else(|| self.get_fts_cleanup_priority(data))
+            .or_else(|| self.get_fts_l2_full_compact_priority(data))
     }
 
     fn get_fts_add_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -1761,6 +1762,7 @@ impl Shard {
                     id: f.id(),
                     pk_total: f.props().get_pk_total(),
                     size: f.file().size(),
+                    snap_version: f.props().get_snap_version(),
                 })
                 .collect();
 
@@ -1780,6 +1782,85 @@ impl Shard {
         }
 
         best.map(|(lp_key, file_ids)| CompactionPriority::FtsCompactL2 { lp_key, file_ids })
+    }
+
+    fn get_fts_l2_full_compact_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        let l2 = data.fts_levels.l2();
+        if l2.is_empty() {
+            return None;
+        }
+
+        let opts = &self.opt.fts_build_options;
+        if opts.l2_full_compact_dead_ratio <= 0.0 || opts.l2_full_compact_dead_bytes.0 == 0 {
+            return None;
+        }
+
+        let tracked_indexes: HashSet<(i64, i64)> = data
+            .fts_levels
+            .iter_tracked_indexes()
+            .flat_map(|(table_id, indexes)| {
+                indexes.iter().map(move |index_id| (*table_id, *index_id))
+            })
+            .collect();
+        if tracked_indexes.is_empty() {
+            return None;
+        }
+
+        let mut best: Option<(f64, Vec<u8>)> = None;
+
+        for (lp_key, files) in l2 {
+            let mut total_size = 0u64;
+            let mut est_dead_bytes = 0u64;
+            let mut has_tracked = false;
+
+            for file in files {
+                let table_index = (file.props().get_table_id(), file.props().get_index_id());
+                if !tracked_indexes.contains(&table_index) {
+                    continue;
+                }
+                has_tracked = true;
+
+                let file_size = file.file().size();
+                total_size = total_size.saturating_add(file_size);
+
+                let pk_total = file.props().get_pk_total();
+                if pk_total == 0 {
+                    continue;
+                }
+                let pk_live_unique = file.props().get_pk_live_unique();
+                let dead_versions = pk_total.saturating_sub(pk_live_unique);
+                let dead_ratio = dead_versions as f64 / pk_total as f64;
+                est_dead_bytes =
+                    est_dead_bytes.saturating_add((file_size as f64 * dead_ratio) as u64);
+            }
+
+            if !has_tracked || total_size == 0 {
+                continue;
+            }
+            if est_dead_bytes < opts.l2_full_compact_dead_bytes.0 {
+                continue;
+            }
+
+            let dead_ratio = est_dead_bytes as f64 / total_size as f64;
+            if dead_ratio < opts.l2_full_compact_dead_ratio {
+                continue;
+            }
+
+            // Keep the score close to intra-L2 compaction, but slightly lower
+            // than FtsCompactL0. Clamp to keep the score stable.
+            let score = 1.75 + dead_ratio.min(1.0) * 0.1;
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_lp_key)) => {
+                    score > *best_score || (score == *best_score && lp_key < best_lp_key)
+                }
+            };
+            if replace {
+                best = Some((score, lp_key.clone()));
+            }
+        }
+
+        best.map(|(score, lp_key)| CompactionPriority::FtsFullCompactL2 { score, lp_key })
     }
 
     fn get_fts_cleanup_priority(&self, data: &ShardData) -> Option<CompactionPriority> {

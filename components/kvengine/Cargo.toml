@@ -102,6 +102,7 @@ slog-term = "2.4"
 stable_deref_trait = "1.2.0"
 tantivy = "0.22.1"
 tempfile = "3.0"
+tencentcloud = { workspace = true }
 thiserror = "1.0"
 tidb_query_common = { path = "../tidb_query_common", default-features = false }
 tidb_query_datatype = { path = "../tidb_query_datatype", default-features = false }
