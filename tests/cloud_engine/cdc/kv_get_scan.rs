@@ -60,8 +60,14 @@ fn test_replication_worker_kv_get_and_scan() {
     let prefix_len = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID).len();
     let inner_key = |full: Vec<u8>| full[prefix_len..].to_vec();
 
+    // Split inside the table range to ensure `kv_scan` would cross regions if
+    // it treats empty `end_key` as keyspace-wide.
+    let split_key_full = full_key(2);
+    client.split(&split_key_full);
+    cluster.wait_region_replicated(&split_key_full, 3);
+
     client.put_kv(
-        0..3,
+        0..6,
         |i| full_key(i as u32),
         |i| format!("v{i:08}").into_bytes(),
     );
@@ -115,21 +121,23 @@ fn test_replication_worker_kv_get_and_scan() {
         .connect(&worker_conf.replication_worker.grpc_addr);
     let tikv = TikvClient::new(channel);
 
-    let mut ctx = Context::default();
-    ctx.set_api_version(ApiVersion::V2);
-    ctx.set_keyspace_id(KEYSPACE_ID);
-    let region = pd_client
+    let mut ctx_left = Context::default();
+    ctx_left.set_api_version(ApiVersion::V2);
+    ctx_left.set_keyspace_id(KEYSPACE_ID);
+    let left_region = pd_client
         .get_region(&encode_bytes(&full_key(0)))
         .expect("get region from pd");
-    ctx.set_region_id(region.get_id());
-    ctx.mut_region_epoch()
-        .set_version(region.get_region_epoch().get_version());
-    ctx.mut_region_epoch()
-        .set_conf_ver(region.get_region_epoch().get_conf_ver());
+    ctx_left.set_region_id(left_region.get_id());
+    ctx_left
+        .mut_region_epoch()
+        .set_version(left_region.get_region_epoch().get_version());
+    ctx_left
+        .mut_region_epoch()
+        .set_conf_ver(left_region.get_region_epoch().get_conf_ver());
 
     // kv_get should read from upstream and not require local shards.
     let mut get_req = GetRequest::default();
-    get_req.set_context(ctx.clone());
+    get_req.set_context(ctx_left.clone());
     get_req.set_key(inner_key(full_key(0)));
     get_req.set_version(committed_read_ts);
     let get_resp = tikv.kv_get(&get_req).unwrap();
@@ -143,9 +151,9 @@ fn test_replication_worker_kv_get_and_scan() {
 
     // kv_scan should trim the keyspace prefix in returned keys.
     let scan_start_full = make_row_key(KEYSPACE_ID, TABLE_ID, &[]);
-    let scan_end_full = make_row_key(KEYSPACE_ID, TABLE_ID + 1, &[]);
+    let scan_end_full = split_key_full;
     let mut scan_req = ScanRequest::default();
-    scan_req.set_context(ctx.clone());
+    scan_req.set_context(ctx_left.clone());
     scan_req.set_start_key(inner_key(scan_start_full));
     scan_req.set_end_key(inner_key(scan_end_full));
     scan_req.set_limit(10);
@@ -164,7 +172,7 @@ fn test_replication_worker_kv_get_and_scan() {
     );
 
     let pairs = scan_resp.get_pairs();
-    assert_eq!(pairs.len(), 3, "pairs: {:?}", pairs);
+    assert_eq!(pairs.len(), 2, "pairs: {:?}", pairs);
     for (i, pair) in pairs.iter().enumerate() {
         assert_eq!(pair.get_key(), inner_key(full_key(i as u32)));
         assert_eq!(pair.get_value(), format!("v{i:08}").as_bytes());
@@ -180,7 +188,7 @@ fn test_replication_worker_kv_get_and_scan() {
         scan_key_only_resp.get_region_error()
     );
     let pairs = scan_key_only_resp.get_pairs();
-    assert_eq!(pairs.len(), 3, "pairs: {:?}", pairs);
+    assert_eq!(pairs.len(), 2, "pairs: {:?}", pairs);
     for (i, pair) in pairs.iter().enumerate() {
         assert_eq!(pair.get_key(), inner_key(full_key(i as u32)));
         assert!(
@@ -188,6 +196,32 @@ fn test_replication_worker_kv_get_and_scan() {
             "value unexpectedly non-empty: {:?}",
             pair.get_value()
         );
+    }
+
+    // Empty `end_key` should mean "scan to this region's end", not "scan across
+    // regions".
+    let mut scan_empty_end_req = ScanRequest::default();
+    scan_empty_end_req.set_context(ctx_left.clone());
+    scan_empty_end_req.set_start_key(inner_key(make_row_key(KEYSPACE_ID, TABLE_ID, &[])));
+    scan_empty_end_req.set_limit(100);
+    scan_empty_end_req.set_version(committed_read_ts);
+    let scan_empty_end_resp = tikv.kv_scan(&scan_empty_end_req).unwrap();
+    assert!(
+        !scan_empty_end_resp.has_region_error(),
+        "region_error: {:?}",
+        scan_empty_end_resp.get_region_error()
+    );
+    assert!(
+        scan_empty_end_resp.get_error().get_retryable().is_empty()
+            && scan_empty_end_resp.get_error().get_abort().is_empty(),
+        "scan key error: {:?}",
+        scan_empty_end_resp.get_error()
+    );
+    let pairs = scan_empty_end_resp.get_pairs();
+    assert_eq!(pairs.len(), 2, "pairs: {:?}", pairs);
+    for (i, pair) in pairs.iter().enumerate() {
+        assert_eq!(pair.get_key(), inner_key(full_key(i as u32)));
+        assert_eq!(pair.get_value(), format!("v{i:08}").as_bytes());
     }
 
     // Create an expired lock (prewrite without commit) on upstream and ensure
@@ -201,7 +235,10 @@ fn test_replication_worker_kv_get_and_scan() {
     let locked_start_ts = client.get_ts();
     client
         .prewrite_and_commit(
-            vec![put_mutation(locked_full_key, b"locked_value".to_vec())],
+            vec![put_mutation(
+                locked_full_key.clone(),
+                b"locked_value".to_vec(),
+            )],
             MutateOptions {
                 start_ts: Some(locked_start_ts),
                 commit_action: CommitAction::NoCommit,
@@ -214,8 +251,22 @@ fn test_replication_worker_kv_get_and_scan() {
     std::thread::sleep(Duration::from_millis(20));
     let locked_read_ts = client.get_ts().into_inner();
 
+    let mut ctx_right = Context::default();
+    ctx_right.set_api_version(ApiVersion::V2);
+    ctx_right.set_keyspace_id(KEYSPACE_ID);
+    let right_region = pd_client
+        .get_region(&encode_bytes(&locked_full_key))
+        .expect("get region from pd");
+    ctx_right.set_region_id(right_region.get_id());
+    ctx_right
+        .mut_region_epoch()
+        .set_version(right_region.get_region_epoch().get_version());
+    ctx_right
+        .mut_region_epoch()
+        .set_conf_ver(right_region.get_region_epoch().get_conf_ver());
+
     let mut locked_get_req = GetRequest::default();
-    locked_get_req.set_context(ctx.clone());
+    locked_get_req.set_context(ctx_right.clone());
     locked_get_req.set_key(locked_inner_key.clone());
     locked_get_req.set_version(locked_read_ts);
     let start = Instant::now();
@@ -246,7 +297,7 @@ fn test_replication_worker_kv_get_and_scan() {
     let mut locked_end_key = locked_inner_key.clone();
     locked_end_key.push(0);
     let mut locked_scan_req = ScanRequest::default();
-    locked_scan_req.set_context(ctx);
+    locked_scan_req.set_context(ctx_right);
     locked_scan_req.set_start_key(locked_inner_key);
     locked_scan_req.set_end_key(locked_end_key);
     locked_scan_req.set_limit(10);

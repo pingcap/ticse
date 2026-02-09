@@ -7558,7 +7558,6 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "prost 0.12.1",
  "protobuf",
  "raft",
  "raftstore",

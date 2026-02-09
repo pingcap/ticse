@@ -59,7 +59,7 @@ use tikv_client::{
     TransactionClient as TxnClient, TransactionOptions, backoff::OPTIMISTIC_BACKOFF,
     transaction::ProtoLockInfo as TxnLockInfo,
 };
-use tikv_util::{box_err, box_try, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{box_err, box_try, codec, config::ReadableDuration, debug, error, info, warn};
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::ReplicationWorker;
@@ -426,6 +426,14 @@ impl ReplicationService {
         ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default()
     }
 
+    fn decode_encoded_key(encoded: &[u8]) -> Result<Vec<u8>> {
+        if encoded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slice = encoded;
+        Ok(box_try!(codec::bytes::decode_bytes(&mut slice, false)))
+    }
+
     fn append_keyspace_for_txn_key(keyspace_id: u32, key: &[u8]) -> Vec<u8> {
         let mut encoded = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         encoded.extend_from_slice(key);
@@ -438,20 +446,6 @@ impl ReplicationService {
         } else {
             Some(Self::append_keyspace_for_txn_key(keyspace_id, req_key).into())
         }
-    }
-
-    fn append_keyspace_for_txn_scan_range(
-        keyspace_id: u32,
-        start_key: &[u8],
-        end_key: &[u8],
-    ) -> (Vec<u8>, Vec<u8>) {
-        let appended_start = Self::append_keyspace_for_txn_key(keyspace_id, start_key);
-        let appended_end = if end_key.is_empty() {
-            ApiV2::get_keyspace_end_by_id(keyspace_id)
-        } else {
-            Self::append_keyspace_for_txn_key(keyspace_id, end_key)
-        };
-        (appended_start, appended_end)
     }
 
     fn trim_keyspace_prefix(keyspace_id: u32, key: Vec<u8>) -> Result<Vec<u8>> {
@@ -540,27 +534,33 @@ impl ReplicationService {
         txn_client: Arc<TxnClient>,
         req: ScanRequest,
     ) -> Result<ScanResponse> {
+        const MAX_CAPACITY: u32 = 65536;
         let region_id = req.get_context().get_region_id();
         tikv_util::set_current_region(region_id);
 
         let mut resp = ScanResponse::default();
-        let keyspace_id = match Self::validate_region_ctx(&region_info_accessor, req.get_context())
-        {
-            Ok(info) => Self::get_region_keyspace_id(&info.region),
-            Err(region_err) => {
-                resp.set_region_error(region_err);
-                return Ok(resp);
-            }
+        let (keyspace_id, region_end_key) =
+            match Self::validate_region_ctx(&region_info_accessor, req.get_context()) {
+                Ok(info) => (
+                    Self::get_region_keyspace_id(&info.region),
+                    Self::decode_encoded_key(info.region.get_end_key())?,
+                ),
+                Err(region_err) => {
+                    resp.set_region_error(region_err);
+                    return Ok(resp);
+                }
+            };
+        let appended_start = Self::append_keyspace_for_txn_key(keyspace_id, req.get_start_key());
+        // Keep kv_scan region-scoped: for empty `end_key`, use the region end key.
+        let appended_end = if req.get_end_key().is_empty() {
+            region_end_key
+        } else {
+            Self::append_keyspace_for_txn_key(keyspace_id, req.get_end_key())
         };
-        let (appended_start, appended_end) = Self::append_keyspace_for_txn_scan_range(
-            keyspace_id,
-            req.get_start_key(),
-            req.get_end_key(),
-        );
         let ts = TxnTimestamp::from_version(req.get_version());
         let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
 
-        let mut kv_pairs = Vec::with_capacity(req.get_limit() as usize);
+        let mut kv_pairs = Vec::with_capacity(req.get_limit().min(MAX_CAPACITY) as usize);
         if req.get_key_only() {
             let keys = match snapshot
                 .scan_keys(appended_start..appended_end, req.get_limit())
@@ -1108,18 +1108,6 @@ mod tests {
             ReplicationService::append_keyspace_for_txn_key(keyspace_id, &key),
             expected
         );
-    }
-
-    #[test]
-    fn test_append_keyspace_for_txn_scan_range() {
-        let keyspace_id = 1;
-        let (start, end) =
-            ReplicationService::append_keyspace_for_txn_scan_range(keyspace_id, b"t0001", b"");
-
-        let mut expected_start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        expected_start.extend_from_slice(b"t0001");
-        assert_eq!(start, expected_start);
-        assert_eq!(end, ApiV2::get_keyspace_end_by_id(keyspace_id));
     }
 
     #[test]

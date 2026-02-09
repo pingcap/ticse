@@ -427,9 +427,22 @@
   include keyspace prefixes.
 - It generates upstream keys/ranges with keyspace prefixes and strips keyspace
   prefixes for reply keys.
-- It does not resolve locks; lock errors are surfaced to callers as-is.
-- This is a deliberate simplification because replication_worker is not a full
-  transactional read path.
+- For `kv_scan`, an empty `end_key` means "scan to the validated region end"
+  (not "scan to the keyspace end") to preserve region-scoped semantics.
+- **Consistency caveat:** these read RPCs query upstream state at the requested
+  `version`. They are not tied to merged_engine materialization progress or the
+  CDC resolved-ts flow. Callers must not assume the results are consistent with
+  the CDC event stream unless they ensure the read ts is not ahead of the
+  worker's replication progress.
+- Lock handling is delegated to `tikv-client` snapshot reads (which may resolve
+  locks and retry internally). If the client fails to resolve locks, the error
+  is translated into a retryable `KeyError` instead of being returned in
+  structured form.
+- For TiCDC compatibility, upstream errors are mapped into retry-oriented
+  responses:
+  - Upstream region errors are converted into `region_error` (message-only).
+  - Upstream key/lock errors are converted into `KeyError.retryable`
+    (string-only).
 
 ## Backpressure and resource control
 - CDC channels are memory-quotad to prevent unbounded buffering.
