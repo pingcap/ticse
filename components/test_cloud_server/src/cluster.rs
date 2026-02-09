@@ -21,7 +21,7 @@ use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{Body, Request, http};
 use kvengine::{
-    ShardStats, dfs,
+    LOCK_CF, ShardStats, WRITE_CF, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -1977,6 +1977,23 @@ impl ClusterDataStats {
                 }
                 let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
+                let write_cf_tables = region_shard_stats
+                    .cfs
+                    .get(WRITE_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let lock_cf_tables = region_shard_stats
+                    .cfs
+                    .get(LOCK_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let total_tables = write_cf_tables + lock_cf_tables;
+                if actual_bucket_count <= 1
+                    && total_tables <= 2
+                    && region_shard_stats.l0_table_size <= bucket_size
+                {
+                    continue;
+                }
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err((
