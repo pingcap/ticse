@@ -356,9 +356,6 @@ impl RaftBatchSystem {
             });
             rwb.truncate_raft_log(peer_id, region_id, keyspace_id, TRUNCATE_ALL_INDEX);
         }
-        rfengine
-            .write(rwb)
-            .expect("persist clear tombstone peers failed");
     }
 }
 
