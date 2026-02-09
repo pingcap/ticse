@@ -1254,11 +1254,13 @@ impl ReplicationWorker {
                 continue;
             }
 
-            let safe_target_ts = region_progress.update_safe_target_ts(tag, self.last_update_ts);
+            let safe_target_ts = region_progress
+                .update_safe_target_ts(tag, self.last_update_ts)
+                .min(self.last_update_ts);
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
-                .and_then(|r| r.resolve(self.last_update_ts.min(safe_target_ts)))
+                .and_then(|r| r.resolve(safe_target_ts))
             else {
                 stats.record_unresolved_region(region_id);
                 continue;
@@ -1278,7 +1280,9 @@ impl ReplicationWorker {
                             .or_default()
                             .push(region_id);
                         req_info.resolved_ts = ts;
-                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                    } else if let Some(init_id) =
+                        req_info.state.can_resume_by_safe_target_ts(safe_target_ts)
+                    {
                         resume_reqs.push((*req_key, init_id));
                     }
                 }

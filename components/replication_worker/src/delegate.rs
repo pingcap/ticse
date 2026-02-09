@@ -227,10 +227,10 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn can_resume_by_resolved_ts(&self, resolved_ts: TimeStamp) -> Option<InitId> {
+    pub(crate) fn can_resume_by_safe_target_ts(&self, safe_target_ts: TimeStamp) -> Option<InitId> {
         match self {
             RequestState::Blocked { request, init_id } => {
-                (request.checkpoint_ts <= resolved_ts.into_inner()).then_some(*init_id)
+                (request.checkpoint_ts <= safe_target_ts.into_inner()).then_some(*init_id)
             }
             _ => None,
         }
