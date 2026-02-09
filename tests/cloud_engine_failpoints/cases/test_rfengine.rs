@@ -30,7 +30,10 @@ fn test_double_writer_returns_error_when_both_unhealthy() {
     // T3: Write should return error, not hang.
     let mut wb = rfengine::WriteBatch::new();
     wb.set_state(1, 2, b"key2", b"val2");
-    assert!(engine.write(wb).is_err());
+    #[allow(clippy::assertions_on_result_states)]
+    {
+        assert!(engine.write(wb).is_err());
+    }
 
     fail::remove("rfengine::double_writer_force_unhealthy");
 }
