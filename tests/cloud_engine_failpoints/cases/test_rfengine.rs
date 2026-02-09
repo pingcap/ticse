@@ -115,15 +115,16 @@ fn test_rfengine_recover_from_unhealthy() {
 //    `compact_before_sync_dir` failpoint. This simulates a transient storage
 //    fault that causes `sync_dir` to fail.
 // 2) After MANIFEST is persisted (`compact_after_manifest_persist`), delete the
-//    target peer's `.rlog` file. This step depends on whether the error was caught:
-//    - Bug case (error ignored): sync_dir fails but compaction continues, MANIFEST
-//      is persisted. Deleting the rlog simulates post-crash state (MANIFEST durable,
-//      rlog filename missing). Restart will panic.
+//    target peer's `.rlog` file. This step depends on whether the error was
+//    caught:
+//    - Bug case (error ignored): sync_dir fails but compaction continues,
+//      MANIFEST is persisted. Deleting the rlog simulates post-crash state
+//      (MANIFEST durable, rlog filename missing). Restart will panic.
 //    - Fixed case (error propagated): compaction fails early, MANIFEST is never
-//      written. Deleting rlog has no effect because there's no MANIFEST referencing
-//      the missing file. Restart succeeds.
-// 3) Restart the target node. If sync_dir error was ignored (bug), recovery panics.
-//    If error was propagated (fix), recovery succeeds.
+//      written. Deleting rlog has no effect because there's no MANIFEST
+//      referencing the missing file. Restart succeeds.
+// 3) Restart the target node. If sync_dir error was ignored (bug), recovery
+//    panics. If error was propagated (fix), recovery succeeds.
 //
 // Scope note:
 // - We cannot deterministically force OS power-loss/page-cache loss in a
@@ -168,7 +169,8 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     })
     .unwrap();
 
-    // Step 2: compact_after_manifest_persist - delete rlog only if error was injected
+    // Step 2: compact_after_manifest_persist - delete rlog only if error was
+    // injected
     let injected_flag = sync_dir_error_injected.clone();
     let rfengine_dir = target_rfengine_dir.clone();
     let peer_prefix = target_peer_prefix.clone();
