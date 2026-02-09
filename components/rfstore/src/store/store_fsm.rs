@@ -1404,6 +1404,22 @@ impl<'a> StoreMsgHandler<'a> {
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
                     self.ctx.remove_dependent(region_id, new_region_id);
+                    if peer_id_changed {
+                        // Remove the stale peer created by `preprocess_pending_splits`.
+                        // The scene happens when the split admin request applied after the peer has
+                        // been created by add peer.
+                        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319
+                        info!("{} remove stale peer created by split", tag;
+                            "stale_peer_id" => new_peer_id, "current_peer_id" => peer_fsm.peer_id());
+                        self.ctx.raft_wb.clear_peer(new_peer_id);
+                        write_peer_state(
+                            &mut self.ctx.raft_wb,
+                            new_peer_id,
+                            peer_fsm.peer.region(),
+                            PeerState::Tombstone,
+                            None,
+                        );
+                    }
                     continue;
                 }
             } else if load_last_peer_state(&self.ctx.global.engines.raft, new_peer_id)
