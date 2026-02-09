@@ -1218,7 +1218,7 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
-        let full_source_key = format!("{}/{}", self.bucket, source_key);
+        let full_source_key = format!("/{}/{}", self.bucket, source_key);
         self.raw_copy_object(
             &full_source_key,
             target_key,
