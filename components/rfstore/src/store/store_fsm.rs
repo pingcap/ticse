@@ -166,7 +166,9 @@ impl RaftBatchSystem {
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
         };
-        let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
+        let mut store_meta_guard = store_meta.lock().unwrap();
+        let mut region_peers = self.load_peers(&ctx, &mut store_meta_guard)?;
+        drop(store_meta_guard);
         let readers = store_meta.lock().unwrap().readers.clone();
         let readers = readers.pin();
         for peer_fsm in &region_peers {
@@ -418,6 +420,7 @@ impl StoreMeta {
             region_map: Default::default(),
             cop_host: None,
             readers: Arc::new(papaya::HashMap::new()),
+            region_read_progress: RegionReadProgressRegistry::new(),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
             black_list: None,
         }
@@ -432,10 +435,10 @@ impl StoreMeta {
     ) {
         let region_id = region.get_id();
         self.region_map.put(region.clone());
-        let mut reader = ReadDelegate::from_peer(peer);
+        let mut reader = ReadDelegate::from_peer(peer).as_ref().clone_for_update();
         peer.set_region(self.cop_host.as_ref().unwrap(), &mut reader, region, reason);
         let readers = self.readers.pin();
-        readers.insert(region_id, reader);
+        readers.insert(region_id, Arc::new(reader));
     }
 
     pub(crate) fn destroy_region(&mut self, region: &Region, merged_target: Option<&Region>) {
@@ -675,7 +678,7 @@ pub(crate) enum WorkerType {
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
-    pub(crate) store_meta: Arc<Mutex<StoreMeta>>,,
+    pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) idle_regions: HashSet<u64>,
     pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
@@ -906,9 +909,9 @@ impl<'a> StoreMsgHandler<'a> {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
             }
-            StoreMsg::PrepareMerge { region_id, req } => {
+            StoreMsg::PrepareMerge { region_id, req, callback } => {
                 tikv_util::set_current_region_thread_local(region_id);
-                self.on_prepare_merge_request(region_id, req);
+                self.on_prepare_merge_request(region_id, req, callback);
             }
             StoreMsg::CheckMerge(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -1741,8 +1744,11 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         // Destroy read delegates.
-        self.ctx.store_meta.lock()
-            .unwrap().destroy_region(peer_fsm.peer.region());
+        self.ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .destroy_region(peer_fsm.peer.region(), merged_target.as_ref());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -1783,8 +1789,10 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        let mut store_meta = self.ctx.store_meta.lock().unwrap();
-        peer_fsm.peer.handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+        {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
+            peer_fsm.peer.handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+        }
         self.maybe_apply(region_id)
     }
 
@@ -1812,7 +1820,14 @@ impl<'a> StoreMsgHandler<'a> {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     ) {
-        let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
+        let region_opt = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .cloned();
         callback(region_opt);
     }
 
@@ -1919,7 +1934,7 @@ impl<'a> StoreMsgHandler<'a> {
         self.on_destroy_peer(region_id, merged_target);
     }
 
-    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
+    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest, cb: Callback) {
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => return,
@@ -1928,7 +1943,7 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, Callback::None, Some(&mut *store_meta));
+        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {

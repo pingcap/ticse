@@ -35,6 +35,7 @@ pub enum ReadProgress {
     AppliedIndexTerm(u64),
     LeaderLease(RemoteLease),
     RegionBuckets(Arc<BucketMeta>),
+    Region(Arc<metapb::Region>),
 }
 
 impl ReadProgress {
@@ -52,6 +53,10 @@ impl ReadProgress {
 
     pub fn region_buckets(bucket_meta: Arc<BucketMeta>) -> ReadProgress {
         ReadProgress::RegionBuckets(bucket_meta)
+    }
+
+    pub fn region(region: metapb::Region) -> ReadProgress {
+        ReadProgress::Region(Arc::new(region))
     }
 }
 
@@ -200,6 +205,9 @@ impl ReadDelegate {
             ReadProgress::RegionBuckets(bucket_meta) => {
                 self.bucket_meta = Some(bucket_meta);
             }
+            ReadProgress::Region(region) => {
+                self.region = region;
+            }
         }
     }
 
@@ -254,7 +262,11 @@ impl ReadExecutor for LocalReader {
                     .get_delegate(region_id)
                     .map(|d| d.txn_extra_op.load())
                     .unwrap_or(TxnExtraOp::Noop);
-                let mut snapshot = RegionSnapshot::from_snapshot(snap, None, self.kv_engine.get_value_cache(),);
+                let mut snapshot = RegionSnapshot::from_snapshot(
+                    snap,
+                    self.kv_engine.get_value_cache(),
+                    None,
+                );
                 snapshot.txn_extra_op = extra_op;
                 return Ok(snapshot);
             }

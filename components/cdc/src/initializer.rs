@@ -9,7 +9,6 @@ use std::{
 };
 
 use crossbeam::atomic::AtomicCell;
-use engine_rocks::{ReadPerfContext, ReadPerfInstant};
 use fail::fail_point;
 use kvengine::{
     SnapAccess, TableRef, WRITE_CF,
@@ -56,8 +55,6 @@ pub(crate) struct ScanStat {
     emit: usize,
     // Bytes from the device, `None` if not possible to get it.
     disk_read: Option<usize>,
-    // Perf delta for RocksDB.
-    perf_delta: ReadPerfContext,
 }
 
 pub(crate) struct Initializer {
@@ -345,7 +342,7 @@ impl Initializer {
 
     // It's extracted from `Initializer::scan_batch` to avoid becoming an
     // asynchronous block, so that we can limit scan speed based on the thread
-    // disk I/O or RocksDB block read bytes.
+    // disk I/O.
     fn do_scan(
         &self,
         scanner: &mut CloudDeltaScanner,
@@ -354,7 +351,6 @@ impl Initializer {
         // This code block shouldn't be switched to other threads.
         let mut total_bytes = 0;
         let mut total_size = 0;
-        let perf_instant = ReadPerfInstant::new();
         let inspector = self_thread_inspector().ok();
         let old_io_stat = inspector.as_ref().and_then(|x| x.io_stat().unwrap_or(None));
         while total_bytes <= self.max_scan_batch_bytes && total_size < self.max_scan_batch_size {
@@ -377,12 +373,10 @@ impl Initializer {
             (Some(s1), Some(s2)) => Some((s2.read - s1.read) as usize),
             _ => None,
         };
-        let perf_delta = perf_instant.delta();
         let emit = total_bytes;
         Ok(ScanStat {
             emit,
             disk_read,
-            perf_delta,
         })
     }
 
@@ -394,13 +388,10 @@ impl Initializer {
         let mut entries = Vec::with_capacity(self.max_scan_batch_size);
         let delta = self.do_scan(scanner, &mut entries)?;
         scan_stat.emit += delta.emit;
-        scan_stat.perf_delta += delta.perf_delta;
         if let Some(disk_read) = delta.disk_read {
             *scan_stat.disk_read.get_or_insert(0) += disk_read;
         }
 
-        TLS_CDC_PERF_STATS.with(|x| *x.borrow_mut() += delta.perf_delta);
-        tls_flush_perf_stats();
         if let Some(bytes) = delta.disk_read {
             CDC_SCAN_DISK_READ_BYTES.inc_by(bytes as _);
             self.scan_speed_limiter.consume(bytes).await;
@@ -508,41 +499,41 @@ impl Initializer {
             InnerKey::from_outer_end_key(&end),
             false,
         );
-        let (mut total_count, mut filtered_count, mut tables) = (0, 0, 0);
+        let (mut total_bytes, mut filtered_bytes, mut tables) = (0u64, 0u64, 0u64);
         snap.iter_tables(WRITE_CF, |tbl| {
             tables += 1;
             match tbl {
                 TableRef::Memtable(m) => {
-                    let count = m.get_cf(WRITE_CF).get_skl().entries();
+                    let size = m.get_cf(WRITE_CF).size() as u64;
                     if m.data_max_ts() < hint_min_ts || !m.has_data_in_bound(range) {
-                        filtered_count += count;
+                        filtered_bytes += size;
                     }
-                    total_count += count;
+                    total_bytes += size;
                 }
                 TableRef::L0(l) => {
                     if let Some(tbl) = l.get_cf(WRITE_CF) {
                         if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
-                            filtered_count += tbl.entries as usize;
+                            filtered_bytes += tbl.kv_size;
                         }
-                        total_count += tbl.entries as usize;
+                        total_bytes += tbl.kv_size;
                     }
                 }
                 TableRef::SsTable(tbl) => {
                     if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
-                        filtered_count += tbl.entries as usize;
+                        filtered_bytes += tbl.kv_size;
                     }
-                    total_count += tbl.entries as usize;
+                    total_bytes += tbl.kv_size;
                 }
             }
         });
 
-        let valid_count = total_count - filtered_count;
-        let use_ts_filter = valid_count as f64 <= total_count as f64 * self.ts_filter_ratio;
+        let valid_bytes = total_bytes.saturating_sub(filtered_bytes);
+        let use_ts_filter = valid_bytes as f64 <= total_bytes as f64 * self.ts_filter_ratio;
         info!("cdc incremental scan uses ts filter: {}", use_ts_filter;
             "region_id" => self.region_id,
             "hint_min_ts" => hint_min_ts,
-            "mvcc_versions" => total_count,
-            "filtered_versions" => filtered_count,
+            "mvcc_bytes" => total_bytes,
+            "filtered_bytes" => filtered_bytes,
             "tables" => tables);
         use_ts_filter
     }

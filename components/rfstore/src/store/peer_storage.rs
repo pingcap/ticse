@@ -936,6 +936,15 @@ pub fn load_last_peer_state(raft: &rfengine::RfEngine, peer_id: u64) -> Option<R
         })
 }
 
+pub fn load_apply_state(kv_engine: &kvengine::Engine, region_id: u64) -> RaftApplyState {
+    if let Some(shard) = kv_engine.get_shard(region_id) {
+        let mut term_bin = shard.get_property(TERM_KEY).unwrap();
+        let applied_index = shard.get_write_sequence();
+        return RaftApplyState::new(applied_index, term_bin.get_u64_le());
+    }
+    RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM)
+}
+
 pub fn load_raft_truncated_state(
     raft: &rfengine::RfEngine,
     peer_id: u64,

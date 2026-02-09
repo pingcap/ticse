@@ -1401,7 +1401,13 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
 
     pub fn build(mut self) -> ServerCluster {
         let pd = self.build_pd();
-        ServerCluster::new_opt(self.nodes, self.update_conf, pd, self.memory_capacity_ratio)
+        ServerCluster::new_opt(
+            self.nodes,
+            self.update_conf,
+            pd,
+            self.memory_capacity_ratio,
+            None,
+        )
     }
 
     pub fn build_ext(mut self) -> ServerClusterExt {

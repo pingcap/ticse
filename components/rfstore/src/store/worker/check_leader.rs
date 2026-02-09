@@ -128,7 +128,6 @@ impl Runnable for Runner {
 #[cfg(test)]
 #[cfg(NO_NEXT_GEN_COMPATIBLE)]
 mod tests {
-    use engine_test::kv::KvTestEngine;
     use keys::enc_end_key;
     use kvproto::metapb::Region;
 

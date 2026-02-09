@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use collections::HashMap;
 use fail::fail_point;
+use kvengine::Engine;
 use kvproto::metapb::Region;
 use raft::StateRole;
 use raftstore::{Error as RaftStoreError, coprocessor::*};
@@ -25,6 +26,7 @@ use crate::{
 pub struct CdcObserver {
     sched: Scheduler<Task>,
     memory_quota: Arc<MemoryQuota>,
+    engine: Engine,
     // A shared registry for managing observed regions.
     // TODO: it may become a bottleneck, find a better way to manage the registry.
     observe_regions: Arc<RwLock<HashMap<u64, ObserveId>>>,
@@ -35,15 +37,20 @@ impl CdcObserver {
     ///
     /// Events are strong ordered, so `sched` must be implemented as
     /// a FIFO queue.
-    pub fn new(sched: Scheduler<Task>, memory_quota: Arc<MemoryQuota>) -> CdcObserver {
+    pub fn new(
+        sched: Scheduler<Task>,
+        memory_quota: Arc<MemoryQuota>,
+        engine: Engine,
+    ) -> CdcObserver {
         CdcObserver {
             sched,
             memory_quota,
+            engine,
             observe_regions: Arc::default(),
         }
     }
 
-    pub fn register_to(&self, coprocessor_host: &mut CoprocessorHost<kvengine::Engine>) {
+    pub fn register_to(&self, coprocessor_host: &mut CoprocessorHost) {
         // use 0 as the priority of the cmd observer. CDC should have a higher priority
         // than the `resolved-ts`'s cmd observer
         coprocessor_host
@@ -94,14 +101,13 @@ impl CdcObserver {
 
 impl Coprocessor for CdcObserver {}
 
-impl CmdObserver<kvengine::Engine> for CdcObserver {
+impl CmdObserver for CdcObserver {
     // `CdcObserver::on_flush_applied_cmd_batch` should only invoke if `cmd_batches`
     // is not empty
     fn on_flush_applied_cmd_batch(
         &self,
         max_level: ObserveLevel,
         cmd_batches: &mut Vec<CmdBatch>,
-        engine: &kvengine::Engine,
     ) {
         assert!(!cmd_batches.is_empty());
         fail_point!("before_cdc_flush_apply");
@@ -121,7 +127,7 @@ impl CmdObserver<kvengine::Engine> for CdcObserver {
         // TODO: support comd batch for multiple regions.
         assert!(cmd_batches.iter().all(|b| b.region_id == region_id));
         // Create a snapshot here for preventing the old value was GC-ed.
-        let snapshot = engine.get_shard(region_id).unwrap().new_snap_access();
+        let snapshot = self.engine.get_shard(region_id).unwrap().new_snap_access();
         let get_old_value = move |key,
                                   query_ts,
                                   old_value_cache: &mut OldValueCache,
@@ -221,22 +227,21 @@ mod tests {
     fn test_register_and_deregister() {
         let (scheduler, mut rx) = tikv_util::worker::dummy_scheduler();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
-        let observer = CdcObserver::new(scheduler, memory_quota.clone());
+        let (engine, _) = new_test_engine_api_v2();
+        let observer = CdcObserver::new(scheduler, memory_quota.clone(), engine.engine.clone());
         let observe_info = CmdObserveInfo::from_handle(
             ObserveHandle::new(),
             ObserveHandle::new(),
             ObserveHandle::new(),
         );
-        let (engine, _) = new_test_engine_api_v2();
 
         let mut cb = CmdBatch::new(&observe_info, 1);
         cb.push(&observe_info, 1, Cmd::default());
         let size = cb.size();
-        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
+        <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine.engine,
         );
         assert_eq!(memory_quota.in_use(), size);
         match rx.recv_timeout(Duration::from_millis(10)).unwrap().unwrap() {
@@ -252,11 +257,10 @@ mod tests {
         observe_info.pitr_id.stop_observing();
         let mut cb = CmdBatch::new(&observe_info, 1);
         cb.push(&observe_info, 1, Cmd::default());
-        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
+        <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine.engine,
         );
         match rx.recv_timeout(Duration::from_millis(10)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -355,7 +359,9 @@ mod tests {
     fn test_txn_extra_dropped_since_exceed_memory_quota() {
         let memory_quota = Arc::new(MemoryQuota::new(10));
         let (task_sched, mut task_rx) = dummy_scheduler();
-        let observer = CdcObserver::new(task_sched.clone(), memory_quota.clone());
+        let (engine, _) = new_test_engine_api_v2();
+        let observer =
+            CdcObserver::new(task_sched.clone(), memory_quota.clone(), engine.engine.clone());
         let txn_extra_scheduler =
             CdcTxnExtraScheduler::new(task_sched.clone(), memory_quota.clone());
 
@@ -367,12 +373,10 @@ mod tests {
         let mut cb = CmdBatch::new(&observe_info, 1);
         cb.push(&observe_info, 1, Cmd::default());
 
-        let (engine, _) = new_test_engine_api_v2();
-        <CdcObserver as CmdObserver<kvengine::Engine>>::on_flush_applied_cmd_batch(
+        <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
             &observer,
             cb.level,
             &mut vec![cb],
-            &engine.engine,
         );
 
         txn_extra_scheduler.schedule(TxnExtra {

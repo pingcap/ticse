@@ -11,7 +11,6 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
-    u64,
 };
 
 use collections::HashSet;
@@ -1715,7 +1714,6 @@ impl LatencyInspector {
 mod tests {
     use std::thread;
 
-    use engine_test::kv::KvTestEngine;
     use kvproto::{
         metapb::{self, RegionEpoch},
         raft_cmdpb::AdminRequest,

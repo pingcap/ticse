@@ -844,7 +844,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let regions = resp.await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .check_leader
-                .default
                 .observe(begin_instant.saturating_elapsed().as_secs_f64());
             let mut resp = CheckLeaderResponse::default();
             resp.set_ts(ts);

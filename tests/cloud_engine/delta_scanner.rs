@@ -282,7 +282,7 @@ impl RecordingClient {
             assertion: Assertion::None,
         }];
         self.inner
-            .kv_prewrite_with_retry(
+            .kv_prewrite(
                 key.clone().into(),
                 None,
                 TxnMutations::from_normal(muts),
@@ -324,7 +324,6 @@ impl std::ops::DerefMut for RecordingClient {
 fn delta_scanner_multi_versions_same_key() {
     test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -372,7 +371,6 @@ fn delta_scanner_multi_versions_same_key() {
 fn delta_scanner_versions_and_lock_on_same_key() {
     test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -422,7 +420,6 @@ fn delta_scanner_versions_and_lock_on_same_key() {
 fn delta_scanner_mixed_keys_committed_and_uncommitted() {
     test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -475,7 +472,6 @@ fn delta_scanner_mixed_keys_committed_and_uncommitted() {
 #[test]
 fn delta_scanner_filtered_by_start_ts() {
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -541,7 +537,6 @@ fn delta_scanner_filtered_by_start_ts() {
 fn randomized_writes_and_verify(key_space: usize) {
     // Separate helper so we can run multiple sizes in a single test.
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -594,10 +589,10 @@ fn randomized_writes_and_verify(key_space: usize) {
     let mut min_key = None::<Vec<u8>>;
     let mut max_key = None::<Vec<u8>>;
     for k in &touched_keys {
-        if min_key.as_ref().map_or(true, |mk| k < mk) {
+        if min_key.as_ref().is_none_or(|mk| k < mk) {
             min_key = Some(k.clone());
         }
-        if max_key.as_ref().map_or(true, |mk| k > mk) {
+        if max_key.as_ref().is_none_or(|mk| k > mk) {
             max_key = Some(k.clone());
         }
     }

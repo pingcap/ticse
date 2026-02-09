@@ -65,6 +65,18 @@ use crate::{
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
 
+fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
+    for (cf, details) in statistics.details() {
+        for (stat, count) in details {
+            if count > 0 {
+                CDC_OLD_VALUE_SCAN_DETAILS
+                    .with_label_values(&[cf, tag, stat])
+                    .inc_by(count as u64);
+            }
+        }
+    }
+}
+
 pub enum Deregister {
     Conn(ConnId),
     Request {
@@ -1262,6 +1274,7 @@ pub mod tests {
 
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
+    use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
         cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
@@ -1347,6 +1360,7 @@ pub mod tests {
         #[allow(dead_code)]
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
+        kv_engine: TestEngine,
     }
 
     impl TestEndpointSuite {
@@ -1356,11 +1370,9 @@ pub mod tests {
         }
 
         fn add_local_reader(&self, region_id: u64) {
-            self.store_meta
-                .lock()
-                .unwrap()
-                .readers
-                .insert(region_id, ReadDelegate::mock(region_id));
+            let store_meta = self.store_meta.lock().unwrap();
+            let readers = store_meta.readers.pin();
+            readers.insert(region_id, Arc::new(ReadDelegate::mock(region_id)));
         }
     }
 
@@ -1414,6 +1426,7 @@ pub mod tests {
         );
 
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (kv_engine, _) = new_test_engine_api_v2();
         let ep = Endpoint::new(
             DEFAULT_CLUSTER_ID,
             cfg,
@@ -1422,7 +1435,7 @@ pub mod tests {
             pd_client,
             task_sched.clone(),
             cdc_handle.clone(),
-            CdcObserver::new(task_sched, memory_quota.clone()),
+            CdcObserver::new(task_sched, memory_quota.clone(), kv_engine.engine.clone()),
             Arc::new(StdMutex::new(store_meta)),
             ConcurrencyManager::new_for_test(1.into()),
             env,
@@ -1438,6 +1451,7 @@ pub mod tests {
             raft_rx,
             store_rx,
             leader_resolver: Some(leader_resolver),
+            kv_engine,
         }
     }
 

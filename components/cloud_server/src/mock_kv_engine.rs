@@ -93,6 +93,7 @@ impl Runnable for Runner {
                 let _ = sender.send(RegionSnapshot::from_snapshot(
                     self.engine.get_shard(1).unwrap().new_snap_access(),
                     None,
+                    None,
                 ));
             }
             Task::Pause(dur) => std::thread::sleep(dur),
@@ -194,7 +195,7 @@ impl Engine for TestKvEngine {
 
         let mut res = Some(res);
         stream::poll_fn(move |cx| {
-            if res.as_ref().map_or(false, |r| r.is_err()) {
+            if res.as_ref().is_some_and(|r| r.is_err()) {
                 return Poll::Ready(res.take().map(WriteEvent::Finished));
             }
             // If it's none, it means an error is returned, it should not be polled again.

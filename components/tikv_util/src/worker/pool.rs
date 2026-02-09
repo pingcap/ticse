@@ -207,6 +207,17 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
         worker.lazy_build(name)
     }
 
+    pub fn new_with_pending_capacity<S: Into<String>>(
+        name: S,
+        pending_capacity: usize,
+    ) -> LazyWorker<T> {
+        let name = name.into();
+        let worker = Builder::new(name.clone())
+            .pending_capacity(pending_capacity)
+            .create();
+        worker.lazy_build(name)
+    }
+
     pub fn start<R: 'static + Runnable<Task = T>>(&mut self, runner: R) -> bool {
         let no_timeout_runner = NoTimeoutRunnableWrapper(runner);
         self.start_with_timer(no_timeout_runner)

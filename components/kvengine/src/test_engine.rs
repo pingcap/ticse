@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
     thread,
     time::Duration,
-    u64, vec,
+    vec,
 };
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
@@ -20,7 +20,8 @@ use tempfile::TempDir;
 use tikv_util::mpsc;
 use util::test_util::KeyBuilder;
 
-use crate::{dfs::InMemFs, limiter::StoreLimiter, prepare::PrepareOpts, *};
+use crate::{dfs::InMemFs, ia::manager::{IaManager, IaManagerOptions},    
+limiter::StoreLimiter, prepare::PrepareOpts, *};
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -66,7 +67,18 @@ impl TestEngine {
     pub fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
     }
+
+    pub fn new_ia_manager(&self, opts: IaManagerOptions) -> IaManager {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("ia-mgr")
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        IaManager::new(opts, self.fs.clone(), None, runtime.into()).unwrap()
+    }
 }
+
 
 pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
@@ -76,13 +88,32 @@ pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
 
-pub fn new_test_engine_opt(
+pub(crate) fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+}
+
+#[cfg(test)]
+pub(crate) fn new_test_engine_opt_with_custom_options(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+}
+
+fn build_test_engine_from_tester(
+    tester: EngineTester,
+    enable_inner_key_off: bool,
+    key_prefix: &str,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
@@ -142,7 +173,7 @@ impl MetaChangeListener for TestMetaChangeListener {
 }
 
 #[derive(Clone)]
-pub struct EngineTester {
+struct EngineTester {
     core: Arc<EngineTesterCore>,
 }
 
@@ -154,13 +185,22 @@ impl Deref for EngineTester {
 }
 
 impl EngineTester {
-    pub fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
+    fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
+        Self::new_with_custom_options(enable_inner_key_off, block_size, |_| {})
+    }
+
+    fn new_with_custom_options(
+        enable_inner_key_off: bool,
+        block_size: usize,
+        customize: impl FnOnce(&mut Options),
+    ) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
-        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        customize(&mut opts);
         let config = KvEngineConfig::default();
 
         Self {
@@ -176,7 +216,7 @@ impl EngineTester {
     }
 }
 
-pub struct EngineTesterCore {
+struct EngineTesterCore {
     _tmp_dir: TempDir,
     metas: dashmap::DashMap<u64, Arc<ShardMeta>>,
     fs: Arc<dfs::InMemFs>,
@@ -309,13 +349,14 @@ impl Applier {
 }
 
 pub struct ApplyTask {
-    pub wb: Option<WriteBatch>,
-    pub cs: Option<pb::ChangeSet>,
-    pub result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
+    wb: Option<WriteBatch>,
+    cs: Option<pb::ChangeSet>,
+    result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
 }
 
 impl ApplyTask {
-    pub fn new_cs(cs: pb::ChangeSet, result_tx: mpsc::Sender<Result<u64>>) -> Self {
+    /// Creates a task to apply a change set.
+    pub(crate) fn new_cs(cs: pb::ChangeSet, result_tx: mpsc::Sender<Result<u64>>) -> Self {
         Self {
             wb: None,
             cs: Some(cs),
@@ -332,7 +373,7 @@ impl ApplyTask {
     }
 }
 
-struct Splitter {
+pub struct Splitter {
     apply_sender: mpsc::Sender<ApplyTask>,
     keys: Vec<Vec<u8>>,
     current_shard_id: u64,
@@ -342,7 +383,7 @@ struct Splitter {
 
 #[allow(dead_code)]
 impl Splitter {
-    fn new(
+    pub fn new(
         keys: Vec<Vec<u8>>,
         current_shard_id_ver: IdVer,
         new_id_base: u64,
@@ -357,7 +398,7 @@ impl Splitter {
         }
     }
 
-    fn run(&mut self) {
+    pub fn run(&mut self) {
         let keys = self.keys.clone();
         for key in keys {
             thread::sleep(Duration::from_millis(200));
@@ -366,7 +407,7 @@ impl Splitter {
         }
     }
 
-    fn send_task(&mut self, cs: pb::ChangeSet) {
+    pub fn send_task(&mut self, cs: pb::ChangeSet) {
         let (tx, rx) = mpsc::bounded(1);
         let task = ApplyTask {
             cs: Some(cs),
@@ -378,7 +419,7 @@ impl Splitter {
         res.unwrap();
     }
 
-    fn split(&mut self, key: Vec<u8>, new_ids: Vec<u64>) {
+    pub fn split(&mut self, key: Vec<u8>, new_ids: Vec<u64>) {
         let mut cs = pb::ChangeSet::new();
         cs.set_shard_id(self.current_shard_id);
         cs.set_shard_ver(self.shard_ver);
@@ -397,7 +438,7 @@ impl Splitter {
     }
 }
 
-fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
+pub fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
     cs.set_shard_ver(1);
@@ -418,12 +459,11 @@ fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     cs
 }
 
-fn new_test_options(
+pub fn new_test_options(
     path: impl AsRef<Path>,
-    enable_inner_key_off: bool,
+    _enable_inner_key_off: bool,
     block_size: usize,
 ) -> Options {
-    let _ = enable_inner_key_off;
     let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
         Ok(val) => match val.trim().parse() {
             Ok(n) => n,
@@ -443,6 +483,7 @@ fn new_test_options(
     opts.table_builder_options.flush_split_l0 = true;
     opts.columnar_build_options.max_columnar_table_size = 1024;
     opts.columnar_build_options.pack_max_row_count = 9;
+    opts.set_build_fts_index(true);
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;

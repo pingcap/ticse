@@ -28,17 +28,14 @@ use kvproto::{
     pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
-        StatusCmdType, StatusResponse,
+        Request, StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use use raftstore::store::{
-    fsm::{new_read_index_request, ChangeObserver},
-    util,
-};
+use raftstore::store::{fsm::ChangeObserver, util};
 use rand::{Rng, thread_rng};
 use tikv_util::{
     box_err,
@@ -77,6 +74,25 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+fn new_read_index_request(
+    region_id: u64,
+    region_epoch: RegionEpoch,
+    peer: metapb::Peer,
+) -> RaftCmdRequest {
+    let mut header = RaftRequestHeader::default();
+    header.set_region_id(region_id);
+    header.set_region_epoch(region_epoch);
+    header.set_peer(peer);
+
+    let mut request = Request::default();
+    request.set_cmd_type(CmdType::ReadIndex);
+
+    let mut cmd = RaftCmdRequest::default();
+    cmd.set_header(header);
+    cmd.mut_requests().push(request);
+    cmd
+}
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,

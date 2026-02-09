@@ -866,7 +866,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 {
+            if lh.tables.is_empty() {
                 continue;
             }
             for tbl in &*lh.tables {

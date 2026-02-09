@@ -62,18 +62,18 @@ kvengine = { workspace = true, features = ["testexport"] }
 test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
-test_rfstore = { workspace = true }
 test_util = { workspace = true }
 
-[[test]]
-name = "integrations"
-path = "tests/integrations/mod.rs"
-
+# TODO: enable these tests after we cherry-pick test_rfstore.
+# Disabled test target: integrations
+# name = "integrations"
+# path = "tests/integrations/mod.rs"
+#
 # To avoid failpoints interfere with normal tests, we separate them.
-[[test]]
-name = "failpoints"
-path = "tests/failpoints/mod.rs"
-required-features = ["failpoints"]
+# Disabled test target: failpoints
+# name = "failpoints"
+# path = "tests/failpoints/mod.rs"
+# required-features = ["failpoints"]
 
 [[bench]]
 name = "cdc_event"

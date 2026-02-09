@@ -20,7 +20,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, Once, atomic::AtomicU64},
+    sync::{Arc, Mutex, Once},
     thread,
 };
 
@@ -371,12 +371,13 @@ impl TikvServer {
 
         let mut causal_ts_provider = None;
         if config.storage.api_version() == ApiVersion::V2 {
+            let causal_ts_cfg = causal_ts::Config::default();
             let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
                 pd_client.clone(),
-                config.causal_ts.renew_interval.0,
-                config.causal_ts.alloc_ahead_buffer.0,
-                config.causal_ts.renew_batch_min_size,
-                config.causal_ts.renew_batch_max_size,
+                causal_ts_cfg.renew_interval.0,
+                causal_ts_cfg.alloc_ahead_buffer.0,
+                causal_ts_cfg.renew_batch_min_size,
+                causal_ts_cfg.renew_batch_max_size,
             ));
             if let Err(e) = tso {
                 fatal!("Causal timestamp provider initialize failed: {:?}", e);
@@ -829,13 +830,12 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
-        let region_info_accessor = if self.config.server.enable_index_lookup_pushdown {
-            Some(self.region_info_accessor.clone())
-        } else {
-            None
-        };
         // Register cdc.
-        let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+        let cdc_ob = cdc::CdcObserver::new(
+            cdc_scheduler.clone(),
+            cdc_memory_quota.clone(),
+            self.raw_engines.kv.clone(),
+        );
         cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
         // Register cdc config manager.
         cfg_controller.register(
@@ -912,22 +912,6 @@ impl TikvServer {
             importer.set_compression_type(cf_name, from_rocks_compression_type(*compression_type));
         }
         let importer = Arc::new(importer);
-
-        // `ConsistencyCheckObserver` must be registered before `Node::start`.
-        let safe_point = Arc::new(AtomicU64::new(0));
-        let observer = match self.config.coprocessor.consistency_check_method {
-            ConsistencyCheckMethod::Mvcc => {
-                BoxConsistencyCheckObserver::new(MvccConsistencyCheckObserver::new(safe_point))
-            }
-            ConsistencyCheckMethod::Raw => {
-                BoxConsistencyCheckObserver::new(RawConsistencyCheckObserver::default())
-            }
-        };
-        self.coprocessor_host
-            .as_mut()
-            .unwrap()
-            .registry
-            .register_consistency_check_observer(100, observer);
 
         #[cfg(not(feature = "testexport"))]
         let transport = Box::new(server.transport());
@@ -1549,7 +1533,7 @@ impl TikvServer {
         (blacklisted_table_ids, blacklisted_keyspace_ids)
     }
 
-    fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
+    pub fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
         let soft_limit = config
             .storage
             .flow_control

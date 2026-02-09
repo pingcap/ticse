@@ -129,7 +129,7 @@ impl LocalReadRouter for ServerRaftStoreRouter {
         req: RaftCmdRequest,
         cb: Callback,
     ) -> RaftStoreResult<()> {
-        let mut local_reader = self.local_reader.borrow_mut();
+        let local_reader = self.local_reader.borrow_mut();
         local_reader.read(read_id, req, cb);
         Ok(())
     }

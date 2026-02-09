@@ -1132,7 +1132,7 @@ mod tests {
 
     #[test]
     fn test_meta_pack() {
-        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
 
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn test_meta_pack_truncates_incomplete() {
-        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
 
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
@@ -1233,7 +1233,7 @@ mod tests {
 
     #[test]
     fn test_meta_pack_recovers_corrupted_header() {
-        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
 
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
@@ -1279,7 +1279,7 @@ mod tests {
     #[test]
     fn test_meta_pack_compact() {
         ::test_util::init_log_for_test();
-        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
 
         let shard = test_engine.get_shard(1).unwrap();
         let (meta1, data1, _) = make_tiny_meta_ext(1, 30, false);
@@ -1460,7 +1460,7 @@ mod tests {
     #[test]
     fn test_meta_pack_compact_pause() {
         ::test_util::init_log_for_test();
-        let (test_engine, _applier_tx) = crate::tests::new_test_engine();
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
 
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");

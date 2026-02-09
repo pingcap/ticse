@@ -5,14 +5,17 @@
 use std::{
     pin::Pin,
     sync::atomic::{self, AtomicUsize, Ordering},
+    time::Duration,
     task::{Context, Poll},
 };
 
 use crossbeam::{
-    channel::{SendError, TryRecvError},
+    channel::{RecvTimeoutError, SendError, TryRecvError},
     queue::{ArrayQueue, SegQueue},
 };
 use futures::{Stream, StreamExt, task::AtomicWaker};
+
+use crate::future::block_on_timeout;
 
 enum QueueType<T> {
     Unbounded(SegQueue<T>),
@@ -175,6 +178,15 @@ impl<T: Send> Receiver<T> {
             return Err(TryRecvError::Empty);
         }
         Err(TryRecvError::Disconnected)
+    }
+
+    pub fn recv_timeout(&mut self, dur: Duration) -> Result<T, RecvTimeoutError> {
+        let fut = self.next();
+        match block_on_timeout(fut, dur) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(RecvTimeoutError::Disconnected),
+            Err(_) => Err(RecvTimeoutError::Timeout),
+        }
     }
 }
 

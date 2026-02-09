@@ -2,6 +2,7 @@
 
 use concurrency_manager::ConcurrencyManager;
 use criterion::{BatchSize, Bencher, Criterion, black_box};
+use futures::executor::block_on;
 use kvproto::kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*};
 use test_util::KvGenerator;
 use tikv::storage::{
@@ -61,7 +62,8 @@ where
     }
     let mut write_data = WriteData::from_modifies(txn.into_modifies());
     write_data.extra.req_type = txn_types::ReqType::Prewrite;
-    let _ = tikv_kv::write(engine, &ctx, write_data, None);
+    let res = block_on(tikv_kv::write(engine, &ctx, write_data, None));
+    res.transpose().unwrap();
     let keys: Vec<Key> = kvs.iter().map(|(k, _)| Key::from_raw(k)).collect();
     let snapshot = engine.snapshot(Default::default()).unwrap();
     (snapshot, keys)

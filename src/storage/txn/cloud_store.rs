@@ -701,7 +701,7 @@ impl CloudDeltaScanner {
                 self.stats.write.next += 1;
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
-                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {Collapse commentComment on line R630glorv commented on Sep 24, 2025 glorvon Sep 24, 2025AuthorMore actionsnext() moves to the next key instead of the current key's older version.ReactWrite a replyResolve comment
+                let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
                     let old_value = if self.filter_by_ts {
                         self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
                             .await

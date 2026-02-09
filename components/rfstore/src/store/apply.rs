@@ -18,9 +18,9 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, LOCK_CF, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
-    mvcc, shard::get_shard_property,
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    encode_extra_txn_status_key, mvcc, shard::get_shard_property,
     table::{InnerKey, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
@@ -75,9 +75,11 @@ use crate::{
     store::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
-        metrics::STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+        metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
     },
 };
+
+const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -228,6 +230,18 @@ pub struct ApplyMsgs {
 }
 
 impl ApplyMsgs {
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.msgs.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.msgs.clear();
+    }
+
     pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
         let last = self.msgs.last()?;
         match last {
@@ -279,6 +293,8 @@ pub struct Applier {
     pub(crate) apply_state: RaftApplyState,
 
     pub(crate) lock_cache: HashMap<Vec<u8>, Vec<u8>>,
+    last_lock_cache_len: i64,
+    last_lock_cache_cap: i64,
 
     pub(crate) snap: Option<SnapAccess>,
 
@@ -320,15 +336,6 @@ pub struct Applier {
     trace: ApplyMemoryTrace,
     /// Info about cmd observer.
     observe_info: CmdObserveInfo,
-
-    apply_log_histogram: LocalHistogram,
-
-    apply_histogram: LocalHistogram,
-
-    pub(crate) store_time_histogram: LocalHistogram,
-
-    last_meterics_flush_time: Instant,
-    keyspace_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -394,16 +401,6 @@ impl Applier {
     pub fn new_for_test() -> Self {
         let mut region = metapb::Region::default();
         region.id = 1;
-        let keyspace_name = "test".to_string();
-        let apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
-        let apply_histogram = APPLY_TIME_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
-        let store_time_histogram = STORE_TIME_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
         Self {
             peer: metapb::Peer::default(),
             term: 1,
@@ -420,6 +417,8 @@ impl Applier {
             pending_remove: false,
             pending_cmds: PendingCmdQueue::default(),
             lock_cache: HashMap::default(),
+            last_lock_cache_len: 0,
+            last_lock_cache_cap: 0,
             snap: None,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
@@ -432,11 +431,6 @@ impl Applier {
             last_property_term: 0,
             buckets: None,
             observe_info: CmdObserveInfo::default(),
-            apply_log_histogram,
-            apply_histogram,
-            store_time_histogram,
-            last_meterics_flush_time: Instant::now_coarse(),
-            keyspace_name,
         }
     }
 
@@ -494,19 +488,6 @@ impl Applier {
     }
 
     fn default(peer: metapb::Peer, region: metapb::Region, apply_state: RaftApplyState) -> Self {
-        let keyspace_id = rfengine::get_region_keyspace_id_u32(&region).unwrap_or(0);
-        let keyspace_name = pd_client::keyspace::to_keyspace_name(keyspace_id)
-            .map(|name| name.to_string())
-            .unwrap_or_default();
-        let apply_log_histogram = STORE_APPLY_LOG_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
-        let apply_histogram = APPLY_TIME_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
-        let store_time_histogram = STORE_TIME_HISTOGRAM
-            .with_label_values(&[&keyspace_name])
-            .local();
         Self {
             peer,
             term: 0,
@@ -521,6 +502,8 @@ impl Applier {
             pending_remove: false,
             pending_cmds: PendingCmdQueue::default(),
             lock_cache: HashMap::default(),
+            last_lock_cache_len: 0,
+            last_lock_cache_cap: 0,
             metrics: ApplyMetrics::default(),
             pending_split: HashMap::default(),
             commit_merge_source_tables: HashMap::default(),
@@ -532,11 +515,6 @@ impl Applier {
             last_property_term: 0,
             buckets: None,
             observe_info: CmdObserveInfo::default(),
-            apply_log_histogram,
-            apply_histogram,
-            store_time_histogram,
-            last_meterics_flush_time: Instant::now_coarse(),
-            keyspace_name,
         }
     }
 
@@ -944,7 +922,7 @@ impl Applier {
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            observer.on_apply(self.region_id(), log_index, wb);
+            observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         let mut kv_requests = vec![];
         if self.observe_info.cdc_id.is_observing() {
@@ -1050,7 +1028,7 @@ impl Applier {
                     self.region = regions.last().unwrap().clone();
                 }
                 ExecResult::DeleteRange { .. } => {}
-                ExecResult::UnsafeDestroy { .. } => {}
+                ExecResult::UnsafeDestroy => {}
                 ExecResult::PrepareMerge { region } => {
                     self.region = region.clone();
                 }
@@ -1113,7 +1091,7 @@ impl Applier {
 
     pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
         parse_raft_cmd(
-            &self.tag(),
+            self.tag(),
             entry,
             self.encryption_key.as_ref(),
             &mut self.decryption_buf,
@@ -1256,7 +1234,7 @@ impl Applier {
         // });
         let index = entry.get_index();
         let term = entry.get_term();
-        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
         let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
@@ -1510,7 +1488,7 @@ impl Applier {
         if let Some(host) = &ctx.coprocessor_host {
             let batches = std::mem::take(&mut ctx.cmd_batch);
             if !batches.is_empty() {
-                host.on_flush_applied_cmd_batch(batches[0].level, batches, &ctx.engine);
+                host.on_flush_applied_cmd_batch(batches[0].level, batches);
             }
         }
         ctx.finish_for(self, results);
@@ -1839,6 +1817,7 @@ impl Applier {
     fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
         self.lock_cache.shrink_to_fit();
+        self.update_lock_cache_metrics();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
     }
 
@@ -2076,6 +2055,7 @@ impl Applier {
                 response: Default::default(),
                 snapshot: Some(RegionSnapshot::from_snapshot(
                     s,
+                    ctx.engine.get_value_cache(),
                     Some(Arc::new(self.region.clone())),
                 )),
                 txn_extra_op: TxnExtraOp::Noop,
@@ -2690,9 +2670,6 @@ pub(crate) fn region_apply_conf_change(
     Ok(region)
 }
 
-#[derive(Clone)]
-pub(crate) struct ApplyRouter {}
-
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
@@ -2707,6 +2684,8 @@ pub trait ApplyObserver: Send {
     );
 
     fn flush(&mut self);
+
+    fn flush_region(&mut self, region_id: u64);
 }
 
 pub struct ApplyContext {
@@ -2718,6 +2697,7 @@ pub struct ApplyContext {
     // Use `RefCell` to work around the borrow check.
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
+    pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost>,
     pub(crate) cmd_batch: Vec<CmdBatch>,

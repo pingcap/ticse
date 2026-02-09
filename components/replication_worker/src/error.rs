@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use cdc::ConnId;
+use tikv_util::memory::MemoryQuotaExceeded;
 pub(crate) use native_br::error::Error as BrError;
 
 use crate::{delegate::RequestId, ticdc_util::TiCdcError};
@@ -55,6 +56,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<MemoryQuotaExceeded> for Error {
+    fn from(err: MemoryQuotaExceeded) -> Self {
+        Error::CdcError(cdc::Error::from(err))
+    }
+}
 
 pub(crate) fn error_label(err: &Error) -> &'static str {
     match err {

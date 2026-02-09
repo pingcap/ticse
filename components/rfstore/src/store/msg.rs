@@ -3,12 +3,11 @@
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::table::columnar::SchemaFile;
+use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb, pdpb,
-    pdpb::SyncRegionResponse,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb as rspb,
     raft_serverpb::RaftMessage,
@@ -16,15 +15,14 @@ use kvproto::{
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util::KeysInfoFormatter};
-use strum::{EnumCount, EnumVariantNames};
 use tikv_util::time::Instant;
 
-use super::{Peer, RaftApplyState};
+use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
 
-#[derive(EnumCount, EnumVariantNames, Debug)]
+#[derive(Debug)]
 pub enum PeerMsg {
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
@@ -36,7 +34,7 @@ pub enum PeerMsg {
     /// bad things happen like some peers will be considered dead in the
     /// group.
     SignificantMsg(SignificantMsg),
-    GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -194,17 +192,6 @@ pub enum StoreMsg {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
-    SyncRegion {
-        start: Vec<u8>,
-        end: Vec<u8>,
-        limit: usize,
-        reverse: bool,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
-    SyncRegionById {
-        region_id: u64,
-        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
-    },
     ApplyResult {
         region_id: u64,
         peer_id: u64,
@@ -220,7 +207,7 @@ pub enum StoreMsg {
 }
 
 impl fmt::Debug for StoreMsg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // dummy implementation for debug peer message.
         write!(f, "StoreMsg")
     }

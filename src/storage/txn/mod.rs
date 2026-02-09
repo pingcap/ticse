@@ -29,7 +29,6 @@ pub use self::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
         cleanup::{cleanup, cleanup_async},
         commit::{commit, commit_async},
-        gc::gc,
         prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async},
     },
     cloud_store::{CloudDeltaScanner, CloudStore, CloudStoreScanner, check_locks},
@@ -38,7 +37,7 @@ pub use self::{
     region_latch::GlobalLatches,
     scheduler::Scheduler,
     store::{
-        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, SnapshotStore, Store, TxnEntry,
+        EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, Store, TxnEntry,
         TxnEntryScanner, TxnEntryStore,
     },
 };
@@ -257,7 +256,6 @@ pub mod tests {
             must_err as must_commit_err, must_succeed as must_commit,
             must_succeed_on_region as must_commit_on_region,
         },
-        gc::tests::must_succeed as must_gc,
         prewrite::tests::{
             try_pessimistic_prewrite_check_not_exists, try_prewrite_check_not_exists,
             try_prewrite_insert,

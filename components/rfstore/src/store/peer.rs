@@ -830,7 +830,7 @@ impl Peer {
         ) {
             self.mut_store().preprocessed_region = None;
         }
-        self.mut_store().set_region(region);
+        self.mut_store().set_region(region.clone());
         self.keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()).unwrap_or_default();
         self.mut_store().set_region(region.clone());
@@ -3058,6 +3058,19 @@ impl Peer {
         true
     }
 
+    fn maybe_update_read_progress(&self, reader: &mut ReadDelegate, progress: ReadProgress) {
+        if self.pending_remove {
+            return;
+        }
+        debug!(
+            "update read progress";
+            "tag" => self.tag(),
+            "peer_id" => self.peer.get_id(),
+            "progress" => ?progress,
+        );
+        reader.update(progress);
+    }
+
     /// Propose a request.
     ///
     /// Return true means the request has been proposed successfully.
@@ -4129,8 +4142,8 @@ impl ReadExecutor for RaftContext {
             if snap.get_version() == region_ver {
                 return Ok(RegionSnapshot::from_snapshot(
                     snap,
-                    None,
                     self.global.engines.kv.get_value_cache(),
+                    None,
                 ));
             }
         }

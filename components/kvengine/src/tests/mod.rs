@@ -1,19 +1,29 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_fts;
+mod test_gc_lock_extra_cf;
+mod test_ia_auto_file;
+mod test_ia_file;
+mod test_storage_class;
 mod test_txn_file;
 
 use std::{
-    collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, u64, vec,
+    iter::Iterator,
+    rc::Rc,
+    sync::{Arc},
+    thread,
+    time::Duration,
+    vec,
 };
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
-use kvenginepb as pb;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{mpsc, time::Instant};
-use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
+
+pub use crate::test_engine::*;
 
 use crate::{
     table::{
@@ -21,25 +31,10 @@ use crate::{
         file::{File, InMemFile},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
-    test_engine::{
-        ApplyTask, DEF_BLOCK_SIZE, KEYSPACE_ID, TABLE_KEY_PREFIX, TestEngine, new_test_engine,
-        new_test_engine_api_v2, new_test_engine_opt,
-    },
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
 };
 
-macro_rules! unwrap_or_return {
-    ($e:expr, $m:expr) => {
-        match $e {
-            Ok(x) => x,
-            Err(y) => {
-                error!("{:?} {:?}", y, $m);
-                return;
-            }
-        }
-    };
-}
 
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
@@ -100,7 +95,7 @@ fn test_destroy_range() {
     for prefix in [10, 20] {
         let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix, engine.opts.blob_table_build_options.min_blob_size);
-        wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
+        wb.set_property(DEL_PREFIXES_KEY, &key.as_bytes()[..key.len() - 1]);
         write_data(wb, &applier_tx);
     }
     assert!(!engine.get_shard(1).unwrap().get_del_prefixes().is_empty());
@@ -179,7 +174,7 @@ fn test_destroy_range() {
     // Unsafe destroy keys [100, 150).
     let mut wb = WriteBatch::new(1);
     let key = i_to_key(100, engine.opts.blob_table_build_options.min_blob_size);
-    wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
+    wb.set_property(DEL_PREFIXES_KEY, &key.as_bytes()[..key.len() - 2]);
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
     check_get(
@@ -265,13 +260,7 @@ fn test_lost_tombstone_issue() {
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);
     drop(guard);
-    let now = Instant::now();
-    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
-    cluster_gc_states.keyspace_gc_states.insert(
-        NULL_KEYSPACE_ID,
-        GcState::new(NULL_KEYSPACE_ID, false, 104.into(), 104.into(), vec![], now),
-    );
-    engine.update_cluster_gc_states_cache(cluster_gc_states);
+    engine.update_managed_safe_ts(104);
     engine.trigger_compact(IdVer::new(1, 1));
     thread::sleep(Duration::from_secs(1));
     check_get(50, 100, 104, &[0], &engine, false, None, 0);
@@ -346,61 +335,74 @@ async fn test_read_iterator_all_versions() {
     }
 }
 
-// Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.
-// Build two versions of the same key range and verify:
-// - since_ts = 0 returns both versions (2x keys)
-// - since_ts > older_version returns only the newer version (1x keys)
 #[test]
-fn test_delta_iterator_basic() {
-    let (engine, _) = new_test_engine_api_v2();
+fn test_new_delta_write_iterator_filters_mixed_tables() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
-    // Build write CF with two non-deleted versions for keys [0, 50).
-    let cf = WRITE_CF;
-    let mut cf_builder = ShardCfBuilder::new(cf);
-    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let since_ts = 150;
 
-    // Older version = 100, Newer version = 200.
-    cf_builder.add_table(
-        new_table(&engine, 1001, 0, 50, 100, false, &mut saved_vals),
-        3,
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    write_cf_builder.add_table(new_table(&engine, 11, 0, 5, 120, false, &mut saved_vals), 1);
+    write_cf_builder.add_table(
+        new_table(&engine, 12, 5, 10, 200, false, &mut saved_vals),
+        1,
     );
-    cf_builder.add_table(
-        new_table(&engine, 1002, 0, 50, 200, false, &mut saved_vals),
+    write_cf_builder.add_table(
+        new_table(&engine, 13, 10, 15, 250, false, &mut saved_vals),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table_ext(
+            &engine,
+            14,
+            15,
+            20,
+            |i| if i < 18 { 140 } else { 160 },
+            false,
+            &mut saved_vals,
+        ),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 15, 20, 25, 210, false, &mut saved_vals),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 16, 20, 30, 150, false, &mut saved_vals),
         2,
     );
 
-    // Wire into shard data (other CFs empty).
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    builder.set_cfs([write_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
     shard.set_data(builder.build());
 
-    // Create snapshot and set a very large managed_ts so parse_item doesn't filter
-    // by read_ts.
     let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_delta_write_iterator(since_ts);
+    iter.rewind();
 
-    let lower = Bytes::from(snap.get_start_key().to_vec());
-    let upper = Bytes::from(snap.get_end_key().to_vec());
-
-    // since_ts = 0 -> expect two versions per key
-    let mut it = snap.new_delta_iterator(false, 0);
-    it.set_range(lower.clone(), upper.clone());
-    let mut cnt = 0;
-    while it.valid() {
-        cnt += 1;
-        it.next();
+    let mut expected = 5;
+    while iter.valid() {
+        let expected_key = engine.key_builder.i_to_inner_key(expected);
+        assert_eq!(iter.key(), expected_key.as_ref());
+        let expected_version = if expected < 10 {
+            200
+        } else if expected < 15 {
+            250
+        } else if expected < 18 {
+            140 // caller should filter out this
+        } else if expected < 20 {
+            160
+        } else {
+            210
+        };
+        assert_eq!(iter.value().version, expected_version);
+        expected += 1;
+        iter.next();
     }
-    assert_eq!(cnt, 50 /* keys */ * 2 /* versions */);
-
-    // since_ts = 150 -> expect only version 200
-    let mut it2 = snap.new_delta_iterator(false, 150);
-    it2.set_range(lower.clone(), upper.clone());
-    let mut cnt2 = 0;
-    while it2.valid() {
-        cnt2 += 1;
-        it2.next();
-    }
-    assert_eq!(cnt2, 50);
+    assert_eq!(expected, 25);
 }
 
 #[test]
@@ -517,7 +519,13 @@ fn test_lock_cf_repeatable_read() {
     verify_locks(&snap, 120, 130, 3000, false);
     verify_locks(&snap, 130, 140, 4000, true);
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Write more mem table data.
     {
@@ -534,13 +542,25 @@ fn test_lock_cf_repeatable_read() {
 
     // Verify repeatable read.
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
-    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        150,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 
     // Check latest snapshot.
     let snap = shard.new_snap_access();
     verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
     verify_locks(&snap, 150, 160, txn_file_ver6, false);
-    verify_locks(&snap, 160, 300, snap.get_mem_table_version(), false);
+    verify_locks(
+        &snap,
+        160,
+        300,
+        snap.get_mem_table_snap_version().into_inner(),
+        false,
+    );
 }
 
 #[rstest]
@@ -639,7 +659,6 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
-        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(
@@ -725,7 +744,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let key = shard.get_suggest_split_key();
+        let key = shard.get_suggest_split_key(1);
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
@@ -756,7 +775,6 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
-        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(
@@ -905,7 +923,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
         shard.set_data_opt(builder.build(), false);
 
-        let split_keys = shard.get_evenly_split_keys(split_count);
+        let split_keys = shard.get_evenly_split_keys(split_count, 1);
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
@@ -975,7 +993,7 @@ fn test_refresh_stats() {
 }
 
 #[test]
-fn test_l0table_ignore_lock() {
+fn test_l0table_write_cf_only() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
@@ -990,10 +1008,10 @@ fn test_l0table_ignore_lock() {
     let l0table = L0Table::new(file.clone(), BlockCache::None, false, None).unwrap();
     assert!(l0table.is_some());
 
-    // l0table would be none when `ignore_lock` is true and only LOCK_CF has data.
+    // l0table would be none when `write_cf_only` is true and WRITE_CF is empty.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
-    let l0table_ignore_lock = L0Table::new(file, BlockCache::None, true, None).unwrap();
-    assert!(l0table_ignore_lock.is_none());
+    let l0table_write_cf_only = L0Table::new(file, BlockCache::None, true, None).unwrap();
+    assert!(l0table_write_cf_only.is_none());
 }
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
@@ -1030,14 +1048,14 @@ fn prepare_table_region(
     // Split keyspace
     let keyspace_1_prefix = keyspace_prefix(keyspace_id);
     let mut table_1_prefix = keyspace_1_prefix.clone();
-    table_1_prefix.extend_from_slice(&[b't']);
+    table_1_prefix.extend_from_slice(b"t");
     table_1_prefix.extend_from_slice(
         encode_i64_to_comparable_u64(table_id)
             .to_be_bytes()
             .as_slice(),
     );
     let mut table_2_prefix = keyspace_1_prefix;
-    table_2_prefix.extend_from_slice(&[b't']);
+    table_2_prefix.extend_from_slice(b"t");
     table_2_prefix.extend_from_slice(
         encode_i64_to_comparable_u64(table_id + 1)
             .to_be_bytes()
@@ -1059,70 +1077,6 @@ fn prepare_table_region(
     4
 }
 
-struct Splitter {
-    apply_sender: mpsc::Sender<ApplyTask>,
-    keys: Vec<Vec<u8>>,
-    current_shard_id: u64,
-    shard_ver: u64,
-    new_id: u64,
-}
-
-#[allow(dead_code)]
-impl Splitter {
-    fn new(
-        keys: Vec<Vec<u8>>,
-        current_shard_id_ver: IdVer,
-        new_id_base: u64,
-        apply_sender: mpsc::Sender<ApplyTask>,
-    ) -> Self {
-        Self {
-            keys,
-            apply_sender,
-            current_shard_id: current_shard_id_ver.id,
-            shard_ver: current_shard_id_ver.ver,
-            new_id: new_id_base,
-        }
-    }
-
-    fn run(&mut self) {
-        let keys = self.keys.clone();
-        for key in keys {
-            thread::sleep(Duration::from_millis(200));
-            self.new_id += 1;
-            self.split(key.clone(), vec![self.new_id, self.current_shard_id]);
-        }
-    }
-
-    fn send_task(&mut self, cs: pb::ChangeSet) {
-        let (tx, rx) = mpsc::bounded(1);
-        let task = ApplyTask {
-            cs: Some(cs),
-            wb: None,
-            result_tx: tx,
-        };
-        self.apply_sender.send(task).unwrap();
-        let res = unwrap_or_return!(rx.recv(), "splitter recv");
-        res.unwrap();
-    }
-
-    fn split(&mut self, key: Vec<u8>, new_ids: Vec<u64>) {
-        let mut cs = pb::ChangeSet::new();
-        cs.set_shard_id(self.current_shard_id);
-        cs.set_shard_ver(self.shard_ver);
-        let mut finish_split = pb::Split::new();
-        finish_split.set_keys(protobuf::RepeatedField::from_vec(vec![key]));
-        let mut new_shards = Vec::new();
-        for new_id in &new_ids {
-            let mut new_shard = pb::Properties::new();
-            new_shard.set_shard_id(*new_id);
-            new_shards.push(new_shard);
-        }
-        finish_split.set_new_shards(protobuf::RepeatedField::from_vec(new_shards));
-        cs.set_split(finish_split);
-        self.send_task(cs);
-        self.shard_ver += 1;
-    }
-}
 
 fn i_to_key(i: i32, min_blob_size: u32) -> String {
     if min_blob_size > 0 {
@@ -1134,15 +1088,18 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
 }
 
 #[maybe_async::both]
-async fn new_table(
+async fn new_table_ext<F>(
     engine: &TestEngine,
     id: u64,
     begin: usize,
     end: usize,
-    version: u64,
+    version: F,
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
-) -> SsTable {
+) -> SsTable
+where
+    F: Fn(usize) -> u64,
+{
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
@@ -1156,6 +1113,7 @@ async fn new_table(
         None,
     );
     for i in begin..end {
+        let version = version(i);
         let key = engine.key_builder.i_to_inner_key(i);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
@@ -1177,6 +1135,19 @@ async fn new_table(
         .unwrap();
     let file = InMemFile::new(id, data).await;
     SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+}
+
+#[maybe_async::both]
+async fn new_table(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    version: u64,
+    del: bool,
+    saved_vals: &mut Vec<Rc<Vec<u8>>>,
+) -> SsTable {
+    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
 }
 
 fn dfs_create_table(
@@ -1209,7 +1180,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None);
+    let mut builder = L0Builder::new(id, block_size, version.into(), ChecksumType::Crc32, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);
