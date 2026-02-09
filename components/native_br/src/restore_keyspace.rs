@@ -3144,7 +3144,7 @@ async fn request_restore_snapshot(
                 last_err = Some(e);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 metrics::NATIVE_BR_RESTORE_ERROR
-                    .with_label_values(&["restore_snapshot::pd_reigon_not_found_or_no_leader"])
+                    .with_label_values(&["restore_snapshot::pd_region_not_found_or_no_leader"])
                     .inc();
                 continue 'retry;
             }
