@@ -13,7 +13,7 @@ Write a production-critical review that explains the problem, the solution mecha
 
 - Determine the repository root and the target output folder.
 - If the target folder is not provided, use `./target`.
-- If the filename is not provided, use `review-report.md`; do not overwrite an existing file.
+- If the filename is not provided, use `review-report` prefix, system date and summary changes in a few words with `.md` suffix. e.g. `review-report-20260205-<summary-changes-in-words>.md`; do not overwrite an existing file.
 
 ## Workflow
 
