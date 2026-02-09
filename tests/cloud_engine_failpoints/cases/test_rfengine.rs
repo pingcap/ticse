@@ -3,7 +3,7 @@
 use std::{
     fs,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -111,20 +111,22 @@ fn test_rfengine_recover_from_unhealthy() {
 //   unavailability).
 //
 // Test steps:
-// 1) On the first compaction, inject `sync_dir_error` via the
-//    `compact_before_sync_dir` failpoint. This simulates a transient storage
-//    fault that causes `sync_dir` to fail.
-// 2) After MANIFEST is persisted (`compact_after_manifest_persist`), delete the
-//    target peer's `.rlog` file. This step depends on whether the error was
-//    caught:
-//    - Bug case (error ignored): sync_dir fails but compaction continues,
-//      MANIFEST is persisted. Deleting the rlog simulates post-crash state
-//      (MANIFEST durable, rlog filename missing). Restart will panic.
-//    - Fixed case (error propagated): compaction fails early, MANIFEST is never
-//      written. Deleting rlog has no effect because there's no MANIFEST
-//      referencing the missing file. Restart succeeds.
-// 3) Restart the target node. If sync_dir error was ignored (bug), recovery
-//    panics. If error was propagated (fix), recovery succeeds.
+// 1) Set up two failpoint callbacks, both gated by a compact counter:
+//    - `compact_before_sync_dir`: On first compaction (count==1), inject
+//      `sync_dir_error` to simulate a transient storage fault.
+//    - `compact_after_manifest_persist`: On first compaction (count==1), delete
+//      the target peer's `.rlog` file to simulate post-crash state.
+// 2) Trigger multiple compactions by writing data. Only the first compaction
+//    has the fault injected.
+// 3) Clean up failpoints and restart the target node.
+//
+// Expected behavior:
+// - Bug case (sync_dir error ignored): First compaction continues despite
+//   sync_dir failure, MANIFEST is persisted. After rlog deletion, restart finds
+//   MANIFEST references to missing file and panics.
+// - Fixed case (sync_dir error propagated): First compaction fails early,
+//   MANIFEST is never written. The `compact_after_manifest_persist` callback
+//   never fires (count stays 0). Restart succeeds because MANIFEST is clean.
 //
 // Scope note:
 // - We cannot deterministically force OS power-loss/page-cache loss in a
@@ -157,35 +159,51 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
 
     let target_rfengine_dir = cluster.engine_dirs[&target_node_id].path().join("rfengine");
 
-    // Track whether sync_dir_error was injected on first compact.
-    let sync_dir_error_injected = Arc::new(AtomicBool::new(false));
+    // Compact counter: track how many times compact() has been called
+    let compact_count = Arc::new(AtomicUsize::new(0));
 
-    // Step 1: compact_before_sync_dir - inject sync_dir_error once
-    let injected_flag = sync_dir_error_injected.clone();
+    // Step 1: compact_before_sync_dir
+    // - Increment compact counter
+    // - Only inject sync_dir_error when count==1
+    let count_clone1 = compact_count.clone();
     fail::cfg_callback(COMPACT_BEFORE_SYNC_DIR_FP, move || {
-        if !injected_flag.swap(true, Ordering::SeqCst) {
+        let count = count_clone1.fetch_add(1, Ordering::SeqCst) + 1;
+        if count == 1 {
             fail::cfg(SYNC_DIR_ERROR_FP, "1*return").unwrap();
         }
     })
     .unwrap();
 
-    // Step 2: compact_after_manifest_persist - delete rlog only if error was
-    // injected
-    let injected_flag = sync_dir_error_injected.clone();
-    let rfengine_dir = target_rfengine_dir.clone();
-    let peer_prefix = target_peer_prefix.clone();
+    // Step 2: compact_after_manifest_persist
+    // - Only delete rlog when count==1 (first compact that reaches here)
+    let count_clone2 = compact_count.clone();
+    let rfengine_dir_clone = target_rfengine_dir.clone();
+    let peer_prefix_clone = target_peer_prefix.clone();
     fail::cfg_callback(COMPACT_AFTER_MANIFEST_PERSIST_FP, move || {
-        if !injected_flag.load(Ordering::SeqCst) {
+        let count = count_clone2.load(Ordering::SeqCst);
+        if count != 1 {
             return;
         }
 
-        // Delete target peer's rlog file (simulate data loss from missing dir fsync)
-        if let Ok(entries) = fs::read_dir(rfengine_dir.as_path()) {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let file_name_str = file_name.to_string_lossy();
-                if file_name_str.ends_with(".rlog") && file_name_str.starts_with(&peer_prefix) {
-                    let _ = fs::remove_file(entry.path());
+        // Delete target peer's rlog files (simulate data loss)
+        let entries = match fs::read_dir(rfengine_dir_clone.as_path()) {
+            Ok(entries) => entries,
+            Err(_) => {
+                return;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let file_name = entry.file_name();
+            let file_name_str = file_name.to_string_lossy();
+
+            if file_name_str.ends_with(".rlog") {
+                if file_name_str.starts_with(&peer_prefix_clone) {
+                    fs::remove_file(entry.path()).unwrap();
                     return;
                 }
             }
