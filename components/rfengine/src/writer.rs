@@ -740,10 +740,21 @@ impl DoubleWriter {
                 })
                 .unwrap();
         }
-        let (epoch, offset, rotated) = rx.recv().unwrap()?;
-        self.epoch_id = epoch;
-        self.file_off = offset;
-        Ok((epoch, offset, rotated))
+        // Drop the original sender so the channel closes when all workers
+        // drop their clones. Without this, rx.recv() hangs forever if both
+        // workers are unhealthy and skip without sending a response.
+        drop(tx);
+        match rx.recv() {
+            Ok(result) => {
+                let (epoch, offset, rotated) = result?;
+                self.epoch_id = epoch;
+                self.file_off = offset;
+                Ok((epoch, offset, rotated))
+            }
+            Err(_) => Err(Error::Other(
+                "both double writers are unhealthy, write failed".into(),
+            )),
+        }
     }
 
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
@@ -817,7 +828,11 @@ impl DoubleWriterWorker {
                     res_tx,
                     request_rotate,
                 } => {
-                    if !self.healthy {
+                    let force_unhealthy = (|| {
+                        fail::fail_point!("rfengine::double_writer_force_unhealthy", |_| true);
+                        false
+                    })();
+                    if force_unhealthy || !self.healthy {
                         continue;
                     }
                     if self.rx.len() > DOUBLE_WRITE_UNHEALTHY_THRESHOLD {

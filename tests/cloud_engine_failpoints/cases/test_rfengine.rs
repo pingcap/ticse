@@ -7,6 +7,34 @@ use test_cloud_server::{
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
 
+/// S004: DoubleWriter::write_batch() used to hang forever when both workers
+/// are unhealthy. Fix: drop the original `tx` before `rx.recv()` so the
+/// channel closes when all workers skip without sending a response.
+#[test]
+fn test_double_writer_returns_error_when_both_unhealthy() {
+    test_util::init_log_for_test();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let dir = tmp_dir.path();
+    let mut cfg = rfengine::RfEngineConfig::default();
+    cfg.wal_secondary_dir = dir.join("wal2").to_str().unwrap().to_owned();
+    let engine = rfengine::RfEngine::open(dir, &cfg, None, None).unwrap();
+
+    // T1: Write succeeds normally.
+    let mut wb = rfengine::WriteBatch::new();
+    wb.set_state(1, 2, b"key1", b"val1");
+    engine.write(wb).unwrap();
+
+    // T2: Force both workers unhealthy.
+    fail::cfg("rfengine::double_writer_force_unhealthy", "return").unwrap();
+
+    // T3: Write should return error, not hang.
+    let mut wb = rfengine::WriteBatch::new();
+    wb.set_state(1, 2, b"key2", b"val2");
+    assert!(engine.write(wb).is_err());
+
+    fail::remove("rfengine::double_writer_force_unhealthy");
+}
+
 use crate::cases::{i_to_keyspace_key, random_value_1kb};
 
 #[test]
