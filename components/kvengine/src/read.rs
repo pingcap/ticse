@@ -550,6 +550,7 @@ impl SnapAccessCore {
             blob_prefetcher,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
+            skip_blob: false,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
