@@ -484,6 +484,8 @@ Global bucket capacity is derived as:
 `cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000`.
 Per-keyspace quotas are configured in millicores and converted to microseconds
 per refill interval.
+Burst allocations from the global bucket are capped per refill interval to
+`burst-threshold * global_capacity`.
 
 # Metrics
 

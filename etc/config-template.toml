@@ -1351,6 +1351,7 @@
 
 ## Burst threshold (0.0 - 1.0).
 ## Burst is allowed when global CPU usage is below this threshold.
+# Burst allocations from the global bucket are capped to this fraction per refill interval.
 # cpu-throttle-burst-threshold = 0.9
 
 ## Keyspace-specific burst enable flags in format "keyspace_id:true/false,..."

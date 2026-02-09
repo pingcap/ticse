@@ -47,6 +47,34 @@ fn clamp_gauge_value(value: u64) -> i64 {
     }
 }
 
+fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
+    if capacity_us == u64::MAX {
+        return u64::MAX;
+    }
+    if !(0.0..=1.0).contains(&burst_threshold) {
+        return capacity_us;
+    }
+    (capacity_us as f64 * burst_threshold) as u64
+}
+
+fn reserve_burst_budget(
+    tracker: &BurstUsageTracker,
+    capacity_us: u64,
+    burst_threshold: f64,
+    amount_us: u64,
+) -> Result<Option<u64>, ()> {
+    let cap_us = burst_cap_us(capacity_us, burst_threshold);
+    if cap_us == u64::MAX {
+        return Ok(None);
+    }
+    let window_id = tracker.current_window_id();
+    if tracker.try_reserve_global(window_id, amount_us, cap_us) {
+        Ok(Some(window_id))
+    } else {
+        Err(())
+    }
+}
+
 fn update_keyspace_inflight_metrics(keyspace_id: u32, inflight_us: u64, capacity_us: u64) {
     let keyspace_id_str = keyspace_id.to_string();
     CPU_THROTTLE_KEYSPACE_INFLIGHT_US
@@ -218,10 +246,12 @@ struct BurstUsage {
 }
 
 #[derive(Debug)]
-struct BurstUsageTracker {
+pub(crate) struct BurstUsageTracker {
     start_instant: Instant,
     interval_ms: u64,
     usages: DashMap<u32, BurstUsage>,
+    global_window_id: AtomicU64,
+    global_used_us: AtomicU64,
 }
 
 impl BurstUsageTracker {
@@ -230,6 +260,8 @@ impl BurstUsageTracker {
             start_instant: Instant::now(),
             interval_ms: interval_ms.max(1),
             usages: DashMap::new(),
+            global_window_id: AtomicU64::new(0),
+            global_used_us: AtomicU64::new(0),
         }
     }
 
@@ -266,6 +298,62 @@ impl BurstUsageTracker {
         if let Some(mut entry) = self.usages.get_mut(&keyspace_id) {
             if entry.window_id == window_id {
                 entry.used_us = entry.used_us.saturating_sub(amount_us);
+            }
+        }
+    }
+
+    fn ensure_global_window(&self, window_id: u64) {
+        let current = self.global_window_id.load(Ordering::Acquire);
+        if current == window_id {
+            return;
+        }
+        if self
+            .global_window_id
+            .compare_exchange(current, window_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.global_used_us.store(0, Ordering::Release);
+        }
+    }
+
+    fn try_reserve_global(&self, window_id: u64, amount_us: u64, cap_us: u64) -> bool {
+        if cap_us == u64::MAX {
+            return true;
+        }
+        self.ensure_global_window(window_id);
+        loop {
+            let current = self.global_used_us.load(Ordering::Acquire);
+            if current.saturating_add(amount_us) > cap_us {
+                return false;
+            }
+            if self
+                .global_used_us
+                .compare_exchange(
+                    current,
+                    current.saturating_add(amount_us),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn release_global(&self, window_id: u64, amount_us: u64) {
+        if self.global_window_id.load(Ordering::Acquire) != window_id {
+            return;
+        }
+        loop {
+            let current = self.global_used_us.load(Ordering::Acquire);
+            let new_value = current.saturating_sub(amount_us);
+            if self
+                .global_used_us
+                .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
             }
         }
     }
@@ -528,6 +616,8 @@ pub struct CpuTokenHandle {
     pub(crate) adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
     /// Burst usage tracking token (only for burst allocations)
     pub(crate) burst_usage_token: Option<BurstUsageToken>,
+    /// Burst usage tracker for global burst budget
+    pub(crate) burst_usage_tracker: Option<Arc<BurstUsageTracker>>,
     /// Last time "Switched to dynamic burst mode" log was printed
     pub(crate) last_dynamic_burst_log: Arc<RwLock<Instant>>,
     /// Last time "CPU token periodic allocation succeeded" log was printed
@@ -557,8 +647,26 @@ impl CpuTokenHandle {
             if !self.can_dynamic_burst() {
                 return false;
             }
+            let mut budget_window = None;
+            if let (Some(ref tracker), Some(ref config)) = (&self.burst_usage_tracker, &self.config)
+            {
+                match reserve_burst_budget(
+                    tracker,
+                    self.global_bucket.capacity(),
+                    config.burst_threshold,
+                    additional_us,
+                ) {
+                    Ok(window_id) => budget_window = window_id,
+                    Err(()) => return false,
+                }
+            }
             // Burst mode: allocate from global only
             if !self.global_bucket.try_allocate(additional_us) {
+                if let (Some(window_id), Some(ref tracker)) =
+                    (budget_window, &self.burst_usage_tracker)
+                {
+                    tracker.release_global(window_id, additional_us);
+                }
                 return false;
             }
             let old_global = self.global_allocated_us.load(Ordering::Acquire);
@@ -616,7 +724,29 @@ impl CpuTokenHandle {
                 return true;
             } else {
                 // Keyspace bucket exhausted, try dynamic burst
-                if self.can_dynamic_burst() && self.global_bucket.try_allocate(additional_us) {
+                if self.can_dynamic_burst() {
+                    let mut budget_window = None;
+                    if let (Some(ref tracker), Some(ref config)) =
+                        (&self.burst_usage_tracker, &self.config)
+                    {
+                        match reserve_burst_budget(
+                            tracker,
+                            self.global_bucket.capacity(),
+                            config.burst_threshold,
+                            additional_us,
+                        ) {
+                            Ok(window_id) => budget_window = window_id,
+                            Err(()) => return false,
+                        }
+                    }
+                    if !self.global_bucket.try_allocate(additional_us) {
+                        if let (Some(window_id), Some(ref tracker)) =
+                            (budget_window, &self.burst_usage_tracker)
+                        {
+                            tracker.release_global(window_id, additional_us);
+                        }
+                        return false;
+                    }
                     // Switch to burst mode
                     self.is_burst.store(true, Ordering::Release);
                     let old_global = self.global_allocated_us.load(Ordering::Acquire);
@@ -1197,6 +1327,7 @@ impl CpuThrottleManager {
                     config: None,
                     adaptive_estimator: None,
                     burst_usage_token: None,
+                    burst_usage_tracker: None,
                     last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 },
@@ -1268,6 +1399,7 @@ impl CpuThrottleManager {
                     config: Some(self.config.clone()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token: None,
+                    burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
                     last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 };
@@ -1277,9 +1409,27 @@ impl CpuThrottleManager {
             }
 
             // Keyspace exhausted, check if burst is allowed
-            if self.can_burst(keyspace_id) {
+            let mut burst_budget_window = None;
+            let mut burst_allowed = self.can_burst(keyspace_id);
+            if burst_allowed {
+                match reserve_burst_budget(
+                    &self.burst_usage_tracker,
+                    self.global_bucket.capacity(),
+                    self.config.burst_threshold,
+                    estimated_cpu_us,
+                ) {
+                    Ok(window_id) => burst_budget_window = window_id,
+                    Err(()) => burst_allowed = false,
+                }
+            }
+
+            if burst_allowed {
                 // Try to allocate from global bucket for burst mode
                 if !self.global_bucket.try_allocate(estimated_cpu_us) {
+                    if let Some(window_id) = burst_budget_window {
+                        self.burst_usage_tracker
+                            .release_global(window_id, estimated_cpu_us);
+                    }
                     CPU_THROTTLE_ALLOCATIONS
                         .with_label_values(&["global_exhausted"])
                         .inc();
@@ -1329,6 +1479,10 @@ impl CpuThrottleManager {
                         {
                             if current_burst_us.saturating_add(estimated_cpu_us) > fair_share_us {
                                 self.global_bucket.release(estimated_cpu_us);
+                                if let Some(window_id) = burst_budget_window {
+                                    self.burst_usage_tracker
+                                        .release_global(window_id, estimated_cpu_us);
+                                }
                                 CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE
                                     .set(clamp_gauge_value(self.global_bucket.available()));
                                 CPU_THROTTLE_ALLOCATIONS
@@ -1428,6 +1582,7 @@ impl CpuThrottleManager {
                     config: Some(self.config.clone()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token,
+                    burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
                     last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 };
@@ -1513,6 +1668,7 @@ impl CpuThrottleManager {
                 config: Some(self.config.clone()),
                 adaptive_estimator: self.adaptive_estimator.clone(),
                 burst_usage_token: None,
+                burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
                 last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                 last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
             };
@@ -1942,6 +2098,7 @@ mod tests {
                 config: Some(Arc::new(config)),
                 adaptive_estimator: None,
                 burst_usage_token: None,
+                burst_usage_tracker: None,
                 last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                 last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
             };
@@ -2131,6 +2288,36 @@ mod tests {
     }
 
     #[test]
+    fn test_burst_global_budget_cap() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_fair_allocation = false;
+        config.enable_burst = true;
+        config.burst_threshold = 0.5;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 10000); // 10ms per interval
+
+        let manager = CpuThrottleManager::new(config, 1000, keyspace_quotas);
+
+        // CPU usage below burst threshold
+        manager.update_usage(0.1, std::collections::HashMap::new());
+
+        // Exhaust keyspace quota
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let _handle = manager.try_allocate(1, 10000, deadline).unwrap();
+
+        // Burst up to the per-interval cap (500us)
+        manager.try_allocate_with_burst(1, 400, deadline).unwrap();
+
+        // Next burst exceeds the cap, should be rejected
+        let result = manager.try_allocate_with_burst(1, 200, deadline);
+        assert!(matches!(
+            result,
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
+        ));
+    }
+
+    #[test]
     fn test_burst_allocate_more_respects_threshold() {
         let mut config = CpuThrottleConfig::default();
         config.enable_burst = true;
@@ -2163,6 +2350,7 @@ mod tests {
             config: Some(Arc::new(config)),
             adaptive_estimator: None,
             burst_usage_token: None,
+            burst_usage_tracker: None,
             last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
             last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
         };

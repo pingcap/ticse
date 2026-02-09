@@ -164,6 +164,7 @@ impl ReadLimiter {
                 config: None,
                 adaptive_estimator: None,
                 burst_usage_token: None,
+                burst_usage_tracker: None,
                 last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                 last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
             })
