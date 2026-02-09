@@ -32,9 +32,9 @@ use raftstore::{
         split_observer::SplitObserver,
     },
     store::{
+        RegionReadProgressRegistry,
         local_metrics::RaftMetrics,
         util::{self, is_initial_msg, is_region_initialized},
-        RegionReadProgressRegistry,
     },
 };
 use resource_control::ResourceController;
@@ -166,9 +166,10 @@ impl RaftBatchSystem {
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
         };
-        let mut store_meta_guard = store_meta.lock().unwrap();
-        let mut region_peers = self.load_peers(&ctx, &mut store_meta_guard)?;
-        drop(store_meta_guard);
+        let mut region_peers = {
+            let mut store_meta_guard = store_meta.lock().unwrap();
+            self.load_peers(&ctx, &mut store_meta_guard)?
+        };
         let readers = store_meta.lock().unwrap().readers.clone();
         let readers = readers.pin();
         for peer_fsm in &region_peers {
@@ -247,8 +248,12 @@ impl RaftBatchSystem {
                 format!("apply-follower-{}", i - apply_pool_size)
             };
             let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver, Some(ctx.coprocessor_host.clone()),);
+            let mut aw = ApplyWorker::new(
+                ctx.engines.kv.clone(),
+                ctx.router.clone(),
+                apply_receiver,
+                Some(ctx.coprocessor_host.clone()),
+            );
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
@@ -909,7 +914,11 @@ impl<'a> StoreMsgHandler<'a> {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
             }
-            StoreMsg::PrepareMerge { region_id, req, callback } => {
+            StoreMsg::PrepareMerge {
+                region_id,
+                req,
+                callback,
+            } => {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_prepare_merge_request(region_id, req, callback);
             }
@@ -1270,11 +1279,7 @@ impl<'a> StoreMsgHandler<'a> {
         if is_first_request {
             let mut store_meta = self.ctx.store_meta.lock().unwrap();
             // To void losing messages, either put it to pending_msg or force send.
-            if !store_meta
-                .region_map
-                .regions
-                .contains_key(&region_id)
-            {
+            if !store_meta.region_map.regions.contains_key(&region_id) {
                 // Save one pending message for a peer is enough, remove
                 // the previous pending message of this peer
                 store_meta
@@ -1342,8 +1347,15 @@ impl<'a> StoreMsgHandler<'a> {
         msg: &RaftMessage,
         _is_local_first: bool,
     ) -> Result<bool> {
-        if self.ctx.store_meta.lock()
-            .unwrap().region_map.get(region_id).is_some() {
+        if self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .is_some()
+        {
             return Ok(true);
         }
         let target = msg.get_to_peer();
@@ -1407,10 +1419,11 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
-        self.ctx
-            .store_meta
-            .lock().unwrap()
-            .set_region(derived, &mut peer_fsm.peer, RegionChangeReason::Split);
+        self.ctx.store_meta.lock().unwrap().set_region(
+            derived,
+            &mut peer_fsm.peer,
+            RegionChangeReason::Split,
+        );
 
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx
@@ -1791,7 +1804,9 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         {
             let mut store_meta = self.ctx.store_meta.lock().unwrap();
-            peer_fsm.peer.handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+            peer_fsm
+                .peer
+                .handle_raft_ready(raft_ctx, Some(&mut *store_meta));
         }
         self.maybe_apply(region_id)
     }
@@ -1886,7 +1901,11 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::PrepareMerge { region } => {
                         self.on_prepare_merge_result(region);
                     }
-                    ExecResult::CommitMerge {index, region, source } => {
+                    ExecResult::CommitMerge {
+                        index,
+                        region,
+                        source,
+                    } => {
                         self.on_commit_merge_result(index, region, source);
                     }
                     ExecResult::RollbackMerge { region, commit } => {
@@ -2093,7 +2112,14 @@ impl<'a> StoreMsgHandler<'a> {
         let region_id = cs.shard_id;
         let ver = cs.shard_ver;
 
-        let mut region = match self.ctx.store_meta.lock().unwrap().region_map.get(region_id) {
+        let mut region = match self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+        {
             Some(region) => region.clone(),
             None => return,
         };

@@ -8,8 +8,8 @@ use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::txn_debug;
 use txn_types::{
-    is_short_value, Key, Lock, LockType, OldValue, TimeStamp, TsSet, Value, Write, WriteType,
-    SHORT_VALUE_MAX_LEN,
+    Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
+    is_short_value,
 };
 
 use crate::storage::{

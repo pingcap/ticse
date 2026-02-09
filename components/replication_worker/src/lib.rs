@@ -59,9 +59,7 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, config::ReadableDuration, debug, error, info,
-    memory::MemoryQuota,
-    warn,
+    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;

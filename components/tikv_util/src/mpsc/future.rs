@@ -5,8 +5,8 @@
 use std::{
     pin::Pin,
     sync::atomic::{self, AtomicUsize, Ordering},
-    time::Duration,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use crossbeam::{

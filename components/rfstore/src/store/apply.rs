@@ -20,7 +20,8 @@ use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PrepareOpts, SnapAccess,
     TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, mvcc, shard::get_shard_property,
+    encode_extra_txn_status_key, mvcc,
+    shard::get_shard_property,
     table::{InnerKey, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
@@ -230,6 +231,16 @@ pub struct ApplyMsgs {
 }
 
 impl ApplyMsgs {
+    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
+        let last = self.msgs.last()?;
+        match last {
+            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
+            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
+            _ => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.msgs.is_empty()
     }
@@ -240,16 +251,6 @@ impl ApplyMsgs {
 
     pub fn clear(&mut self) {
         self.msgs.clear();
-    }
-
-    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
-        let last = self.msgs.last()?;
-        match last {
-            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
-            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
-            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
-            _ => None,
-        }
     }
 }
 
@@ -320,7 +321,6 @@ pub struct Applier {
     buckets: Option<BucketStat>,
 
     encryption_key: Option<EncryptionKey>,
-
     decryption_buf: Vec<u8>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
@@ -1817,7 +1817,6 @@ impl Applier {
     fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
         self.lock_cache.shrink_to_fit();
-        self.update_lock_cache_metrics();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
     }
 
@@ -2159,6 +2158,7 @@ impl Applier {
                 self.handle_change(ctx, cmd, region_epoch, cb);
             }
         }
+        self.update_lock_cache_metrics();
     }
 
     fn trigger_trim_over_bound(

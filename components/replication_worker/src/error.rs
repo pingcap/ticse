@@ -1,8 +1,8 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use cdc::ConnId;
-use tikv_util::memory::MemoryQuotaExceeded;
 pub(crate) use native_br::error::Error as BrError;
+use tikv_util::memory::MemoryQuotaExceeded;
 
 use crate::{delegate::RequestId, ticdc_util::TiCdcError};
 

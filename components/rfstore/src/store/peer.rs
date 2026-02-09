@@ -50,7 +50,7 @@ use raftstore::{
     coprocessor,
     coprocessor::{RegionChangeEvent, RegionChangeReason, RoleChange},
     store::{
-        TxnExt, RegionReadProgress,
+        RegionReadProgress, TxnExt,
         local_metrics::*,
         metrics::*,
         util::{

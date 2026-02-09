@@ -1360,6 +1360,7 @@ pub mod tests {
         #[allow(dead_code)]
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
+        #[allow(dead_code)]
         kv_engine: TestEngine,
     }
 

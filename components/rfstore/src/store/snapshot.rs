@@ -27,10 +27,14 @@ pub struct RegionSnapshot {
 impl RegionSnapshot {
     pub fn from_raw(db: &kvengine::Engine, region: &Region) -> RegionSnapshot {
         let snap = db.get_snap_access(region.get_id()).unwrap();
-        RegionSnapshot::from_snapshot(snap, db.get_value_cache(), Some(Arc::new(region.clone())), )
+        RegionSnapshot::from_snapshot(snap, db.get_value_cache(), Some(Arc::new(region.clone())))
     }
 
-    pub fn from_snapshot(snap: SnapAccess, value_cache: Option<&ValueCache>, region: Option<Arc<Region>>) -> RegionSnapshot {
+    pub fn from_snapshot(
+        snap: SnapAccess,
+        value_cache: Option<&ValueCache>,
+        region: Option<Arc<Region>>,
+    ) -> RegionSnapshot {
         RegionSnapshot {
             snap,
             value_cache: value_cache.cloned(),

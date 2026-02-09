@@ -9,7 +9,7 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
-use futures::channel::oneshot::{channel, Receiver, Sender};
+use futures::channel::oneshot::{Receiver, Sender, channel};
 use grpcio::Environment;
 use kvproto::{kvrpcpb::LeaderInfo, metapb::Region, raft_cmdpb::AdminCmdType};
 use online_config::{self, ConfigChange, ConfigManager, OnlineConfig};
@@ -20,7 +20,7 @@ use raftstore::{
         self, ReadState, RegionReadProgress, RegionReadProgressCore, RegionReadProgressRegistry,
     },
 };
-use rfstore::{store::StoreRegionMeta, CdcHandle};
+use rfstore::{CdcHandle, store::StoreRegionMeta};
 use security::SecurityManager;
 use tikv::config::ResolvedTsConfig;
 use tikv_util::{
@@ -32,12 +32,12 @@ use tokio::sync::{Notify, Semaphore};
 use txn_types::{Key, TimeStamp};
 
 use crate::{
-    advance::{AdvanceTsWorker, LeadershipResolver, DEFAULT_CHECK_LEADER_TIMEOUT_DURATION},
+    Error, ON_DROP_WARN_HEAP_SIZE, Result, TsSource, TxnLocks,
+    advance::{AdvanceTsWorker, DEFAULT_CHECK_LEADER_TIMEOUT_DURATION, LeadershipResolver},
     cmd::{ChangeLog, ChangeRow},
     metrics::*,
     resolver::{LastAttempt, Resolver},
     scanner::{ScanEntries, ScanTask, ScannerPool},
-    Error, Result, TsSource, TxnLocks, ON_DROP_WARN_HEAP_SIZE,
 };
 
 /// grace period for identifying slow resolved-ts and safe-ts.
@@ -1101,6 +1101,7 @@ where
 pub struct ResolvedTsConfigManager(Scheduler<Task>);
 
 impl ResolvedTsConfigManager {
+    #[allow(dead_code)]
     pub fn new(scheduler: Scheduler<Task>) -> ResolvedTsConfigManager {
         ResolvedTsConfigManager(scheduler)
     }

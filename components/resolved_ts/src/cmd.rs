@@ -300,6 +300,7 @@ fn group_row_changes(requests: Vec<Request>) -> (HashMap<Key, RowChange>, bool) 
 
 /// Filter non-lock related data (i.e `default_cf` data), the implement is
 /// subject to how `group_row_changes` and `encode_rows` encode `ChangeRow`
+#[allow(dead_code)]
 pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
     if cmd_batch.is_empty() {
         return None;
@@ -334,18 +335,18 @@ mod tests {
         raft_cmdpb::{CmdType, Request},
     };
     use tikv::storage::{
-        kv::{MockEngineBuilder, TestEngineBuilder},
-        mvcc::{tests::write, Mutation, MvccTxn, SnapshotReader},
-        txn::{
-            commands::one_pc_commit, prewrite, tests::*, CommitKind, TransactionKind,
-            TransactionProperties,
-        },
         Engine,
+        kv::{MockEngineBuilder, TestEngineBuilder},
+        mvcc::{Mutation, MvccTxn, SnapshotReader, tests::write},
+        txn::{
+            CommitKind, TransactionKind, TransactionProperties, commands::one_pc_commit, prewrite,
+            tests::*,
+        },
     };
     use tikv_kv::Modify;
     use txn_types::{Key, LockType, WriteType};
 
-    use super::{group_row_changes, ChangeLog, ChangeRow};
+    use super::{ChangeLog, ChangeRow, group_row_changes};
 
     #[test]
     fn test_cmd_encode() {

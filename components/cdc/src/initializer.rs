@@ -374,10 +374,7 @@ impl Initializer {
             _ => None,
         };
         let emit = total_bytes;
-        Ok(ScanStat {
-            emit,
-            disk_read,
-        })
+        Ok(ScanStat { emit, disk_read })
     }
 
     async fn scan_batch(

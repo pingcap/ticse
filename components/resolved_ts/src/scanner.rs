@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures::{channel::oneshot::Receiver, compat::Future01CompatExt, FutureExt};
+use futures::{FutureExt, channel::oneshot::Receiver, compat::Future01CompatExt};
 use kvproto::metapb::Region;
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
@@ -20,9 +20,9 @@ use tokio::{
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
+    Task,
     errors::{Error, Result},
     metrics::*,
-    Task,
 };
 
 const DEFAULT_SCAN_BATCH_SIZE: usize = 128;

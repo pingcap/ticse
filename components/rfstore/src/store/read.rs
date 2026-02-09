@@ -159,7 +159,6 @@ pub struct ReadDelegate {
 
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
-    // TODO: finish txn_extra_op
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 }
 
@@ -262,11 +261,8 @@ impl ReadExecutor for LocalReader {
                     .get_delegate(region_id)
                     .map(|d| d.txn_extra_op.load())
                     .unwrap_or(TxnExtraOp::Noop);
-                let mut snapshot = RegionSnapshot::from_snapshot(
-                    snap,
-                    self.kv_engine.get_value_cache(),
-                    None,
-                );
+                let mut snapshot =
+                    RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
                 snapshot.txn_extra_op = extra_op;
                 return Ok(snapshot);
             }

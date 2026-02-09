@@ -63,7 +63,6 @@ test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
 test_util = { workspace = true }
-
 # TODO: enable these tests after we cherry-pick test_rfstore.
 # Disabled test target: integrations
 # name = "integrations"

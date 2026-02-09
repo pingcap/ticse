@@ -20,8 +20,13 @@ use tempfile::TempDir;
 use tikv_util::mpsc;
 use util::test_util::KeyBuilder;
 
-use crate::{dfs::InMemFs, ia::manager::{IaManager, IaManagerOptions},    
-limiter::StoreLimiter, prepare::PrepareOpts, *};
+use crate::{
+    dfs::InMemFs,
+    ia::manager::{IaManager, IaManagerOptions},
+    limiter::StoreLimiter,
+    prepare::PrepareOpts,
+    *,
+};
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -78,7 +83,6 @@ impl TestEngine {
         IaManager::new(opts, self.fs.clone(), None, runtime.into()).unwrap()
     }
 }
-
 
 pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")

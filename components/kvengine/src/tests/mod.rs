@@ -8,14 +8,7 @@ mod test_ia_file;
 mod test_storage_class;
 mod test_txn_file;
 
-use std::{
-    iter::Iterator,
-    rc::Rc,
-    sync::{Arc},
-    thread,
-    time::Duration,
-    vec,
-};
+use std::{iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -24,7 +17,6 @@ use rstest::rstest;
 use tikv_util::{mpsc, time::Instant};
 
 pub use crate::test_engine::*;
-
 use crate::{
     table::{
         BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
@@ -34,7 +26,6 @@ use crate::{
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
 };
-
 
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
@@ -1076,7 +1067,6 @@ fn prepare_table_region(
     handle.join().unwrap();
     4
 }
-
 
 fn i_to_key(i: i32, min_blob_size: u32) -> String {
     if min_blob_size > 0 {

@@ -104,11 +104,7 @@ impl Coprocessor for CdcObserver {}
 impl CmdObserver for CdcObserver {
     // `CdcObserver::on_flush_applied_cmd_batch` should only invoke if `cmd_batches`
     // is not empty
-    fn on_flush_applied_cmd_batch(
-        &self,
-        max_level: ObserveLevel,
-        cmd_batches: &mut Vec<CmdBatch>,
-    ) {
+    fn on_flush_applied_cmd_batch(&self, max_level: ObserveLevel, cmd_batches: &mut Vec<CmdBatch>) {
         assert!(!cmd_batches.is_empty());
         fail_point!("before_cdc_flush_apply");
 
@@ -360,8 +356,11 @@ mod tests {
         let memory_quota = Arc::new(MemoryQuota::new(10));
         let (task_sched, mut task_rx) = dummy_scheduler();
         let (engine, _) = new_test_engine_api_v2();
-        let observer =
-            CdcObserver::new(task_sched.clone(), memory_quota.clone(), engine.engine.clone());
+        let observer = CdcObserver::new(
+            task_sched.clone(),
+            memory_quota.clone(),
+            engine.engine.clone(),
+        );
         let txn_extra_scheduler =
             CdcTxnExtraScheduler::new(task_sched.clone(), memory_quota.clone());
 
