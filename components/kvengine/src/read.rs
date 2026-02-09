@@ -548,6 +548,8 @@ impl SnapAccessCore {
             val: table::Value::new(),
             inner: self.new_delta_write_iterator(since_ts),
             blob_prefetcher,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
