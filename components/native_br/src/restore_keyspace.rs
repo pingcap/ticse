@@ -285,6 +285,9 @@ pub fn restore_keyspace(
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
         let packed = get_packed_backup_meta(&s3fs, backup_name.to_owned())?;
+        if let Some(tts) = truncate_ts {
+            check_packed_backup_meta_ts(&packed, tts)?;
+        }
         let mut env = RestorePackEnv {
             dfs: s3fs.clone(),
             pd_client: pd_client.clone(),
@@ -554,6 +557,17 @@ fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()
             truncate_ts,
             meta.safe_ts,
             meta.backup_ts,
+        ));
+    }
+    Ok(())
+}
+
+fn check_packed_backup_meta_ts(packed: &PackedBackup, truncate_ts: u64) -> Result<()> {
+    if truncate_ts < packed.safe_ts || truncate_ts > packed.backup_ts {
+        return Err(Error::PitrTsError(
+            truncate_ts,
+            packed.safe_ts,
+            packed.backup_ts,
         ));
     }
     Ok(())
