@@ -1588,7 +1588,7 @@ impl Shard {
         let max_columnar_l0_version = data.col_levels.levels[0]
             .files
             .iter()
-            .fold(SnapVersion::zero(), |v, f| {
+            .fold(data.fts_levels.l0_snap_version, |v, f| {
                 std::cmp::max(v, f.get_snap_version().unwrap_or_default())
             });
 
