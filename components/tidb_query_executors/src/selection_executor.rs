@@ -65,11 +65,8 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
         let mut condition_column_ref_counts = Vec::with_capacity(conditions_def.len());
         let mut ctx = EvalContext::new(config);
         for def in conditions_def {
-            let expr = RpnExpressionBuilder::build_from_expr_tree(
-                def,
-                &mut ctx,
-                src.schema().len(),
-            )?;
+            let expr =
+                RpnExpressionBuilder::build_from_expr_tree(def, &mut ctx, src.schema().len())?;
             condition_column_ref_counts.push(
                 expr.iter()
                     .filter(|n| matches!(n, RpnExpressionNode::ColumnRef { .. }))
@@ -103,7 +100,8 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
             src_logical_rows_copy.extend_from_slice(&src_result.logical_rows);
 
             // Selection predicate evaluation cost is dominated by expression evaluation.
-            // Approximate work as rows * (number_of_rpn_nodes + number_of_column_refs), once per evaluated condition.
+            // Approximate work as rows * (number_of_rpn_nodes + number_of_column_refs),
+            // once per evaluated condition.
             let rows_u64 = src_logical_rows_copy.len() as u64;
             let rpn_nodes_u64 = self.conditions[condition_index].len() as u64;
             let col_refs_u64 = self.condition_column_ref_counts[condition_index] as u64;

@@ -71,8 +71,7 @@ use time::Timespec;
 use txn_types::Key;
 use uuid::Uuid;
 
-use super::*;
-use super::metrics::RFSTORE_PROPOSE_LOG_SIZE_HISTOGRAM;
+use super::{metrics::RFSTORE_PROPOSE_LOG_SIZE_HISTOGRAM, *};
 use crate::{RaftRouter, errors::*};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;

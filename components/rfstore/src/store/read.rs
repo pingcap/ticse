@@ -24,11 +24,12 @@ use crate::{
     Error, RaftRouter, Result,
     store::{
         Callback, Peer, PeerMsg, RaftCommand, ReadResponse, RegionSnapshot, RequestInspector,
-        RequestPolicy, cf_name_to_num, cmd_resp, util,
+        RequestPolicy, cf_name_to_num, cmd_resp,
         metrics::{
             RFSTORE_LOCAL_READER_EXECUTED_CMD_COUNTER_VEC, RFSTORE_LOCAL_READER_EXECUTED_REQUESTS,
             RFSTORE_LOCAL_READER_REDIRECT_REQUESTS,
         },
+        util,
     },
 };
 

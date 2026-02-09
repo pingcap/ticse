@@ -134,8 +134,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 // Retrieved one row from point range or non-point range.
                 batch_bytes = batch_bytes.saturating_add(row.key().len() + row.value().len());
 
-                scanned_kv_bytes = scanned_kv_bytes
-                    .saturating_add((row.key().len() + row.value().len()) as u64);
+                scanned_kv_bytes =
+                    scanned_kv_bytes.saturating_add((row.key().len() + row.value().len()) as u64);
 
                 if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
                     // When there are errors in `process_kv_pair`, columns' length may not be

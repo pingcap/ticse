@@ -14,7 +14,9 @@ use tidb_query_common::{
     Error,
     error::Result,
     execute_stats::{ExecSummary, ExecSummaryCollector, ExecSummaryCollectorEnabled, ExecuteStats},
-    metrics::{EXECUTOR_COUNT_METRICS, ExecutorName, record_executor_input_rows, record_executor_work},
+    metrics::{
+        EXECUTOR_COUNT_METRICS, ExecutorName, record_executor_input_rows, record_executor_work,
+    },
     storage::{FindRegionResult, IntervalRange, RegionStorageAccessor, StateRole, Storage},
 };
 use tidb_query_datatype::{
@@ -478,15 +480,9 @@ where
             record_executor_input_rows(ExecutorName::batch_index_lookup_table_scan, rows);
             record_executor_input_rows(ExecutorName::batch_index_lookup, rows);
             // Attribute table-scan phase work to IndexLookup's table-scan executor type.
-            record_executor_work(
-                ExecutorName::batch_index_lookup_table_scan,
-                rows,
-            );
+            record_executor_work(ExecutorName::batch_index_lookup_table_scan, rows);
             // Also count the orchestration work on the IndexLookup executor itself.
-            record_executor_work(
-                ExecutorName::batch_index_lookup,
-                rows,
-            );
+            record_executor_work(ExecutorName::batch_index_lookup, rows);
         }
         if let Ok(is_drained) = result.is_drained {
             if is_drained.stop() {

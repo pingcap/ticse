@@ -360,7 +360,8 @@ impl<E: Engine> Tracker<E> {
             .observe(total_storage_stats.write.processed_keys as f64);
 
         // Aggregated scan workload counter for CPU fitting.
-        // Fold iterator ops, processed versions and processed bytes into one low-cardinality counter.
+        // Fold iterator ops, processed versions and processed bytes into one
+        // low-cardinality counter.
         let scan_work = (total_storage_stats.write.total_op_count() as u64)
             .saturating_add(total_storage_stats.write.processed_keys as u64)
             .saturating_add(total_storage_stats.processed_size as u64);

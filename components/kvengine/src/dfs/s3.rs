@@ -41,8 +41,8 @@ use tokio::runtime::Runtime;
 
 use crate::dfs::{
     self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
-    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
-    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_OP_COUNTER_VEC, KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER,
+    KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
     get_file_type_from_key,
 };
@@ -731,7 +731,9 @@ impl S3FsCore {
                         .head
                         .get(metrics_file_type)
                         .inc();
-                    KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["head"]).inc();
+                    KVENGINE_DFS_OP_COUNTER_VEC
+                        .with_label_values(&["head"])
+                        .inc();
                     info!(
                         "head object {}, takes {:?}, retry {}",
                         &file_name, duration_with_retry, retry_cnt
@@ -917,7 +919,9 @@ impl S3FsCore {
                         );
 
                         let duration = start_time.saturating_elapsed();
-                        KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["read"]).inc();
+                        KVENGINE_DFS_OP_COUNTER_VEC
+                            .with_label_values(&["read"])
+                            .inc();
                         KVENGINE_DFS_THROUGHPUT
                             .s3
                             .get
@@ -1060,7 +1064,9 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
-                KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["write"]).inc();
+                KVENGINE_DFS_OP_COUNTER_VEC
+                    .with_label_values(&["write"])
+                    .inc();
                 KVENGINE_DFS_THROUGHPUT
                     .s3
                     .put
@@ -1140,7 +1146,9 @@ impl S3FsCore {
                     .delete
                     .get(MetricsFileType::from(file_type))
                     .inc();
-                KVENGINE_DFS_OP_COUNTER_VEC.with_label_values(&["delete"]).inc();
+                KVENGINE_DFS_OP_COUNTER_VEC
+                    .with_label_values(&["delete"])
+                    .inc();
                 return Ok(());
             }
             let err = result.unwrap_err();

@@ -53,8 +53,8 @@ use crate::{
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
     metrics::{
-        ENGINE_COMPACTION_INPUT_BYTES_TOTAL, ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL,
-        ENGINE_COMPACTION_INPUT_ENTRIES_TOTAL, ENGINE_COMPACTION_OUTPUT_ENTRIES_TOTAL,
+        ENGINE_COMPACTION_INPUT_BYTES_TOTAL, ENGINE_COMPACTION_INPUT_ENTRIES_TOTAL,
+        ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL, ENGINE_COMPACTION_OUTPUT_ENTRIES_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER,
         ENGINE_PENDING_COMPACTION_BYTES,
     },
@@ -4982,17 +4982,12 @@ fn persist_sst(
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf.into(), opts)
-                    .await
-                    .map(|_| {
-                        ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL
-                            .with_label_values(&[compaction_type_label])
-                            .inc_by(output_bytes);
-                        FilePersistResult::TableCreate(tbl_create)
-                    }),
-            )
+            .send(fs_clone.create(id, buf.into(), opts).await.map(|_| {
+                ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL
+                    .with_label_values(&[compaction_type_label])
+                    .inc_by(output_bytes);
+                FilePersistResult::TableCreate(tbl_create)
+            }))
             .await
             .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
     });
@@ -5014,17 +5009,12 @@ fn persist_blob_table(
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf, opts)
-                    .await
-                    .map(|_| {
-                        ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL
-                            .with_label_values(&[compaction_type_label])
-                            .inc_by(output_bytes);
-                        FilePersistResult::BlobTableCreate(blob_table_create)
-                    }),
-            )
+            .send(fs_clone.create(id, buf, opts).await.map(|_| {
+                ENGINE_COMPACTION_OUTPUT_BYTES_TOTAL
+                    .with_label_values(&[compaction_type_label])
+                    .inc_by(output_bytes);
+                FilePersistResult::BlobTableCreate(blob_table_create)
+            }))
             .await
             .map_err(|e| warn!("{} persist_blob_table: {:?}", id, e));
     });
@@ -7324,7 +7314,8 @@ impl CompactRunner {
 
     fn refresh_pending_compaction_bytes(&self) {
         // Best-effort: this is an estimate of how much data is waiting to be compacted.
-        // Keep it cheap by using shard's estimated size (no deep scans / cloning ShardData).
+        // Keep it cheap by using shard's estimated size (no deep scans / cloning
+        // ShardData).
         let mut total: u64 = 0;
         for &id_ver in &self.pending {
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {

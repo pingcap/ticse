@@ -245,8 +245,8 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         let aggr_fn_len = entities.each_aggr_fn.len();
 
         // Compute-volume counters for correlating CPU usage.
-        // These are intentionally counter-based (not duration-based) and are updated once per
-        // batch to keep overhead low.
+        // These are intentionally counter-based (not duration-based) and are updated
+        // once per batch to keep overhead low.
         let input_rows_u64 = logical_rows_len as u64;
         let group_by_len_u64 = group_by_len as u64;
         let aggr_fn_len_u64 = aggr_fn_len as u64;
@@ -376,8 +376,8 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
         self.aggr_expr_results_unsafe.clear();
 
         if new_groups > 0 {
-            aggr_fn_ops_u64 = aggr_fn_ops_u64
-                .saturating_add(new_groups.saturating_mul(aggr_fn_len_u64));
+            aggr_fn_ops_u64 =
+                aggr_fn_ops_u64.saturating_add(new_groups.saturating_mul(aggr_fn_len_u64));
         }
         if aggr_fn_ops_u64 > 0 {
             tidb_query_common::metrics::COPR_STREAM_AGGR_AGGR_FN_OPS.inc_by(aggr_fn_ops_u64);

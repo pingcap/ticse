@@ -366,17 +366,27 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             // but it still has a dedicated execution summary slot.
             let child_tp = item.1.get_tp();
             let tp = match child_tp {
-                ExecType::TypeTableScan => tidb_query_common::metrics::ExecutorName::batch_table_scan,
-                ExecType::TypeIndexScan => tidb_query_common::metrics::ExecutorName::batch_index_scan,
-                ExecType::TypeSelection => tidb_query_common::metrics::ExecutorName::batch_selection,
-                ExecType::TypeProjection => tidb_query_common::metrics::ExecutorName::batch_projection,
+                ExecType::TypeTableScan => {
+                    tidb_query_common::metrics::ExecutorName::batch_table_scan
+                }
+                ExecType::TypeIndexScan => {
+                    tidb_query_common::metrics::ExecutorName::batch_index_scan
+                }
+                ExecType::TypeSelection => {
+                    tidb_query_common::metrics::ExecutorName::batch_selection
+                }
+                ExecType::TypeProjection => {
+                    tidb_query_common::metrics::ExecutorName::batch_projection
+                }
                 ExecType::TypeLimit => tidb_query_common::metrics::ExecutorName::batch_limit,
                 ExecType::TypeTopN => tidb_query_common::metrics::ExecutorName::batch_top_n,
                 ExecType::TypeAggregation | ExecType::TypeStreamAgg => {
                     // Will be refined when actually built if needed.
                     tidb_query_common::metrics::ExecutorName::batch_simple_aggr
                 }
-                ExecType::TypeIndexLookUp => tidb_query_common::metrics::ExecutorName::batch_index_lookup,
+                ExecType::TypeIndexLookUp => {
+                    tidb_query_common::metrics::ExecutorName::batch_index_lookup
+                }
                 _ => tidb_query_common::metrics::ExecutorName::batch_table_scan,
             };
             executor_types.push(tp);

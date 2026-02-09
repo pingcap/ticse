@@ -631,7 +631,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .block_decompress_time()
                     .saturating_sub(block_decompress_time_before);
                 metrics::tls_collect_scan_details(CMD, &statistics);
-                
+
                 // Collect aggregated workload metrics for CPU billing
                 metrics::KV_COMMAND_PROCESSED_VERSIONS
                     .with_label_values(&["get"])
@@ -650,7 +650,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 metrics::KV_COMMAND_LOCK_CHECKS
                     .with_label_values(&["get"])
                     .inc_by(statistics.lock.processed_keys as u64);
-                
+
                 metrics::tls_collect_read_flow(
                     ctx.get_region_id(),
                     Some(key.as_encoded()),
@@ -1038,7 +1038,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .block_decompress_time()
                         .saturating_sub(block_decompress_time_before);
                     metrics::tls_collect_scan_details(CMD, &stats);
-                    
+
                     // Collect aggregated workload metrics for CPU billing
                     metrics::KV_COMMAND_PROCESSED_VERSIONS
                         .with_label_values(&["batch_get"])
@@ -1055,7 +1055,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     metrics::KV_COMMAND_LOCK_CHECKS
                         .with_label_values(&["batch_get"])
                         .inc_by(stats.lock.processed_keys as u64);
-                    
+
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                         .get(CMD)
