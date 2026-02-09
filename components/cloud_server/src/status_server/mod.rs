@@ -3565,8 +3565,9 @@ mod tests {
         let table_id = 120i64;
 
         let mut raw_table_row_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        raw_table_row_prefix
-            .extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key_prefix(table_id));
+        raw_table_row_prefix.extend_from_slice(
+            &tidb_query_datatype::codec::table::encode_row_key_prefix(table_id),
+        );
         let raw_table_row_prefix_next = keys::next_key(&raw_table_row_prefix);
 
         let encoded_start = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix);
