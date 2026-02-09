@@ -338,7 +338,7 @@ impl RecordingClient {
             assertion: Assertion::None,
         }];
         self.inner
-            .kv_prewrite_with_retry(key.into(), None, TxnMutations::from_normal(muts), start_ts)
+            .kv_prewrite(key.into(), None, TxnMutations::from_normal(muts), start_ts)
             .expect("prewrite lock");
         // DO NOT record in expected - these locks should be filtered out
     }
@@ -682,7 +682,6 @@ fn delta_scanner_randomized_writes_100000() {
 fn delta_scanner_filter_pessimistic_locks() {
     test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.raft_store.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();
@@ -733,7 +732,6 @@ fn delta_scanner_filter_pessimistic_locks() {
 fn delta_scanner_filter_lock_type_locks() {
     test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
-        conf.raft_store.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
     let client = cluster.new_client();

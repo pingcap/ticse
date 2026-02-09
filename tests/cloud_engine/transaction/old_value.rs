@@ -63,6 +63,7 @@ fn test_old_value_acquire_pessimistic_lock() {
 
 #[test]
 #[serial(old_value)]
+#[ignore = "depends on PR https://github.com/tidbcloud/cloud-storage-engine/pull/3252"]
 fn test_old_value_pessimistic_prewrite() {
     let _extra_op = ExtraOpGuard::to_read_old_value();
 
