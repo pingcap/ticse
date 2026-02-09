@@ -159,7 +159,7 @@ impl BlobTable {
         }
     }
 
-    pub fn get(
+    pub fn get_by_ref(
         &self,
         blob_ref: &BlobRef,
         decryption_buf: &mut Vec<u8>,
@@ -174,15 +174,6 @@ impl BlobTable {
                 blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
             )?;
         self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
-    }
-
-    pub fn get_by_ref(
-        &self,
-        blob_ref: &BlobRef,
-        decryption_buf: &mut Vec<u8>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<Vec<u8>> {
-        self.get(blob_ref, decryption_buf, encryption_key)
     }
 
     pub async fn get_by_ref_async(
@@ -563,7 +554,7 @@ mod tests {
         let mut decryption_buf = vec![];
         for td in test_data {
             let blob = table
-                .get(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
+                .get_by_ref(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
                 .unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
@@ -723,7 +714,9 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let decompressed = table.get(&blob_ref, &mut decryption_buf, None).unwrap();
+            let decompressed = table
+                .get_by_ref(&blob_ref, &mut decryption_buf, None)
+                .unwrap();
             assert_eq!(decompressed, test_data, "Data corrupted with {}", desc);
 
             // Record compressed size for comparison
@@ -828,7 +821,7 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let result = table.get(&blob_ref, &mut decryption_buf, None);
+            let result = table.get_by_ref(&blob_ref, &mut decryption_buf, None);
             assert!(
                 result.is_err(),
                 "Standard access: Should detect corrupted data"

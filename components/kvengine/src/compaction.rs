@@ -5040,7 +5040,7 @@ async fn compact_for_cf(
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
-    let effective_bt_config = if cf == LOCK_CF { None } else { bt_config };
+    let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
     let mut blob_table_builder = if let Some(config) = effective_bt_config {
         cur_blob_table_id = id_allocator.alloc_id().await;
         Some((
