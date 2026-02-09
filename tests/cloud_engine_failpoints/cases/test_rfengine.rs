@@ -201,11 +201,9 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
             let file_name = entry.file_name();
             let file_name_str = file_name.to_string_lossy();
 
-            if file_name_str.ends_with(".rlog") {
-                if file_name_str.starts_with(&peer_prefix_clone) {
-                    fs::remove_file(entry.path()).unwrap();
-                    return;
-                }
+            if file_name_str.ends_with(".rlog") && file_name_str.starts_with(&peer_prefix_clone) {
+                fs::remove_file(entry.path()).unwrap();
+                return;
             }
         }
     })
