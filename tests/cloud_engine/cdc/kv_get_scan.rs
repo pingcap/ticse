@@ -165,8 +165,7 @@ fn test_replication_worker_kv_get_and_scan() {
         scan_resp.get_region_error()
     );
     assert!(
-        scan_resp.get_error().get_retryable().is_empty()
-            && scan_resp.get_error().get_abort().is_empty(),
+        !scan_resp.has_error(),
         "scan key error: {:?}",
         scan_resp.get_error()
     );
@@ -212,8 +211,7 @@ fn test_replication_worker_kv_get_and_scan() {
         scan_empty_end_resp.get_region_error()
     );
     assert!(
-        scan_empty_end_resp.get_error().get_retryable().is_empty()
-            && scan_empty_end_resp.get_error().get_abort().is_empty(),
+        !scan_empty_end_resp.has_error(),
         "scan key error: {:?}",
         scan_empty_end_resp.get_error()
     );
@@ -272,7 +270,7 @@ fn test_replication_worker_kv_get_and_scan() {
     let start = Instant::now();
     let locked_get_resp = loop {
         let resp = tikv.kv_get(&locked_get_req).unwrap();
-        if resp.get_error().has_locked() && start.elapsed() < Duration::from_secs(30) {
+        if resp.has_error() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
@@ -283,11 +281,7 @@ fn test_replication_worker_kv_get_and_scan() {
         "region_error: {:?}",
         locked_get_resp.get_region_error()
     );
-    assert!(
-        !locked_get_resp.get_error().has_locked(),
-        "resp: {:?}",
-        locked_get_resp
-    );
+    assert!(!locked_get_resp.has_error(), "resp: {:?}", locked_get_resp);
     assert!(
         locked_get_resp.get_not_found(),
         "resp: {:?}",
@@ -305,7 +299,7 @@ fn test_replication_worker_kv_get_and_scan() {
     let start = Instant::now();
     let locked_scan_resp = loop {
         let resp = tikv.kv_scan(&locked_scan_req).unwrap();
-        if resp.get_error().has_locked() && start.elapsed() < Duration::from_secs(30) {
+        if resp.has_error() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
@@ -317,9 +311,7 @@ fn test_replication_worker_kv_get_and_scan() {
         locked_scan_resp.get_region_error()
     );
     assert!(
-        locked_scan_resp.get_error().get_retryable().is_empty()
-            && locked_scan_resp.get_error().get_abort().is_empty()
-            && !locked_scan_resp.get_error().has_locked(),
+        !locked_scan_resp.has_error(),
         "resp: {:?}",
         locked_scan_resp
     );
