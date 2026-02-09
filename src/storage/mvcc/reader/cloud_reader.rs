@@ -7,7 +7,7 @@ use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 use crate::storage::mvcc::{Result, TxnCommitRecord};
 
 pub struct CloudReader {
-    snapshot: kvengine::SnapAccess,
+    pub(crate) snapshot: kvengine::SnapAccess,
     fill_cache: bool,
     pub statistics: tikv_kv::Statistics,
 }

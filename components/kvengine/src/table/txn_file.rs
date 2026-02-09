@@ -1665,24 +1665,33 @@ impl TxnChunkBuilder {
                 .put_u16_le((key.len() - common_prefix_len) as u16);
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
-            match op {
-                OP_INSERT => {
-                    self.insert_count += 1;
-                    has_constraint = true;
+            let pessimistic_action = PessimisticAction::from(self.block.tmp_pessimistic_actions[i]);
+            if pessimistic_action != PessimisticAction::DoCheck {
+                match pessimistic_action {
+                    PessimisticAction::DoCheck => {
+                        self.pessimistic_lock_count += 1;
+                    }
+                    PessimisticAction::DoConstraintCheck => {
+                        self.check_not_exist_count += 1;
+                    }
+                    _ => {}
                 }
-                OP_CHECK_NOT_EXIST => {
-                    self.check_not_exist_count += 1;
-                    has_constraint = true;
+                has_constraint = true;
+            } else {
+                match op {
+                    OP_INSERT => {
+                        self.insert_count += 1;
+                        has_constraint = true;
+                    }
+                    OP_CHECK_NOT_EXIST => {
+                        self.check_not_exist_count += 1;
+                        has_constraint = true;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             self.data_buf.push(op);
-            let pessimistic_action = self.block.tmp_pessimistic_actions[i];
-            if pessimistic_action == PessimisticAction::DoCheck as u8 {
-                self.pessimistic_lock_count += 1;
-            }
-            has_constraint |= pessimistic_action != PessimisticAction::SkipCheck as u8;
-            self.data_buf.push(pessimistic_action);
+            self.data_buf.push(pessimistic_action as u8);
             let val = self.block.tmp_vals.get_entry(i);
             self.data_buf.extend_from_slice(val);
         }

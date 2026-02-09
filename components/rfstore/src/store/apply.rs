@@ -618,7 +618,6 @@ impl Applier {
 
     pub(crate) fn exec_txn_file_ref(
         &mut self,
-        log_index: u64,
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
@@ -875,7 +874,7 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                self.exec_txn_file_ref(log_index, engine, wb, txn_file_ref);
+                self.exec_txn_file_ref(engine, wb, txn_file_ref);
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());

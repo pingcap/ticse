@@ -1201,12 +1201,13 @@ impl TxnFilePessimisticActionChecker {
         action: u8,
         key: InnerKey<'_>,
     ) -> crate::storage::mvcc::Result<()> {
+        use PessimisticAction::*;
         let action = kvengine::table::txn_file::PessimisticAction::from(action);
         if let Some(lock) = self.reader.load_lock_with_raw_key(&key)? {
             if lock.ts != self.start_ts {
                 // Abort on lock belonging to other transaction if
                 // prewrites a pessimistic lock.
-                if action == PessimisticAction::DoCheck {
+                if action == DoCheck {
                     warn!(
                         "prewrite failed (pessimistic lock not found)";
                         "start_ts" => self.start_ts,
@@ -1233,7 +1234,7 @@ impl TxnFilePessimisticActionChecker {
                 .into());
             }
         } else {
-            if action == PessimisticAction::DoCheck {
+            if action == DoCheck {
                 warn!(
                     "pessimistic lock not found, try to amend";
                     "start_ts" => self.start_ts,
@@ -1242,34 +1243,58 @@ impl TxnFilePessimisticActionChecker {
                 );
             }
             // try amend the lock
-            if let Some((t, _write)) = self.reader.get_extra_with_raw_key(&key, self.start_ts) {
-                return Err(ErrorInner::PessimisticLockNotFound {
-                    start_ts: t,
-                    key: self.to_raw_key(key),
-                }
-                .into());
-            }
-            let write = self
-                .reader
-                .seek_write_with_raw_key(&key, TimeStamp::max())
-                .await?;
-            if let Some((commit_ts, write)) = write.as_ref() {
-                if action == PessimisticAction::DoCheck && *commit_ts >= self.start_ts {
-                    return Err(ErrorInner::PessimisticLockNotFound {
-                        start_ts: self.start_ts,
-                        key: self.to_raw_key(key),
+            if let Some((t, write)) = self.reader.get_extra_with_raw_key(&key, self.start_ts) {
+                let raw_key = self.to_raw_key(key);
+                return Err(match action {
+                    DoCheck => ErrorInner::PessimisticLockNotFound {
+                        start_ts: t,
+                        key: raw_key,
                     }
-                    .into());
-                } else if action == PessimisticAction::DoConstraintCheck {
-                    return Err(ErrorInner::WriteConflict {
+                    .into(),
+                    DoConstraintCheck | SkipCheck => ErrorInner::WriteConflict {
                         start_ts: self.start_ts,
                         conflict_start_ts: write.start_ts,
-                        conflict_commit_ts: *commit_ts,
-                        key: self.to_raw_key(key),
+                        conflict_commit_ts: t,
+                        key: raw_key,
                         primary: vec![],
-                        reason: WriteConflictReason::NotLockedKeyConflict,
+                        reason: WriteConflictReason::SelfRolledBack,
                     }
-                    .into());
+                    .into(),
+                });
+            }
+            if action != PessimisticAction::SkipCheck {
+                if let Some((commit_ts, write)) = self
+                    .reader
+                    .seek_write_with_raw_key(&key, TimeStamp::max())
+                    .await?
+                {
+                    // do check and has a new version.
+                    if action == DoCheck && commit_ts > self.start_ts {
+                        return Err(ErrorInner::PessimisticLockNotFound {
+                            start_ts: self.start_ts,
+                            key: self.to_raw_key(key),
+                        }
+                        .into());
+                    } else if action == DoConstraintCheck {
+                        if write.short_value.is_some() {
+                            // has a valid write on DoConstraintCheck.
+                            return Err(ErrorInner::AlreadyExist {
+                                key: self.to_raw_key(key),
+                            }
+                            .into());
+                        } else if commit_ts > self.start_ts {
+                            // the newer version is delete, should return txn conflict.
+                            return Err(ErrorInner::WriteConflict {
+                                start_ts: self.start_ts,
+                                conflict_start_ts: write.start_ts,
+                                conflict_commit_ts: commit_ts,
+                                key: self.to_raw_key(key),
+                                primary: vec![],
+                                reason: WriteConflictReason::SelfRolledBack,
+                            }
+                            .into());
+                        }
+                    }
                 }
             }
         }
