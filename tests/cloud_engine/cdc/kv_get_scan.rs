@@ -38,7 +38,7 @@ fn put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
 }
 
 #[test]
-fn test_replication_worker_kv_get_and_scan_no_local_shards() {
+fn test_replication_worker_kv_get_and_scan() {
     init_log_for_test();
 
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_replication_worker_kv_get_scan_");
