@@ -1411,14 +1411,7 @@ impl<'a> StoreMsgHandler<'a> {
                         // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319
                         info!("{} remove stale peer created by split", tag;
                             "stale_peer_id" => new_peer_id, "current_peer_id" => peer_fsm.peer_id());
-                        self.ctx.raft_wb.clear_peer(new_peer_id);
-                        write_peer_state(
-                            &mut self.ctx.raft_wb,
-                            new_peer_id,
-                            peer_fsm.peer.region(),
-                            PeerState::Tombstone,
-                            None,
-                        );
+                        self.remove_stale_peer(new_peer_id, peer_fsm.peer.region());
                     }
                     continue;
                 }
@@ -1508,6 +1501,34 @@ impl<'a> StoreMsgHandler<'a> {
             self.register(new_peer);
         }
         fail_point!("after_split", self.ctx.store_id() == 3, |_| {});
+    }
+
+    fn remove_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
+        self.ctx.raft_wb.clear_peer(peer_id);
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
+        {
+            // Workaround borrow check.
+            let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
+            self.ctx
+                .global
+                .engines
+                .raft
+                .iterate_peer_states(peer_id, false, |k, _| {
+                    raft_wb.set_state(peer_id, region.id, keyspace_id, k, &[]);
+                    true
+                });
+            self.ctx.raft_wb = raft_wb;
+        }
+        write_peer_state(
+            &mut self.ctx.raft_wb,
+            peer_id,
+            region,
+            PeerState::Tombstone,
+            None,
+        );
+        self.ctx
+            .raft_wb
+            .truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
