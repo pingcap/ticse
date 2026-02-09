@@ -1412,7 +1412,7 @@ mod tests {
         let start_time = Instant::now_coarse();
         loop {
             let free_cnt = ENGINE_FREE_MEM_BYTES_HISTOGRAM.get_sample_count();
-            if free_cnt == 3 {
+            if free_cnt >= 3 {
                 break;
             }
 

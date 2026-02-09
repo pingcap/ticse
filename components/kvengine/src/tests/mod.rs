@@ -25,7 +25,8 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoRateLimiter;
-use kvenginepb as pb;
+use kvenginepb::{self as pb, TxnFileRefs};
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::rstest;
 use security::SecurityManager;
@@ -38,7 +39,7 @@ use crate::{
     ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     table::{
-        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT,
+        BIT_DELETE, BoundedDataSet, ChecksumType, DataBound, InnerKey, OP_PUT, SnapVersion,
         file::{File, InMemFile},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
@@ -123,6 +124,45 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
     build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+}
+
+fn new_test_engine_without_applier(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> TestEngine {
+    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    let meta_change_listener = Box::new(NoopMetaChangeListener);
+    let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+    let store_limiter = Arc::new(StoreLimiter::dummy());
+    let mut meta_iter = tester.clone();
+    let engine = Engine::open(
+        tester.fs.clone(),
+        tester.opts.clone(),
+        tester.config.clone(),
+        &mut meta_iter,
+        tester.clone(),
+        tester.core.clone(),
+        meta_change_listener,
+        rate_limiter,
+        store_limiter,
+        None,
+        MasterKey::new(&[1u8; 32]),
+        Arc::new(SecurityManager::default()),
+        true,
+    )
+    .unwrap();
+    {
+        let shard = engine.get_shard(1).unwrap();
+        store_bool(&shard.active, true);
+    }
+    let keyspace_id = if enable_inner_key_off { 1 } else { 0 };
+    let key_builder = KeyBuilder::new(keyspace_id, key_prefix);
+    TestEngine {
+        engine,
+        key_builder,
+    }
 }
 
 fn build_test_engine_from_tester(
@@ -1231,6 +1271,13 @@ impl MetaChangeListener for TestMetaChangeListener {
 }
 
 #[derive(Clone)]
+struct NoopMetaChangeListener;
+
+impl MetaChangeListener for NoopMetaChangeListener {
+    fn on_change_set(&self, _cs: pb::ChangeSet) {}
+}
+
+#[derive(Clone)]
 struct EngineTester {
     core: Arc<EngineTesterCore>,
 }
@@ -1748,6 +1795,332 @@ fn switch_mem_table(tx: &mpsc::Sender<ApplyTask>) {
     let mut wb = WriteBatch::new(1);
     wb.set_switch_mem_table();
     write_data(wb, tx);
+}
+
+#[test]
+fn test_lock_cf_version_rewrite() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let key = engine.key_builder.i_to_outer_key(1);
+
+    let mut wb = WriteBatch::new(1);
+    wb.put(LOCK_CF, &key, b"v", OP_PUT, &[], 0);
+    let seq = write_data(wb, &applier_tx);
+
+    let expected_version = SnapVersion::new(shard.get_base_version(), seq).into_inner();
+    let snap = shard.new_snap_access();
+    let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
+    it.seek(&key);
+    assert!(it.valid());
+    assert_eq!(it.key(), key.as_slice());
+    assert_eq!(it.version(), expected_version);
+}
+
+#[test]
+fn test_txn_file_ref_version_rewrite() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    let kb = engine.key_builder();
+
+    let chunk_id = 9000;
+    build_txn_chunk(&engine, 10, 20, chunk_id, |_| OP_PUT, None);
+    let primary = kb.i_to_outer_key(10);
+    let txn_file_refs = make_txn_file_refs(
+        1234,
+        vec![chunk_id],
+        make_lock_prefix(primary.clone(), 1234),
+        vec![],
+    );
+    engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+
+    let mut wb = WriteBatch::new(1);
+    wb.set_property(TXN_FILE_REF, &txn_file_refs);
+    wb.set_sequence(7);
+    engine.write(&mut wb, &[]);
+
+    let prop = shard.get_property(TXN_FILE_REF).unwrap();
+    let mut decoded = TxnFileRefs::new();
+    decoded.merge_from_bytes(prop.as_ref()).unwrap();
+    assert_eq!(decoded.get_txn_file_refs().len(), 1);
+    let expected_version = SnapVersion::new(shard.get_base_version(), 7).into_inner();
+    assert_eq!(
+        decoded.get_txn_file_refs()[0].get_version(),
+        expected_version
+    );
+}
+
+#[test]
+fn test_duplicate_del_prefix_still_switches_memtable() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    store_u64(&shard.meta_seq, 1000);
+
+    let key = engine.key_builder.i_to_outer_key(1);
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key, b"v", OP_PUT, &[], 1);
+    wb.set_property(DEL_PREFIXES_KEY, key.as_slice());
+    wb.set_sequence(2);
+
+    let before = shard.get_data().mem_tbls.len();
+    engine.write(&mut wb, &[]);
+    let after = shard.get_data().mem_tbls.len();
+    assert_eq!(after, before + 1);
+    assert!(shard.get_del_prefixes().is_empty());
+}
+
+#[test]
+fn test_switch_memtable_on_flag_sets_snap_version() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    let key = engine.key_builder.i_to_outer_key(1);
+
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key, b"v", OP_PUT, &[], 1);
+    wb.set_switch_mem_table();
+    wb.set_sequence(5);
+
+    let before = shard.get_data().mem_tbls.len();
+    let res = engine.write(&mut wb, &[]);
+    assert!(res.is_none());
+
+    let data = shard.get_data();
+    assert_eq!(data.mem_tbls.len(), before + 1);
+    let last = data.mem_tbls.last().unwrap();
+    assert_eq!(
+        last.get_snap_version(),
+        SnapVersion::new(shard.get_base_version(), 5)
+    );
+}
+
+#[test]
+fn test_switch_memtable_on_size_threshold() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |opts| {
+        opts.max_mem_table_size = 0;
+    });
+    let shard = engine.get_shard(1).unwrap();
+    let key = engine.key_builder.i_to_outer_key(1);
+
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key, b"v", OP_PUT, &[], 1);
+    wb.set_sequence(6);
+
+    let before = shard.get_data().mem_tbls.len();
+    let res = engine.write(&mut wb, &[]);
+    assert!(res.is_none());
+
+    let data = shard.get_data();
+    assert_eq!(data.mem_tbls.len(), before + 1);
+    let last = data.mem_tbls.last().unwrap();
+    assert_eq!(
+        last.get_snap_version(),
+        SnapVersion::new(shard.get_base_version(), 6)
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_apply_flush_panics_on_snap_version_mismatch() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    store_u64(&shard.meta_seq, 1);
+
+    let last = shard.get_data().mem_tbls.last().unwrap().clone();
+    last.set_snap_version(SnapVersion::from(10));
+
+    let l0_id = 100;
+    let file = new_l0table_file(
+        &engine,
+        l0_id,
+        [0; NUM_CFS],
+        [1; NUM_CFS],
+        11,
+        [false; NUM_CFS],
+    );
+    let l0_tbl = L0Table::new(file, BlockCache::None, false, None)
+        .unwrap()
+        .unwrap();
+    let l0_create = l0_tbl.to_l0_create();
+
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(2);
+    let flush = cs.mut_flush();
+    flush.set_version(11);
+    flush.set_l0_create(l0_create);
+    let mut change_set = ChangeSet::new(cs);
+    change_set.l0_tables.insert(l0_id, l0_tbl);
+
+    engine.apply_change_set(&change_set).unwrap();
+}
+
+#[test]
+fn test_apply_flush_no_l0_create_pops_empty_memtable() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    store_u64(&shard.meta_seq, 1);
+
+    let snap_version = SnapVersion::new(shard.get_base_version(), 5);
+    engine.switch_mem_table(&shard, snap_version, true, 5);
+
+    let before = shard.get_data().mem_tbls.len();
+    assert!(before > 1);
+
+    let last = shard.get_data().mem_tbls.last().unwrap().clone();
+    assert!(!last.has_data_in_bound(shard.data_bound()));
+
+    let flush_version = SnapVersion::new(shard.get_base_version(), 7);
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(2);
+    cs.mut_flush().set_version(flush_version.into_inner());
+    let change_set = ChangeSet::new(cs);
+
+    engine.apply_change_set(&change_set).unwrap();
+
+    let data = shard.get_data();
+    assert_eq!(data.mem_tbls.len(), before - 1);
+    assert_eq!(data.persisted_version, flush_version);
+}
+
+#[test]
+fn test_apply_flush_no_l0_create_keeps_in_bound_memtable() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    store_u64(&shard.meta_seq, 1);
+
+    let key = engine.key_builder.i_to_outer_key(1);
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key, b"v", OP_PUT, &[], 1);
+    wb.set_switch_mem_table();
+    wb.set_sequence(5);
+    engine.write(&mut wb, &[]);
+
+    let before = shard.get_data().mem_tbls.len();
+    let last = shard.get_data().mem_tbls.last().unwrap().clone();
+    assert!(last.has_data_in_bound(shard.data_bound()));
+    let persisted_version = shard.get_persisted_snap_version();
+
+    let flush_version = SnapVersion::new(shard.get_base_version(), 100);
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(2);
+    cs.mut_flush().set_version(flush_version.into_inner());
+    let change_set = ChangeSet::new(cs);
+
+    engine.apply_change_set(&change_set).unwrap();
+
+    let data = shard.get_data();
+    assert_eq!(data.mem_tbls.len(), before);
+    assert_eq!(data.persisted_version, persisted_version);
+}
+
+#[test]
+fn test_apply_initial_flush_filters_memtables_and_clears_txn_refs() {
+    ::test_util::init_log_for_test();
+    let engine = new_test_engine_without_applier(false, DEF_BLOCK_SIZE, "", |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    store_u64(&shard.meta_seq, 1);
+
+    let key1 = engine.key_builder.i_to_outer_key(1);
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key1, b"v1", OP_PUT, &[], 1);
+    wb.set_switch_mem_table();
+    wb.set_sequence(5);
+    engine.write(&mut wb, &[]);
+
+    let key2 = engine.key_builder.i_to_outer_key(2);
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key2, b"v2", OP_PUT, &[], 1);
+    wb.set_switch_mem_table();
+    wb.set_sequence(10);
+    engine.write(&mut wb, &[]);
+
+    let base_version = shard.get_base_version();
+    let flushed_version = SnapVersion::new(base_version, 5).into_inner();
+    let kept_version = SnapVersion::new(base_version, 9).into_inner();
+
+    let mut txn_file_refs = TxnFileRefs::new();
+    let mut ref1 = pb::TxnFileRef::new();
+    ref1.set_start_ts(1);
+    ref1.set_version(flushed_version);
+    ref1.set_chunk_ids(vec![1]);
+    ref1.set_inner_lower_bound(vec![]);
+    ref1.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+    txn_file_refs.mut_txn_file_refs().push(ref1);
+
+    let mut ref2 = pb::TxnFileRef::new();
+    ref2.set_start_ts(2);
+    ref2.set_version(kept_version);
+    ref2.set_chunk_ids(vec![2]);
+    ref2.set_inner_lower_bound(vec![]);
+    ref2.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+    txn_file_refs.mut_txn_file_refs().push(ref2);
+
+    let mut ref3 = pb::TxnFileRef::new();
+    ref3.set_start_ts(3);
+    ref3.set_version(flushed_version - 1);
+    ref3.set_chunk_ids(vec![3]);
+    ref3.set_lock_val_prefix(b"lock".to_vec());
+    ref3.set_inner_lower_bound(vec![]);
+    ref3.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+    txn_file_refs.mut_txn_file_refs().push(ref3);
+
+    shard.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(2);
+    let mut initial_flush = pb::Snapshot::new();
+    initial_flush.set_outer_start(shard.range.outer_start.to_vec());
+    initial_flush.set_outer_end(shard.range.outer_end.to_vec());
+    initial_flush.set_inner_key_off(shard.get_data().inner_key_off as u32);
+    initial_flush.set_base_version(base_version);
+    initial_flush.set_data_sequence(7);
+    cs.set_initial_flush(initial_flush);
+
+    let change_set = ChangeSet::new(cs);
+    engine.apply_change_set(&change_set).unwrap();
+
+    let data = shard.get_data();
+    let mut snap_versions = data
+        .mem_tbls
+        .iter()
+        .map(|tbl| tbl.get_snap_version())
+        .collect::<Vec<_>>();
+    snap_versions.sort();
+    assert_eq!(
+        snap_versions,
+        vec![SnapVersion::zero(), SnapVersion::new(base_version, 10)]
+    );
+
+    let prop = shard.get_property(TXN_FILE_REF).unwrap();
+    let mut decoded = TxnFileRefs::new();
+    decoded.merge_from_bytes(prop.as_ref()).unwrap();
+    let versions: Vec<u64> = decoded
+        .get_txn_file_refs()
+        .iter()
+        .map(|r| r.get_version())
+        .collect();
+    assert!(!versions.contains(&flushed_version));
+    assert!(versions.contains(&kept_version));
+    assert!(
+        decoded
+            .get_txn_file_refs()
+            .iter()
+            .any(|r| !r.get_lock_val_prefix().is_empty())
+    );
 }
 
 fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* write_sequence */ {

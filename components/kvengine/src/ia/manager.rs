@@ -826,7 +826,20 @@ impl Manifest {
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use tikv_util::worker_pool::WorkerPool;
+
     use super::*;
+    use crate::{
+        dfs::InMemFs,
+        ia::{
+            queue::QueueItemPos,
+            types::{FileSegmentData, FileSegmentIdent},
+            util::{IaCapacity, IaManagerOptionsBuilder},
+        },
+    };
 
     #[test]
     fn test_manifest() {
@@ -843,5 +856,96 @@ pub mod tests {
 
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+    }
+
+    #[test]
+    fn test_ia_manager_cache_eviction_tracks_segments() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 0,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 64,
+                },
+            })
+            .segment_size(32)
+            .freq_update_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(opts, Arc::new(InMemFs::new()), None, worker_pool).unwrap();
+
+        let ident1 = FileSegmentIdent::new(7, 0, 32);
+        let ident2 = FileSegmentIdent::new(7, 32, 64);
+        let ident3 = FileSegmentIdent::new(7, 64, 96);
+        mgr.segments
+            .set_segment_data(ident1, FileSegmentData::InStore);
+        mgr.segments
+            .set_segment_data(ident2, FileSegmentData::InStore);
+        mgr.segments
+            .set_segment_data(ident3, FileSegmentData::InStore);
+
+        mgr.fifo.read(ident1, true).unwrap();
+        mgr.fifo.read(ident2, true).unwrap();
+        mgr.fifo.read(ident3, true).unwrap();
+
+        runtime.block_on(async {
+            let _ = mgr.fifo.flush_tasks().await.unwrap();
+        });
+
+        let segments = runtime.block_on(mgr.get_local_segments());
+        assert_eq!(segments.len(), 2);
+        assert!(!segments.iter().any(|(ident, ..)| *ident == ident1));
+        for (_ident, _data, queue_item) in segments {
+            let queue_item = queue_item.expect("segment should be in queue");
+            assert_eq!(queue_item.pos, QueueItemPos::Main);
+        }
+    }
+
+    #[test]
+    fn test_ia_manager_segment_accounting_in_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 0,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 0,
+                },
+            })
+            .segment_size(32)
+            .freq_update_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(opts, Arc::new(InMemFs::new()), None, worker_pool).unwrap();
+
+        let ident = FileSegmentIdent::new(9, 0, 16);
+        let bytes = Bytes::from_static(b"0123456789ABCDEF");
+        mgr.segments
+            .set_segment_data(ident, FileSegmentData::InMem(bytes.clone()));
+
+        let segments = runtime.block_on(mgr.get_local_segments());
+        assert_eq!(segments.len(), 1);
+        let (segment_ident, segment_data, queue_item) = &segments[0];
+        assert_eq!(*segment_ident, ident);
+        assert!(queue_item.is_none());
+        match segment_data {
+            FileSegmentData::InMem(data) => {
+                assert_eq!(data.len(), bytes.len());
+            }
+            FileSegmentData::InStore => panic!("expected in-memory segment data"),
+        }
+
+        assert!(mgr.segments.remove(ident).is_some());
+        let segments = runtime.block_on(mgr.get_local_segments());
+        assert!(segments.is_empty());
     }
 }

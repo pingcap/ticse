@@ -205,20 +205,125 @@ impl Iterator for ConcatIterator {
 
 #[cfg(test)]
 mod tests {
-    use std::{iter::Iterator as StdIterator, ops::Deref};
+    use std::{iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
+    use bytes::Bytes;
     use futures::executor::block_on;
     use proptest::{prelude::*, test_runner::TestCaseResult};
     use rstest::rstest;
+    use schema::schema::StorageClass;
 
     use crate::{
         concat_iterator::ConcatIterator,
         next, next_async, next_version, next_version_async,
         table::{
-            InnerKey, Iterator,
-            sstable::{SsTable, test_util::*},
+            ChecksumType, InnerKey, Iterator, NO_COMPRESSION, Value,
+            file::{File, FileMmapGuard, InMemFile, MmapData},
+            sstable::{Builder, SsTable, test_util::*},
         },
     };
+
+    #[derive(Debug)]
+    struct TestInMemFile {
+        inner: InMemFile,
+        is_sync: bool,
+    }
+
+    impl TestInMemFile {
+        fn new(id: u64, data: Bytes, is_sync: bool) -> Self {
+            Self {
+                inner: InMemFile::new(id, data),
+                is_sync,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl File for TestInMemFile {
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn is_sync(&self) -> bool {
+            self.is_sync
+        }
+
+        fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+            self.inner.read(off, length)
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+
+        async fn read_async(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+            self.inner.read(off, length)
+        }
+
+        async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+
+        fn mmap(&self) -> crate::table::Result<MmapData> {
+            self.inner.mmap()
+        }
+
+        fn mmap2(&self) -> crate::table::Result<Bytes> {
+            self.inner.mmap2()
+        }
+
+        async fn mmap_range(
+            &self,
+            offset: u64,
+            length: usize,
+        ) -> crate::table::Result<(Bytes, FileMmapGuard)> {
+            self.inner.mmap_range(offset, length).await
+        }
+
+        fn storage_class(&self) -> StorageClass {
+            self.inner.storage_class()
+        }
+
+        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    fn build_table_with_kvs_and_block(
+        kvs: &Vec<(String, String)>,
+        block_size: usize,
+        async_file: bool,
+    ) -> SsTable {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = Builder::new(
+            sst_fid,
+            block_size,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        let meta = 0u8;
+        for (k, v) in kvs {
+            let value_buf = Value::encode_buf(meta, &[0], 1, v.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(k.as_bytes()),
+                    &Value::decode(value_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut buf);
+        let data = Bytes::from(buf);
+        let file: Arc<dyn File> = Arc::new(TestInMemFile::new(sst_fid, data, !async_file));
+        SsTable::new(file, new_test_cache(), None).unwrap()
+    }
 
     #[maybe_async::test]
     async fn test_concat_iterator_one_table() {
@@ -307,6 +412,46 @@ mod tests {
             assert_eq!(it.key().deref(), "keyc9999".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(9999).as_bytes());
         }
+    }
+
+    #[maybe_async::test]
+    async fn test_concat_iterator_mixed_sync_async_tables() {
+        let sync_table = build_table_with_kvs_and_block(
+            &vec![
+                ("k1".to_string(), "a1".to_string()),
+                ("k2".to_string(), "a2".to_string()),
+            ],
+            4096,
+            false,
+        );
+        let async_table = build_table_with_kvs_and_block(
+            &vec![
+                ("k3".to_string(), "b3".repeat(40)),
+                ("k4".to_string(), "b4".repeat(40)),
+            ],
+            32,
+            true,
+        );
+
+        let mut it = ConcatIterator::new_with_tables(vec![sync_table, async_table], false, true);
+        it.rewind().await;
+        assert!(it.valid());
+        assert_eq!(it.key().deref(), "k1".as_bytes());
+        assert!(it.is_next_sync());
+
+        next!(it).await;
+        assert_eq!(it.key().deref(), "k2".as_bytes());
+        assert!(it.is_next_sync());
+
+        next!(it).await;
+        assert_eq!(it.key().deref(), "k3".as_bytes());
+        assert!(!it.is_next_sync());
+
+        next!(it).await;
+        assert_eq!(it.key().deref(), "k4".as_bytes());
+
+        next!(it).await;
+        assert!(!it.valid());
     }
 
     /// Generate maximum `max_vecs` number of vectors, each with maximum
