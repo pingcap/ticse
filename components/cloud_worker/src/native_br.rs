@@ -2044,7 +2044,7 @@ pub mod v1x {
                         restore_cfg,
                         pd_cli,
                         &br_cx.runtime,
-                        None,
+                        truncate_ts.map(|v| v.into_inner()),
                         reporter,
                         br_cx.object_cache.clone(),
                         br_cx.limiter.clone(),
