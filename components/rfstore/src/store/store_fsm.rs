@@ -15,6 +15,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use bytes::Bytes;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use kvproto::{
@@ -1404,14 +1405,14 @@ impl<'a> StoreMsgHandler<'a> {
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
                     self.ctx.remove_dependent(region_id, new_region_id);
-                    if peer_id_changed {
+                    if peer_id_changed && new_peer_id < peer_fsm.peer_id() {
                         // Clear the stale peer created by `preprocess_pending_splits`.
                         // The scene happens when the split admin request applied after the peer has
                         // been created by add peer.
                         // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319
                         info!("{} clear stale peer created by split", tag;
                             "stale_peer_id" => new_peer_id, "current_peer_id" => peer_fsm.peer_id());
-                        self.clear_stale_peer(new_peer_id, peer_fsm.peer.region());
+                        self.clear_stale_peer(new_peer_id, &new_region);
                     }
                     continue;
                 }
@@ -1504,17 +1505,17 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
-        // Clone to workaround borrow check.
+        // Clone to pass borrow check.
         let raft = self.ctx.global.engines.raft.clone();
         let raft_wb = &mut self.ctx.raft_wb;
 
         raft_wb.clear_peer(peer_id);
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
         raft.iterate_peer_states(peer_id, false, |k, _| {
-            raft_wb.set_state(peer_id, region.id, keyspace_id, k, &[]);
+            raft_wb.set_state_bytes(peer_id, region.id, keyspace_id, k.clone(), Bytes::new());
             true
         });
-        // Not necessary to set PeerState::Tombstone.
+        write_peer_state(raft_wb, peer_id, &region, PeerState::Tombstone, None);
         raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
     }
 
