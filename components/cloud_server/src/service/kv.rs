@@ -10,8 +10,8 @@ use futures::{
     stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{
-    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult, RpcContext, RpcStatus,
-    RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
+    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
+    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
 };
 use kvproto::{
     coprocessor::*,
