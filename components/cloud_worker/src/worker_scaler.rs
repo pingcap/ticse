@@ -1,12 +1,19 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap, default::Default, fs, ops::Deref, str::FromStr, sync::Arc, time::Duration,
+    collections::{HashMap, HashSet},
+    default::Default,
+    fs,
+    ops::Deref,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use futures::StreamExt;
-use http::Uri;
+use http::{Method, Request, Uri};
+use hyper::Body;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
@@ -19,7 +26,9 @@ use k8s_openapi::{
 };
 use kube::{
     Client as KubeClient,
-    api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
+    api::{
+        Api, AttachParams, AttachedProcess, ListParams, Patch, PatchParams, PostParams, ResourceExt,
+    },
 };
 use load_data::{
     checkpoint::{CANCELLED_TASK_EXPIRE_SEC, FINISHED_TASK_EXPIRE_SEC, IDLE_TASK_EXPIRE_SEC},
@@ -47,6 +56,11 @@ const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
+const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
+const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
+const DEFAULT_SHARED_MAX_REPLICAS: usize = 32;
+const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 8;
+const DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC: i64 = 60 * 10;
 
 const APP_LABEL: &str = "app";
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
@@ -108,6 +122,12 @@ pub struct WorkerScalerConfig {
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
     pub sts_configs: Vec<StsConfig>,
+    pub shared_pool_enabled: bool,
+    pub shared_pool_name: String,
+    pub shared_min_replicas: usize,
+    pub shared_max_replicas: usize,
+    pub shared_max_tasks_per_pod: usize,
+    pub shared_idle_pod_expire_sec: i64,
 }
 
 impl Default for WorkerScalerConfig {
@@ -129,6 +149,12 @@ impl Default for WorkerScalerConfig {
             worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
             sts_configs: vec![],
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
+            shared_pool_enabled: true,
+            shared_pool_name: DEFAULT_SHARED_POOL_NAME.to_string(),
+            shared_min_replicas: DEFAULT_SHARED_MIN_REPLICAS,
+            shared_max_replicas: DEFAULT_SHARED_MAX_REPLICAS,
+            shared_max_tasks_per_pod: DEFAULT_SHARED_MAX_TASKS_PER_POD,
+            shared_idle_pod_expire_sec: DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC,
         }
     }
 }
@@ -136,6 +162,31 @@ impl Default for WorkerScalerConfig {
 impl WorkerScalerConfig {
     fn label_selector(&self) -> String {
         format!("{}={}", K8S_LABEL_NAME, self.name)
+    }
+
+    fn shared_label_selector(&self) -> String {
+        format!("{}={}", K8S_LABEL_NAME, self.shared_pool_name)
+    }
+
+    fn normalize_shared_pool_config(&mut self) {
+        if self.shared_pool_name.is_empty() {
+            self.shared_pool_name = DEFAULT_SHARED_POOL_NAME.to_string();
+        }
+        if self.shared_min_replicas == 0 {
+            warn!("shared pool min replicas is 0, fallback to 1");
+            self.shared_min_replicas = 1;
+        }
+        if self.shared_max_replicas < self.shared_min_replicas {
+            warn!(
+                "shared pool max replicas {} is smaller than min replicas {}, fallback to min",
+                self.shared_max_replicas, self.shared_min_replicas
+            );
+            self.shared_max_replicas = self.shared_min_replicas;
+        }
+        if self.shared_max_tasks_per_pod == 0 {
+            warn!("shared pool max tasks per pod is 0, fallback to default");
+            self.shared_max_tasks_per_pod = DEFAULT_SHARED_MAX_TASKS_PER_POD;
+        }
     }
 
     fn merge_sts_configs(&mut self, mut sts_configs: HashMap<usize, StsConfig>) {
@@ -183,6 +234,8 @@ pub(crate) struct WorkerScalerCore {
     in_k8s: bool,
     http_client: security::HttpClient,
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
+    shared_pods: DashMap<String, Arc<RwLock<SharedWorkerPod>>>,
+    shared_task_map: DashMap<String, String>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -311,6 +364,48 @@ impl WorkerPod {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedWorkerPod {
+    running_tasks: usize,
+    task_ids: HashSet<String>,
+    updated_at: i64,
+    last_active_at: i64,
+    query_failures: usize,
+    is_running: bool,
+}
+
+impl SharedWorkerPod {
+    fn update_tasks(&mut self, tasks: &[LoadTaskStates], now_timestamp: i64) -> Vec<String> {
+        let mut new_task_ids = HashSet::with_capacity(tasks.len());
+        let mut running_tasks = 0;
+        for task in tasks {
+            new_task_ids.insert(task.task_id.clone());
+            if !task.finished && !task.canceled {
+                running_tasks += 1;
+            }
+        }
+
+        let removed_tasks: Vec<String> = self.task_ids.difference(&new_task_ids).cloned().collect();
+
+        self.task_ids = new_task_ids;
+        self.running_tasks = running_tasks;
+        self.updated_at = now_timestamp;
+        self.is_running = true;
+        self.query_failures = 0;
+        if running_tasks > 0 || self.last_active_at == 0 {
+            self.last_active_at = now_timestamp;
+        }
+
+        removed_tasks
+    }
+
+    fn mark_not_running(&mut self, now_timestamp: i64) {
+        self.is_running = false;
+        self.running_tasks = 0;
+        self.updated_at = now_timestamp;
+    }
+}
+
 impl WorkerScaler {
     pub(crate) async fn new(
         cfg: &WorkerScalerConfig,
@@ -327,6 +422,7 @@ impl WorkerScaler {
         let in_k8s = fs::read(K8S_NAMESPACE_PATH).is_ok();
         let mut config = cfg.clone();
         config.merge_sts_configs(gen_default_sts_configs());
+        config.normalize_shared_pool_config();
         let worker_scaler = Self {
             core: Arc::new(WorkerScalerCore {
                 sts_template,
@@ -335,6 +431,8 @@ impl WorkerScaler {
                 pvc_api,
                 pod_api,
                 pods_map: dashmap::DashMap::default(),
+                shared_pods: dashmap::DashMap::default(),
+                shared_task_map: dashmap::DashMap::default(),
                 config,
                 cluster_id,
                 in_k8s,
@@ -343,6 +441,7 @@ impl WorkerScaler {
             }),
         };
         worker_scaler.init().await?;
+        worker_scaler.init_shared_pool().await?;
         Ok(worker_scaler)
     }
 
@@ -355,6 +454,14 @@ impl WorkerScaler {
         loop {
             timer.tick().await;
             self.clean_up_finished_workers().await;
+            if self.config.shared_pool_enabled {
+                if let Err(err) = self.refresh_shared_pods().await {
+                    warn!("refresh shared pool pods failed: {}", err);
+                }
+                if let Err(err) = self.scale_shared_pool().await {
+                    warn!("scale shared pool failed: {}", err);
+                }
+            }
             tick_cnt += 1;
             if tick_cnt % pvc_ticks == 0 {
                 self.clean_up_orphan_pvcs().await;
@@ -376,6 +483,58 @@ impl WorkerScaler {
             let worker_pod = WorkerPod::new(name);
             self.pods_map
                 .insert(task_id, Arc::new(RwLock::new(worker_pod)));
+        }
+        Ok(())
+    }
+
+    async fn init_shared_pool(&self) -> kube::Result<()> {
+        if !self.config.shared_pool_enabled {
+            return Ok(());
+        }
+        self.ensure_shared_pool_resources().await?;
+        if let Err(err) = self.refresh_shared_pods().await {
+            warn!("failed to refresh shared pool pods on init: {}", err);
+        }
+        Ok(())
+    }
+
+    async fn ensure_shared_pool_resources(&self) -> kube::Result<()> {
+        if !self.config.shared_pool_enabled {
+            return Ok(());
+        }
+        let shared_name = self.config.shared_pool_name.clone();
+        match self.sts_api.get(&shared_name).await {
+            Ok(sts) => {
+                let replicas = sts
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.replicas)
+                    .unwrap_or(0) as usize;
+                if replicas < self.config.shared_min_replicas {
+                    self.update_shared_replicas(
+                        shared_name.clone(),
+                        self.config.shared_min_replicas,
+                    )
+                    .await?;
+                }
+            }
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                let sts_config = get_sts_config(0, &self.config);
+                self.create_shared_sts(shared_name.clone(), sts_config)
+                    .await?;
+                info!("created shared sts {}", shared_name);
+            }
+            Err(err) => return Err(err),
+        }
+
+        match self.svc_api.get(&shared_name).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                self.create_shared_svc(shared_name.clone(), self.config.worker_port as i32)
+                    .await?;
+                info!("created shared svc {}", shared_name);
+            }
+            Err(err) => return Err(err),
         }
         Ok(())
     }
@@ -407,6 +566,163 @@ impl WorkerScaler {
             }
         }
         self.delete_pvc_by_names(orphan_pvcs).await;
+    }
+
+    async fn refresh_shared_pods(&self) -> kube::Result<()> {
+        if !self.config.shared_pool_enabled {
+            return Ok(());
+        }
+        let list_params = ListParams::default()
+            .labels(&self.config.shared_label_selector())
+            .timeout(15);
+        let mut pods = self.pod_api.list(&list_params).await?;
+        let now_timestamp = chrono::Utc::now().timestamp();
+        let mut seen_pods = HashSet::new();
+
+        for pod in pods.items.drain(..) {
+            let pod_name = pod.name_any();
+            seen_pods.insert(pod_name.clone());
+            let entry = self
+                .shared_pods
+                .entry(pod_name.clone())
+                .or_insert_with(|| Arc::new(RwLock::new(SharedWorkerPod::default())))
+                .clone();
+
+            let is_running = pod
+                .status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                == Some("Running");
+            if !is_running {
+                let mut shared_pod = entry.write().await;
+                shared_pod.mark_not_running(now_timestamp);
+                continue;
+            }
+
+            let worker_addr = match self.get_shared_worker_addr(&pod_name) {
+                Some(addr) => addr,
+                None => {
+                    warn!("shared pod {} missing address", pod_name);
+                    continue;
+                }
+            };
+            let tasks = self
+                .get_pod_task_states_with_retry(&pod_name, &worker_addr)
+                .await;
+            if let Some(tasks) = tasks {
+                let removed_tasks = {
+                    let mut shared_pod = entry.write().await;
+                    shared_pod.update_tasks(&tasks, now_timestamp)
+                };
+                for task in tasks {
+                    self.shared_task_map
+                        .insert(task.task_id.clone(), pod_name.clone());
+                }
+                for task_id in removed_tasks {
+                    self.shared_task_map.remove(&task_id);
+                }
+                WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
+                    .with_label_values(&[&pod_name])
+                    .reset();
+            } else {
+                let mut shared_pod = entry.write().await;
+                shared_pod.query_failures += 1;
+                WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
+                    .with_label_values(&[&pod_name])
+                    .inc();
+            }
+        }
+
+        let existing_pods: Vec<String> = self.shared_pods.iter().map(|x| x.key().clone()).collect();
+        for pod_name in existing_pods {
+            if seen_pods.contains(&pod_name) {
+                continue;
+            }
+            if let Some((_, pod_state)) = self.shared_pods.remove(&pod_name) {
+                let task_ids = pod_state.read().await.task_ids.clone();
+                for task_id in task_ids {
+                    self.shared_task_map.remove(&task_id);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn scale_shared_pool(&self) -> kube::Result<()> {
+        if !self.config.shared_pool_enabled {
+            return Ok(());
+        }
+        let shared_name = self.config.shared_pool_name.clone();
+        let sts = match self.sts_api.get(&shared_name).await {
+            Ok(sts) => sts,
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let current_replicas = sts
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.replicas)
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let mut total_running_tasks = 0;
+        let pod_states: Vec<(String, Arc<RwLock<SharedWorkerPod>>)> = self
+            .shared_pods
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (_pod_name, pod_state) in pod_states.iter() {
+            let shared_pod = pod_state.read().await;
+            if shared_pod.is_running {
+                total_running_tasks += shared_pod.running_tasks;
+            }
+        }
+
+        let desired = self.shared_desired_replicas(total_running_tasks);
+        if desired > current_replicas {
+            let target = desired.min(self.config.shared_max_replicas);
+            self.update_shared_replicas(shared_name, target).await?;
+            return Ok(());
+        }
+
+        if desired >= current_replicas || current_replicas == 0 {
+            return Ok(());
+        }
+
+        let now_timestamp = chrono::Utc::now().timestamp();
+        let mut target = current_replicas;
+        let idle_expire = self.config.shared_idle_pod_expire_sec;
+        for ordinal in (desired..current_replicas).rev() {
+            let pod_name = format!("{}-{}", self.config.shared_pool_name, ordinal);
+            if let Some(pod_state) = self.shared_pods.get(&pod_name) {
+                let shared_pod = pod_state.value().clone();
+                drop(pod_state);
+                let shared_pod = shared_pod.read().await;
+                if !shared_pod.is_running {
+                    target = ordinal;
+                    continue;
+                }
+                let idle_duration = now_timestamp.saturating_sub(shared_pod.last_active_at);
+                if shared_pod.running_tasks == 0 && idle_duration >= idle_expire {
+                    target = ordinal;
+                    continue;
+                }
+                break;
+            } else {
+                target = ordinal;
+            }
+        }
+
+        if target < self.config.shared_min_replicas {
+            target = self.config.shared_min_replicas;
+        }
+        if target < current_replicas {
+            self.update_shared_replicas(shared_name, target).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn create_worker(&self, task_id: &str, data_size_gb: usize) -> Result<()> {
@@ -486,6 +802,153 @@ impl WorkerScaler {
                 Err(Error::CheckError(err.to_string()))
             }
         }
+    }
+
+    async fn create_shared_sts(&self, sts_name: String, sts_config: StsConfig) -> kube::Result<()> {
+        let mut sts = self.sts_template.clone();
+        sts.metadata = serde_json::from_value(json!({
+            "name": sts_name.clone(),
+            "namespace": self.config.namespace.clone(),
+            "labels": {
+                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
+            },
+        }))
+        .unwrap();
+        let spec = sts.spec.as_mut().unwrap();
+        spec.selector = serde_json::from_value(json!({
+            "matchLabels": {
+                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
+            }
+        }))
+        .unwrap();
+        spec.replicas = Some(self.config.shared_min_replicas as i32);
+        let pod_template = &mut spec.template;
+        let pod_metadata = pod_template.metadata.as_mut().unwrap();
+        let mut labels = pod_metadata.labels.take().unwrap_or_default();
+        labels.insert(APP_LABEL.to_string(), self.config.shared_pool_name.clone());
+        labels.insert(
+            K8S_LABEL_NAME.to_string(),
+            self.config.shared_pool_name.clone(),
+        );
+        labels.insert(
+            K8S_LABEL_COMPONENT.to_string(),
+            self.config.shared_pool_name.clone(),
+        );
+        labels.insert(
+            K8S_LABEL_SERVICE.to_string(),
+            self.config.shared_pool_name.clone(),
+        );
+        pod_metadata.labels = Some(labels);
+        let pod_template_spec = pod_template.spec.as_mut().unwrap();
+
+        if !sts_config.node_group.is_empty() {
+            let node_selector = if !sts_config.node_selector_key.is_empty()
+                && !sts_config.node_selector_value.is_empty()
+            {
+                json!({
+                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
+                    sts_config.node_selector_key: sts_config.node_selector_value,
+                })
+            } else {
+                json!({
+                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
+                })
+            };
+            pod_template_spec.node_selector = Some(serde_json::from_value(node_selector).unwrap());
+            let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
+            tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
+        }
+
+        let pod_container = pod_template_spec.containers.first_mut().unwrap();
+        let request_cpu = format!("{}", sts_config.request_cpu);
+        let request_memory = format!("{}Gi", sts_config.request_memory);
+        let limit_cpu = format!("{}", sts_config.limit_cpu);
+        let limit_memory = format!("{}Gi", sts_config.limit_memory);
+        let resources = serde_json::from_value(json!({
+            "requests": {
+                "cpu": request_cpu,
+                "memory": request_memory
+            },
+            "limits": {
+                "cpu": limit_cpu,
+                "memory": limit_memory
+            },
+        }))
+        .unwrap();
+        pod_container.resources = Some(resources);
+
+        pod_container.liveness_probe = None;
+        let env = pod_container.env.as_mut().unwrap();
+        env.push(EnvVar {
+            name: LOAD_DATA_WORKER_ENV.to_string(),
+            value: Some("true".to_string()),
+            value_from: None,
+        });
+        env.push(EnvVar {
+            name: LOAD_DATA_WORKER_WORKER_NUM_ENV.to_string(),
+            value: Some(sts_config.worker_num.to_string()),
+            value_from: None,
+        });
+
+        let pvcs = spec.volume_claim_templates.as_mut().unwrap();
+        let first_pvc = pvcs.first_mut().unwrap();
+        first_pvc.metadata.labels = Some(
+            serde_json::from_value(json!({
+                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
+            }))
+            .unwrap(),
+        );
+        let pvc_spec = first_pvc.spec.as_mut().unwrap();
+        pvc_spec.resources = Some(
+            serde_json::from_value(json!({
+                "requests": {
+                    "storage": format!("{}Gi", sts_config.storage_size_gb)
+                }
+            }))
+            .unwrap(),
+        );
+
+        info!("create shared sts {:?}", sts_name);
+        self.sts_api.create(&PostParams::default(), &sts).await?;
+        Ok(())
+    }
+
+    async fn create_shared_svc(&self, name: String, port: i32) -> kube::Result<()> {
+        let svc = Service {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                cluster_ip: None,
+                selector: Some(
+                    [
+                        (
+                            K8S_LABEL_NAME.to_string(),
+                            self.config.shared_pool_name.to_string(),
+                        ),
+                        (
+                            K8S_LABEL_SERVICE.to_string(),
+                            self.config.shared_pool_name.to_string(),
+                        ),
+                    ]
+                    .iter()
+                    .cloned()
+                    .collect(),
+                ),
+                ports: Some(vec![ServicePort {
+                    port,
+                    protocol: Some(NETWORK_PROTOCOL.to_string()),
+                    target_port: Some(IntOrString::Int(port)),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        info!("create shared svc {:?}", name);
+        self.svc_api.create(&PostParams::default(), &svc).await?;
+        Ok(())
     }
 
     async fn create_sts(
@@ -812,6 +1275,96 @@ impl WorkerScaler {
         for task_id in task_ids {
             self.clean_up_task(&task_id).await;
         }
+
+        if self.config.shared_pool_enabled {
+            self.delete_shared_tasks_by_prefix(task_id_prefix).await;
+        }
+    }
+
+    async fn delete_shared_tasks_by_prefix(&self, task_id_prefix: &str) {
+        if task_id_prefix.is_empty() {
+            return;
+        }
+        if let Err(err) = self.refresh_shared_pods().await {
+            warn!("refresh shared pool pods failed: {}", err);
+        }
+        let targets: Vec<(String, String)> = self
+            .shared_task_map
+            .iter()
+            .filter(|entry| entry.key().starts_with(task_id_prefix))
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+
+        for (task_id, pod_name) in targets {
+            let worker_addr = match self.get_shared_worker_addr(&pod_name) {
+                Some(addr) => addr,
+                None => {
+                    warn!("shared pod {} missing address", pod_name);
+                    continue;
+                }
+            };
+            if let Err(err) = self
+                .delete_task_on_shared_worker(&pod_name, &worker_addr, &task_id)
+                .await
+            {
+                warn!("delete shared task {} failed: {}", task_id, err);
+                continue;
+            }
+            self.shared_task_map.remove(&task_id);
+            if let Some(entry) = self.shared_pods.get(&pod_name) {
+                let pod_state = entry.value().clone();
+                drop(entry);
+                let mut pod_state = pod_state.write().await;
+                pod_state.task_ids.remove(&task_id);
+            }
+        }
+    }
+
+    async fn delete_task_on_shared_worker(
+        &self,
+        pod_name: &str,
+        worker_addr: &str,
+        task_id: &str,
+    ) -> Result<()> {
+        let delete_url = format!(
+            "{}?cluster_id={}&task_id={}",
+            worker_addr, self.cluster_id, task_id
+        );
+        if self.in_k8s {
+            let uri = Uri::from_str(delete_url.as_str())
+                .map_err(|err| Error::K8sError(err.to_string()))?;
+            let req = Request::builder()
+                .method(Method::DELETE)
+                .uri(uri)
+                .body(Body::empty())
+                .map_err(|err| Error::K8sError(err.to_string()))?;
+            let resp = self
+                .http_client
+                .request(req)
+                .await
+                .map_err(|err| Error::K8sError(err.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(Error::CheckError(format!(
+                    "delete task {} failed with status {}",
+                    task_id,
+                    resp.status()
+                )));
+            }
+            return Ok(());
+        }
+
+        let ap = AttachParams::default();
+        let proc = self
+            .pod_api
+            .exec(
+                pod_name,
+                vec!["curl", "-X", "DELETE", delete_url.as_str()],
+                &ap,
+            )
+            .await
+            .map_err(|err| Error::K8sError(err.to_string()))?;
+        let _ = get_proc_output(proc).await;
+        Ok(())
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -828,7 +1381,7 @@ impl WorkerScaler {
             .map(|uri| uri.to_string())
     }
 
-    pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+    async fn get_dedicated_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
@@ -847,8 +1400,182 @@ impl WorkerScaler {
         }
     }
 
+    pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        if let Some(addr) = self.get_dedicated_worker_addr_by_task_id(task_id).await {
+            return Some(addr);
+        }
+        if self.config.shared_pool_enabled {
+            return self.get_shared_worker_addr_by_task_id(task_id).await;
+        }
+        None
+    }
+
     pub(crate) fn get_worker_tasks_url(&self, worker_addr: &str) -> String {
         format!("{}?cluster_id={}", worker_addr, self.cluster_id)
+    }
+
+    fn get_shared_worker_addr(&self, pod_name: &str) -> Option<String> {
+        if pod_name.is_empty() {
+            return None;
+        }
+        let svc_name = self.config.shared_pool_name.as_str();
+        self.security_mgr
+            .build_uri(format!(
+                "{}.{}.{}.svc.cluster.local:{}/load_data",
+                pod_name, svc_name, &self.config.namespace, self.config.worker_port,
+            ))
+            .ok()
+            .map(|uri| uri.to_string())
+    }
+
+    async fn get_shared_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        if let Some(pod_name) = self.shared_task_map.get(task_id).map(|x| x.value().clone()) {
+            if let Some(entry) = self.shared_pods.get(&pod_name) {
+                let pod_state = entry.value().clone();
+                drop(entry);
+                let pod_state = pod_state.read().await;
+                if pod_state.is_running {
+                    return self.get_shared_worker_addr(pod_name.as_str());
+                }
+            }
+        }
+        if let Err(err) = self.refresh_shared_pods().await {
+            warn!("refresh shared pool pods failed: {}", err);
+            return None;
+        }
+        let pod_name = self.shared_task_map.get(task_id)?.value().clone();
+        self.get_shared_worker_addr(pod_name.as_str())
+    }
+
+    fn shared_desired_replicas(&self, total_running_tasks: usize) -> usize {
+        let max_tasks = self.config.shared_max_tasks_per_pod.max(1);
+        let desired = if total_running_tasks == 0 {
+            self.config.shared_min_replicas
+        } else {
+            total_running_tasks.div_ceil(max_tasks)
+        };
+        desired
+            .max(self.config.shared_min_replicas)
+            .min(self.config.shared_max_replicas)
+    }
+
+    async fn update_shared_replicas(&self, name: String, replicas: usize) -> kube::Result<()> {
+        let patch = json!({
+            "spec": {
+                "replicas": replicas as i32
+            }
+        });
+        self.sts_api
+            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?;
+        info!("scaled shared pool {} to {}", name, replicas);
+        Ok(())
+    }
+
+    pub(crate) async fn assign_shared_worker(&self, task_id: &str) -> Result<String> {
+        if !self.config.shared_pool_enabled {
+            return Err(Error::CheckError("shared pool is disabled".to_string()));
+        }
+
+        if let Some(addr) = self.get_shared_worker_addr_by_task_id(task_id).await {
+            return Ok(addr);
+        }
+
+        self.ensure_shared_pool_resources()
+            .await
+            .map_err(|err| Error::K8sError(err.to_string()))?;
+
+        if let Err(err) = self.refresh_shared_pods().await {
+            warn!("refresh shared pool pods failed: {}", err);
+        }
+
+        let mut candidates = self.shared_pool_candidates().await?;
+        if candidates.is_empty() {
+            self.wait_shared_pod_ready(Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
+                .await
+                .map_err(|err| Error::CheckError(err.to_string()))?;
+            if let Err(err) = self.refresh_shared_pods().await {
+                warn!("refresh shared pool pods failed: {}", err);
+            }
+            candidates = self.shared_pool_candidates().await?;
+        }
+
+        if candidates.is_empty() {
+            return Err(Error::CheckError(
+                "shared pool has no running pods".to_string(),
+            ));
+        }
+
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let (selected_pod, running_tasks, _updated_at) = candidates[0].clone();
+
+        if running_tasks >= self.config.shared_max_tasks_per_pod {
+            let total_running_tasks: usize = candidates.iter().map(|x| x.1).sum();
+            let desired = self.shared_desired_replicas(total_running_tasks + 1);
+            if desired > candidates.len() {
+                if let Err(err) = self
+                    .update_shared_replicas(self.config.shared_pool_name.clone(), desired)
+                    .await
+                {
+                    warn!("scale shared pool failed: {}", err);
+                }
+            }
+        }
+
+        self.shared_task_map
+            .insert(task_id.to_string(), selected_pod.clone());
+        self.get_shared_worker_addr(&selected_pod)
+            .ok_or_else(|| Error::CheckError("shared worker address missing".to_string()))
+    }
+
+    async fn shared_pool_candidates(&self) -> Result<Vec<(String, usize, i64)>> {
+        let pod_names: Vec<String> = self
+            .shared_pods
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        if pod_names.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut candidates: Vec<(String, usize, i64)> = Vec::new();
+        for pod_name in pod_names {
+            if let Some(entry) = self.shared_pods.get(&pod_name) {
+                let pod_state = entry.value().clone();
+                drop(entry);
+                let pod_state = pod_state.read().await;
+                if !pod_state.is_running {
+                    continue;
+                }
+                candidates.push((pod_name, pod_state.running_tasks, pod_state.updated_at));
+            }
+        }
+        Ok(candidates)
+    }
+
+    async fn wait_shared_pod_ready(&self, timeout: Duration) -> kube::Result<()> {
+        let start = Instant::now();
+        let list_params = ListParams::default()
+            .labels(&self.config.shared_label_selector())
+            .timeout(15);
+        loop {
+            if start.saturating_elapsed() > timeout {
+                return Err(kube::Error::Service(box_err!(
+                    "wait shared pool pod ready timeout"
+                )));
+            }
+            let pods = self.pod_api.list(&list_params).await?;
+            let has_running = pods.items.iter().any(|pod| {
+                pod.status
+                    .as_ref()
+                    .and_then(|status| status.phase.as_deref())
+                    == Some("Running")
+            });
+            if has_running {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 
     pub(crate) async fn create_svc(
