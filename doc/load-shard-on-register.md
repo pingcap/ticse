@@ -225,7 +225,7 @@ Load action:
 
 Implementation note:
 
-- Add a small helper in merged_engine that can be called from background load tasks without borrowing `&MergedEngine`:
+- Add a small helper in merged_engine that can be called from the shard-load path without borrowing `&MergedEngine`:
   - `components/merged_engine/src/lib.rs`: `load_region_shard(raft: &RfEngine, kv: &Engine, recover_handler: RecoverHandler, region_id: u64) -> Result<()>`
     - Reads the latest `ShardMeta` using `load_engine_meta(raft, merged_store_id, region_id)`.
     - Invokes `kv.load_shards` with a single-entry map and `recover_handler`.
@@ -292,7 +292,7 @@ Pending resume ordering (to avoid redundant flush/scan work):
 - Enqueue the remaining requests only after the leader’s register flow has enqueued its scan/handler messages, so they are processed after the delegate exists and `handle_register` can skip unnecessary `flush_observer_region` calls and avoid redundant scan-lock scheduling.
   - Implementation detail (message ordering): do **not** push all pending `CdcMsg::Register` messages at once. Otherwise, the leader’s `SpawnRegisterHandler` will be queued *after* the other `Register` messages and the delegate will not exist yet.
   - A simple pattern is:
-    1. In `ShardLoadFinished`, call `handle_register(leader_request, leader_conn_id)` directly (so it enqueues `SpawnScanLocks`/`SpawnRegisterHandler`).
+    1. In the shard-load completion handling (e.g. at the end of `CdcMsg::LoadRegionShard`), call `handle_register(leader_request, leader_conn_id)` directly (so it enqueues `SpawnScanLocks`/`SpawnRegisterHandler`).
     2. Then enqueue a new message `CdcMsg::ResumePendingRegisters { region_id }` (queued after the spawn messages) that drains the remaining pending list and replays them as `CdcMsg::Register` (or calls `handle_register`).
 
 Pending register lifecycle integration:
@@ -317,25 +317,22 @@ Add an internal manager in `ReplicationWorker`:
   - `Loading { started_at, waiters: usize }`
   - `Failed { last_err_at, last_err }` (optional, for rate-limited retry)
 - `load_shard_concurrency_limit: Arc<Semaphore>` (new config, default small, e.g. 4–8)
-  - A load occupies a permit from “scheduled” until `ShardLoadFinished` so the limit bounds *in-flight regions* (prepare + queued load + load).
+  - A load occupies a permit from “scheduled” until the load completes (prepare + queued load + load), so the limit bounds *in-flight regions*.
   - Also keep the meta-pack compaction pause guard alive for the same lifetime (see §4 “compaction pause guard”).
 
 Execution model:
 
-- Use a two-stage load to balance safety and responsiveness:
-  1. **Prepare stage (background):** call `kv.prepare_shards` for the target `ShardMeta` (and its parent, if any) to prefetch remote files.
-  2. **Load stage (background):** ingest + recover the shard into kvengine.
+- Use a two-stage load, modeled after the existing keyspace-load pattern in `ReplicationWorker::handle_add_keyspace`:
+  1. **Prepare stage (async):** spawn a background task to call `kv.prepare_shards` for the target `ShardMeta` (and its parent, if any) to prefetch remote files.
+  2. **Load stage (sync, worker thread):** after prepare completes, schedule a worker message (e.g. `CdcMsg::LoadRegionShard`) and handle it in the replication_worker main thread to **ingest + recover** the shard into kvengine.
 
-- To keep the main loop responsive, both stages run off-thread (tokio `spawn_blocking`).
-- To keep correctness with concurrent `MergedEngine::sync_merged`, introduce a small region-level gate in merged_engine:
-  - `MergedEngine::set_region_loading(region_id, true)` before starting the background load.
-  - While `region_id` is marked loading:
-    - `MergedEngine::sync_region` must not preprocess/apply this region (return `Postponed` early).
-    - `MergedEngine::truncate_region_raft_log` must skip truncation for this region.
-  - `set_region_loading(region_id, false)` is done in the worker thread when handling `CdcMsg::ShardLoadFinished`, right before replaying pending registers.
+- This keeps the replication_worker message loop responsive during the expensive DFS prefetch, while keeping ingest+recover serialized with the rest of the worker state machine (same pattern as `LoadKeyspaceShards`).
 - Implementation pattern:
-  - The background task does: `prepare_shards` (optional) -> re-read `ShardMeta` -> `load_shards` -> send `ShardLoadFinished`.
-  - The “region_loading” check in `MergedEngine::sync_region` must be evaluated **before** the `kv.get_shard(...)` check, so a partially recovered shard (inserted by `kv.load_shards`) is never applied concurrently.
+  - The background task does: `prepare_shards` (optional) -> send `CdcMsg::LoadRegionShard { region_id, prepare_res }`.
+  - The worker handles `LoadRegionShard` by:
+    - failing fast if `prepare_res` is an error (and draining pending registers with a retryable error), otherwise:
+    - re-checking region validity, re-reading `ShardMeta`, then calling `kv.load_shards` synchronously;
+    - finally resuming/errored-registering pending requests and releasing the concurrency permit / compaction pause guard.
 - Do not reuse a potentially stale `ShardMeta` captured before prepare:
   - While a shard is unloaded, `sync_merged` can still preprocess the region and may advance persisted progress and truncate raft logs.
   - If `data_sequence` advances during prepare, using an old `ShardMeta` for the load stage can make recovery fail because the raft log range `[old_data_sequence+1, last_preprocessed_index]` may already be truncated.
@@ -345,9 +342,7 @@ Execution model:
   - `load_last_peer_state` exists and is not `peer_is_skippable`
   - `raft.get_truncated_index(region_id) != Some(TRUNCATE_ALL_INDEX)`
   - If invalid, skip the load and finish with `region_not_found`/`epoch_not_match` for pending requests.
-- On completion, send a new worker message:
-  - Add `CdcMsg::ShardLoadFinished { region_id, result: Result<()> }`
-  - The worker handles this message by draining `pending_registers[region_id]` and resuming/errored-registering as described above.
+- On completion (in the same worker-thread handler), drain `pending_registers[region_id]` and resume/errored-register as described above.
 
 Load attempt details:
 
@@ -438,11 +433,12 @@ To keep lazy mode production-safe:
   - Cap pending register count per region and/or globally; if exceeded, fail new pending requests with a retryable error and a clear reason.
 - Add a shard-load timeout to avoid indefinitely waiting when DFS is unhealthy.
 
-Register handling remains non-blocking (requests are recorded and resumed on completion notifications). Shard loading runs in the background, and merged_engine’s region-level “loading” gate prevents correctness races while keeping the main loop responsive.
+Register handling remains non-blocking (requests are recorded and resumed when the load completes). Shard prepare runs in the background; the ingest+recover phase is handled synchronously in the replication_worker main thread via a worker message (e.g. `CdcMsg::LoadRegionShard`), matching the existing keyspace-load pattern.
 
 Performance note:
 
-- While a region is marked “loading”, merged_engine postpones syncing/truncation for that region. This may temporarily increase in-memory `RegionProgress.entries` and retained raft logs for the in-flight regions. The concurrency limit + load timeout bound this overhead.
+- Prepare can temporarily increase remote metadata/file cache usage and may keep a meta-pack compaction pause guard alive until ingest+recover completes. The concurrency limit + load timeout bound this overhead.
+- Ingest+recover runs synchronously on the replication_worker thread, so each shard load can temporarily delay processing of other CDC messages; keep it per-region and bound concurrency/timeout to limit tail latency impact.
 
 ## Observability
 
