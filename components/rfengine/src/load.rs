@@ -106,11 +106,11 @@ impl RfEngineCore {
                 }
                 Err(Error::Corruption { msg, offset, .. }) => {
                     warn!(
-                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, ignoring data after offset {}",
+                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
                         epoch_id, offset, msg, offset
                     );
-                    // If the async wal file is corrupted, just ignore the data after the offset.
-                    // The remaining data will be recovered from sync wal later.
+                    // If the async wal file is corrupted, just ignored the data after the offset,
+                    // and the remaining data will be recovered from sync wal later.
                     async_offset = offset;
                 }
                 Err(e) => return Err(e),
