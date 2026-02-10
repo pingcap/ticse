@@ -6,6 +6,7 @@ edition = "2021"
 
 [features]
 testexport = []
+failpoints = ["fail/failpoints"]
 
 [dependencies]
 api_version = { workspace = true }
@@ -13,6 +14,7 @@ bytes = "1.2"
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 crc32fast = "1.4"
+fail = "0.5"
 file_system = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
@@ -22,7 +24,9 @@ log_wrappers = { workspace = true }
 native_br = { workspace = true }
 pd_client = { workspace = true }
 protobuf = { version = "2.8", features = ["bytes"] }
+raft = { workspace = true }
 raft-proto = { version = "0.7.0", default-features = false }
+raftstore = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }

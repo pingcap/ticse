@@ -11,6 +11,7 @@ make_auto_flush_static_metric! {
     pub label_enum DfsType {
         s3,
         local,
+        azure,
     }
 
     pub label_enum S3ApiType {
@@ -57,6 +58,11 @@ make_auto_flush_static_metric! {
     pub struct KvEngineDfsRetryCounter: LocalIntCounter {
         "type" => S3ApiType,
         "file_type" => MetricsFileType,
+    }
+
+    pub struct KvEngineDfsThrottled: LocalHistogram {
+        "dfs_type" => DfsType,
+        "type" => S3ApiType,
     }
 }
 
@@ -108,6 +114,13 @@ lazy_static! {
         &["type", "file_type"]
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_THROTTLED_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_dfs_throttled_seconds",
+        "Time spent throttling kvengine dfs in seconds by dfs_type and S3 API type",
+        &["dfs_type", "type"],
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",
@@ -129,4 +142,6 @@ lazy_static! {
         auto_flush_from!(KVENGINE_DFS_REQUEST_COUNTER_VEC, KvEngineDfsRequestCounter);
     pub static ref KVENGINE_DFS_RETRY_COUNTER: KvEngineDfsRetryCounter =
         auto_flush_from!(KVENGINE_DFS_RETRY_COUNTER_VEC, KvEngineDfsRetryCounter);
+    pub static ref KVENGINE_DFS_THROTTLED: KvEngineDfsThrottled =
+        auto_flush_from!(KVENGINE_DFS_THROTTLED_VEC, KvEngineDfsThrottled);
 }

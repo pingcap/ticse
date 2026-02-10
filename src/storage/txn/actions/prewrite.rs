@@ -70,6 +70,7 @@ pub async fn prewrite<S: Snapshot>(
 
     let lock_status = match reader.load_lock(&mutation.key)? {
         Some(lock) => mutation.check_lock(lock, pessimistic_action)?,
+        // DoPessimisticCheck keys expect pessimistic locks. If missing, amend the lock.
         None if matches!(pessimistic_action, DoPessimisticCheck) => {
             amend_pessimistic_lock(&mut mutation, reader).await?;
             lock_amended = true;
@@ -395,10 +396,11 @@ impl<'a> PrewriteMutation<'a> {
                         Some(WriteConflictReason::Optimistic),
                     ),
                     TransactionKind::Pessimistic(for_update_ts) => {
+                        // DoConstraintCheck: For keys that do not acquire pessimistic locks
                         if self.pessimistic_action == DoConstraintCheck {
                             (
                                 self.txn_props.start_ts,
-                                Some(WriteConflictReason::LazyUniquenessCheck),
+                                Some(WriteConflictReason::NotLockedKeyConflict),
                             )
                         } else {
                             (for_update_ts, None)
@@ -414,9 +416,9 @@ impl<'a> PrewriteMutation<'a> {
                             self.write_conflict_error(&write, commit_ts, reason)?;
                         }
                         None => {
-                            warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key"; 
-                            "key" => %self.key, 
-                            "start_ts" => self.txn_props.start_ts, 
+                            warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
+                            "key" => %self.key,
+                            "start_ts" => self.txn_props.start_ts,
                             "for_update_ts" => check_ts,
                             "conflicting start_ts" => write.start_ts,
                             "conflicting commit_ts" => commit_ts);
@@ -469,7 +471,7 @@ impl<'a> PrewriteMutation<'a> {
                             self.write_conflict_error(
                                 &write,
                                 commit_ts,
-                                WriteConflictReason::LazyUniquenessCheck,
+                                WriteConflictReason::NotLockedKeyConflict,
                             )?;
                         }
                     }
@@ -487,9 +489,9 @@ impl<'a> PrewriteMutation<'a> {
                             continue;
                         }
 
-                        warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key"; 
-                            "key" => %self.key, 
-                            "start_ts" => self.txn_props.start_ts, 
+                        warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
+                            "key" => %self.key,
+                            "start_ts" => self.txn_props.start_ts,
                             "for_update_ts" => for_update_ts,
                             "conflicting start_ts" => write.start_ts,
                             "conflicting commit_ts" => commit_ts);
@@ -712,13 +714,17 @@ impl<'a> PrewriteMutation<'a> {
             TransactionKind::Optimistic(s) => *s,
             TransactionKind::Pessimistic(_) => {
                 match self.pessimistic_action {
+                    // DoPessimisticCheck: Normal case - keys acquire pessimistic locks.
+                    // Constraint checking done during lock acquisition, so skip in prewrite.
+                    // If lock is missing, goes to amend lock path.
                     DoPessimisticCheck => true,
+                    // SkipPessimisticCheck: Deprecated action, should not be used.
                     // For non-pessimistic-locked keys, do not skip constraint check when retrying.
                     // This intents to protect idempotency.
                     // Ref: https://github.com/tikv/tikv/issues/11187
                     SkipPessimisticCheck => !self.txn_props.is_retry_request,
-                    // For keys that postpones constraint check to prewrite, do not skip constraint
-                    // check.
+                    // DoConstraintCheck: For keys that do not acquire pessimistic locks.
+                    // Must perform constraint checking during prewrite.
                     PrewriteRequestPessimisticAction::DoConstraintCheck => false,
                 }
             }
@@ -777,6 +783,16 @@ fn async_commit_timestamps(
         fail_point!("before-set-lock-in-memory");
         let min_commit_ts = cmp::max(cmp::max(max_ts, start_ts), for_update_ts).next();
         let mut min_commit_ts = cmp::max(lock.min_commit_ts, min_commit_ts);
+        tikv_util::txn_debug!(
+            "async_commit_timestamps: key: {:?}, start_ts: {:?}, for_update_ts: {:?}, max_commit_ts: {:?}, max_ts: {:?}, lock.min_commit_ts: {:?}, calculated min_commit_ts: {:?}",
+            key,
+            start_ts,
+            for_update_ts,
+            max_commit_ts,
+            max_ts,
+            lock.min_commit_ts,
+            min_commit_ts
+        );
 
         let mut reject_by_backup_ts = false;
         if let Some(backup_ts) = txn.backup_ts.as_ref() {
@@ -2348,7 +2364,7 @@ pub mod tests {
         assert!(matches!(
             err,
             Error(box ErrorInner::WriteConflict {
-                reason: WriteConflictReason::LazyUniquenessCheck,
+                reason: WriteConflictReason::NotLockedKeyConflict,
                 ..
             })
         ));

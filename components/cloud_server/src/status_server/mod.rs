@@ -75,7 +75,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    Either,
+    Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
@@ -621,8 +621,9 @@ impl StatusServer {
         };
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
+        let table_prefix_end_key = next_key(&table_prefix_key);
         let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
-        let encoded_table_prefix_end_key = next_key(&encoded_table_prefix_key);
+        let encoded_table_prefix_end_key = encode_bytes(&table_prefix_end_key);
         let ids = ctx
             .region_info_accessor
             .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
@@ -2132,12 +2133,8 @@ impl StatusServer {
             } else {
                 (true, None)
             };
-
-        let object_storage = kvengine::dfs::new_object_storage_from_config(
-            ctx.cfg_controller.get_current().dfs.clone(),
-        );
         let (callback, future) = paired_future_callback();
-        let task = rfengine::BackupTask::new(object_storage, callback, backup_config);
+        let task = rfengine::BackupTask::new(callback, backup_config);
         ctx.rfengine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
@@ -2799,6 +2796,26 @@ impl StatusServer {
         Ok(resp)
     }
 
+    fn handle_ready_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        let verbose = req
+            .uri()
+            .query()
+            .is_some_and(|query| query.contains("verbose"));
+
+        let status_code = if GLOBAL_SERVER_READINESS.is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+
+        let body = if verbose {
+            GLOBAL_SERVER_READINESS.to_json()
+        } else {
+            "".to_string()
+        };
+        Ok(make_response(status_code, body))
+    }
+
     fn start_serve<I, C>(&mut self, builder: HyperBuilder<I>)
     where
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
@@ -2864,6 +2881,9 @@ impl StatusServer {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
+                            (Method::GET, "/ready") => {
+                                Self::handle_ready_request(req)
+                            }
                             (Method::GET, "/debug/pprof/heap_list") => {
                                 Ok(make_response(
                                     StatusCode::GONE,
@@ -3104,14 +3124,15 @@ struct X509 {
 // be called where the access should be controlled.
 //
 // For now, the check only verifies the role of the peer certificate.
+// If x509 is unavailable (e.g., rustls), the check is skipped.
 fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
+    let Some(x509) = x509 else {
+        return true;
+    };
     // if `cert_allowed_cn` is empty, skip check and return true
     if !security_config.cert_allowed_cn.is_empty() {
-        if let Some(x509) = x509 {
-            // Check common name in peer cert
-            return security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name);
-        }
-        false
+        // Check common name in peer cert
+        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
     } else {
         true
     }
@@ -3536,5 +3557,35 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_collect_columnar_status_table_prefix_range_covers_row_keys() {
+        let keyspace_id = 1u32;
+        let table_id = 120i64;
+
+        let mut raw_table_row_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_table_row_prefix.extend_from_slice(
+            &tidb_query_datatype::codec::table::encode_row_key_prefix(table_id),
+        );
+        let raw_table_row_prefix_next = keys::next_key(&raw_table_row_prefix);
+
+        let encoded_start = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix);
+        let encoded_end = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix_next);
+
+        let mut raw_row_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_row_key.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key(
+            table_id, 42,
+        ));
+        let encoded_row_key = tikv_util::codec::bytes::encode_bytes(&raw_row_key);
+
+        assert!(encoded_start <= encoded_row_key);
+        assert!(encoded_row_key < encoded_end);
+
+        // Regression: using `next_key` on `encode_bytes(prefix)` produces a too-small
+        // end key when `prefix.len() % 8 != 0`, which would exclude almost all row
+        // keys.
+        let encoded_wrong_end = keys::next_key(&encoded_start);
+        assert!(encoded_row_key >= encoded_wrong_end);
     }
 }

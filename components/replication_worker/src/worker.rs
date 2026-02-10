@@ -13,13 +13,12 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
-use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
-use hyper::{StatusCode, http};
+use hyper::StatusCode;
 use kvengine::{
     Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
     dfs::Dfs,
@@ -37,19 +36,12 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{
-    ForceStop, MergedEngine, MergedEngineContext, StoreProgress, peer_is_skippable,
+use merged_engine::{ForceStop, MergedEngine, MergedEngineContext};
+use pd_client::{PdClient, RegionStat, util::check_resp_header};
+use raftstore::{
+    RegionInfoAccessor, coprocessor::RegionInfoProvider, store::util::is_region_initialized,
 };
-use native_br::{
-    common::{CollectWalChunksContext, assemble_wal_chunks, collect_wal_chunks_with_retry},
-    error::Error as BrError,
-    wal::AssembledWalData,
-};
-use pd_client::{
-    PdClient, RegionStat,
-    util::{check_resp_header, get_all_stores_except_tiflash},
-};
-use rfengine::{MIN_EPOCH_ROTATE_LEN, RfEngine, TRUNCATE_ALL_INDEX};
+use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
@@ -72,6 +64,7 @@ use crate::{
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
     },
+    error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
@@ -79,19 +72,17 @@ use crate::{
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
-        ArcTimeStamp, DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc, send_request_to_store,
+        DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
+        keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
     },
-    wal::{
-        StoreTargetAndLag, StoreWalProgresses, UpdateWalError, UpdateWalResult, WalCache,
-        WalProgressFetcher, WalProgressTargets,
+    wal_fetcher::{
+        FetchedWalData, FetchedWalItem, FetchedWalsBatch, WalFetcherHandle, WalFetcherRequest,
+        spawn_wal_fetcher,
     },
+    wal_spool::cleanup_stale_wal_spool_dirs,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
-const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
-const TRACK_WAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
-const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
@@ -143,16 +134,12 @@ pub struct ReplicationWorker {
 
     last_update_ts: TimeStamp,
 
-    /// `synced_target_ts` used for notify `WalProgressFetcher` to get next
-    /// target from rfengine or backup (for the constraint of
-    /// `max_wal_target_time_span`).
-    ///
-    /// `last_update_ts` is not used for the notification because the advance of
-    /// `last_update_ts` depends on WAL targets.
-    synced_target_ts: ArcTimeStamp,
-    wal_progress_targets: WalProgressTargets,
-    wal_cache: WalCache,
-    update_stores_wal_size_limit: u64,
+    /// Synced target timestamp of last run, used for WalTargetFetcher
+    /// initialization.
+    init_target_ts: TimeStamp,
+    wal_fetcher: Option<WalFetcherHandle>,
+    pending_wals_batch: Option<PendingWalsBatch>,
+
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
     working_dir: PathBuf,
@@ -160,6 +147,11 @@ pub struct ReplicationWorker {
     force_stop: ForceStop,
 
     resolved_ts_stats: Option<ResolvedTsStats>,
+}
+
+struct PendingWalsBatch {
+    batch: FetchedWalsBatch,
+    appended: bool,
 }
 
 impl Drop for ReplicationWorker {
@@ -184,6 +176,7 @@ impl ReplicationWorker {
         box_try!(fs::create_dir_all(&merged_engine_dir));
         let worker_dir = data_dir.join("rep_worker");
         box_try!(fs::create_dir_all(&worker_dir));
+        cleanup_stale_wal_spool_dirs(&worker_dir);
         let master_key = runtime.block_on(security.new_master_key());
         let force_stop = ForceStop::default();
         let ctx = MergedEngineContext {
@@ -201,7 +194,7 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
-        let synced_target_ts = merged_engine.get_synced_target_ts();
+        let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -247,19 +240,25 @@ impl ReplicationWorker {
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
         gc_worker.start_with_timer("rep-gc-worker", gc_runner);
         let interval = config.report_region_interval.0;
-        let update_stores_wal_size_limit = config.update_stores_wal_size_limit.as_memory_size();
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
-            let raft = merged_engine.get_raft();
-            let kv = merged_engine.get_kv();
+            let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
             let ks_feeds =
                 KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
             keyspaces_feeds.insert(keyspace_id, ks_feeds);
             ks.report_loop = Some(runtime.spawn(async move {
-                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
+                Self::report_regions_loop(
+                    keyspace_id,
+                    merged_store_id,
+                    region_info_accessor,
+                    rep_pd_cli,
+                    interval,
+                )
+                .await;
             }));
         }
         let safepoint_mgr = box_try!(ServiceSafepointManager::new(
@@ -298,10 +297,9 @@ impl ReplicationWorker {
             region_to_keyspace: Default::default(),
             resolved_regions: Default::default(),
             last_update_ts: TimeStamp::zero(),
-            synced_target_ts: ArcTimeStamp::from(synced_target_ts),
-            wal_progress_targets: WalProgressTargets::default(),
-            wal_cache: WalCache::default(),
-            update_stores_wal_size_limit,
+            init_target_ts,
+            wal_fetcher: None,
+            pending_wals_batch: None,
             incr_scan_concurrency_limit,
             working_dir: worker_dir,
             stop: false,
@@ -331,6 +329,7 @@ impl ReplicationWorker {
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
+            worker.config.enable_resolve_lock,
         )?;
         let health_service = HealthService::default();
         let sb = ServerBuilder::new(env)
@@ -361,6 +360,9 @@ impl ReplicationWorker {
             sp_mgr.shutdown();
         }
         self.shutdown_report_region_loops();
+        if let Some(wal_fetcher) = self.wal_fetcher.take() {
+            self.runtime.block_on(wal_fetcher.shutdown());
+        }
         self.merged_engine.close();
     }
 
@@ -395,10 +397,6 @@ impl ReplicationWorker {
         self.ctx.config.merged_store_id
     }
 
-    fn tolerate_store_err(&self) -> usize {
-        self.config.tolerate_store_err as usize
-    }
-
     #[inline]
     fn get_region_tag(&self, region_id: u64, region_version: u64) -> ShardTag {
         ShardTag::new(
@@ -420,15 +418,18 @@ impl ReplicationWorker {
         let _enter = self.runtime.enter();
         info!("replication worker started");
 
-        WalProgressFetcher::run(
-            self.ctx.pd.clone(),
-            self.synced_target_ts.clone(),
-            TRACK_WAL_PROGRESS_TIMEOUT,
-            &self.config,
-            self.runtime.handle().clone(),
-            self.ctx.fs.clone(),
-            self.wal_progress_targets.clone(),
-        );
+        if self.wal_fetcher.is_none() {
+            self.wal_fetcher = Some(spawn_wal_fetcher(
+                self.ctx.pd.clone(),
+                self.ctx.fs.clone(),
+                self.http_client.clone(),
+                self.working_dir.clone(),
+                self.init_target_ts,
+                &self.config,
+                self.runtime.handle().clone(),
+            ));
+        }
+        self.send_fetch_request(None).expect("send fetch request");
 
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
@@ -462,10 +463,16 @@ impl ReplicationWorker {
             }
             try_force_stop!(self);
             if should_sync {
-                if let Err(err) = self.maybe_update_merged_engine() {
-                    error!("update merged engine error"; "err" => ?err);
+                match self.maybe_update_merged_engine() {
+                    Ok(()) => {}
+                    Err(Error::Stopped(cause)) => {
+                        info!("replication_worker stopped"; "cause" => cause);
+                        return;
+                    }
+                    Err(err) => {
+                        error!("update merged engine error"; "err" => ?err);
+                    }
                 }
-
                 self.report_metrics();
             }
         }
@@ -1337,67 +1344,185 @@ impl ReplicationWorker {
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        let Some((target_ts, target_progresses)) = self.wal_progress_targets.front() else {
-            debug!("maybe_update_merged_engine: no new target"; "store" => self.merged_store_id());
+        if self.wal_fetcher.is_none() {
+            return Ok(());
+        }
+
+        if self.pending_wals_batch.is_none() {
+            let batch = self.wal_fetcher.as_mut().unwrap().try_recv_batch()?;
+            if let Some(batch) = batch {
+                self.pending_wals_batch = Some(PendingWalsBatch {
+                    batch,
+                    appended: false,
+                });
+            } else {
+                // No batch is ready yet: return so the main loop can keep handling CDC messages
+                // and emitting resolved-ts.
+                return Ok(());
+            }
+        }
+
+        let mut pending = self.pending_wals_batch.take().unwrap();
+        if !pending.appended {
+            match self.append_fetched_wals_batch(&mut pending.batch) {
+                Ok(()) => {
+                    pending.appended = true;
+                    self.send_fetch_request(pending.batch.advance_to)?;
+                }
+                Err(err) => {
+                    error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
+                    // Append failures can leave a partially-appended in-memory state.
+                    // Send a fetch request with `appended_target_ts=None` to let WalTargetFetcher
+                    // re-build the WALs batch since latest progress on current
+                    // target.
+                    // And persist it by `sync_merged(advance_to=None)`.
+                    pending.appended = true;
+                    pending.batch.advance_to = None;
+                    self.send_fetch_request(None)?;
+                }
+            }
+        }
+
+        let advance_to = pending.batch.advance_to;
+        let sync_res = self
+            .merged_engine
+            .sync_merged(&mut self.apply_ctx, advance_to);
+        match sync_res {
+            Ok(()) => {
+                self.apply_ctx.flush_observer();
+                if let Some(ts) = advance_to {
+                    self.last_update_ts = ts;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // Keep the pending batch for retry. WALs have already been appended, and must
+                // not be re-append on retry.
+                self.pending_wals_batch = Some(pending);
+                Err(err.into())
+            }
+        }
+    }
+
+    // Return error only on stopped.
+    fn send_fetch_request(&mut self, appended_target_ts: Option<TimeStamp>) -> Result<()> {
+        let Some(wal_fetcher) = self.wal_fetcher.as_ref() else {
             return Ok(());
         };
-        let update_stores_res =
-            self.update_stores_with_retry(UPDATE_STORES_TIMEOUT, target_progresses)?;
-        debug!("maybe_update_merged_engine: update_stores: {:?}", update_stores_res; "store" => self.merged_store_id());
 
-        // Handle errors on finished for easy.
-        // Errors happen during not finished will be retried in next loop.
-        let synced_target_ts = match update_stores_res {
-            UpdateWalResult::Finished { errors, .. }
-                if errors.len() <= self.tolerate_store_err() =>
-            {
-                for err in errors {
-                    if let Some(target) = err.target {
-                        let store_id_str = target.store_id.to_string();
-                        REP_UPDATE_STORE_COUNTER
-                            .with_label_values(&[&store_id_str, "on_error_advance_target"])
-                            .inc();
-                        warn!("maybe_update_merged_engine: update_stores finished with error, advance target: {:?}", target;
-                                "err" => ?err.err, "store" => self.merged_store_id());
-                        self.merged_engine.update_store_progress(
-                            target.store_id,
-                            target.epoch,
-                            target.offset,
-                        );
-                    }
-                }
-                Some(target_ts)
-            }
-            UpdateWalResult::Finished { errors, .. } => {
-                if errors
-                    .iter()
-                    .any(|err| matches!(err.err, Error::StoreUnhealthy { .. }))
-                {
-                    let target = self.wal_progress_targets.pop_front();
-                    debug_assert!(target.is_some_and(|(ts, _)| ts == target_ts));
-                }
-                return Err(Error::UpdateStores(
-                    errors.into_iter().map(|e| e.err).collect(),
-                ));
-            }
-            UpdateWalResult::NotFinished { wal_size } => {
-                info!("maybe_update_merged_engine: update_stores not finished";
-                    "store" => self.merged_store_id(), "wal_size" => wal_size,
-                    "last_update_ts" => self.last_update_ts, "target_ts" => target_ts);
-                None
-            }
-        };
-
+        let mut store_progresses = Vec::new();
         self.merged_engine
-            .sync_merged(&mut self.apply_ctx, synced_target_ts)?;
-        self.apply_ctx.flush_observer();
-
-        if let Some(synced_target_ts) = synced_target_ts {
-            let target = self.wal_progress_targets.pop_front();
-            debug_assert!(target.is_some_and(|(ts, _)| ts == synced_target_ts));
-            self.last_update_ts = synced_target_ts;
-            self.synced_target_ts.set(synced_target_ts);
+            .collect_store_progresses(&mut store_progresses);
+        if let Err(err) = wal_fetcher.request_tx().send(WalFetcherRequest::Fetch {
+            store_progresses,
+            appended_target_ts,
+        }) {
+            info!("send_fetch_request: WalFetcher stopped"; "err" => ?err);
+            return Err(Error::Stopped("WalFetcher stopped".into()));
         }
+        Ok(())
+    }
+
+    fn append_fetched_wals_batch(&mut self, batch: &mut FetchedWalsBatch) -> Result<()> {
+        let start_time = Instant::now_coarse();
+
+        // Append step 1: update_wal + optional rotate_wal (single-threaded), then
+        // delete spools.
+        // Append step 2: force advance store progress for tolerated
+        // errors.
+        //
+        // Note: this consumes the batch items to ensure spool files are deleted even
+        // when `sync_merged` later fails (the worker must not re-append on retry).
+        let items = std::mem::take(&mut batch.items);
+        let mut force_advances = Vec::new();
+        for item in items {
+            match item {
+                FetchedWalItem::Wal {
+                    store_id,
+                    epoch,
+                    start_off,
+                    end_off,
+                    rotate,
+                    size,
+                    source: _source,
+                    data,
+                    ..
+                } => {
+                    let store_start_time = Instant::now_coarse();
+                    // New stores may appear in WAL targets before merged_engine has a persisted
+                    // progress entry. Inserting a default progress (epoch=1, offset=0) on first
+                    // encounter.
+                    self.merged_engine.get_or_insert_store_progress(store_id);
+                    let apply_res = (|| -> Result<()> {
+                        match data {
+                            FetchedWalData::Spool(mut spool) => {
+                                let file = box_try!(spool.file(true));
+                                let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+                                self.merged_engine
+                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                            }
+                            FetchedWalData::SharedSpool(wal_data) => {
+                                let reader = {
+                                    let mut wal_data = wal_data.lock();
+                                    box_try!(wal_data.range_reader(start_off, end_off))
+                                };
+                                self.merged_engine
+                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                            }
+                        }
+                        if rotate {
+                            self.merged_engine.rotate_wal(store_id, epoch, end_off)?;
+                        }
+                        Ok(())
+                    })();
+
+                    let store_id_str = store_id.to_string();
+                    match &apply_res {
+                        Ok(_) => {
+                            REP_APPEND_STORE_WAL_BYTES
+                                .with_label_values(&[&store_id_str])
+                                .inc_by(size);
+                            REP_APPEND_STORE_WAL_DURATION
+                                .with_label_values(&[&store_id_str])
+                                .observe(store_start_time.saturating_elapsed().as_secs_f64());
+                        }
+                        Err(err) => {
+                            error!("maybe_update_merged_engine: update_wal failed";
+                                "origin_store" => store_id, "epoch" => epoch,
+                                "start_off" => start_off, "end_off" => end_off,
+                                "err" => ?err);
+                            REP_APPEND_STORE_WAL_COUNTER
+                                .with_label_values(&[&store_id_str, error_label(err)])
+                                .inc();
+                        }
+                    }
+
+                    apply_res?;
+                }
+                FetchedWalItem::ForceAdvance {
+                    store_id,
+                    epoch,
+                    offset,
+                } => {
+                    force_advances.push((store_id, epoch, offset));
+                }
+            }
+        }
+        for (store_id, epoch, offset) in force_advances {
+            warn!("maybe_update_merged_engine: force advance";
+                "origin_store" => store_id, "epoch" => epoch, "offset" => offset);
+            self.merged_engine
+                .update_store_progress(store_id, epoch, offset);
+
+            let store_id_str = store_id.to_string();
+            REP_APPEND_STORE_WAL_COUNTER
+                .with_label_values(&[&store_id_str, "force_advance"])
+                .inc();
+        }
+
+        REP_APPEND_STORE_WAL_DURATION
+            .with_label_values(&["all"])
+            .observe(start_time.saturating_elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -1406,64 +1531,168 @@ impl ReplicationWorker {
             >= self.config.sync_interval.as_millis()
     }
 
+    fn collect_report_regions(
+        keyspace_id: u32,
+        start_enc: &[u8],
+        end_enc: &[u8],
+        region_info_accessor: &RegionInfoAccessor,
+        limit: usize,
+    ) -> CollectRegions {
+        if limit == 0 {
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
+            };
+        }
+
+        // `seek_region` requires a `'static` callback, so collect via a shared buffer.
+        let range_end_key = end_enc.to_vec();
+        let collected = Arc::new(std::sync::Mutex::new(CollectRegions {
+            regions: Vec::with_capacity(limit),
+            last_end_key: None,
+        }));
+        let collected_handle = Arc::clone(&collected);
+        if let Err(err) = region_info_accessor.seek_region(
+            start_enc,
+            Box::new(move |regions| {
+                const MAX_WARN_LOG: usize = 10;
+                let mut collected = collected_handle.lock().unwrap();
+                let mut err_count = 0;
+                for info in regions {
+                    let region = &info.region;
+                    if !is_region_initialized(region) {
+                        continue;
+                    }
+                    if region.get_start_key() >= range_end_key.as_slice() {
+                        break;
+                    }
+
+                    let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+                        &region.start_key,
+                        &region.end_key,
+                    ) {
+                        Ok((got_keyspace_id, start_key, end_key))
+                            if got_keyspace_id == keyspace_id =>
+                        {
+                            (start_key, end_key)
+                        }
+                        Ok(_) => {
+                            // Skip keyspace mismatch.
+                            continue;
+                        }
+                        Err(err) => {
+                            if err_count < MAX_WARN_LOG {
+                                err_count += 1;
+                                warn!(
+                                    "report_regions_loop: invalid region keys";
+                                    "keyspace" => keyspace_id,
+                                    "region" => ?region,
+                                    "err" => ?err,
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    let report_region = metapb::Region {
+                        id: region.get_id(),
+                        start_key,
+                        end_key,
+                        region_epoch: region.region_epoch.clone(),
+                        peers: region.peers.clone(),
+                        ..Default::default()
+                    };
+                    collected.regions.push(report_region);
+
+                    if collected.regions.len() >= limit {
+                        if !region.end_key.is_empty() {
+                            collected.last_end_key = Some(region.end_key.clone());
+                        }
+                        break;
+                    }
+                }
+            }),
+        ) {
+            warn!("report_regions_loop: seek_region failed"; "keyspace" => keyspace_id, "err" => ?err);
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
+            };
+        }
+
+        match Arc::try_unwrap(collected) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
+            Err(arc) => arc.lock().unwrap().clone(), // Should not happen.
+        }
+    }
+
     async fn report_regions_loop(
         keyspace_id: u32,
-        raft: RfEngine,
-        kv: Engine,
+        merged_store_id: u64,
+        region_info_accessor: RegionInfoAccessor,
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
-        let merged_store_id = raft.get_engine_id();
+        const REPORT_REGIONS_BATCH: usize = 1024;
+
         let handle_heartbeat_resp =
             Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
         tikv_util::defer!({
             handle_heartbeat_resp.abort();
         });
 
+        let (start_raw, end_raw) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let start_enc = codec::bytes::encode_bytes(&start_raw);
+        let end_enc = codec::bytes::encode_bytes(&end_raw);
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
             let start = Instant::now();
-            let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
-            if keyspace_shards.is_empty() {
-                // keyspace shards not found means the keyspace is removed.
-                return;
-            }
-            for region_id in keyspace_shards.iter().map(|r| *r) {
-                let Some(mut region_local_state) =
-                    rfstore::store::load_last_peer_state(&raft, region_id)
-                else {
-                    // The region may have been merged.
-                    continue;
-                };
-                let tag = ShardTag::from_region(None, region_local_state.get_region());
-                if peer_is_skippable(&region_local_state) {
-                    debug!("{} report_region: skip", tag);
-                    continue;
-                }
-
-                let mut region = region_local_state.take_region();
-                region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-                region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-                debug!("{} report_region", tag; "region" => ?region);
-
-                let leader = region.get_peers()[0].clone();
-                let mut stats = RegionStat::default();
-                stats.approximate_kv_size = 100 * 1024 * 1024;
-                stats.approximate_keys = 1000000;
-                stats.approximate_size = 100 * 1024 * 1024;
-                let res = rep_pd_cli
-                    .region_heartbeat(1, region, leader, stats, None, None)
-                    .await;
-                if let Err(err) = res {
-                    if kv.get_keyspace_shards(keyspace_id).is_none() {
-                        // The keyspace has been removed.
-                        return;
+            let mut from = start_enc.clone();
+            while from.as_slice() < end_enc.as_slice() {
+                let batch = Self::collect_report_regions(
+                    keyspace_id,
+                    &from,
+                    &end_enc,
+                    &region_info_accessor,
+                    REPORT_REGIONS_BATCH,
+                );
+                for region in batch.regions {
+                    if region.get_peers().is_empty() {
+                        // Redundant check for safety.
+                        // collect_report_regions have filtered out uninitialized regions.
+                        debug_assert!(false);
+                        continue;
                     }
-                    warn!("{} report_region failed: {:?}", tag, err);
-                    continue;
+                    let tag = ShardTag::from_region(None, &region);
+                    debug!("{} report_region", tag; "region" => ?region);
+
+                    let leader = region.get_peers()[0].clone();
+                    let mut stats = RegionStat::default();
+                    stats.approximate_kv_size = 100 * 1024 * 1024;
+                    stats.approximate_keys = 1000000;
+                    stats.approximate_size = 100 * 1024 * 1024;
+                    let res = rep_pd_cli
+                        .region_heartbeat(1, region, leader, stats, None, None)
+                        .await;
+                    if let Err(err) = res {
+                        warn!("{} report_region failed: {:?}", tag, err);
+                    }
                 }
+
+                let Some(next_start_key) = batch.last_end_key else {
+                    break;
+                };
+                if next_start_key.as_slice() <= from.as_slice() {
+                    warn!("report_regions_loop: next_start_key did not advance";
+                        "keyspace" => keyspace_id,
+                        "from" => ?from,
+                        "next" => ?next_start_key);
+                    break;
+                }
+                from = next_start_key;
             }
+
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
         }
@@ -1496,335 +1725,6 @@ impl ReplicationWorker {
             }
         };
         tokio::spawn(f)
-    }
-
-    fn update_stores_with_retry(
-        &mut self,
-        timeout: Duration,
-        targets: StoreWalProgresses,
-    ) -> Result<UpdateWalResult> {
-        let mut last_err: Option<Error> = None;
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            try_force_stop_err!(self);
-            match self.update_stores(&targets) {
-                Ok(x) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&["all", x.metric_label()])
-                        .inc();
-                    REP_UPDATE_STORE_DURATION
-                        .with_label_values(&["all"])
-                        .observe(start_time.saturating_elapsed().as_secs_f64());
-
-                    return Ok(x);
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        }
-        REP_UPDATE_STORE_COUNTER
-            .with_label_values(&["all", "error"])
-            .inc();
-        Err(last_err.unwrap())
-    }
-
-    fn update_stores(&mut self, targets: &StoreWalProgresses) -> Result<UpdateWalResult> {
-        let _enter = self.runtime.enter();
-        let stores = get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        let wal_size_limit = self.update_stores_wal_size_limit / targets.len() as u64;
-        let mut total_wal_size = 0;
-        let mut finished = true;
-        let mut errors = vec![];
-        let targets_and_lags = self.get_decreasing_stores_lag(targets);
-        for (store_id, target_and_lag) in targets_and_lags {
-            debug!("update_store_wal"; "store" => store_id, "lag" => ?target_and_lag);
-            let target = target_and_lag.target;
-            let Some(target) = target else {
-                errors.push(UpdateWalError {
-                    err: Error::StoreUnhealthy { store_id },
-                    target: None,
-                });
-                continue;
-            };
-            let store_id_str = format!("{store_id}");
-            REP_UPDATE_STORE_EPOCH_LAG
-                .with_label_values(&[&store_id_str])
-                .set(target_and_lag.epoch_lag as i64);
-
-            let store = stores.iter().find(|s| s.id == store_id);
-            let start_time = Instant::now_coarse();
-            match self.update_store_wal(store_id, store, target, wal_size_limit) {
-                Ok(x) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, x.metric_label()])
-                        .inc();
-                    match x {
-                        UpdateWalResult::Finished { wal_size, .. } => total_wal_size += wal_size,
-                        UpdateWalResult::NotFinished { wal_size } => {
-                            total_wal_size += wal_size;
-                            finished = false;
-                        }
-                    }
-                }
-                Err(err @ Error::BrError(BrError::WalChunkIntegrityError(_))) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, "wal_integrity_error"])
-                        .inc();
-                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateWalError {
-                        err,
-                        target: Some(target),
-                    });
-                }
-                Err(err) => {
-                    REP_UPDATE_STORE_COUNTER
-                        .with_label_values(&[&store_id_str, "error"])
-                        .inc();
-                    warn!("update_store_wal: failed: {:?}", err; "store" => store_id);
-                    errors.push(UpdateWalError { err, target: None });
-                }
-            }
-            REP_UPDATE_STORE_DURATION
-                .with_label_values(&[&store_id_str])
-                .observe(start_time.saturating_elapsed().as_secs_f64());
-
-            if total_wal_size >= self.update_stores_wal_size_limit {
-                finished = false;
-                break;
-            }
-        }
-        let res = if finished {
-            UpdateWalResult::Finished {
-                wal_size: total_wal_size,
-                errors,
-            }
-        } else {
-            // The `errors` are dropped.
-            // As the progress of stores with errors are not advanced,
-            // they will be retried in next round.
-            if !errors.is_empty() {
-                info!("update_stores: not finished with errors"; "errors" => ?errors);
-            }
-            UpdateWalResult::NotFinished {
-                wal_size: total_wal_size,
-            }
-        };
-        Ok(res)
-    }
-
-    fn get_decreasing_stores_lag(
-        &mut self,
-        targets: &StoreWalProgresses,
-    ) -> Vec<(
-        u64, // store_id
-        StoreTargetAndLag,
-    )> {
-        let mut lags = vec![];
-        for (store_id, target) in targets {
-            let target_and_lag = if let Some(target) = target {
-                let current = self.merged_engine.get_or_insert_store_progress(*store_id);
-                let epoch_lag = target.epoch.saturating_sub(current.epoch);
-                let offset_lag = target.offset as i64 - current.offset as i64;
-                StoreTargetAndLag {
-                    target: Some(*target),
-                    epoch_lag,
-                    offset_lag,
-                }
-            } else {
-                StoreTargetAndLag {
-                    target: None,
-                    epoch_lag: 0,
-                    offset_lag: 0,
-                }
-            };
-            lags.push((*store_id, target_and_lag))
-        }
-        lags.sort_by(|m, n| n.1.compare(&m.1)); // Decreasing sort.
-        lags
-    }
-
-    fn update_store_wal(
-        &mut self,
-        store_id: u64,
-        store: Option<&metapb::Store>,
-        target: StoreProgress,
-        wal_size_limit: u64,
-    ) -> Result<UpdateWalResult> {
-        let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
-        info!("update_store_wal";
-            "store" => store_id, "current" => %store_progress, "target" => %target);
-        if store_progress >= target {
-            debug!("update_store_wal: store is up-to-date"; "store" => store_id);
-            return Ok(UpdateWalResult::Finished {
-                wal_size: 0,
-                errors: vec![],
-            });
-        }
-
-        let get_end_off = |epoch: u32| {
-            debug_assert!(epoch <= target.epoch);
-            if epoch < target.epoch {
-                0 // Means read to end.
-            } else {
-                target.offset
-            }
-        };
-        let next_epoch_offset = |epoch: u32,
-                                 end_off: u64,
-                                 rotated: bool|
-         -> (u32 /* next_epoch */, u64 /* next_start_off */) {
-            if rotated {
-                (epoch + 1, 0)
-            } else {
-                (epoch, end_off)
-            }
-        };
-
-        let security_mgr = self.ctx.pd.get_security_mgr();
-        let mut total_wal_size = 0;
-        let mut epoch = store_progress.epoch;
-        let mut start_off = store_progress.offset;
-        while (epoch, start_off) < (target.epoch, target.offset) {
-            try_force_stop_err!(self);
-
-            if total_wal_size >= wal_size_limit {
-                return Ok(UpdateWalResult::NotFinished {
-                    wal_size: total_wal_size,
-                });
-            }
-
-            let end_off = get_end_off(epoch);
-            debug!("update_store_wal"; "store" => store_id, "epoch" => epoch,
-                "start" => start_off, "end" => end_off);
-
-            if store.is_none()
-                || epoch <= near_overwritten_epoch(target.epoch, MIN_EPOCH_ROTATE_LEN)
-            {
-                let (rotated, wal_size) =
-                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                total_wal_size += wal_size;
-                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
-                continue;
-            }
-
-            let store = store.unwrap();
-            let uri = security_mgr
-                .build_uri(format!(
-                    "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-                    &store.status_address, epoch, start_off, end_off
-                ))
-                .unwrap();
-            let req = http::Request::get(uri.clone())
-                .body(hyper::Body::empty())
-                .unwrap();
-            let http_client = self.http_client.clone();
-            let (status, data) =
-                block_on(send_request_to_store(req, &http_client, FETCH_WAL_TIMEOUT))?;
-            if status == StatusCode::GONE {
-                let (rotated, wal_size) =
-                    self.update_store_wal_from_s3(store_id, epoch, start_off, target)?;
-                total_wal_size += wal_size;
-                (epoch, start_off) = next_epoch_offset(epoch, end_off, rotated);
-                continue;
-            }
-            if !status.is_success() {
-                let err_str = String::from_utf8_lossy(&data);
-                return Err(box_err!("{}", err_str));
-            }
-            let end_off = start_off + data.len() as u64;
-            total_wal_size += data.len() as u64;
-            self.merged_engine
-                .update_wal(store_id, epoch, start_off, end_off, data.reader())?;
-            let rotate = if epoch < target.epoch {
-                debug_assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-                true
-            } else {
-                // OK: means there is no more data for this epoch.
-                status == StatusCode::OK
-            };
-            if rotate {
-                self.merged_engine.rotate_wal(store_id, epoch, end_off)?;
-            }
-            (epoch, start_off) = next_epoch_offset(epoch, end_off, rotate);
-        }
-        Ok(UpdateWalResult::Finished {
-            wal_size: total_wal_size,
-            errors: vec![],
-        })
-    }
-
-    fn update_store_wal_from_s3(
-        &mut self,
-        store_id: u64,
-        epoch_id: u32,
-        start_off: u64,
-        target: StoreProgress,
-    ) -> Result<(bool /* rotated */, u64 /* wal_size */)> {
-        info!("update_store_wal_from_s3"; "store" => store_id,
-            "epoch" => epoch_id, "start" => start_off, "target" => %target);
-        let wal_data = match self.wal_cache.get_mut(store_id, epoch_id) {
-            Some(wal_data) => wal_data,
-            None => {
-                let wal_data = self.fetch_store_wal_complete_epoch_from_s3(store_id, epoch_id)?;
-                self.wal_cache.insert(store_id, epoch_id, wal_data);
-                self.wal_cache.get_mut(store_id, epoch_id).unwrap()
-            }
-        };
-        debug_assert!(wal_data.must_get_local_chunks().has_last_chunk());
-        let end_off = if epoch_id == target.epoch {
-            target.offset
-        } else {
-            wal_data.len()
-        };
-        let wal_size = end_off - start_off;
-        let reader = box_try!(wal_data.range_reader(start_off, end_off));
-        self.merged_engine
-            .update_wal(store_id, epoch_id, start_off, end_off, reader)?;
-        let rotate = end_off == wal_data.len(); // `wal_data` must be a complete epoch.
-        if rotate {
-            self.wal_cache.remove_cache(store_id);
-            self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
-        }
-        Ok((rotate, wal_size))
-    }
-
-    // Fetch the complete WAL of the epoch.
-    fn fetch_store_wal_complete_epoch_from_s3(
-        &mut self,
-        store_id: u64,
-        epoch_id: u32,
-    ) -> Result<AssembledWalData> {
-        info!("fetch_store_wal_from_s3"; "store" => store_id, "epoch" => epoch_id);
-        let cache_dir = self.store_working_dir(store_id).join("cache");
-        if !self.wal_cache.contains_store(store_id) {
-            box_try!(fs::create_dir_all(&cache_dir));
-        }
-
-        // Note: No retry for WAL chunk integrity error. Replication worker handle this
-        // error in other way.
-        let collect_ctx = CollectWalChunksContext {
-            pd_client: self.ctx.pd.clone(),
-            dfs: self.ctx.fs.clone(),
-            store_id,
-            complete_wal_chunks: true,
-            fetch_wal_timeout: FETCH_WAL_TIMEOUT,
-            cache_dir: Some(cache_dir),
-            wal_chunks_cache: None,
-            retry_for_wal_chunk_integrity_error: false,
-        };
-        let tag = format!("{}:{}", store_id, epoch_id);
-        // there is no online chunk for this epoch.
-        let (chunks, online_chunk, has_last_chunk) =
-            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id, u64::MAX)?;
-        debug_assert!(online_chunk.is_none());
-        debug_assert!(has_last_chunk);
-
-        // Assemble WAL chunks.
-        let mut epoch_wal = assemble_wal_chunks(chunks, false)?;
-        epoch_wal.freeze();
-        Ok(epoch_wal)
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
@@ -1881,18 +1781,23 @@ impl ReplicationWorker {
 
         let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id)?;
         let mut region = region_local_state.take_region();
-        region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-        region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+        let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+            region.get_start_key(),
+            region.get_end_key(),
+        ) {
+            Ok((_keyspace_id, start_key, end_key)) => (start_key, end_key),
+            Err(err) => {
+                warn!(
+                    "get_region_for_rep: trim_keyspace_prefix_range failed";
+                    "region" => ?region,
+                    "err" => ?err,
+                );
+                return None;
+            }
+        };
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
         Some(region)
-    }
-
-    fn trim_keyspace_prefix(mut region_key: &[u8]) -> Vec<u8> {
-        let raw_key = codec::bytes::decode_bytes(&mut region_key, false).unwrap();
-        if raw_key.len() == 4 {
-            vec![]
-        } else {
-            codec::bytes::encode_bytes(&raw_key[4..])
-        }
     }
 
     fn handle_add_keyspace(
@@ -2082,12 +1987,18 @@ impl ReplicationWorker {
 
         let states = task_service.get_states().marshal();
         let rep_pd_cli = task_service.get_pd_client();
-        let raft = self.merged_engine.get_raft();
-        let kv = self.merged_engine.get_kv();
+        let merged_store_id = self.ctx.config.merged_store_id;
+        let region_info_accessor = self.merged_engine.get_region_info_accessor();
         let interval = self.config.report_region_interval.0;
         let report_loop = self.runtime.spawn(async move {
-            Self::report_regions_loop(keyspace_id, raft.clone(), kv.clone(), rep_pd_cli, interval)
-                .await
+            Self::report_regions_loop(
+                keyspace_id,
+                merged_store_id,
+                region_info_accessor,
+                rep_pd_cli,
+                interval,
+            )
+            .await
         });
         let ks = Keyspace {
             service: task_service,
@@ -2359,10 +2270,6 @@ impl ReplicationWorker {
         }
     }
 
-    fn store_working_dir(&self, store_id: u64) -> PathBuf {
-        self.working_dir.join(store_id.to_string())
-    }
-
     fn report_metrics(&self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
@@ -2406,6 +2313,12 @@ impl ReplicationWorker {
         let delegate = self.region_delegates.get_mut(&region_id)?;
         delegate.mut_blocked_request(conn_id, request_id, init_id)
     }
+}
+
+#[derive(Clone)]
+struct CollectRegions {
+    regions: Vec<metapb::Region>,
+    last_end_key: Option<Vec<u8>>,
 }
 
 struct RegisterHandler {
@@ -2731,11 +2644,6 @@ impl ScanLocksHandler {
     }
 }
 
-// Ref: ObjectStorageWorker::near_overwritten_epoch
-fn near_overwritten_epoch(current_epoch: u32, epoch_rotate_len: usize) -> u32 {
-    current_epoch.saturating_sub(epoch_rotate_len as u32 - 2)
-}
-
 struct Keyspace {
     service: Box<dyn KeyspaceService>,
     report_loop: Option<tokio::task::JoinHandle<()>>,
@@ -2788,6 +2696,9 @@ impl Keyspace {
 
 #[cfg(test)]
 mod tests {
+    use raft::StateRole;
+    use raftstore::RegionInfo;
+
     use super::*;
 
     #[test]
@@ -2830,5 +2741,132 @@ mod tests {
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#
             );
         }
+    }
+
+    fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw.extend_from_slice(suffix);
+        codec::bytes::encode_bytes(&raw)
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Vec<u8> {
+        let mut slice = encoded;
+        codec::bytes::decode_bytes(&mut slice, false).unwrap()
+    }
+
+    fn new_region(region_id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> metapb::Region {
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(1);
+        region.set_peers(vec![peer].into());
+        region
+    }
+
+    #[test]
+    fn test_collect_report_regions_trims_keyspace_prefix() {
+        let keyspace_id = 10;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    3,
+                    encode_keyspace_key(keyspace_id + 1, b"a"),
+                    encode_keyspace_key(keyspace_id + 1, b"b"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            16,
+        );
+        assert!(batch.last_end_key.is_none());
+        let reported = batch.regions;
+        assert_eq!(reported.len(), 2);
+
+        let mut by_id = std::collections::HashMap::new();
+        for region in reported {
+            by_id.insert(region.get_id(), region);
+        }
+        let region1 = by_id.get(&1).unwrap();
+        assert_eq!(decode_encoded_key(region1.get_start_key()), b"a");
+        assert_eq!(decode_encoded_key(region1.get_end_key()), b"m");
+
+        let region2 = by_id.get(&2).unwrap();
+        assert_eq!(decode_encoded_key(region2.get_start_key()), b"m");
+        assert_eq!(decode_encoded_key(region2.get_end_key()), b"z");
+    }
+
+    #[test]
+    fn test_collect_report_regions_paginates_with_last_end_key() {
+        let keyspace_id = 11;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            1,
+        );
+        assert_eq!(batch.regions.len(), 1);
+        assert_eq!(batch.regions[0].get_id(), 1);
+        assert_eq!(
+            batch.last_end_key,
+            Some(encode_keyspace_key(keyspace_id, b"m"))
+        );
     }
 }

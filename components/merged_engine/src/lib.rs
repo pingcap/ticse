@@ -49,7 +49,11 @@ use native_br::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
+use raft::StateRole;
 use raft_proto::{eraftpb, eraftpb::Entry};
+use raftstore::coprocessor::{
+    CoprocessorHost, RegionChangeEvent, RegionChangeReason, RegionInfoAccessor,
+};
 use rfengine::{
     RaftLogOp, RfEngine, TRUNCATE_ALL_INDEX, WriteBatch, iterator::WalIterator, raft_state_key,
     region_state_key,
@@ -237,6 +241,7 @@ impl RegionProgress {
         }
     }
 
+    // NOTE: this method is NOT reentrant.
     pub fn upsert_entry<F>(&mut self, tag: ShardTag, log_index: u64, term: u32, or_insert: F)
     where
         F: FnOnce() -> RaftLogOpWithCounter,
@@ -418,6 +423,8 @@ pub struct MergedEngine {
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
+    cop_host: CoprocessorHost,
+    region_info_accessor: RegionInfoAccessor,
     meta_packer: Option<MetaPacker>,
     closed: bool,
 }
@@ -456,7 +463,7 @@ impl MergedEngine {
             manifest.store_progresses = store_progresses;
             // Note: If we persist the manifest and restart before sync to the `backup_ts`,
             // the time span of next target will exceed the
-            // `max_wal_target_time_span`. The exceeded duration should be no more
+            // `wal.max_target_time_span`. The exceeded duration should be no more
             // that an interval of backup, i.e. 1 min in prod env, and should not
             // be a problem. So we do not handle this condition for easier.
             manifest.synced_target_ts = TimeStamp::new(backup_meta.backup_ts);
@@ -481,6 +488,8 @@ impl MergedEngine {
         };
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
+        let mut cop_host = CoprocessorHost::default();
+        let region_info_accessor = RegionInfoAccessor::new(&mut cop_host);
         let mut recover_txn_file_locks_ctx =
             RecoverTxnFileLocksContext::new(merged_store_id, &raft);
         for (region_id, _) in raft.get_region_peer_map() {
@@ -509,6 +518,11 @@ impl MergedEngine {
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
             box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
 
+            cop_host.on_region_changed(
+                processor.region(),
+                RegionChangeEvent::Create,
+                StateRole::Leader,
+            );
             preprocessors.insert(region_id, processor);
         }
         drop(recover_txn_file_locks_ctx);
@@ -573,6 +587,8 @@ impl MergedEngine {
             _store_receiver: store_receiver,
             peer_receiver,
             router,
+            cop_host,
+            region_info_accessor,
             meta_packer,
             closed: false,
         })
@@ -584,6 +600,14 @@ impl MergedEngine {
 
     fn get_region_tag(&self, region_id: u64, region_ver: u64) -> ShardTag {
         ShardTag::new(self.merged_store_id(), IdVer::new(region_id, region_ver))
+    }
+
+    fn notify_region_change(
+        host: &CoprocessorHost,
+        region: &metapb::Region,
+        event: RegionChangeEvent,
+    ) {
+        host.on_region_changed(region, event, StateRole::Leader);
     }
 
     pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
@@ -682,6 +706,7 @@ impl MergedEngine {
         }
         self.closed = true;
 
+        self.region_info_accessor.stop();
         if let Some(meta_packer) = self.meta_packer.take() {
             meta_packer.stop();
         }
@@ -1180,6 +1205,11 @@ impl MergedEngine {
         self.raft.clone()
     }
 
+    /// Returns a shared `RegionInfoAccessor` for querying merged regions.
+    pub fn get_region_info_accessor(&self) -> RegionInfoAccessor {
+        self.region_info_accessor.clone()
+    }
+
     pub fn get_region_progress(&self, region_id: u64) -> Option<&RegionProgress> {
         self.region_progresses.get(&region_id)
     }
@@ -1190,6 +1220,12 @@ impl MergedEngine {
 
     pub fn get_store_progress(&self, store_id: u64) -> Option<StoreProgress> {
         self.manifest.store_progresses.get(&store_id).cloned()
+    }
+
+    /// Collects all known store progresses into `out`.
+    pub fn collect_store_progresses(&self, out: &mut Vec<StoreProgress>) {
+        out.clear();
+        out.extend(self.manifest.store_progresses.values().cloned());
     }
 
     pub fn get_or_insert_store_progress(&mut self, store_id: u64) -> StoreProgress {
@@ -1250,10 +1286,15 @@ impl MergedEngine {
             return Err(Error::StoreProgressNotFound(store_id));
         };
         let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        // Collect all write batches first, to avoid partial update if any error occurs.
+        // RegionProgress::upsert_entry is NOT reentrant.
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
+        fail::fail_point!("merged_engine::update_wal_err", |_| {
+            Err(box_err!("injected error at merged_engine::update_wal_err"))
+        });
         for origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
@@ -1474,19 +1515,26 @@ impl MergedEngine {
         if low >= high {
             return Ok(SyncRegionResult::Finished);
         }
-        let preprocessor = match self.preprocessors.entry(updated_region) {
-            HashMapEntry::Occupied(e) => e.into_mut(),
-            HashMapEntry::Vacant(e) => {
-                let Some(preprocessor) = Preprocessor::new(
-                    &self.raft,
-                    ctx.store_id,
-                    updated_region,
-                    &self.ctx.master_key,
-                ) else {
-                    info!("{} sync_merged: region is merged or destroyed", tag);
-                    return Ok(SyncRegionResult::Dropped);
-                };
-                e.insert(preprocessor)
+        let preprocessor = if let Some(preprocessor) = self.preprocessors.get_mut(&updated_region) {
+            preprocessor
+        } else {
+            let Some(preprocessor) = Preprocessor::new(
+                &self.raft,
+                ctx.store_id,
+                updated_region,
+                &self.ctx.master_key,
+            ) else {
+                info!("{} sync_merged: region is merged or destroyed", tag);
+                return Ok(SyncRegionResult::Dropped);
+            };
+            Self::notify_region_change(
+                &self.cop_host,
+                preprocessor.region(),
+                RegionChangeEvent::Create,
+            );
+            match self.preprocessors.entry(updated_region) {
+                HashMapEntry::Occupied(e) => e.into_mut(),
+                HashMapEntry::Vacant(e) => e.insert(preprocessor),
             }
         };
         let mut preprocessor_ref = preprocessor.as_ref();
@@ -1602,7 +1650,13 @@ impl MergedEngine {
         if shard.is_none() {
             // shard is not in the keyspace range, skip apply.
             debug!("{} sync_merged_for_regions: skip apply", tag);
-            preprocessor.sync_region();
+            if preprocessor.sync_region() {
+                Self::notify_region_change(
+                    &self.cop_host,
+                    preprocessor.region(),
+                    RegionChangeEvent::Update(RegionChangeReason::Other),
+                );
+            }
             ctx.skip_apply();
             return Ok(res);
         }
@@ -1644,7 +1698,13 @@ impl MergedEngine {
             };
             Self::apply_prepared_msgs(ctx, applier, msgs);
         }
-        preprocessor.sync_region();
+        if preprocessor.sync_region() {
+            Self::notify_region_change(
+                &self.cop_host,
+                preprocessor.region(),
+                RegionChangeEvent::Update(RegionChangeReason::Other),
+            );
+        }
 
         Ok(res)
     }
@@ -1849,7 +1909,14 @@ impl MergedEngine {
                 TRUNCATE_ALL_INDEX,
             );
             self.remove_shard(region_id);
-            self.preprocessors.remove(&region_id);
+            if let Some(preprocessor) = self.preprocessors.get(&region_id) {
+                Self::notify_region_change(
+                    &self.cop_host,
+                    preprocessor.region(),
+                    RegionChangeEvent::Destroy,
+                );
+                self.preprocessors.remove(&region_id);
+            }
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();

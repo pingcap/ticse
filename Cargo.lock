@@ -4845,6 +4845,7 @@ dependencies = [
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tencentcloud",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_common",
@@ -4875,7 +4876,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=438649d89ee7940cacfefef830ad8222e0c5dfac#438649d89ee7940cacfefef830ad8222e0c5dfac"
+source = "git+https://github.com/pingcap/kvproto.git#ce377754b2fde678eceab17605e78a093d7669e1"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5484,6 +5485,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "crc32fast",
+ "fail 0.5.0",
  "file_system",
  "kvengine",
  "kvenginepb",
@@ -5493,7 +5495,9 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft",
  "raft-proto",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
@@ -6387,6 +6391,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "prometheus-static-metric",
  "rand 0.8.5",
  "regex",
  "security",
@@ -7554,10 +7559,13 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
+ "raft",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "security",
  "semver 0.10.0",
  "serde",
@@ -7567,6 +7575,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "test_pd_client",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_datatype",
@@ -7795,6 +7804,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "memory_trace_macros",
  "online_config",
  "papaya",
  "pd_client",
@@ -8384,6 +8394,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
+ "tencentcloud",
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
@@ -9519,6 +9530,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tencentcloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "cloud",
+ "cloud_encryption",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "http 0.2.9",
+ "hyper",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "thiserror 1.0.44",
+]
+
+[[package]]
 name = "term"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10117,7 +10150,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "7.5.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
@@ -10184,6 +10217,7 @@ dependencies = [
  "openssl",
  "overload_protector",
  "panic_hook",
+ "papaya",
  "parking_lot 0.12.0",
  "paste",
  "pd_client",
@@ -10417,6 +10451,7 @@ dependencies = [
  "gag",
  "grpcio",
  "http 0.2.9",
+ "hyper",
  "kvproto",
  "lazy_static",
  "libc 0.2.174",

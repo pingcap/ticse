@@ -37,6 +37,7 @@ pd_client = { workspace = true }
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"
+raftstore = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
@@ -64,3 +65,8 @@ tokio = { version = "1.12", features = ["full"] }
 toml = { version = "0.5", optional = true }
 txn_types = { workspace = true }
 url = "2"
+
+[dev-dependencies]
+raft = { workspace = true }
+rstest = "0.18"
+test_pd_client = { workspace = true }

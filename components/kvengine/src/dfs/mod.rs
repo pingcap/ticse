@@ -33,7 +33,10 @@ use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
 use thiserror::Error;
-use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -227,6 +230,18 @@ pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
     }
 }
 
+fn build_read_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> Option<Limiter> {
+    if max_throughput.0 == 0 {
+        return None;
+    }
+
+    Some(
+        <Limiter>::builder(max_throughput.0 as f64)
+            .refill(Duration::from_millis(10))
+            .build(),
+    )
+}
+
 pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {
     match conf.backend.to_ascii_lowercase().as_str() {
         "azure" => Box::new(AzureFs::new_from_config(conf)),
@@ -375,6 +390,25 @@ impl Display for FileType {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.suffix())
     }
+}
+
+/// Returns the file type suffix from a key string based on its extension.
+/// Returns "unknown" if the key doesn't match any known file type.
+pub fn get_file_type_from_key(key: &str) -> &'static str {
+    for file_type in [
+        FileType::Sst,
+        FileType::Blob,
+        FileType::TxnChunk,
+        FileType::Schema,
+        FileType::Columnar,
+        FileType::VectorIndex,
+    ] {
+        let suffix = file_type.suffix();
+        if key.ends_with(&format!(".{}", suffix)) {
+            return suffix;
+        }
+    }
+    "unknown"
 }
 
 impl TryFrom<&str> for FileType {

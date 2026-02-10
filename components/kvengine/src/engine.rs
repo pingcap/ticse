@@ -342,7 +342,6 @@ impl Engine {
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
-        let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
 
         let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
@@ -364,7 +363,7 @@ impl Engine {
                 )?;
                 Ok(())
             };
-            runtime.spawn_blocking(move || {
+            spawn_anonymous_thread_with!(move || {
                 let _ = result_tx.send(tikv_util::init_task_local_sync(task));
             });
             if msg_count < concurrency {
@@ -411,9 +410,19 @@ impl Engine {
         self.join_workers();
     }
 
-    pub fn notify_memtables_size(&self, size: u64) {
+    /// Updates the memtables usages in bytes.
+    pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.store_limiter.update_usage(&tag, size);
+        self.store_limiter.update_usage(
+            &tag,
+            size,
+            tikv_util::sys::memory_usage_reaches_throttling_level,
+        );
+    }
+
+    /// Returns the hard limit of the memory usage of memtables.
+    pub fn memtables_quota(&self) -> u64 {
+        self.store_limiter.resource_max_limit()
     }
 }
 
@@ -808,7 +817,7 @@ impl EngineCore {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        mut iter: Box<dyn table::Iterator>,
+        iter: &mut dyn table::Iterator,
         ingest_id: Vec<u8>,
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
@@ -848,7 +857,7 @@ impl EngineCore {
         iter.rewind();
         while iter.valid() {
             if fids.is_empty() {
-                fids = self.id_allocator.alloc_id(10).unwrap();
+                fids = self.id_allocator.alloc_id(10)?;
             }
             let id = fids.pop().unwrap();
             builder.reset(id);
