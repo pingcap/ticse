@@ -12,6 +12,7 @@ use api_version::{
     api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
+use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{
     SchemaMeta, TxnFileRef, VectorIndex, fts::TableIndexId, get_any_snap_from_changeset,
@@ -373,6 +374,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_flush() {
+            fail_point!("skip_apply_flush_shard_meta", |_| {});
             self.apply_flush(cs);
             return;
         }

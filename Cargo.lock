@@ -1387,6 +1387,8 @@ dependencies = [
  "kvproto",
  "pd_client",
  "rand 0.8.5",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "tikv-client",
@@ -1993,8 +1995,9 @@ dependencies = [
 
 [[package]]
 name = "cmake"
-version = "0.1.49"
-source = "git+https://github.com/rust-lang/cmake-rs#07cbf8fd36168b8a5dc9e107f6e659130dbcdd30"
+version = "0.1.54"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7caa3f9de89ddbe2c607f4101924c5abec803763ae9534e4f4d7d8f84aa81f0"
 dependencies = [
  "cc",
 ]
@@ -9835,6 +9838,7 @@ dependencies = [
  "async-trait",
  "batch-system",
  "bincode",
+ "builtin_dfs",
  "byteorder",
  "bytes",
  "cdc",

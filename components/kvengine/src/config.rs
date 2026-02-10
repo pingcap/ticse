@@ -135,6 +135,15 @@ pub struct Config {
     /// The panic tables threshold of the keyspace to auto blacklist.
     pub keyspace_auto_blacklist_threshold: u64,
 
+    /// Open-file cache TTL (seconds).
+    /// Controls how long an idle opened file (FD) is kept in the
+    /// kvengine file cache to avoid reopen overhead; once a file is idle
+    /// longer than this (and not pinned by snapshot/recovery), background
+    /// maintenance may close it and reclaim local resources. This does NOT
+    /// delete data files; it only evicts/closes cached open handles.
+    /// Default: 1800s (30 minutes).
+    pub file_ttl: u64,
+
     pub checksum_type: ChecksumType,
 
     pub block_cache_type: BlockCacheType,
@@ -202,6 +211,7 @@ impl Default for Config {
             build_fts_index: false,
             read_columnar: false,
             gc_lock_extra_cf: true,
+            file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
 }
