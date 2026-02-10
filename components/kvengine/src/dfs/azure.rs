@@ -1055,6 +1055,8 @@ mod tests {
         new_dfs_from_config,
     };
 
+    const REAL_AZURE_ENV: &str = "TEST_REAL_AZURE";
+
     fn azurite_config() -> Config {
         let mut rng = rand::thread_rng();
         let suffix = rng.gen::<u64>();
@@ -1154,6 +1156,107 @@ mod tests {
         assert_eq!(contents[1].key, "root/prefix/obj-002");
         assert!(has_more);
         assert_eq!(next_start_after, Some("obj-002".to_string()));
+    }
+
+    #[test]
+    fn test_real_azure_list_api() {
+        test_util::init_log_for_test();
+
+        if std::env::var(REAL_AZURE_ENV).ok().as_deref() != Some("1") {
+            eprintln!(
+                "skip real azure list test; set {}=1 to enable",
+                REAL_AZURE_ENV
+            );
+            return;
+        }
+        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        let mut dfs_config = Config::default();
+        dfs_config.override_from_env();
+
+        let dfs = new_dfs_from_config(dfs_config);
+        let runtime = dfs.get_runtime();
+
+        let mut rng = rand::thread_rng();
+        let list_prefix = format!("list-api-{}/", rng.gen::<u64>());
+        let object_prefix = format!("{}/{}", dfs.get_prefix(), list_prefix);
+        let object_names = ["obj-001", "obj-002", "obj-003"];
+
+        for name in object_names {
+            let relative_key = format!("{}{}", list_prefix, name);
+            let full_key = format!("{}/{}", dfs.get_prefix(), relative_key);
+            runtime
+                .block_on(dfs.put_object(
+                    full_key,
+                    Bytes::from(name.as_bytes().to_vec()),
+                    name.to_string(),
+                ))
+                .unwrap();
+        }
+
+        let (all_contents, has_more, next_start_after) = runtime
+            .block_on(dfs.list("", Some(&list_prefix), None))
+            .unwrap();
+        let mut listed_keys = all_contents
+            .iter()
+            .map(|content| content.key.clone())
+            .collect::<Vec<_>>();
+        listed_keys.sort();
+        assert_eq!(
+            listed_keys,
+            vec![
+                format!("{}obj-001", object_prefix),
+                format!("{}obj-002", object_prefix),
+                format!("{}obj-003", object_prefix),
+            ]
+        );
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        // Existing start_after: should exclude the start key and report the next key.
+        let (from_existing, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001", Some(&list_prefix), Some(1)))
+            .unwrap();
+        assert_eq!(from_existing.len(), 1);
+        assert!(from_existing[0].key.ends_with("obj-002"));
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+
+        // Missing start_after: validates the branch where no first-element filtering is
+        // needed.
+        let (from_missing, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001-zzz", Some(&list_prefix), Some(1)))
+            .unwrap();
+        assert_eq!(from_missing.len(), 1);
+        assert!(from_missing[0].key.ends_with("obj-002"));
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+
+        // max_keys=0: list does not truncate after start_after filtering.
+        let (max_zero, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001", Some(&list_prefix), Some(0)))
+            .unwrap();
+        assert_eq!(max_zero.len(), 2);
+        assert!(
+            max_zero
+                .iter()
+                .all(|content| !content.key.ends_with("obj-001"))
+        );
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        let (after_last, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-003", Some(&list_prefix), None))
+            .unwrap();
+        assert!(after_last.is_empty());
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        for name in object_names {
+            let full_key = format!("{}/{list_prefix}{name}", dfs.get_prefix());
+            runtime
+                .block_on(dfs.delete_object(full_key, name.to_string()))
+                .unwrap();
+        }
     }
 
     #[test]
