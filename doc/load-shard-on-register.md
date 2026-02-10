@@ -136,16 +136,21 @@ Implementation note:
 
 - The lowest-risk refactor is to keep the existing `CdcMsg::LoadKeyspaceShards` message and make `ReplicationWorker::handle_load_keyspace_shards` conditionally skip the `self.merged_engine.load_shards(&states)` call when `lazy_load_shards` is enabled, while still persisting keyspace states and starting the report loop.
 
+Additionally in lazy mode (important for boundedness):
+
+- Skip the current keyspace-wide “prepare shard metas twice” stage in `ReplicationWorker::handle_add_keyspace`.
+  - Today this stage calls `MergedEngine::load_keyspace_shard_metas` and `kv.prepare_shards` for **all** regions in the keyspace.
+  - While it does not load shards into memory, it can prefetch large amounts of remote metadata/files and defeats the “optional, bounded prefetch” goal.
+  - In lazy mode, on-demand per-region prepare/load is sufficient. Any prefetch should be explicitly bounded (see §9.2).
+
 Optional (future optimization, gated separately if needed):
 
-- Avoid the current keyspace-wide “prepare shard metas twice” as the default in lazy mode:
-  - It effectively prefetches remote files for **all** regions in the keyspace, which can be large and defeats the “optional, bounded prefetch” requirement.
 - If prefetch is desired, add a separate config and keep it **bounded**:
   - e.g., prefetch only for a small number of regions (top-N recent/active), or only for regions discovered from merge/split events (§9), and enforce a byte/region budget.
 
 ### 2) Startup: keep kvengine empty, but keep rfengine dependency graph correct
 
-Update `components/merged_engine/src/lib.rs` (`MergedEngine::new`):
+Update `components/merged_engine/src/lib.rs` (`MergedEngine::new`).
 
 In lazy mode:
 
@@ -153,15 +158,21 @@ In lazy mode:
 2. Still call `kv.set_loaded()` so kvengine is usable.
 3. **Still run a dependency-setup pass before destroying tombstones**, to preserve truncation/destroy correctness.
 
+Wiring note (how lazy mode reaches merged_engine):
+
+- Today `MergedEngine::new` unconditionally calls `load_shards_impl(...)`. To keep the config gate owned by replication_worker while still controlling startup behavior, add an explicit init option:
+  - e.g. `MergedEngine::new(ctx, backup_meta, MergedEngineInitOpts { load_shards_on_startup: bool })`, where `load_shards_on_startup = !replication_worker.lazy_load_shards`.
+  - This keeps the default behavior unchanged and makes the “skip startup load” decision explicit at the call site (`ReplicationWorker::new`).
+
 Minimal implementation approach:
 
-- Add an internal helper that iterates rfengine shard metas via the recover handler with a no-op callback (or reuse an existing meta-loading path) to ensure `RfEngine::dependants` is populated, then proceed with `destroy_regions_on_startup`.
+- Add an internal helper that iterates rfengine shard metas via the recover handler with a no-op callback (or reuse an existing meta-loading path) to ensure rfengine dependents are populated, then proceed with `destroy_regions_on_startup`.
   - Note: `RecoverHandler::iterate` is not a pure iterator. It also performs stale-peer cleanup (may mark peers tombstone and truncate logs) and is already executed today as part of eager shard loading, so lazy startup must preserve that side effect for correctness parity.
     - Dependency setup happens inside `components/rfstore/src/store/recover.rs`: `RecoverHandler::iterate` where it calls `rf_engine.add_dependent(parent, child)` when `ChangeSet` has a parent.
 
 Why required:
 
-- `destroy_regions_on_startup` must respect `raft.has_dependents(region_id)`, which requires dependants to be populated even when shards are not loaded.
+- `destroy_regions_on_startup` must respect `raft.has_dependents(region_id)`, which requires dependents to be populated even when shards are not loaded.
 - `truncate_region_raft_log` must also respect dependencies to avoid truncating parent logs needed by later on-demand loads.
 
 ### 3) Region reporting loop: decouple from loaded shards
@@ -177,29 +188,25 @@ Current implementation is kv-based:
 
 Proposed:
 
-- Drive reporting from merged_engine / raft metadata:
-  - Enumerate region IDs for the keyspace.
-    - Baseline: `MergedEngine::get_keyspace_regions(keyspace_id)` (currently scans `region_progresses`).
-    - Performance note: per-keyspace report loops should not do an O(all regions) scan each tick. Consider adding a small internal index in merged_engine (keyspace -> region IDs) so this becomes O(regions in keyspace).
+- Drive reporting from rfengine metadata (no dependence on loaded shards and no need to access merged_engine internals from the async task):
+  - Enumerate region IDs for the keyspace by scanning `raft.get_region_peer_map()` and checking each region’s persisted shard meta:
+    - `rfstore::store::load_engine_meta(&raft, merged_store_id, peer_id)` returns `ShardMeta` whose `range.keyspace_id` identifies the keyspace.
+    - (In merged_engine `peer_id == region_id`; use the `peer_id` from the peer map to avoid assuming this in helpers.)
   - For each region ID, load region local state from rfengine:
-    - `rfstore::store::load_last_peer_state(&raft, region_id)` (merged_engine uses `peer_id == region_id`).
+    - `rfstore::store::load_last_peer_state(&raft, region_id)`
     - Skip `peer_is_skippable(...)` as today (see `components/merged_engine/src/lib.rs`: `peer_is_skippable`).
   - Trim keyspace prefixes as today (`trim_keyspace_prefix`).
 
-Implementation note (threading):
+Performance note:
 
-- `report_regions_loop` runs as an async task and cannot borrow `&mut ReplicationWorker`/`&MergedEngine`.
-- To keep merged_engine single-threaded, have the report loop fetch the current region list via a worker message:
-  - Add a lightweight query message, for example:
-    - `CdcMsg::GetKeyspaceRegionIds { keyspace_id, cb: Box<dyn FnOnce(Option<Vec<u64>>) + Send> }`
-  - The worker handles it by returning `None` if the keyspace is removed (`merged_engine.get_keyspace_states(keyspace_id).is_none()`), otherwise `Some(merged_engine.get_keyspace_regions(keyspace_id))`.
-  - The report loop calls this query once per interval to get a stable list for that tick.
-  - Note: `ReplicationWorker::new` currently starts report loops before creating the worker scheduler channel (`tx`). The query-message model requires moving `tx` creation earlier (before spawning loops) or deferring report-loop creation until after `tx` exists.
+- This approach is an O(all regions) scan per report interval **per keyspace loop**.
+- If the number of keyspaces is large, consider a follow-up optimization:
+  - Maintain a lightweight keyspace -> region_id index in merged_engine (updated as regions are created/destroyed), or
+  - Consolidate reporting into a single worker-driven loop that scans once per interval and dispatches heartbeats to each keyspace PD client.
 
 Loop termination:
 
-- Stop when the keyspace is removed by checking `merged_engine.get_keyspace_states(keyspace_id).is_none()` (via the query response above), not by checking kvengine keyspace shards.
-- Additionally, abort the per-keyspace report-loop `JoinHandle` on keyspace removal (`ReplicationWorker::handle_remove_keyspace_service`) so the loop does not rely on “empty list” semantics.
+- Keyspace removal already aborts the per-keyspace report-loop `JoinHandle` (`Keyspace::destroy`), so the loop should treat “no regions found” as “nothing to report” (sleep and retry) rather than as a removal signal.
 
 ### 4) Shard load primitive: load a single region shard from raft metadata
 
@@ -213,12 +220,10 @@ Load action:
 
 Implementation note:
 
-- Keep shard ingest+recover on the replication_worker main loop thread (see §6). This eliminates the load-vs-sync race because `MergedEngine::sync_merged` is also driven by the same thread.
-
-- Add a small helper API on merged_engine:
-  - `components/merged_engine/src/lib.rs`: `MergedEngine::load_region_shard(region_id: u64) -> Result<()>`
-    - Reads the latest `ShardMeta` using `load_engine_meta(&self.raft, merged_store_id, region_id)`.
-    - Invokes `self.kv.load_shards` with a single-entry map and `self.recover_handler.clone()`.
+- Add a small helper in merged_engine that can be called from background load tasks without borrowing `&MergedEngine`:
+  - `components/merged_engine/src/lib.rs`: `load_region_shard(raft: &RfEngine, kv: &Engine, recover_handler: RecoverHandler, region_id: u64) -> Result<()>`
+    - Reads the latest `ShardMeta` using `load_engine_meta(raft, merged_store_id, region_id)`.
+    - Invokes `kv.load_shards` with a single-entry map and `recover_handler`.
     - Returns a retryable error if meta is not ready yet (e.g. region exists but has not been preprocessed by `sync_merged`).
 
 Correctness note: meta freshness
@@ -230,10 +235,13 @@ Performance note: compaction pause guard
 
 - Mirror the keyspace-add flow: pause meta-pack compaction during per-region prepare+load (using `MergedEngine::get_meta_pack_compact_keeper().pause()`), otherwise prepared files may be compacted before the shard is ingested (see the comment in `ReplicationWorker::handle_add_keyspace`).
 
-Future improvement (responsiveness): background load + region-level postponement
+Reliability note: make kvengine load error-propagating (required)
 
-- To reduce main-loop stalls under heavy concurrent registrations, the load stage can be moved back to a blocking thread pool.
-- In that model, merged_engine must provide a region-level gate (e.g. `MergedEngine::set_region_loading` + `sync_region` returns `Postponed` for “loading” regions) so `sync_merged` does not race with recovery.
+- `kvengine::Engine::load_shards` currently uses `unwrap()` inside per-shard worker threads (`components/kvengine/src/engine.rs`: `Engine::load_shards`), which can panic and (depending on panic strategy) deadlock the outer wait.
+- For on-demand loading, this must be converted to return `Result<()>` reliably:
+  - Every per-shard worker must report success/failure back to the caller.
+  - The outer `load_shards` must not wait on “missing tokens” if a worker panics.
+  - The caller (replication_worker) must be able to turn a load failure into a retryable CDC error instead of hanging.
 
 ### 5) CDC register: load before using shard (no immediate `server_is_busy`)
 
@@ -251,16 +259,17 @@ Proposed register flow (lazy mode):
    - Use rfengine state:
      - Load `RegionLocalState` via `rfstore::store::load_last_peer_state(&raft, region_id)` and treat `PeerState::Tombstone`/uninitialized as not found (`peer_is_skippable`).
      - Detect merged/destroyed by `raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX)`.
-     - Use `ReplicationWorker::trim_keyspace_prefix` to build the “current region” meta for `epoch_not_match`.
      - Ensure the region belongs to an active keyspace:
-       - Derive `keyspace_id` from the region start key (`ApiV2::get_u32_keyspace_id_by_key(region.get_start_key())`).
-       - If the keyspace is not present in `ReplicationWorker::keyspaces` (or `merged_engine.get_keyspace_states(keyspace_id).is_none()`), treat it as `region_not_found` and do not schedule a load.
+       - Prefer the merged_engine progress mapping to avoid key decoding ambiguity:
+         - `ReplicationWorker::get_keyspace_id(region_id)` (reads `merged_engine.get_region_progress(region_id)?.keyspace_id`).
+       - If the keyspace is not present in `ReplicationWorker::keyspaces`, treat it as `region_not_found` and do not schedule a load.
    - If merged / missing => send CDC `region_not_found`.
-   - If request version mismatched => send CDC `epoch_not_match` (include the current region meta with keyspace prefix trimmed).
+   - If request version mismatched => send CDC `epoch_not_match` (reuse existing `send_epoch_not_match`, which builds `current_regions` from raft metadata via `get_region_for_rep`).
 2. If shard is already loaded, proceed with existing behavior.
 3. If shard is not loaded:
    - Record this register request as pending:
      - `pending_registers[region_id].push(PendingRegister { conn_id, request, received_at, expected_ver })`
+     - Deduplicate pending entries by `(conn_id, request_id)` to avoid unbounded growth on client retries.
    - Ensure an on-demand load is scheduled (deduplicated per region).
    - Return `Ok(())` without sending `server_is_busy`.
 4. When the load completes:
@@ -292,10 +301,7 @@ Failure handling:
 - If the shard load fails (DFS errors, corruption, etc.), send a retryable CDC error event to pending requests.
 - To avoid silent hangs, apply a load timeout (configurable) and fail pending registers if exceeded.
   - The error should include a reason indicating shard load failure/timeout.
-  - With “load stage on worker thread”, this timeout is best-effort:
-    - It covers waiting for meta readiness, the background prepare stage, and queued load scheduling.
-    - Once the worker enters `kv.load_shards`, it blocks until completion (cannot be preempted safely).
-    - If strict timeouts during ingest/recover are required, use the future “background load + region-level postponement” approach.
+  - The timeout should cover meta readiness retries + prepare + load; failures are surfaced as `server_is_busy` so TiCDC retries.
 
 ### 6) ShardLoadManager: dedup + concurrency limit + completion notification
 
@@ -312,13 +318,18 @@ Execution model:
 
 - Use a two-stage load to balance safety and responsiveness:
   1. **Prepare stage (background):** call `kv.prepare_shards` for the target `ShardMeta` (and its parent, if any) to prefetch remote files.
-  2. **Load stage (worker thread):** ingest + recover the shard into kvengine.
+  2. **Load stage (background):** ingest + recover the shard into kvengine.
 
-- The prepare stage always runs on a blocking thread pool.
-- When prepare finishes, send a worker message to trigger the load stage, e.g.:
-  - `CdcMsg::LoadRegionShard { region_id }` or `CdcMsg::ShardLoadPrepared { region_id }`
-- The load stage is executed on the replication_worker main loop thread (via a worker message), similar to `ReplicationWorker::handle_load_keyspace_shards`.
-  - This is race-free because `MergedEngine::sync_merged` is also driven by the same thread, so it cannot apply/truncate concurrently with recovery/ingest.
+- To keep the main loop responsive, both stages run off-thread (tokio `spawn_blocking`).
+- To keep correctness with concurrent `MergedEngine::sync_merged`, introduce a small region-level gate in merged_engine:
+  - `MergedEngine::set_region_loading(region_id, true)` before starting the background load.
+  - While `region_id` is marked loading:
+    - `MergedEngine::sync_region` must not preprocess/apply this region (return `Postponed` early).
+    - `MergedEngine::truncate_region_raft_log` must skip truncation for this region.
+  - `set_region_loading(region_id, false)` is done in the worker thread when handling `CdcMsg::ShardLoadFinished`, right before replaying pending registers.
+- Implementation pattern:
+  - The background task does: `prepare_shards` (optional) -> re-read `ShardMeta` -> `load_shards` -> send `ShardLoadFinished`.
+  - The “region_loading” check in `MergedEngine::sync_region` must be evaluated **before** the `kv.get_shard(...)` check, so a partially recovered shard (inserted by `kv.load_shards`) is never applied concurrently.
 - Do not reuse a potentially stale `ShardMeta` captured before prepare:
   - While a shard is unloaded, `sync_merged` can still preprocess the region and may advance persisted progress and truncate raft logs.
   - If `data_sequence` advances during prepare, using an old `ShardMeta` for the load stage can make recovery fail because the raft log range `[old_data_sequence+1, last_preprocessed_index]` may already be truncated.
@@ -344,11 +355,31 @@ Update `components/replication_worker/src/lib.rs` (`ReplicationService`) so `kv_
 Key points:
 
 - Use the already-initialized `ReplicationService::txn_client` (a `tikv_client::TransactionClient`).
-- Use `req.get_version()` as the snapshot timestamp.
+- Use `req.get_version()` as the snapshot timestamp (`TxnTimestamp::from_version(req.get_version())`), and create a snapshot via `txn_client.snapshot(..., TransactionOptions::new_pessimistic())` (see `components/cloud_worker/src/schema_manager.rs` for the pattern).
 - Use `req.get_context().get_keyspace_id()` to derive the API v2 keyspace prefix for transactional keys:
   - `ApiV2::get_keyspace_prefix_by_id(keyspace_id)` (empty for default keyspace).
   - For requests, prepend the prefix to `key` / `start_key` / `end_key`.
   - For `kv_scan` responses, trim the prefix from returned keys.
+
+Implementation sketch:
+
+- Keep eager mode behavior unchanged by default for risk control; enable proxy reads when `replication_worker.lazy_load_shards = true` (or as a fallback only when the local shard is missing).
+- `kv_get`:
+  - Validate epoch using rfengine region metadata (no local shard required).
+  - `snapshot.get(outer_key).await` and fill `GetResponse` (`not_found` vs `value`).
+- `kv_scan`:
+  - Validate epoch using rfengine region metadata (no local shard required).
+  - If `start_key`/`end_key` are empty, use region boundaries from rfengine:
+    - `rfstore::store::load_last_peer_state(&raft, region_id)` returns `RegionLocalState` whose region keys are encoded; decode via `tikv_util::codec::bytes::decode_bytes(...)` to raw keys.
+    - Use the decoded raw keys (with keyspace prefix) as scan bounds.
+  - Otherwise, scan `[prefix + start_key, prefix + end_key)`.
+  - Use `snapshot.scan(range, limit).await` and copy results into `ScanResponse`, trimming the keyspace prefix for returned keys to match existing behavior.
+
+Implementation note:
+
+- `ReplicationService` currently only holds `kv` and `txn_client`. The proxy path needs rfengine access for region epoch/range checks:
+  - Add `raft: RfEngine` to `ReplicationService`.
+  - Pass it from `ReplicationWorker::new` when constructing the gRPC services (`merged_engine.get_raft()`).
 
 Error mapping:
 
@@ -358,7 +389,7 @@ Error mapping:
 
 Behavioral note:
 
-- This changes `kv_get` / `kv_scan` from “read from local merged snapshot” to “read from upstream at ts”.
+- In lazy mode, this changes `kv_get` / `kv_scan` from “read from local merged snapshot” to “read from upstream at ts”.
 - This removes the need to load local shards solely for these RPCs and avoids coupling them to kvengine memory usage.
 
 ### 8) `kv_scan_lock` is unchanged
@@ -383,46 +414,20 @@ Problem:
 
 - The `commit_merge` admin log is on the **target** region.
 - In lazy mode, if the target shard is **not loaded**, `MergedEngine::sync_region` will skip kvengine apply for the target (`self.kv.get_shard(updated_region).is_none()`), so `CdcApplyObserver::on_apply_admin` will not fire for the target.
-- Without an `AppliedAdmin` message, replication_worker cannot promptly:
-  - send `region_not_found` for the source region subscription, and
-  - overlap loading/prefetching the target shard before TiCDC registers it.
+- Without an `AppliedAdmin` message, replication_worker cannot promptly send `region_not_found` for the source region subscription.
+  - (Optional latency optimization) Prefetching the target shard before TiCDC registers it can be explored later, but is not required for correctness.
 
-Proposed fix: surface merge info from `MergedEngine::sync_region` when apply is skipped.
+Proposed fix: post-sync delegate liveness check (simple, correct, and local)
 
-Implementation sketch:
+- When the merge target shard is unloaded, `AppliedAdmin(commit_merge)` is not emitted, but merged_engine still destroys the **source** region in rfengine (`TRUNCATE_ALL_INDEX`) and removes its kvengine shard if it existed (see `components/merged_engine/src/lib.rs`: `destroy_regions`).
+- Add a cheap cleanup step in `components/replication_worker/src/worker.rs`: `ReplicationWorker::maybe_update_merged_engine`, after:
+  - `merged_engine.sync_merged(...)` and
+  - `apply_ctx.flush_observer()`
+- For each `region_id` that currently has a delegate (`self.region_delegates`):
+  - If `raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX)` **or** `load_last_peer_state` is missing/`peer_is_skippable`, treat the region as removed/merged:
+    - send CDC `region_not_found` and remove the delegate (same effect as `handle_applied_admin(commit_merge)` for the source region).
 
-1. Extend merged_engine sync results to carry “topology events” discovered during preprocessing.
-   - Add a lightweight struct, for example:
-     - `MergeInfo { source_region_id: u64, target_region_id: u64 }`
-   - Collect these in `SyncRegionsContext` while syncing.
-2. In `components/merged_engine/src/lib.rs`: `MergedEngine::sync_region`
-   - When preprocessing an entry whose admin request has `commit_merge`:
-     - Let `target_region_id = updated_region`.
-     - Let `source_region_id = admin.get_commit_merge().get_source().id`.
-   - If `self.kv.get_shard(target_region_id).is_none()` (target unloaded) **and**
-     `self.kv.get_shard(source_region_id).is_some()` (source loaded), record `MergeInfo`.
-   - This condition matches the problematic scenario: an active/subscribed source region is about to be merged into a target that is not yet materialized in kvengine.
-3. Expose the collected `MergeInfo` back to replication_worker.
-   - The cleanest approach is to change `MergedEngine::sync_merged(...)` to return the list:
-     - `Result<Vec<MergeInfo>>` (or `Result<SyncMergedOutput { merge_infos: Vec<MergeInfo> }>`).
-4. In `components/replication_worker/src/worker.rs`: `ReplicationWorker::maybe_update_merged_engine`
-   - Call `merged_engine.sync_merged(...)` and capture `merge_infos`.
-   - Call `apply_ctx.flush_observer()` (this can enqueue `CdcMsg::Applied{...}` for the **source** region).
-   - Enqueue a follow-up worker message **after** the flush to preserve ordering, e.g.:
-     - `CdcMsg::HandleMergeInfos { merge_infos }`
-   - In the handler of `HandleMergeInfos`, for each `MergeInfo`:
-     - If there is an active delegate for `source_region_id` (i.e., TiCDC is currently subscribed), do the following:
-       - Remove the delegate the same way as `handle_applied_admin` does for `commit_merge`:
-         - send CDC `region_not_found` to all requests on `source_region_id`
-         - drop the delegate (`remove_stale_delegate(...)` / `remove_region(...)`)
-       - Report `target_region_id` to rep-pd immediately (one-shot) using raft metadata (`report_region_to_rep_pd_by_id`) to reduce relocate latency.
-       - Schedule a background shard load for `target_region_id` (prefetch) via `ShardLoadManager`:
-         - deduplicated with normal register-driven loads
-         - best-effort; failures fall back to “load on register”.
-
-Ordering note:
-
-- `apply_ctx.flush_observer()` can enqueue per-region `CdcMsg::Applied` before returning. Enqueuing `HandleMergeInfos` only after the flush ensures those source-region events are handled first (FIFO), and only then the delegate is removed and the `region_not_found` error is sent.
+This preserves CDC correctness even when topology changes happen on unloaded targets, without introducing a new cross-component “merge info” plumbing path.
 
 #### 9.2 Split: prefetch new regions (optional)
 
@@ -443,17 +448,21 @@ To keep lazy mode production-safe:
   - Cap pending register count per region and/or globally; if exceeded, fail new pending requests with a retryable error and a clear reason.
 - Add a shard-load timeout to avoid indefinitely waiting when DFS is unhealthy.
 
-Register handling remains non-blocking (requests are recorded and resumed on completion notifications), but the load stage itself blocks the worker thread. Keep the concurrency limit conservative and rely on the future “background load + region-level postponement” improvement to remove main-loop stalls if needed.
+Register handling remains non-blocking (requests are recorded and resumed on completion notifications). Shard loading runs in the background, and merged_engine’s region-level “loading” gate prevents correctness races while keeping the main loop responsive.
+
+Performance note:
+
+- While a region is marked “loading”, merged_engine postpones syncing/truncation for that region. This may temporarily increase in-memory `RegionProgress.entries` and retained raft logs for the in-flight regions. The concurrency limit + load timeout bound this overhead.
 
 ## Observability
 
 Add metrics:
 
-- `replication_worker_loaded_shards` (gauge)
-- `replication_worker_shard_load_in_flight` (gauge)
-- `replication_worker_shard_load_duration_seconds` (histogram)
-- `replication_worker_shard_load_total{result="ok|error|timeout"}` (counter)
-- `replication_worker_pending_registers` (gauge)
+- `tikv_cdc_rep_loaded_shards` (gauge)
+- `tikv_cdc_rep_shard_load_in_flight` (gauge)
+- `tikv_cdc_rep_shard_load_duration_seconds` (histogram)
+- `tikv_cdc_rep_shard_load_total{result="ok|error|timeout"}` (counter)
+- `tikv_cdc_rep_pending_registers` (gauge)
 
 ## Rollout plan
 
@@ -480,4 +489,4 @@ Add metrics:
     - Verify `kv_get` / `kv_scan` returns correct upstream data without requiring local shard load.
   - **Merge target not loaded test**
     - Subscribe source region, keep target unloaded.
-    - Perform merge and verify merge-info handling sends `region_not_found` for the source and prefetches the target shard, so TiCDC re-registers with minimal extra latency.
+    - Perform merge and verify the post-sync delegate liveness check sends `region_not_found` for the source, so TiCDC re-registers for the new topology without relying on `AppliedAdmin(commit_merge)` from the unloaded target.
