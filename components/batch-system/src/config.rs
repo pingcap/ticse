@@ -13,13 +13,14 @@ pub struct Config {
     #[online_config(skip)]
     pub reschedule_duration: ReadableDuration,
     #[online_config(skip)]
+    #[serde(alias = "follower-pool-size")]
     pub low_priority_pool_size: usize,
 }
 
 impl Config {
     pub fn max_batch_size(&self) -> usize {
         // `Config::validate` is not called for test so the `max_batch_size` is None.
-        self.max_batch_size.unwrap_or(256)
+        self.max_batch_size.unwrap_or(1024)
     }
 }
 

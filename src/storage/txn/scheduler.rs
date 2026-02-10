@@ -1748,7 +1748,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             });
 
-            let mut res = unsafe {
+            let new_res = unsafe {
                 with_tls_engine(|e: &mut E| {
                     tikv_util::set_current_region(region_id);
                     e.async_write(
@@ -1761,7 +1761,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 })
             };
             drop(downgraded_guard);
-            res
+            new_res
         };
 
         while let Some(ev) = res.next().await {
