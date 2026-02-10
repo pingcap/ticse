@@ -32,7 +32,7 @@ fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Vec<u8>>
     assert!(v.is_blob_ref());
     let blob_ref = v.get_blob_ref();
     assert_eq!(bt.id(), blob_ref.fid);
-    bt.get(&blob_ref, &mut vec![], None)
+    bt.get_by_ref(&blob_ref, &mut vec![], None)
 }
 
 #[cfg(test)]
