@@ -2,8 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    fs,
-    os::unix::fs::FileExt,
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
@@ -108,11 +106,11 @@ impl RfEngineCore {
                 }
                 Err(Error::Corruption { msg, offset, .. }) => {
                     warn!(
-                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, ignoring data after offset {}",
                         epoch_id, offset, msg, offset
                     );
-                    // If the async wal file is corrupted, just ignored the data after the offset,
-                    // and the remaining data will be recovered from sync wal later.
+                    // If the async wal file is corrupted, just ignore the data after the offset.
+                    // The remaining data will be recovered from sync wal later.
                     async_offset = offset;
                 }
                 Err(e) => return Err(e),
@@ -120,7 +118,7 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id, self.epoch_rotate_len)?;
-        let sync_res = it.iterate_batch(|data, _| {
+        it.iterate_batch_with_recovery(self.wal_dir(), self.epoch_rotate_len, |data, _| {
             sync_batch_idx += 1;
             let mut wb =
                 if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt && send_write {
@@ -146,37 +144,7 @@ impl RfEngineCore {
                 let wb_vec = Arc::new(wb.into_vector());
                 self.try_send_task(ServiceTask::Write { wb: wb_vec });
             }
-        });
-        match sync_res {
-            Ok(_) => {}
-            Err(Error::Corruption {
-                msg, offset, data, ..
-            }) => {
-                if !is_last_wal(self.wal_dir(), epoch_id, self.epoch_rotate_len) {
-                    return Err(Error::Corruption {
-                        msg,
-                        offset,
-                        epoch_id,
-                        data,
-                    });
-                }
-
-                warn!(
-                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id, offset, msg, offset,
-                );
-                // If the write batch data corrupted and it's in the last wal file,
-                // we reset the aligned wal header to EOF.
-                let file = fs::File::options().write(true).open(wal_file_name(
-                    self.wal_dir(),
-                    epoch_id,
-                    self.epoch_rotate_len,
-                ))?;
-                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
-                file.sync_all()?;
-            }
-            Err(e) => return Err(e),
-        }
+        })?;
 
         info!(
             "load wal done, it.offset {}, async_offset {}",
@@ -298,7 +266,12 @@ pub(crate) fn rlog_files_to_load(
 #[cfg(test)]
 mod tests {
 
-    use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::FileExt,
+        sync::atomic::Ordering,
+        time::Duration,
+    };
 
     use bytes::Buf;
 
