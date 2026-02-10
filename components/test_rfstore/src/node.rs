@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use cloud_server::{node::Node, server::Result as ServerResult};
+use cloud_server::{node::Node, server::Result as ServerResult, TikvServer};
 use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
@@ -111,6 +111,7 @@ impl Simulator for NodeCluster {
 
         let simulate_trans = SimulateTransport::new(self.trans.clone());
         let bg_worker = WorkerBuilder::new("background").thread_count(2).create();
+        let resource_controller = TikvServer::init_resource_controller(&cfg);
 
         let mut rf_store_cfg = cfg.raft_store.clone();
         rf_store_cfg
@@ -160,6 +161,7 @@ impl Simulator for NodeCluster {
             importer,
             HealthController::default(),
             cm,
+            resource_controller,
         )?;
         assert!(node_id == 0 || node_id == node.id());
 

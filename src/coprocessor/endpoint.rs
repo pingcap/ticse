@@ -41,8 +41,8 @@ use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use resource_control::{
-    KeyspaceReadLimiter, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent,
-    ResourcePublisher, Scope, Severity, REQUEST_WAIT_HISTOGRAM_VEC,
+    Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope,
+    Severity,
 };
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
 use security::SecurityManager;

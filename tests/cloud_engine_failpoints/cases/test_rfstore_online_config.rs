@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use cloud_server::TikvServer;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvengine::dfs::Dfs;
@@ -69,6 +70,7 @@ fn test_rfstore_online_config() {
         Arc::new(SstImporter::new(&cfg.import, dir, None, cfg.storage.api_version()).unwrap())
     };
     let bg_worker = WorkerBuilder::new("background").thread_count(1).create();
+    let resource_controller = TikvServer::init_resource_controller(&cfg);
 
     system
         .spawn(
@@ -83,6 +85,7 @@ fn test_rfstore_online_config() {
             importer,
             HealthController::default(),
             cm,
+            resource_controller,
         )
         .unwrap();
 

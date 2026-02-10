@@ -1601,7 +1601,7 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+    pub fn init_resource_controller(config: &TikvConfig) -> ResourceController {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
 
         // Read

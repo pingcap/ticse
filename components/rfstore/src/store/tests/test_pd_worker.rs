@@ -52,6 +52,8 @@ impl TestPdRunnerSuite {
         let (engine, temp_dir) = new_test_engines();
 
         let rfstore_cfg = RfStoreConfig::default();
+        let transfer_leader_limiter =
+            resource_control::TransferLeaderLimiter::new(resource_control::Config::default());
 
         let pd_runner = PdRunner::new(
             &rfstore_cfg,
@@ -63,6 +65,7 @@ impl TestPdRunnerSuite {
             yatp_pool.remote().clone(),
             engine.kv.clone(),
             CpuUtilCollector::new("test-pd-".into()),
+            transfer_leader_limiter,
             HealthController::default(),
         );
 

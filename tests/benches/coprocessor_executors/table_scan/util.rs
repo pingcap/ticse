@@ -45,6 +45,7 @@ impl<T: TxnStore + 'static> scan_bencher::ScanExecutorBuilder for BatchTableScan
             black_box(table_scan),
             black_box(ranges.to_vec()),
             None,
+            None,
         )
         .unwrap();
         // There is a step of building scanner in the first `next()` which cost time,
