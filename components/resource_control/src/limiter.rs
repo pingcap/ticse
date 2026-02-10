@@ -153,6 +153,7 @@ impl ReadLimiter {
                     u64::MAX,
                     u64::MAX,
                     Duration::from_millis(100),
+                    0, // interval_allocation_limit (0 = disabled)
                 )),
                 keyspace_bucket: None,
                 keyspace_inflight_allocated_us: None,

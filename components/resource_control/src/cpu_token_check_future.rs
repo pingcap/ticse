@@ -296,11 +296,13 @@ mod tests {
             100000,
             100000,
             Duration::from_millis(100),
+            0, // interval_allocation_limit (0 = disabled for test)
         ));
         let keyspace_bucket = Arc::new(CpuTokenBucket::new(
             50000,
             50000,
             Duration::from_millis(100),
+            0, // interval_allocation_limit (0 = disabled for test)
         ));
 
         // Allocate initial tokens
@@ -353,8 +355,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_cpu_token_check_future_timeout() {
-        let global_bucket = Arc::new(CpuTokenBucket::new(1000, 1000, Duration::from_millis(100)));
-        let keyspace_bucket = Arc::new(CpuTokenBucket::new(500, 500, Duration::from_millis(100)));
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            1000,
+            1000,
+            Duration::from_millis(100),
+            0,
+        ));
+        let keyspace_bucket =
+            Arc::new(CpuTokenBucket::new(500, 500, Duration::from_millis(100), 0));
 
         // Allocate initial tokens (leave very little)
         assert!(global_bucket.try_allocate(500));

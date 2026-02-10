@@ -389,6 +389,14 @@ pub struct CpuTokenBucket {
     last_refill: RwLock<Instant>,
     /// Whether this bucket is enabled
     enabled: AtomicBool,
+    /// Tokens allocated in current refill interval (for burst limiting)
+    allocated_in_interval: AtomicU64,
+    /// Allocation limit per interval (0 = disabled)
+    interval_allocation_limit: u64,
+    /// Last interval ID for reset detection
+    last_interval_id: AtomicU64,
+    /// Creation instant for window ID calculation
+    start_instant: Instant,
 }
 
 impl CpuTokenBucket {
@@ -398,7 +406,14 @@ impl CpuTokenBucket {
     /// * `capacity_us` - Bucket capacity in microseconds
     /// * `refill_rate_us` - Refill rate in microseconds per interval
     /// * `refill_interval` - Refill interval duration
-    pub fn new(capacity_us: u64, refill_rate_us: u64, refill_interval: Duration) -> Self {
+    /// * `interval_allocation_limit` - Per-interval allocation limit (0 =
+    ///   disabled)
+    pub fn new(
+        capacity_us: u64,
+        refill_rate_us: u64,
+        refill_interval: Duration,
+        interval_allocation_limit: u64,
+    ) -> Self {
         CpuTokenBucket {
             capacity_us: AtomicU64::new(capacity_us),
             available_tokens: AtomicU64::new(capacity_us),
@@ -407,6 +422,10 @@ impl CpuTokenBucket {
             refill_interval,
             last_refill: RwLock::new(Instant::now()),
             enabled: AtomicBool::new(true),
+            allocated_in_interval: AtomicU64::new(0),
+            interval_allocation_limit,
+            last_interval_id: AtomicU64::new(0),
+            start_instant: Instant::now(),
         }
     }
 
@@ -518,6 +537,151 @@ impl CpuTokenBucket {
     /// Get current available tokens
     pub fn available(&self) -> u64 {
         self.available_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Check if allocation can proceed within interval limit
+    /// Returns Some(window_id) if allocation succeeds, None if limit is
+    /// exceeded. When limit is disabled (0), returns Some(0).
+    /// Self-resetting: detects window change and resets counter if needed.
+    /// Uses CAS loop to atomically check-and-add, with retry on window changes.
+    pub fn try_allocate_in_interval(&self, amount: u64) -> Option<u64> {
+        if self.interval_allocation_limit == 0 {
+            return Some(0); // Limit disabled, return dummy window_id
+        }
+
+        let interval_ms = self.refill_interval.as_millis() as u64;
+        if interval_ms == 0 {
+            return Some(0);
+        }
+
+        // Outer loop: retry when window changes during allocation
+        loop {
+            // Check and reset window if needed (self-resetting)
+            let elapsed_total_ms = self.start_instant.elapsed().as_millis() as u64;
+            let current_window = elapsed_total_ms / interval_ms;
+            let last_window = self.last_interval_id.load(Ordering::Acquire);
+
+            if current_window > last_window {
+                // Try to reset for new window
+                if self
+                    .last_interval_id
+                    .compare_exchange(
+                        last_window,
+                        current_window,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.allocated_in_interval.store(0, Ordering::Release);
+                }
+                // If CAS failed, another thread already reset it
+            }
+
+            // Inner loop: atomic check-and-add via CAS
+            loop {
+                let current = self.allocated_in_interval.load(Ordering::Acquire);
+                if current.saturating_add(amount) > self.interval_allocation_limit {
+                    return None;
+                }
+
+                if self
+                    .allocated_in_interval
+                    .compare_exchange(
+                        current,
+                        current + amount,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    // Verify window hasn't changed since we computed current_window
+                    let actual_window = self.last_interval_id.load(Ordering::Acquire);
+                    if actual_window == current_window {
+                        // Window is stable, our increment belongs to this window
+                        return Some(actual_window);
+                    } else {
+                        // Window changed after our increment - safe rollback with CAS guard
+                        // Use CAS loop to prevent underflow if counter was reset to 0
+                        loop {
+                            let current_allocated =
+                                self.allocated_in_interval.load(Ordering::Acquire);
+
+                            // If current < amount, counter was likely reset - skip rollback
+                            // This is acceptable: old window will be replaced anyway
+                            if current_allocated < amount {
+                                break;
+                            }
+
+                            // Try to subtract amount
+                            if self
+                                .allocated_in_interval
+                                .compare_exchange(
+                                    current_allocated,
+                                    current_allocated - amount,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                            {
+                                break;
+                            }
+                        }
+                        // Break inner loop and retry from outer loop
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release previously allocated amount from interval counter (rollback)
+    /// Used when try_allocate_in_interval succeeds but subsequent try_allocate
+    /// fails. Validates window_id to prevent underflow if window was reset
+    /// between allocation and rollback.
+    pub fn release_in_interval(&self, amount: u64, window_id: u64) {
+        if self.interval_allocation_limit == 0 {
+            return; // Limit disabled, nothing to rollback
+        }
+
+        let interval_ms = self.refill_interval.as_millis() as u64;
+        if interval_ms == 0 {
+            return;
+        }
+
+        // Check if we're still in the same window
+        // Read last_interval_id directly instead of recomputing to avoid race
+        let actual_window = self.last_interval_id.load(Ordering::Acquire);
+
+        // If window has changed, the counter was already reset to 0 by another thread
+        // Skipping rollback prevents underflow (0 - amount would wrap to u64::MAX -
+        // amount + 1)
+        if actual_window != window_id {
+            return;
+        }
+
+        // Use CAS loop with saturating_sub to safely handle race conditions
+        loop {
+            let current = self.allocated_in_interval.load(Ordering::Acquire);
+
+            // Additional safety check: if current < amount, likely window was reset
+            if current < amount {
+                return;
+            }
+
+            if self
+                .allocated_in_interval
+                .compare_exchange(
+                    current,
+                    current - amount,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
     /// Set refill rate dynamically
@@ -660,8 +824,23 @@ impl CpuTokenHandle {
                     Err(()) => return false,
                 }
             }
-            // Burst mode: allocate from global only
+            // Burst mode: check per-interval limit then allocate from global
+            let interval_window_id =
+                match self.global_bucket.try_allocate_in_interval(additional_us) {
+                    Some(window_id) => window_id,
+                    None => {
+                        if let (Some(window_id), Some(ref tracker)) =
+                            (budget_window, &self.burst_usage_tracker)
+                        {
+                            tracker.release_global(window_id, additional_us);
+                        }
+                        return false;
+                    }
+                };
             if !self.global_bucket.try_allocate(additional_us) {
+                // Rollback interval allocation since token allocation failed
+                self.global_bucket
+                    .release_in_interval(additional_us, interval_window_id);
                 if let (Some(window_id), Some(ref tracker)) =
                     (budget_window, &self.burst_usage_tracker)
                 {
@@ -739,7 +918,23 @@ impl CpuTokenHandle {
                             Err(()) => return false,
                         }
                     }
+                    // Check per-interval limit before burst allocation
+                    let interval_window_id =
+                        match self.global_bucket.try_allocate_in_interval(additional_us) {
+                            Some(window_id) => window_id,
+                            None => {
+                                if let (Some(window_id), Some(ref tracker)) =
+                                    (budget_window, &self.burst_usage_tracker)
+                                {
+                                    tracker.release_global(window_id, additional_us);
+                                }
+                                return false;
+                            }
+                        };
                     if !self.global_bucket.try_allocate(additional_us) {
+                        // Rollback interval allocation since token allocation failed
+                        self.global_bucket
+                            .release_in_interval(additional_us, interval_window_id);
                         if let (Some(window_id), Some(ref tracker)) =
                             (budget_window, &self.burst_usage_tracker)
                         {
@@ -1099,18 +1294,29 @@ impl CpuThrottleManager {
         let refill_interval_ms = config.refill_interval_ms.max(1);
         let refill_interval = Duration::from_millis(refill_interval_ms);
         let burst_usage_tracker = Arc::new(BurstUsageTracker::new(refill_interval_ms));
+
+        // Calculate global bucket interval allocation limit (capacity *
+        // burst_threshold)
+        let global_interval_limit = ((global_cpu_us as f64) * config.burst_threshold) as u64;
+
         let global_bucket = Arc::new(CpuTokenBucket::new(
             global_cpu_us,
             global_cpu_us,
             refill_interval,
+            global_interval_limit,
         ));
         let keyspace_buckets = Arc::new(DashMap::new());
 
-        // Initialize keyspace buckets
+        // Initialize keyspace buckets (no per-interval limit for keyspace buckets)
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             keyspace_buckets.insert(
                 *keyspace_id,
-                Arc::new(CpuTokenBucket::new(*quota_us, *quota_us, refill_interval)),
+                Arc::new(CpuTokenBucket::new(
+                    *quota_us,
+                    *quota_us,
+                    refill_interval,
+                    0,
+                )),
             );
         }
 
@@ -1423,9 +1629,32 @@ impl CpuThrottleManager {
                 }
             }
 
+            let mut interval_window_id = None;
+            if burst_allowed {
+                // Check per-interval allocation limit for global bucket
+                match self
+                    .global_bucket
+                    .try_allocate_in_interval(estimated_cpu_us)
+                {
+                    Some(window_id) => interval_window_id = Some(window_id),
+                    None => {
+                        if let Some(window_id) = burst_budget_window {
+                            self.burst_usage_tracker
+                                .release_global(window_id, estimated_cpu_us);
+                        }
+                        burst_allowed = false;
+                    }
+                }
+            }
+
             if burst_allowed {
                 // Try to allocate from global bucket for burst mode
                 if !self.global_bucket.try_allocate(estimated_cpu_us) {
+                    // Rollback interval allocation since token allocation failed
+                    if let Some(window_id) = interval_window_id {
+                        self.global_bucket
+                            .release_in_interval(estimated_cpu_us, window_id);
+                    }
                     if let Some(window_id) = burst_budget_window {
                         self.burst_usage_tracker
                             .release_global(window_id, estimated_cpu_us);
@@ -1889,7 +2118,7 @@ impl CpuThrottleManager {
             bucket.update_quota(quota_us, quota_us);
             bucket
         } else {
-            let bucket = Arc::new(CpuTokenBucket::new(quota_us, quota_us, refill_interval));
+            let bucket = Arc::new(CpuTokenBucket::new(quota_us, quota_us, refill_interval, 0));
             self.keyspace_buckets.insert(keyspace_id, bucket.clone());
             bucket
         };
@@ -1957,15 +2186,45 @@ impl CpuThrottleManager {
         let _ = CPU_THROTTLE_KEYSPACE_DEBT_US.remove_label_values(&[&keyspace_id_str]);
     }
 
-    /// Get the estimated CPU time per request for a keyspace
-    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
-        if let Some(ref estimator) = self.adaptive_estimator {
-            return estimator.get(keyspace_id);
-        }
-        self.keyspace_estimated_cpu_per_request_us
+    /// Get the capacity cap for estimated CPU
+    /// When runtime token management is enabled, cap to capacity / 10
+    /// to leave room for runtime allocation.
+    /// When disabled, cap to full capacity to avoid starving requests.
+    fn get_capacity_cap(&self, keyspace_id: u32) -> u64 {
+        let divisor = if self.config.enable_runtime_token_management {
+            10
+        } else {
+            1
+        };
+
+        let keyspace_cap = self
+            .keyspace_buckets
             .get(&keyspace_id)
-            .copied()
-            .unwrap_or(self.config.estimated_cpu_per_request_us)
+            .map(|b| b.capacity() / divisor)
+            .unwrap_or(u64::MAX);
+
+        // Also consider global capacity
+        let global_cap = self.global_bucket.capacity() / divisor;
+
+        // Return min of both, ensure at least 1
+        keyspace_cap.min(global_cap).max(1)
+    }
+
+    /// Get the estimated CPU time per request for a keyspace
+    /// Applies cap to prevent estimates from exceeding bucket capacity
+    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let estimated = if let Some(ref estimator) = self.adaptive_estimator {
+            estimator.get(keyspace_id)
+        } else {
+            self.keyspace_estimated_cpu_per_request_us
+                .get(&keyspace_id)
+                .copied()
+                .unwrap_or(self.config.estimated_cpu_per_request_us)
+        };
+
+        // Cap to prevent exceeding bucket capacity
+        let cap = self.get_capacity_cap(keyspace_id);
+        estimated.min(cap).max(1) // Ensure > 0
     }
 }
 
@@ -1977,7 +2236,7 @@ mod tests {
 
     #[test]
     fn test_token_bucket_allocation() {
-        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100));
+        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100), 0);
 
         // Test successful allocation
         assert!(bucket.try_allocate(5000));
@@ -1994,7 +2253,7 @@ mod tests {
 
     #[test]
     fn test_token_bucket_release() {
-        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100));
+        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100), 0);
 
         assert!(bucket.try_allocate(8000));
         assert_eq!(bucket.available(), 2000);
@@ -2010,7 +2269,7 @@ mod tests {
 
     #[test]
     fn test_token_bucket_refill() {
-        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100));
+        let bucket = CpuTokenBucket::new(10000, 10000, Duration::from_millis(100), 0);
 
         // Allocate some tokens
         assert!(bucket.try_allocate(8000));
@@ -2027,7 +2286,7 @@ mod tests {
     #[test]
     fn test_token_bucket_refill_interval() {
         let interval = Duration::from_millis(200);
-        let bucket = CpuTokenBucket::new(20000, 5000, interval);
+        let bucket = CpuTokenBucket::new(20000, 5000, interval, 0);
 
         assert!(bucket.try_allocate(20000));
         assert_eq!(bucket.available(), 0);
@@ -2044,7 +2303,7 @@ mod tests {
     #[test]
     fn test_token_bucket_unlimited_quota() {
         // Test that unlimited quota (u64::MAX) doesn't cause overflow in refill
-        let bucket = CpuTokenBucket::new(u64::MAX, u64::MAX, Duration::from_millis(100));
+        let bucket = CpuTokenBucket::new(u64::MAX, u64::MAX, Duration::from_millis(100), 0);
 
         // Allocate some tokens
         assert!(bucket.try_allocate(10000));
@@ -2071,8 +2330,14 @@ mod tests {
             10000,
             10000,
             Duration::from_millis(100),
+            0,
         ));
-        let keyspace_bucket = Arc::new(CpuTokenBucket::new(5000, 5000, Duration::from_millis(100)));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(
+            5000,
+            5000,
+            Duration::from_millis(100),
+            0,
+        ));
 
         // Allocate tokens
         assert!(global_bucket.try_allocate(3000));
@@ -2327,6 +2592,7 @@ mod tests {
             10000,
             10000,
             Duration::from_millis(100),
+            0,
         ));
         let cpu_usage_monitor = Arc::new(RwLock::new(CpuUsageMonitor {
             global_usage_ratio: 0.95,
