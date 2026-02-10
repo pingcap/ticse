@@ -22,8 +22,6 @@ testexport = [
 
 nortcheck = ["engine_rocks/nortcheck"]
 
-jepsen-debug = ["tikv/jepsen-debug"]
-
 [dependencies]
 api_version = { path = "../api_version" }
 async-stream = "0.2"

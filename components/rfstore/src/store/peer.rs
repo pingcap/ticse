@@ -552,12 +552,19 @@ impl Peer {
         engines: Engines,
         region: &metapb::Region,
         peer: metapb::Peer,
+        read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
         let peer_id = peer.get_id();
         if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
-        let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id)?;
+        let ps = PeerStorage::new(
+            engines,
+            region.clone(),
+            peer.get_id(),
+            store_id,
+            read_scheduler,
+        )?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
@@ -2167,7 +2174,7 @@ impl PreprocessRef<'_> {
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
         }
-        if let Some(kv) = ctx.kv.as_ref() {
+        if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
@@ -2689,9 +2696,17 @@ impl PreprocessRef<'_> {
         }
         let kv = ctx.kv.unwrap();
         let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
+        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
+        (|| {
+            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
+                all_chunks_exist = false;
+            })
+        })();
+        if all_chunks_exist {
             return Ok(());
         }
+
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,

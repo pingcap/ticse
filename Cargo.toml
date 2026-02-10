@@ -40,10 +40,6 @@ testing = []
 
 # For debug trace
 debug-trace-txn-tasks = []
-
-# For jepsen testing debug logging
-jepsen-debug = ["tikv_util/jepsen-debug"]
-
 [lib]
 name = "tikv"
 
@@ -192,9 +188,6 @@ protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = 
 # remove this when https://github.com/danburkert/fs2-rs/pull/42 is merged.
 fs2 = { git = "https://github.com/tikv/fs2-rs", branch = "tikv" }
 
-# Remove this when a new version is release. We need to solve rust-lang/cmake-rs#143.
-cmake = { git = "https://github.com/rust-lang/cmake-rs" }
-
 # TODO: remove this after crossbeam-deque is updated to the next release version.
 # This is a workaround for cargo can't resolving the this patch in yatp.
 crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "41ed3d948720f26149b2ebeaf58fe8a193134056" }
@@ -303,9 +296,8 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
-builtin_dfs = { path = "components/builtin_dfs" }
-tencentcloud = { path = "components/cloud/tencentcloud" }
 backup = { path = "components/backup", default-features = false }
+builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
 causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
@@ -360,6 +352,7 @@ rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 sst_importer = { path = "components/sst_importer" }
+tencentcloud = { path = "components/cloud/tencentcloud" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }

@@ -49,6 +49,7 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    RaftlogFetched(crate::store::worker::FetchedLogs),
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
@@ -71,6 +72,16 @@ impl PeerMsg {
                 }
                 0
             }
+            PeerMsg::RaftlogFetched(res) => {
+                if let Ok(ents) = &res.logs.ents {
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
+                }
+                0
+            }
             _ => 0,
         }
     }
@@ -90,6 +101,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
+            PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -111,6 +123,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => 11,
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
+            PeerMsg::RaftlogFetched(_) => 17,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,

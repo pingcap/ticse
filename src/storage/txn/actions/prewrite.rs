@@ -1969,11 +1969,7 @@ pub mod tests {
             let snapshot = engine.snapshot(Default::default()).unwrap();
             let expect = {
                 let mut reader = SnapshotReader::new(start_ts, snapshot.clone(), true);
-                if let Some(write) = reader
-                    .reader
-                    .get_write(&Key::from_raw(key), start_ts, Some(start_ts))
-                    .unwrap()
-                {
+                if let Some(write) = reader.get_write(&Key::from_raw(key), start_ts).unwrap() {
                     assert_eq!(write.write_type, WriteType::Put);
                     match write.short_value {
                         Some(value) => OldValue::Value { value },
