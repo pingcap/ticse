@@ -315,7 +315,6 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
-        "debug".into(),
     );
 
     // Start workload.
