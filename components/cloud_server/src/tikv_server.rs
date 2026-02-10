@@ -846,10 +846,11 @@ impl TikvServer {
 
         let check_leader_scheduler = if self.config.cdc.enable {
             let check_leader_runner =
-            CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
-            Some(self
-                .check_leader_worker
-                .start("check-leader", check_leader_runner))
+                CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
+            Some(
+                self.check_leader_worker
+                    .start("check-leader", check_leader_runner),
+            )
         } else {
             None
         };
