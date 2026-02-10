@@ -4848,6 +4848,7 @@ dependencies = [
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tencentcloud",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_common",
@@ -5497,7 +5498,9 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft",
  "raft-proto",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
@@ -7559,6 +7562,8 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
+ "raft",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
@@ -8392,6 +8397,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
+ "tencentcloud",
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
@@ -9524,6 +9530,28 @@ dependencies = [
  "redox_syscall 0.2.11",
  "remove_dir_all",
  "winapi 0.3.9",
+]
+
+[[package]]
+name = "tencentcloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "cloud",
+ "cloud_encryption",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "http 0.2.9",
+ "hyper",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "thiserror 1.0.44",
 ]
 
 [[package]]

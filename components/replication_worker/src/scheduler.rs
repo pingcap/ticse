@@ -16,6 +16,7 @@ use crate::{CdcMsg, Error};
 pub struct ReplicationScheduler {
     sender: tikv_util::mpsc::Sender<CdcMsg>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
+    add_keyspace_inflight: Arc<dashmap::DashSet<u32>>,
     http_client: Arc<HttpClient>,
     scheme: String,
     #[allow(dead_code)]
@@ -37,6 +38,7 @@ impl ReplicationScheduler {
         ReplicationScheduler {
             sender,
             cdc_addrs,
+            add_keyspace_inflight: Arc::new(dashmap::DashSet::new()),
             http_client,
             scheme,
             force_stop,
@@ -326,8 +328,22 @@ impl ReplicationScheduler {
     }
 
     async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
+        if !self.add_keyspace_inflight.insert(keyspace_id) {
+            info!("handle add keyspace: reject duplicated"; "keyspace" => keyspace_id);
+            return Self::error_response(
+                StatusCode::CONFLICT,
+                &format!("keyspace {keyspace_id} add already in progress"),
+                "CDC:ErrAddKeyspaceInProgress",
+            );
+        }
+
         info!("handle add keyspace"; "keyspace" => keyspace_id);
-        let (cb, fut) = paired_future_callback();
+        let (orig_cb, fut) = paired_future_callback();
+        let inflight = self.add_keyspace_inflight.clone();
+        let cb = Box::new(move |res| {
+            inflight.remove(&keyspace_id);
+            orig_cb(res);
+        });
         let msg = match serde_json::from_slice::<crate::scheduler::ProvisionedKeyspace>(body_bytes)
         {
             Ok(provisioned) => CdcMsg::AddKeyspace {
@@ -675,6 +691,71 @@ mod tests {
             .unwrap();
         let resp = worker.handle_http_request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_add_keyspace_deduplicator() {
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (first_received_tx, first_received_rx) = tokio::sync::oneshot::channel::<()>();
+
+        std::thread::spawn(move || {
+            let mut first_received_tx = Some(first_received_tx);
+            while let Ok(msg) = receiver.recv() {
+                if let CdcMsg::AddKeyspace { cb, .. } = msg {
+                    if let Some(tx) = first_received_tx.take() {
+                        let _ = tx.send(());
+                        let _ = gate_rx.recv();
+                    }
+                    cb(Ok(()));
+                }
+            }
+        });
+
+        let scheduler = ReplicationScheduler::new(
+            sender,
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(HttpClient::Http(hyper::Client::new())),
+            ForceStop::default(),
+        );
+
+        let req1 = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/keyspace?keyspace_id=1")
+            .body(Body::from(r#"{"pd_url":"pd","cdc_addr":"cdc"}"#))
+            .unwrap();
+        let scheduler1 = scheduler.clone();
+        let task1 =
+            tokio::spawn(async move { scheduler1.handle_http_request(req1).await.unwrap() });
+
+        // Ensure the first AddKeyspace request has been dispatched and is blocked in
+        // the worker.
+        let _ = first_received_rx.await;
+
+        let req2 = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/keyspace?keyspace_id=1")
+            .body(Body::from(r#"{"pd_url":"pd","cdc_addr":"cdc"}"#))
+            .unwrap();
+        let resp2 = scheduler.handle_http_request(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
+        let body_bytes = hyper::body::to_bytes(resp2.into_body()).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(v["error_code"], "CDC:ErrAddKeyspaceInProgress");
+
+        // Unblock the first request and ensure it succeeds.
+        gate_tx.send(()).unwrap();
+        let resp1 = task1.await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+
+        // After the first request completes, the deduplicator should be cleared.
+        let req3 = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/keyspace?keyspace_id=1")
+            .body(Body::from(r#"{"pd_url":"pd","cdc_addr":"cdc"}"#))
+            .unwrap();
+        let resp3 = scheduler.handle_http_request(req3).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
     }
 
     #[test]

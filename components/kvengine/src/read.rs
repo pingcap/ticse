@@ -50,7 +50,10 @@ use crate::{
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
-        blobtable::blobtable::{BlobPrefetcher, BlobTable},
+        blobtable::{
+            BlobRef,
+            blobtable::{BlobPrefetcher, BlobTable},
+        },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
@@ -447,6 +450,9 @@ impl SnapAccessCore {
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -463,11 +469,17 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = Some(BlobPrefetcher::new(
-            self.data.blob_tbl_map.clone(),
-            self.blob_table_prefetch_size,
-            self.encryption_key.clone(),
-        ));
+        let blob_prefetcher = if self.data.blob_tbl_map.is_empty()
+            || self.data.blob_tbl_map.values().any(|tbl| !tbl.is_sync())
+        {
+            None
+        } else {
+            Some(BlobPrefetcher::new(
+                self.data.blob_tbl_map.clone(),
+                self.blob_table_prefetch_size,
+                self.encryption_key.clone(),
+            ))
+        };
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -481,6 +493,9 @@ impl SnapAccessCore {
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
             blob_prefetcher,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: false,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -506,6 +521,9 @@ impl SnapAccessCore {
             val: table::Value::new(),
             inner: self.new_mem_table_iterator(cf, reversed),
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -525,9 +543,8 @@ impl SnapAccessCore {
         }
     }
 
-    fn fetch_blob(&self, key: InnerKey<'_>, val: &table::Value) -> Vec<u8> {
-        assert!(val.is_blob_ref());
-        let blob_ref = val.get_blob_ref();
+    #[maybe_async::both]
+    async fn fetch_blob(&self, key: InnerKey<'_>, blob_ref: BlobRef) -> Vec<u8> {
         let blob_table = self
             .data
             .blob_tbl_map
@@ -541,7 +558,8 @@ impl SnapAccessCore {
         // TODO: avoid reallocation
         let mut decryption_buf = vec![];
         blob_table
-            .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -571,7 +589,7 @@ impl SnapAccessCore {
             )
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -1184,6 +1202,9 @@ impl SnapAccessCore {
             val: table::Value::new(),
             inner: merge_iter,
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -1284,7 +1305,7 @@ impl SnapAccessCore {
             .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -2225,6 +2246,9 @@ pub struct Iterator {
     val: table::Value,
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
+    owned_blob: Option<Vec<u8>>,
+    encryption_key: Option<EncryptionKey>,
+    skip_blob: bool,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
     next_time: LocalHistogram,
@@ -2241,7 +2265,7 @@ impl Iterator {
     }
 
     pub fn val(&mut self) -> &[u8] {
-        if self.val.is_blob_ref() {
+        if !self.skip_blob && self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
                 return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
@@ -2278,6 +2302,7 @@ impl Iterator {
             && !self.inner.value().is_deleted()
         {
             self.update_item();
+            self.maybe_resolve_blob_ref().await;
             return;
         }
         next!(self.inner).await;
@@ -2291,6 +2316,31 @@ impl Iterator {
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
         self.val = self.inner.value();
+    }
+
+    #[maybe_async::both]
+    async fn maybe_resolve_blob_ref(&mut self) {
+        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
+            self.owned_blob = None;
+            return;
+        }
+        let blob_ref = self.val.get_blob_ref();
+        let blob_table = self
+            .data
+            .blob_tbl_map
+            .get(&blob_ref.fid)
+            .unwrap_or_else(|| {
+                panic!("blob table not found, blob_ref: {:?}", blob_ref);
+            });
+        let mut decryption_buf = vec![];
+        let blob = blob_table
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
+            });
+        self.owned_blob = Some(blob);
+        self.val.fill_in_blob(self.owned_blob.as_ref().unwrap());
     }
 
     #[maybe_async::both]
@@ -2309,8 +2359,10 @@ impl Iterator {
                 continue;
             }
             self.update_item();
+            self.maybe_resolve_blob_ref().await;
             return;
         }
+        self.owned_blob = None;
         self.val = table::Value::new();
     }
 
@@ -2536,6 +2588,70 @@ impl CloudColumnarReaders {
             read_limit: None,
             finished: false,
         })
+    }
+
+    fn log_error_with_ctx(
+        tag: ShardTag,
+        table_ctx: &TableCtx,
+        scan_ctx: &TableScanCtx,
+        columns: &Arc<Vec<ColumnInfo>>,
+        ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
+        fts_query: &Option<clara_fts::Query>,
+        start_ts: u64,
+        err: &crate::Error,
+    ) {
+        struct FtsQueryInfoRedacted<'a>(&'a tipb::FtsQueryInfo);
+
+        impl std::fmt::Debug for FtsQueryInfoRedacted<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                let info = self.0;
+                f.debug_struct("FtsQueryInfoRedacted")
+                    .field("query_type", &info.get_query_type())
+                    .field("index_id", &info.get_index_id())
+                    .field("top_k", &info.get_top_k())
+                    .field("tokenizer", &info.get_query_tokenizer())
+                    .field("column_names", &info.get_column_names())
+                    .field("query_text_len", &info.get_query_text().len())
+                    .field("query_func", &info.get_query_func())
+                    .field("match_expr", &info.get_match_expr())
+                    .finish()
+            }
+        }
+
+        let columns_summary = columns
+            .iter()
+            .map(|c| (c.get_column_id(), c.get_tp(), c.get_pk_handle()))
+            .collect::<Vec<_>>();
+        let ann_summary = ann_query.as_ref().map(|q| {
+            let vec_bytes_len = q.get_ref_vec_f32().len();
+            let vec_f32_len = q
+                .get_ref_vec_f32()
+                .read_vector_float32()
+                .ok()
+                .map(|v| v.as_ref().len());
+            let vec_col_id = get_ann_vec_col_id(q.as_ref()).ok();
+            (
+                q.get_index_id(),
+                q.get_top_k(),
+                vec_col_id,
+                vec_bytes_len,
+                vec_f32_len,
+            )
+        });
+        let fts_query_info = fts_query.as_ref().map(|q| FtsQueryInfoRedacted(q.info()));
+        error!(
+            "CloudColumnarReader::new failed, tag={} table_id={} ranges_len={} start_ts={} scan_ctx={:?} columns_len={} columns={:?} ann_query={:?} fts_query={:?} err={}",
+            tag,
+            table_ctx.table_id,
+            table_ctx.ranges.len(),
+            start_ts,
+            scan_ctx,
+            columns.len(),
+            columns_summary,
+            ann_summary,
+            fts_query_info,
+            err
+        );
     }
 
     fn need_concurrency(&self) -> bool {
@@ -2768,6 +2884,16 @@ impl CloudColumnarReaders {
         ) {
             Ok(reader) => reader,
             Err(err) => {
+                Self::log_error_with_ctx(
+                    snap_access.get_tag(),
+                    &table_ctx,
+                    scan_ctx,
+                    columns,
+                    ann_query,
+                    fts_query,
+                    start_ts,
+                    &err,
+                );
                 let err = crate::Error::from(crate::table::Error::Other(err.to_string()));
                 let _ = tx.send(ReadResult::Error(err));
                 return false;
@@ -2809,8 +2935,46 @@ impl CloudColumnarReaders {
                 return Ok(0);
             }
             let table_ctx = self.tables.remove(0);
-            self.reader = Some(
-                CloudColumnarReader::new(
+            let reader = match CloudColumnarReader::new(
+                self.runtime.clone(),
+                self.snap_access.clone(),
+                self.ia_ctx.clone(),
+                table_ctx.table_id,
+                table_ctx.ranges.clone(),
+                &self.columns,
+                &self.scan_ctx,
+                self.ann_query.clone(),
+                self.fts_query.clone(),
+                self.start_ts,
+            ) {
+                Ok(reader) => reader,
+                Err(err) => {
+                    Self::log_error_with_ctx(
+                        self.snap_access.get_tag(),
+                        &table_ctx,
+                        &self.scan_ctx,
+                        &self.columns,
+                        &self.ann_query,
+                        &self.fts_query,
+                        self.start_ts,
+                        &err,
+                    );
+                    return Err(crate::Error::from(crate::table::Error::Other(
+                        err.to_string(),
+                    )));
+                }
+            };
+            self.reader = Some(reader);
+        }
+
+        loop {
+            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
+            if read_count == 0 {
+                if self.tables.is_empty() {
+                    return Ok(0);
+                }
+                let table_ctx = self.tables.remove(0);
+                let reader = match CloudColumnarReader::new(
                     self.runtime.clone(),
                     self.snap_access.clone(),
                     self.ia_ctx.clone(),
@@ -2821,33 +2985,25 @@ impl CloudColumnarReaders {
                     self.ann_query.clone(),
                     self.fts_query.clone(),
                     self.start_ts,
-                )
-                .map_err(|e| crate::table::Error::Other(e.to_string()))?,
-            );
-        }
-
-        loop {
-            let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
-            if read_count == 0 {
-                if self.tables.is_empty() {
-                    return Ok(0);
-                }
-                let table_ctx = self.tables.remove(0);
-                self.reader = Some(
-                    CloudColumnarReader::new(
-                        self.runtime.clone(),
-                        self.snap_access.clone(),
-                        self.ia_ctx.clone(),
-                        table_ctx.table_id,
-                        table_ctx.ranges.clone(),
-                        &self.columns,
-                        &self.scan_ctx,
-                        self.ann_query.clone(),
-                        self.fts_query.clone(),
-                        self.start_ts,
-                    )
-                    .map_err(|e| crate::table::Error::Other(e.to_string()))?,
-                );
+                ) {
+                    Ok(reader) => reader,
+                    Err(err) => {
+                        Self::log_error_with_ctx(
+                            self.snap_access.get_tag(),
+                            &table_ctx,
+                            &self.scan_ctx,
+                            &self.columns,
+                            &self.ann_query,
+                            &self.fts_query,
+                            self.start_ts,
+                            &err,
+                        );
+                        return Err(crate::Error::from(crate::table::Error::Other(
+                            err.to_string(),
+                        )));
+                    }
+                };
+                self.reader = Some(reader);
                 continue;
             }
             return Ok(read_count);
