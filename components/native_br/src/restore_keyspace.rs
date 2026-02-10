@@ -294,7 +294,7 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
-        let packed = get_packed_backup_meta(&dfs, backup_name.to_owned())?;
+        let packed = get_packed_backup_meta(dfs.as_ref(), backup_name.to_owned())?;
         if let Some(tts) = truncate_ts {
             check_packed_backup_meta_ts(&packed, tts)?;
         }
