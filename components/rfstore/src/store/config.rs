@@ -54,7 +54,7 @@ pub struct Config {
     #[doc(hidden)]
     #[online_config(hidden)]
     pub raft_log_reserve_max_ticks: usize,
-    // Old logs in Raft engine needs to be purged peridically.
+    // Old logs in Raft engine needs to be purged periodically.
     pub raft_engine_purge_interval: ReadableDuration,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
     pub raft_entry_cache_life_time: ReadableDuration,
@@ -92,7 +92,6 @@ pub struct Config {
     pub snap_apply_batch_size: ReadableSize,
     #[online_config(skip)]
     pub snap_gc_timeout: ReadableDuration,
-    #[online_config(skip)]
     #[online_config(skip)]
     pub snap_generator_pool_size: usize,
     #[online_config(skip)]
@@ -152,7 +151,7 @@ pub struct Config {
     // we still allow big raft batch for better throughput.
     #[online_config(skip)]
     pub apply_yield_write_size: ReadableSize,
-    /// Whether to enable `hiberate` feature.
+    /// Whether to enable `hibernate` feature.
     ///
     ///  Not implemented in Next-Gen. Use `true` by default for compatibility.
     #[online_config(skip)]
@@ -481,10 +480,6 @@ pub struct Config {
     pub skip_storage_size_metrics_threshold: ReadableSize,
 }
 
-// WARNING:
-// These default values will be replaced by raftstore::Config through the
-// `from_old` method at tikv-server startup. DO NOT rely on these default
-// values.
 impl Default for Config {
     fn default() -> Config {
         let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
@@ -804,7 +799,7 @@ impl Config {
 
         if self.io_worker_min_write_duration.as_millis() > 1000 {
             return Err(box_err!(
-                "io-worker-min-write-duration should be less than 1s, current value is {}s",
+                "io-worker-min-write-duration should be less than 1000ms, current value is {}ms",
                 self.io_worker_min_write_duration.as_millis()
             ));
         }
@@ -879,7 +874,7 @@ impl Config {
 
         if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
             return Err(box_err!(
-                "local_file_gc_tick_interval should be at lest than raft_base_tick_interval"
+                "local_file_gc_tick_interval should be at least than raft_base_tick_interval"
             ));
         }
 

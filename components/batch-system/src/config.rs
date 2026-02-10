@@ -19,7 +19,9 @@ pub struct Config {
 
 impl Config {
     pub fn max_batch_size(&self) -> usize {
-        // `Config::validate` is not called for test so the `max_batch_size` is None.
+        // Some callers (including tests) may use Config without prior
+        // validation/normalization, leaving `max_batch_size` as None.
+        // In that case, fall back to the default of 1024.
         self.max_batch_size.unwrap_or(1024)
     }
 }
