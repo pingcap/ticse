@@ -915,7 +915,7 @@ impl Tikv for ReplicationService {
             return;
         }
         let tag = ShardTag::from_pb_ctx(req.get_context());
-        info!("{} kv_scan", tag; "req" => ?req);
+        debug!("{} kv_scan", tag; "req" => ?req);
         let task = Self::kv_scan_impl(
             self.region_info_accessor.clone(),
             self.txn_client.clone(),
@@ -953,7 +953,7 @@ impl Tikv for ReplicationService {
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
         let tag = ShardTag::from_pb_ctx(req.get_context());
-        info!("{} kv_get", tag; "req" => ?req);
+        debug!("{} kv_get", tag; "req" => ?req);
         let task = Self::kv_get_impl(
             self.region_info_accessor.clone(),
             self.txn_client.clone(),
