@@ -1932,11 +1932,12 @@ impl ColumnarReader for ColumnarRowTableReader {
                 let blob_ref = value.get_blob_ref();
                 let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
                 let row_value = blob_tbl
-                    .get(
+                    .get_by_ref_async(
                         &blob_ref,
                         &mut self.decryption_buf,
                         self.encryption_key.clone(),
                     )
+                    .await
                     .unwrap();
                 handle_row_value(self, &row_value)?
             } else {

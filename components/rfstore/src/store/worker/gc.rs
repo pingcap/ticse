@@ -11,6 +11,7 @@ use std::{
 };
 
 use collections::HashSet;
+use fail::fail_point;
 use kvengine::{
     IoContext,
     context::IaCtx,
@@ -35,16 +36,34 @@ impl Display for GcTask {
     }
 }
 
+// Represents a snapshot of normal files (non-txn files) and txn files on the
+// filesystem.
+//
+// The snapshot is taken at the beginning of GC to ensure that files generated
+// by new shards or newer versions of existing shards (e.g., from region
+// split/merge) during GC are not processed.
+//
+// Without this snapshot, GC may collect the file list from old shards and then
+// encounter files from new shards on the filesystem. These files could be
+// mistaken as unreferenced and deleted.
+#[derive(Default)]
+pub struct CollectFsFiles {
+    pub normal_files: Vec<PathBuf>,
+    pub txn_files: Vec<PathBuf>,
+}
+
 /// Collect file ids that should be gc.
 #[derive(Default)]
 pub struct CollectFileIds {
     pub sst_file_ids: HashSet<u64>,
     pub ia_file_ids: HashSet<u64>,
-    pub blacklist_file_ids: Arc<HashSet<u64>>,
     pub txn_chunk_ids: HashSet<u64>,
     pub col_file_ids: HashSet<u64>,
     pub schema_file_ids: HashSet<u64>,
     pub vec_idx_file_ids: HashSet<u64>,
+    // Record files that should be skipped from GC, include blacklist files and
+    // unapplied pending files.
+    pub skip_gc_file_ids: HashSet<u64>,
 }
 
 /// The GC worker periodically removes unused sst files to release storage
@@ -114,9 +133,51 @@ impl GcRunner {
     }
 
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
+        // Take a snapshot of the filesystem at the beginning of GC process.
+        let collect_fs_files = self.collect_files_from_dir()?;
         let collect_file_ids = self.collect_file_ids();
-        self.remove_garbage_files(&collect_file_ids)?;
+
+        fail_point!("after_gc_collect_kvengine_files");
+
+        self.remove_garbage_files_normal(&collect_fs_files.normal_files, &collect_file_ids)?;
+        self.remove_kv_garbage_txn_files(
+            &collect_fs_files.txn_files,
+            &collect_file_ids.txn_chunk_ids,
+            &collect_file_ids.skip_gc_file_ids,
+        )?;
+        self.remove_kv_garbage_ia_files(
+            PathBuf::default(), // Unused parameter.
+            &collect_file_ids.ia_file_ids,
+            &collect_file_ids.col_file_ids,
+            &collect_file_ids.skip_gc_file_ids,
+        )?;
         Ok(())
+    }
+
+    fn collect_files_from_dir(&self) -> kvengine::Result<CollectFsFiles> {
+        let mut collect_files = CollectFsFiles::default();
+        for dir in &self.kv.opts.local_dirs {
+            let entries = fs::read_dir(dir).ctx("gc.read_dir")?;
+            for e in entries {
+                let entry = e.ctx("gc.entry")?;
+                let path = entry.path();
+                if path.is_file() {
+                    collect_files.normal_files.push(path);
+                } else if path.is_dir() && path.file_name() == Some(OsStr::new("txn")) {
+                    let txn_entries = fs::read_dir(path.as_path()).ctx("gc.txn.read_dir")?;
+                    for txn_e in txn_entries {
+                        let txn_entry = txn_e.ctx("gc.txn.entry")?;
+                        let txn_path = txn_entry.path();
+                        if txn_path.is_file() {
+                            collect_files.txn_files.push(txn_path);
+                        } else {
+                            warn!("unexpected directory {:?}", txn_path);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(collect_files)
     }
 
     fn collect_file_ids(&self) -> CollectFileIds {
@@ -130,7 +191,9 @@ impl GcRunner {
     fn try_collect_file_ids(&self) -> Option<CollectFileIds> {
         let mut collect_file_ids = CollectFileIds::default();
         let shard_id_vers = self.kv.get_all_shard_id_vers();
-        collect_file_ids.blacklist_file_ids = self.kv.get_files_in_blacklist();
+        // Start with existing blacklist files
+        let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
+
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
             let (sst_files, ia_files) = shard.get_local_sst_files();
@@ -148,7 +211,13 @@ impl GcRunner {
             collect_file_ids
                 .vec_idx_file_ids
                 .extend(shard.get_all_vec_idx_files());
+
+            // Add unapplied pending files to skip_gc_files to prevent them from being GC'd
+            let unapplied_pending_files = shard.get_unapplied_pending_files();
+            skip_gc_files.extend(unapplied_pending_files);
         }
+
+        collect_file_ids.skip_gc_file_ids = skip_gc_files;
         Some(collect_file_ids)
     }
 
@@ -170,98 +239,78 @@ impl GcRunner {
             .map_err(|_| kvengine::Error::Other(format!("invalid file name {}", key).into()))
     }
 
-    fn remove_garbage_files(&mut self, collect_file_ids: &CollectFileIds) -> kvengine::Result<()> {
+    fn remove_garbage_files_normal(
+        &mut self,
+        collect_normal_files: &[PathBuf],
+        collect_file_ids: &CollectFileIds,
+    ) -> kvengine::Result<()> {
         let CollectFileIds {
             sst_file_ids,
-            ia_file_ids,
-            blacklist_file_ids,
-            txn_chunk_ids,
-            col_file_ids,
             schema_file_ids,
             vec_idx_file_ids,
+            skip_gc_file_ids,
+            ..
         } = collect_file_ids;
+
         let store_id = self.kv.get_engine_id();
-        let opts = self.kv.opts.clone();
-        for dir in &opts.local_dirs {
-            let entries = fs::read_dir(dir).ctx("gc.read_dir")?;
-            for e in entries {
-                let entry = e.ctx("gc.entry")?;
-                let path = entry.path();
-
-                if path.is_dir() && path.file_name() == Some(OsStr::new("txn")) {
-                    self.remove_kv_garbage_txn_files(
-                        path,
-                        txn_chunk_ids,
-                        blacklist_file_ids.as_ref(),
-                    )?;
+        for path in collect_normal_files {
+            let path_str = path.to_str().unwrap();
+            if path_str.ends_with(".tmp") {
+                let meta =
+                    fs::metadata(path).with_ctx(|| format!("gc.tmp.metadata: {path_str}"))?;
+                if !self.is_old_file(meta) {
                     continue;
                 }
-                if path.is_dir() && path.file_name() == Some(OsStr::new("ia")) {
-                    self.remove_kv_garbage_ia_files(
-                        path,
-                        ia_file_ids,
-                        col_file_ids,
-                        blacklist_file_ids,
-                    )?;
+                Self::remove_file(store_id, path)
+                    .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
+                continue;
+            }
+
+            if path_str.ends_with(".sst") {
+                let id = sstable::parse_file_id(path)?;
+                if sst_file_ids.contains(&id) {
                     continue;
                 }
-
-                let path_str = path.to_str().unwrap();
-                if path_str.ends_with(".tmp") {
-                    let meta = entry
-                        .metadata()
-                        .with_ctx(|| format!("gc.tmp.metadata: {path_str}"))?;
-                    if !self.is_old_file(meta) {
-                        continue;
-                    }
-                    Self::remove_file(store_id, &path)
-                        .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
-                } else if path_str.ends_with(".sst") {
-                    let id = sstable::parse_file_id(&path)?;
-                    if !sst_file_ids.contains(&id) {
-                        let _guard = self.kv.lock_file(id);
-                        if blacklist_file_ids.contains(&id) {
-                            continue;
-                        }
-                        let meta = fs::metadata(&path).table_ctx(id, "gc.sst.metadata")?;
-                        if self.is_old_file(meta) {
-                            self.kv.remove_fd_cache(id);
-                            Self::remove_file(store_id, &path)
-                                .table_ctx(id, "gc.sst.remove_file")?;
-                        }
-                    }
-                } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
-                    let id = Self::parse_file_id(&path, SCHEMA_FILE_SUFFIX.len())?;
-                    if !schema_file_ids.contains(&id) {
-                        let _guard = self.kv.lock_file(id);
-                        if blacklist_file_ids.contains(&id) {
-                            continue;
-                        }
-                        let meta = fs::metadata(&path).table_ctx(id, "gc.schema.metadata")?;
-                        if self.is_old_file(meta) {
-                            self.kv.remove_fd_cache(id);
-                            self.kv.remove_schema_file(id);
-                            Self::remove_file(store_id, &path)
-                                .table_ctx(id, "gc.schema.remove_file")?;
-                        }
-                    }
-                } else if path_str.ends_with(VECTOR_INDEX_FILE_SUFFIX) {
-                    let id = Self::parse_file_id(&path, VECTOR_INDEX_FILE_SUFFIX.len())?;
-                    if !vec_idx_file_ids.contains(&id) {
-                        let _guard = self.kv.lock_file(id);
-                        if blacklist_file_ids.contains(&id) {
-                            continue;
-                        }
-                        let meta = fs::metadata(&path).table_ctx(id, "gc.vec.metadata")?;
-                        if self.is_old_file(meta) {
-                            self.kv.remove_fd_cache(id);
-                            Self::remove_file(store_id, &path)
-                                .table_ctx(id, "gc.vec.remove_file")?;
-                        }
-                    }
-                } else if !path_str.ends_with("LOCK") {
-                    warn!("unexpected file {:?}", path);
+                let _guard = self.kv.lock_file(id);
+                if skip_gc_file_ids.contains(&id) {
+                    continue;
                 }
+                let meta = fs::metadata(path).table_ctx(id, "gc.sst.metadata")?;
+                if self.is_old_file(meta) {
+                    self.kv.remove_fd_cache(id);
+                    Self::remove_file(store_id, path).table_ctx(id, "gc.sst.remove_file")?;
+                }
+            } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
+                let id = Self::parse_file_id(path, SCHEMA_FILE_SUFFIX.len())?;
+                if schema_file_ids.contains(&id) {
+                    continue;
+                }
+                let _guard = self.kv.lock_file(id);
+                if skip_gc_file_ids.contains(&id) {
+                    continue;
+                }
+                let meta = fs::metadata(path).table_ctx(id, "gc.schema.metadata")?;
+                if self.is_old_file(meta) {
+                    self.kv.remove_fd_cache(id);
+                    self.kv.remove_schema_file(id);
+                    Self::remove_file(store_id, path).table_ctx(id, "gc.schema.remove_file")?;
+                }
+            } else if path_str.ends_with(VECTOR_INDEX_FILE_SUFFIX) {
+                let id = Self::parse_file_id(path, VECTOR_INDEX_FILE_SUFFIX.len())?;
+                if vec_idx_file_ids.contains(&id) {
+                    continue;
+                }
+                let _guard = self.kv.lock_file(id);
+                if skip_gc_file_ids.contains(&id) {
+                    continue;
+                }
+                let meta = fs::metadata(path).table_ctx(id, "gc.vec.metadata")?;
+                if self.is_old_file(meta) {
+                    self.kv.remove_fd_cache(id);
+                    Self::remove_file(store_id, path).table_ctx(id, "gc.vec.remove_file")?;
+                }
+            } else if !path_str.ends_with("LOCK") {
+                warn!("unexpected file {:?}", path);
             }
         }
         Ok(())
@@ -301,19 +350,14 @@ impl GcRunner {
 
     fn remove_kv_garbage_txn_files(
         &self,
-        txn_path: PathBuf,
+        txn_files: &[PathBuf],
         kv_txn_chunk_ids: &HashSet<u64>,
-        blacklist_file_ids: &HashSet<u64>,
+        skip_gc_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
         let store_id = self.kv.get_engine_id();
-        let entries = fs::read_dir(txn_path.as_path()).ctx("gc.txn.read_dir")?;
         let txn_chunk_manager = self.kv.get_txn_chunk_manager();
-        for e in entries {
-            let entry = e.ctx("gc.txn.entry")?;
-            let path = entry.path();
-            let meta = entry
-                .metadata()
-                .with_ctx(|| format!("gc.txn.metadata: {path:?}"))?;
+        for path in txn_files {
+            let meta = fs::metadata(path).with_ctx(|| format!("gc.txn.metadata: {path:?}"))?;
             let filename = path
                 .file_name()
                 .unwrap_or_default()
@@ -323,12 +367,12 @@ impl GcRunner {
                 if !self.is_old_file(meta) {
                     continue;
                 }
-                Self::remove_file(store_id, &path)
+                Self::remove_file(store_id, path)
                     .with_ctx(|| format!("gc.txn.tmp.remove_file: {path:?}"))?;
             } else if filename.ends_with(".txn") {
                 if let Some(id) = kvengine::txn_chunk_manager::parse_txn_chunk_id(filename) {
                     if !kv_txn_chunk_ids.contains(&id)
-                        && !blacklist_file_ids.contains(&id)
+                        && !skip_gc_file_ids.contains(&id)
                         && txn_chunk_manager.gc_chunk_file(id, self.timeout, store_id)
                     {
                         info!("{} local file GC remove txn chunk", store_id; "filename" => filename, "id" => id);
@@ -348,7 +392,7 @@ impl GcRunner {
         _: PathBuf,
         ia_file_ids: &HashSet<u64>,
         col_file_ids: &HashSet<u64>,
-        blacklist_file_ids: &HashSet<u64>,
+        skip_gc_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
         let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() else {
             return Ok(());
@@ -357,7 +401,7 @@ impl GcRunner {
         let ignore = |file_id| {
             ia_file_ids.contains(&file_id)
                 || col_file_ids.contains(&file_id)
-                || blacklist_file_ids.contains(&file_id)
+                || skip_gc_file_ids.contains(&file_id)
         };
         ia_gc_runner.run(ignore);
         Ok(())

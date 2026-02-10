@@ -48,7 +48,7 @@ use serde::{
 use serde_json::{Map, Value, to_value};
 use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
-    logger::{get_level_by_string, get_string_by_level, set_log_level},
+    logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::{SysQuota, register_memory_usage_throttling_level},
     time::duration_to_sec,
     yatp_pool,
@@ -2272,6 +2272,7 @@ impl Default for File {
 #[serde(rename_all = "kebab-case")]
 pub struct LogConfig {
     pub level: LogLevel,
+    pub txn_info_logging: bool,
     #[online_config(skip)]
     pub format: LogFormat,
     #[online_config(skip)]
@@ -2347,6 +2348,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel(slog::Level::Info),
+            txn_info_logging: false,
             format: LogFormat::Text,
             enable_timestamp: true,
             file: File::default(),
@@ -2370,6 +2372,9 @@ impl ConfigManager for LogConfigManager {
         if let Some(v) = changes.get("level") {
             let log_level = LogLevel::try_from(v)?;
             set_log_level(log_level.0);
+        }
+        if let Some(ConfigValue::Bool(enable)) = changes.get("txn_info_logging") {
+            set_txn_info_logging(*enable);
         }
         info!("update log config"; "config" => ?changes);
         Ok(())
@@ -3736,7 +3741,7 @@ mod tests {
     use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
-        logger::get_log_level,
+        logger::{get_log_level, txn_info_logging_enabled},
         quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
     };
@@ -4215,6 +4220,7 @@ mod tests {
 
         cfg_controller.register(Module::Log, Box::new(LogConfigManager));
 
+        // Test log level changes
         cfg_controller.update_config("log.level", "warn").unwrap();
         assert_eq!(get_log_level().unwrap(), Level::Warning);
         assert_eq!(
@@ -4229,6 +4235,28 @@ mod tests {
             cfg_controller.get_current().log.level,
             LogLevel(Level::Warning)
         );
+
+        // Test txn-info-logging changes
+        // Set to false explicitly
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
+
+        // Enable txn_info_logging
+        cfg_controller
+            .update_config("log.txn-info-logging", "true")
+            .unwrap();
+        assert!(txn_info_logging_enabled());
+        assert!(cfg_controller.get_current().log.txn_info_logging);
+
+        // Disable txn_info_logging again
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
     }
 
     #[test]

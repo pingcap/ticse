@@ -17,9 +17,22 @@ use kvengine::{
 use kvproto::metapb::{Region, Store};
 use pd_client::PdClient;
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use tikv_util::{HandyRwLock, debug, error, sys::thread::ThreadBuildWrapper, time::Instant, warn};
 use tokio::runtime::Runtime;
 
+/// File metadata returned by meta query API.
+///
+/// Unlike S3 which returns file size in the Content-Length header with empty
+/// body, we return metadata as JSON in the response body. This is because the
+/// hyper HTTP framework automatically sets Content-Length based on actual body
+/// size, making it impossible to set Content-Length to the file size while
+/// keeping the body empty. Using JSON body provides better extensibility for
+/// future metadata fields.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct BuiltinDfsFileMeta {
+    pub size: u64,
+}
 const PD_CLIENT_INTERVAL: Duration = Duration::from_secs(2);
 const PD_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -374,6 +387,62 @@ impl BuiltinDfs {
     }
 }
 
+impl BuiltinDfs {
+    /// Query file metadata from the status server.
+    async fn query_meta(&self, file_id: u64, opts: &Options) -> dfs::Result<BuiltinDfsFileMeta> {
+        let mut stores = match self.get_region_stores(opts, false).await {
+            Ok(stores) => stores,
+            Err(_) => self.get_all_stores(true).await?,
+        };
+        stores.shuffle(&mut rand::thread_rng());
+        let mut errors = Vec::new();
+
+        for store_id in stores {
+            let store_addr = self.get_store_addr(store_id).await?;
+            let uri = Uri::try_from(format!(
+                "http://{}/dfs/{}?file_type={}&meta=true",
+                store_addr, file_id, opts.file_type
+            ))
+            .unwrap();
+
+            match self.http_client.get(uri).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let body = hyper::body::to_bytes(resp.into_body()).await?;
+                        let meta =
+                            serde_json::from_slice::<BuiltinDfsFileMeta>(&body).map_err(|e| {
+                                dfs::Error::Other(format!("failed to parse meta response: {e}"))
+                            })?;
+                        return Ok(meta);
+                    }
+                    if status == StatusCode::NOT_FOUND {
+                        continue;
+                    }
+                    let err_msg = hyper::body::to_bytes(resp.into_body())
+                        .await
+                        .map(|b| String::from_utf8_lossy(&b).to_string())
+                        .unwrap_or_else(|e| format!("failed to read error message: {e}"));
+                    errors.push(dfs::Error::Other(format!(
+                        "meta query failed: {}:{}",
+                        status, err_msg
+                    )));
+                }
+                Err(e) => errors.push(dfs::Error::Other(format!("meta request failed: {e}"))),
+            }
+        }
+
+        if errors.is_empty() {
+            match opts.file_type {
+                FileType::TxnChunk => Err(dfs::Error::TxnChunkNotExists(file_id)),
+                _ => Err(dfs::Error::NotExists(file_id)),
+            }
+        } else {
+            Err(errors.pop().unwrap())
+        }
+    }
+}
+
 #[async_trait]
 impl Dfs for BuiltinDfs {
     async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
@@ -398,7 +467,8 @@ impl Dfs for BuiltinDfs {
                     if status.is_success() {
                         // File exists on this store.
                         return Ok(true);
-                    } else if status != StatusCode::NOT_FOUND {
+                    }
+                    if status != StatusCode::NOT_FOUND {
                         let err_msg = hyper::body::to_bytes(resp.into_body())
                             .await
                             .map(|b| String::from_utf8_lossy(&b).to_string())?;
@@ -420,9 +490,14 @@ impl Dfs for BuiltinDfs {
         if errors.is_empty() {
             Ok(false)
         } else {
-            return Err(errors.pop().unwrap());
+            Err(errors.pop().unwrap())
         }
     }
+
+    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+        Ok(self.query_meta(file_id, &opts).await?.size)
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         self.read_file_inner(file_id, opts).await
     }
@@ -435,7 +510,7 @@ impl Dfs for BuiltinDfs {
         // Do nothing, file is removed by GC.
     }
 
-    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<()> {
+    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> dfs::Result<()> {
         // Do nothing, file is removed by GC.
         Ok(())
     }

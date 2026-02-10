@@ -133,6 +133,10 @@ impl Dfs for RemoteCachedDfs {
         self.inner.exists(file_id, opts).await
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        self.inner.size(file_id, opts).await
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> crate::dfs::Result<Bytes> {
         if let Some(data) = self.try_read_remote_cache(file_id, opts).await {
             return Ok(data);

@@ -558,6 +558,7 @@ impl RaftWorker {
             PeerMsg::Persisted(_) => {}
             PeerMsg::PrepareCommitMergeResult(..) => {}
             PeerMsg::PrepareTxnFileResult { .. } => {}
+            PeerMsg::RaftlogFetched(_) => {}
             PeerMsg::Idle(_) => {}
             PeerMsg::WakeUp(_) => {}
             PeerMsg::StoreMsgForWakeUp(_) => unreachable!("included in wakeup"),

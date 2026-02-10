@@ -50,7 +50,10 @@ use crate::{
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
-        blobtable::blobtable::{BlobPrefetcher, BlobTable},
+        blobtable::{
+            BlobRef,
+            blobtable::{BlobPrefetcher, BlobTable},
+        },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
@@ -447,6 +450,9 @@ impl SnapAccessCore {
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -463,11 +469,17 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = Some(BlobPrefetcher::new(
-            self.data.blob_tbl_map.clone(),
-            self.blob_table_prefetch_size,
-            self.encryption_key.clone(),
-        ));
+        let blob_prefetcher = if self.data.blob_tbl_map.is_empty()
+            || self.data.blob_tbl_map.values().any(|tbl| !tbl.is_sync())
+        {
+            None
+        } else {
+            Some(BlobPrefetcher::new(
+                self.data.blob_tbl_map.clone(),
+                self.blob_table_prefetch_size,
+                self.encryption_key.clone(),
+            ))
+        };
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -481,6 +493,9 @@ impl SnapAccessCore {
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
             blob_prefetcher,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: false,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -506,6 +521,9 @@ impl SnapAccessCore {
             val: table::Value::new(),
             inner: self.new_mem_table_iterator(cf, reversed),
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -525,9 +543,8 @@ impl SnapAccessCore {
         }
     }
 
-    fn fetch_blob(&self, key: InnerKey<'_>, val: &table::Value) -> Vec<u8> {
-        assert!(val.is_blob_ref());
-        let blob_ref = val.get_blob_ref();
+    #[maybe_async::both]
+    async fn fetch_blob(&self, key: InnerKey<'_>, blob_ref: BlobRef) -> Vec<u8> {
         let blob_table = self
             .data
             .blob_tbl_map
@@ -541,7 +558,8 @@ impl SnapAccessCore {
         // TODO: avoid reallocation
         let mut decryption_buf = vec![];
         blob_table
-            .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -571,7 +589,7 @@ impl SnapAccessCore {
             )
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -1184,6 +1202,9 @@ impl SnapAccessCore {
             val: table::Value::new(),
             inner: merge_iter,
             blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
             data,
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
@@ -1284,7 +1305,7 @@ impl SnapAccessCore {
             .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
             .await;
         if item.val.is_blob_ref() {
-            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -2225,6 +2246,9 @@ pub struct Iterator {
     val: table::Value,
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
+    owned_blob: Option<Vec<u8>>,
+    encryption_key: Option<EncryptionKey>,
+    skip_blob: bool,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
     next_time: LocalHistogram,
@@ -2241,7 +2265,7 @@ impl Iterator {
     }
 
     pub fn val(&mut self) -> &[u8] {
-        if self.val.is_blob_ref() {
+        if !self.skip_blob && self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
                 return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
@@ -2278,6 +2302,7 @@ impl Iterator {
             && !self.inner.value().is_deleted()
         {
             self.update_item();
+            self.maybe_resolve_blob_ref().await;
             return;
         }
         next!(self.inner).await;
@@ -2291,6 +2316,31 @@ impl Iterator {
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
         self.val = self.inner.value();
+    }
+
+    #[maybe_async::both]
+    async fn maybe_resolve_blob_ref(&mut self) {
+        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
+            self.owned_blob = None;
+            return;
+        }
+        let blob_ref = self.val.get_blob_ref();
+        let blob_table = self
+            .data
+            .blob_tbl_map
+            .get(&blob_ref.fid)
+            .unwrap_or_else(|| {
+                panic!("blob table not found, blob_ref: {:?}", blob_ref);
+            });
+        let mut decryption_buf = vec![];
+        let blob = blob_table
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
+            });
+        self.owned_blob = Some(blob);
+        self.val.fill_in_blob(self.owned_blob.as_ref().unwrap());
     }
 
     #[maybe_async::both]
@@ -2309,8 +2359,10 @@ impl Iterator {
                 continue;
             }
             self.update_item();
+            self.maybe_resolve_blob_ref().await;
             return;
         }
+        self.owned_blob = None;
         self.val = table::Value::new();
     }
 
