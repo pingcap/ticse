@@ -326,7 +326,7 @@ impl KeyspaceReadLimiter {
     pub fn take_wait_time(&self) -> Duration {
         let update = |allowed_time: Instant| {
             let now = Instant::now();
-            let dur = allowed_time.duration_since(now);
+            let dur = allowed_time.saturating_duration_since(now);
             if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
             }
@@ -339,7 +339,7 @@ impl KeyspaceReadLimiter {
     pub fn wait_time(&self) -> Duration {
         let update = |allowed_time: Instant| {
             let now = Instant::now();
-            let dur = allowed_time.duration_since(now);
+            let dur = allowed_time.saturating_duration_since(now);
             if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
             };
@@ -375,7 +375,7 @@ impl KeyspaceReadLimiter {
 
         let update = |allowed_time: Instant| {
             let now = Instant::now();
-            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
+            let new_allowed_time = if allowed_time <= now {
                 now.add(dur)
             } else {
                 allowed_time.add(dur)

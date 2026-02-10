@@ -114,9 +114,10 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 **Config quotas**
 
 - Per-keyspace quotas are configured via
-  `cpu-throttle-keyspace-cpu-quotas = "keyspace_id:millicores,..."`.
+  `keyspace-cpu-quotas = "keyspace_id:millicores,..."` in
+  `[resource-control.cpu-throttle]`.
 - Quotas are converted to **microseconds per refill interval** based on
-  `cpu-throttle-refill-interval`.
+  `refill-interval`.
 - Global bucket capacity is derived from `cpu_cores * max_read_cpu_ratio *
   refill_interval_ms * 1000`, so the global budget is tied to the read pool CPU budget.
 
@@ -124,13 +125,13 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 
 - TiKV periodically fetches each keyspace's `service_limit` (RU/s) from PD.
 - `service_limit = 0` means unlimited: it does **not** participate in proportional allocation.
-  The per-keyspace quota is removed unless `cpu-throttle-pd-override-config = false` and the
+  The per-keyspace quota is removed unless `pd-override-config = false` and the
   keyspace has a static config quota.
 - `service_limit > 0` participates in proportional allocation:
   `quota_us = global_capacity_us * (service_limit_i / sum(service_limit))`.
   This uses **ratios only** (no RU-to-CPU calibration is needed).
 - Updates are applied only when relative change exceeds
-  `cpu-throttle-pd-service-limit-update-threshold`.
+  `pd-service-limit-update-threshold`.
 - PD unreachable: keep last successful quotas.
 
 **Keyspace discovery and lifecycle**
@@ -141,7 +142,7 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 - If the cached keyspace state is `Archived` or `Tombstone`, the keyspace is removed from tracking
   and its quota is cleared.
 - PD `service_limit` 404s are treated as deletions only after
-  `cpu-throttle-pd-service-limit-consecutive-404` or `cpu-throttle-pd-service-limit-ttl`.
+  `pd-service-limit-consecutive-404` or `pd-service-limit-ttl`.
 
 ## Key Component 3: Proportional Fair Allocation Algorithm
 
@@ -413,11 +414,11 @@ impl KeyspaceCpuThrottler {
   Wait duration and retry count are exported as metrics.
 - Request execution is wrapped by `CpuObserveFuture`, which measures CPU time per
   future poll (not per thread) to avoid over-counting on shared executors.
-- When `cpu-throttle-enable-runtime-token-management` is enabled,
+- When `enable-runtime-token-management` is enabled,
   `CpuTokenCheckFuture` periodically checks consumed CPU
-  (`cpu-throttle-runtime-check-interval-us`). If consumption exceeds
-  `cpu-throttle-additional-allocation-threshold` of the current allocation, it
-  allocates `cpu-throttle-per-allocation-us` more tokens. Failure before the
+  (`runtime-check-interval-us`). If consumption exceeds
+  `additional-allocation-threshold` of the current allocation, it
+  allocates `per-allocation-us` more tokens. Failure before the
   deadline returns a throttled error.
 
 ### Quota shrink and debt handling
@@ -430,9 +431,9 @@ impl KeyspaceCpuThrottler {
 
 ### Estimated CPU per request (static + adaptive)
 
-- Default estimate: `cpu-throttle-estimated-cpu-per-request-us`.
-- Per-keyspace overrides: `cpu-throttle-keyspace-estimated-cpu-per-request-us`.
-- If `cpu-throttle-enable-adaptive-estimated-cpu-per-request-us` is enabled, each
+- Default estimate: `estimated-cpu-per-request-us`.
+- Per-keyspace overrides: `keyspace-estimated-cpu-per-request-us`.
+- If `enable-adaptive-estimated-cpu-per-request-us` is enabled, each
   keyspace estimate is updated once per `stats-interval` using an EMA over
   observed per-request CPU time.
 
@@ -446,38 +447,38 @@ window-size = "1m"
 max-read-cpu-ratio = 0.6
 enable-qps-bytes-limiter = true
 
-# CPU throttling
-cpu-throttle-enabled = true
-cpu-throttle-keyspace-cpu-quotas = "1:1000,2:2000"
-cpu-throttle-enforce-global-limit = false
+[resource-control.cpu-throttle]
+enabled = true
+keyspace-cpu-quotas = "1:1000,2:2000"
+enforce-global-limit = false
 
 # PD service_limit integration
-cpu-throttle-enable-pd-service-limit = false
-cpu-throttle-pd-service-limit-fetch-interval = "30s"
-cpu-throttle-pd-service-limit-request-timeout = "5s"
-cpu-throttle-pd-service-limit-ttl = "10m"
-cpu-throttle-pd-service-limit-consecutive-404 = 3
-cpu-throttle-pd-service-limit-update-threshold = 0.01
-cpu-throttle-pd-override-config = true
+enable-pd-service-limit = true
+pd-service-limit-fetch-interval = "30s"
+pd-service-limit-request-timeout = "5s"
+pd-service-limit-ttl = "10m"
+pd-service-limit-consecutive-404 = 3
+pd-service-limit-update-threshold = 0.01
+pd-override-config = true
 
-cpu-throttle-estimated-cpu-per-request-us = 1000
-cpu-throttle-keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
-cpu-throttle-enable-adaptive-estimated-cpu-per-request-us = false
-cpu-throttle-refill-interval = "100ms"
-cpu-throttle-enable-dynamic-adjustment = true
-cpu-throttle-high-watermark = 0.8
-cpu-throttle-low-watermark = 0.5
-cpu-throttle-enable-fair-allocation = true
-cpu-throttle-fair-allocation-threshold = 0.7
-cpu-throttle-enable-burst = true
-cpu-throttle-burst-threshold = 0.9
-cpu-throttle-keyspace-burst-enabled = "1:true,2:false"
+estimated-cpu-per-request-us = 1000
+keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
+enable-adaptive-estimated-cpu-per-request-us = true
+refill-interval = "100ms"
+enable-dynamic-adjustment = true
+high-watermark = 0.8
+low-watermark = 0.5
+enable-fair-allocation = true
+fair-allocation-threshold = 0.7
+enable-burst = true
+burst-threshold = 0.9
+keyspace-burst-enabled = "1:true,2:false"
 
 # Runtime token management
-cpu-throttle-enable-runtime-token-management = true
-cpu-throttle-runtime-check-interval-us = 2000
-cpu-throttle-additional-allocation-threshold = 0.5
-cpu-throttle-per-allocation-us = 4000
+enable-runtime-token-management = true
+runtime-check-interval-us = 2000
+additional-allocation-threshold = 0.5
+per-allocation-us = 4000
 ```
 
 Global bucket capacity is derived as:

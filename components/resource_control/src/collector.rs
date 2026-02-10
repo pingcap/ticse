@@ -105,12 +105,6 @@ impl ResourceCollector {
         let mut cpu_events = Vec::with_capacity(self.cpu.len());
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();
-            tikv_util::info!(
-                "ResourceCollector collected CPU: type={:?} cpu_time={} thread_count={}",
-                cpu_type,
-                cpu_time,
-                thread_collector.thread_ids.len()
-            );
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,

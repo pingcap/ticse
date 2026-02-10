@@ -433,7 +433,7 @@ impl TikvServer {
         init_keyspace_manager(pd_client.clone());
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
-            && config.resource_control.cpu_throttle_enable_pd_service_limit
+            && config.resource_control.cpu_throttle.enable_pd_service_limit
         {
             if let Some(read_limiter) = resource_controller.get_read_limiter() {
                 if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
@@ -449,9 +449,10 @@ impl TikvServer {
                         "[CPU throttle] PD service_limit fetcher started";
                         "fetch_interval_ms" => config
                             .resource_control
-                            .cpu_throttle_pd_service_limit_fetch_interval
+                            .cpu_throttle
+                            .pd_service_limit_fetch_interval
                             .as_millis(),
-                        "override_config" => config.resource_control.cpu_throttle_pd_override_config,
+                        "override_config" => config.resource_control.cpu_throttle.pd_override_config,
                     );
                 } else {
                     warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");

@@ -41,10 +41,11 @@ impl InstantUsages {
 
     pub(crate) fn qps(&self) -> usize {
         let dur = self.duration();
-        if !dur.is_zero() {
-            return self.total() / dur.as_secs() as usize;
+        let secs = dur.as_secs_f64();
+        if secs <= 0.0 {
+            return 0;
         }
-        0
+        (self.total() as f64 / secs) as usize
     }
 
     pub(crate) fn cpu_time(&self) -> f64 {

@@ -136,7 +136,7 @@ impl Default for CpuThrottleConfig {
             keyspace_cpu_quotas: String::new(),
             estimated_cpu_per_request_us: 1000, // 1ms
             keyspace_estimated_cpu_per_request_us: String::new(),
-            enable_adaptive_estimated_cpu_per_request_us: false,
+            enable_adaptive_estimated_cpu_per_request_us: true,
             stats_interval_ms: 1000,
             refill_interval_ms: 100,
             enable_dynamic_adjustment: true,
@@ -153,7 +153,7 @@ impl Default for CpuThrottleConfig {
             per_allocation_us: 4000, // 4ms (satisfies per_allocation >= check_interval * 2)
             debug: false,
             enforce_global_limit: false, // Default to hard isolation via keyspace quotas
-            enable_pd_service_limit: false,
+            enable_pd_service_limit: true,
             pd_service_limit_fetch_interval_ms: 30_000,
             pd_service_limit_request_timeout_ms: 5_000,
             pd_service_limit_ttl_ms: 600_000,
@@ -509,7 +509,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.estimated_cpu_per_request_us, 1000);
         assert!(config.keyspace_estimated_cpu_per_request_us.is_empty());
-        assert!(!config.enable_adaptive_estimated_cpu_per_request_us);
+        assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
         assert_eq!(config.refill_interval_ms, 100);
         assert!(config.enable_dynamic_adjustment);

@@ -14,6 +14,71 @@ use crate::{limiter::MAX_WAIT_TIME, ResourceEvent, ResourcePublisher, SeverityTh
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+pub struct CpuThrottleSettings {
+    pub enabled: bool,
+    pub keyspace_cpu_quotas: String,
+    pub estimated_cpu_per_request_us: u64,
+    pub keyspace_estimated_cpu_per_request_us: String,
+    pub enable_adaptive_estimated_cpu_per_request_us: bool,
+    pub refill_interval: ReadableDuration,
+    pub enable_dynamic_adjustment: bool,
+    pub high_watermark: f64,
+    pub low_watermark: f64,
+    pub enable_fair_allocation: bool,
+    pub fair_allocation_threshold: f64,
+    pub enable_burst: bool,
+    pub burst_threshold: f64,
+    pub keyspace_burst_enabled: String,
+    pub enable_runtime_token_management: bool,
+    pub runtime_check_interval_us: u64,
+    pub additional_allocation_threshold: f64,
+    pub per_allocation_us: u64,
+    pub enforce_global_limit: bool,
+    pub enable_pd_service_limit: bool,
+    pub pd_service_limit_fetch_interval: ReadableDuration,
+    pub pd_service_limit_request_timeout: ReadableDuration,
+    pub pd_service_limit_ttl: ReadableDuration,
+    pub pd_service_limit_consecutive_404: u64,
+    pub pd_service_limit_update_threshold: f64,
+    pub pd_override_config: bool,
+}
+
+impl Default for CpuThrottleSettings {
+    fn default() -> CpuThrottleSettings {
+        CpuThrottleSettings {
+            enabled: false,
+            keyspace_cpu_quotas: String::new(),
+            estimated_cpu_per_request_us: 1000,
+            keyspace_estimated_cpu_per_request_us: String::new(),
+            enable_adaptive_estimated_cpu_per_request_us: true,
+            refill_interval: ReadableDuration::millis(100),
+            enable_dynamic_adjustment: true,
+            high_watermark: 0.8,
+            low_watermark: 0.5,
+            enable_fair_allocation: true,
+            fair_allocation_threshold: 0.7,
+            enable_burst: true,
+            burst_threshold: 0.9,
+            keyspace_burst_enabled: String::new(),
+            enable_runtime_token_management: true,
+            runtime_check_interval_us: 1000,
+            additional_allocation_threshold: 0.5,
+            per_allocation_us: 2000,
+            enforce_global_limit: false,
+            enable_pd_service_limit: true,
+            pd_service_limit_fetch_interval: ReadableDuration::secs(30),
+            pd_service_limit_request_timeout: ReadableDuration::secs(5),
+            pd_service_limit_ttl: ReadableDuration::minutes(10),
+            pd_service_limit_consecutive_404: 3,
+            pd_service_limit_update_threshold: 0.01,
+            pd_override_config: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct Config {
     pub enabled: bool,
     pub dry_run: bool,
@@ -38,33 +103,8 @@ pub struct Config {
     pub max_read_bytes_per_core_per_second: ReadableSize,
     pub max_read_wait_time: ReadableDuration,
     pub enable_qps_bytes_limiter: bool,
-    // cpu throttle
-    pub cpu_throttle_enabled: bool,
-    pub cpu_throttle_keyspace_cpu_quotas: String,
-    pub cpu_throttle_estimated_cpu_per_request_us: u64,
-    pub cpu_throttle_keyspace_estimated_cpu_per_request_us: String,
-    pub cpu_throttle_enable_adaptive_estimated_cpu_per_request_us: bool,
-    pub cpu_throttle_refill_interval: ReadableDuration,
-    pub cpu_throttle_enable_dynamic_adjustment: bool,
-    pub cpu_throttle_high_watermark: f64,
-    pub cpu_throttle_low_watermark: f64,
-    pub cpu_throttle_enable_fair_allocation: bool,
-    pub cpu_throttle_fair_allocation_threshold: f64,
-    pub cpu_throttle_enable_burst: bool,
-    pub cpu_throttle_burst_threshold: f64,
-    pub cpu_throttle_keyspace_burst_enabled: String,
-    pub cpu_throttle_enable_runtime_token_management: bool,
-    pub cpu_throttle_runtime_check_interval_us: u64,
-    pub cpu_throttle_additional_allocation_threshold: f64,
-    pub cpu_throttle_per_allocation_us: u64,
-    pub cpu_throttle_enforce_global_limit: bool,
-    pub cpu_throttle_enable_pd_service_limit: bool,
-    pub cpu_throttle_pd_service_limit_fetch_interval: ReadableDuration,
-    pub cpu_throttle_pd_service_limit_request_timeout: ReadableDuration,
-    pub cpu_throttle_pd_service_limit_ttl: ReadableDuration,
-    pub cpu_throttle_pd_service_limit_consecutive_404: u64,
-    pub cpu_throttle_pd_service_limit_update_threshold: f64,
-    pub cpu_throttle_pd_override_config: bool,
+    #[online_config(submodule)]
+    pub cpu_throttle: CpuThrottleSettings,
 }
 
 impl Default for Config {
@@ -94,32 +134,7 @@ impl Default for Config {
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             enable_qps_bytes_limiter: true,
-            cpu_throttle_enabled: false,
-            cpu_throttle_keyspace_cpu_quotas: String::new(),
-            cpu_throttle_estimated_cpu_per_request_us: 1000,
-            cpu_throttle_keyspace_estimated_cpu_per_request_us: String::new(),
-            cpu_throttle_enable_adaptive_estimated_cpu_per_request_us: false,
-            cpu_throttle_refill_interval: ReadableDuration::millis(100),
-            cpu_throttle_enable_dynamic_adjustment: true,
-            cpu_throttle_high_watermark: 0.8,
-            cpu_throttle_low_watermark: 0.5,
-            cpu_throttle_enable_fair_allocation: true,
-            cpu_throttle_fair_allocation_threshold: 0.7,
-            cpu_throttle_enable_burst: true,
-            cpu_throttle_burst_threshold: 0.9,
-            cpu_throttle_keyspace_burst_enabled: String::new(),
-            cpu_throttle_enable_runtime_token_management: true,
-            cpu_throttle_runtime_check_interval_us: 1000,
-            cpu_throttle_additional_allocation_threshold: 0.5,
-            cpu_throttle_per_allocation_us: 2000,
-            cpu_throttle_enforce_global_limit: false,
-            cpu_throttle_enable_pd_service_limit: false,
-            cpu_throttle_pd_service_limit_fetch_interval: ReadableDuration::secs(30),
-            cpu_throttle_pd_service_limit_request_timeout: ReadableDuration::secs(5),
-            cpu_throttle_pd_service_limit_ttl: ReadableDuration::minutes(10),
-            cpu_throttle_pd_service_limit_consecutive_404: 3,
-            cpu_throttle_pd_service_limit_update_threshold: 0.01,
-            cpu_throttle_pd_override_config: true,
+            cpu_throttle: CpuThrottleSettings::default(),
         }
     }
 }
@@ -173,59 +188,59 @@ impl Config {
             return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
         }
         // CPU throttle validation
-        if self.cpu_throttle_enabled {
-            if self.cpu_throttle_refill_interval.0 < Duration::from_millis(1) {
+        if self.cpu_throttle.enabled {
+            if self.cpu_throttle.refill_interval.0 < Duration::from_millis(1) {
                 return Err(
-                    "cpu-throttle-refill-interval cannot be less than 1 milliseconds".into(),
+                    "cpu-throttle.refill-interval cannot be less than 1 milliseconds".into(),
                 );
             }
-            if self.cpu_throttle_high_watermark <= self.cpu_throttle_low_watermark {
+            if self.cpu_throttle.high_watermark <= self.cpu_throttle.low_watermark {
                 return Err(
-                    "cpu-throttle-high-watermark must be greater than cpu-throttle-low-watermark"
+                    "cpu-throttle.high-watermark must be greater than cpu-throttle.low-watermark"
                         .into(),
                 );
             }
-            if self.cpu_throttle_high_watermark > 1.0 || self.cpu_throttle_low_watermark < 0.0 {
+            if self.cpu_throttle.high_watermark > 1.0 || self.cpu_throttle.low_watermark < 0.0 {
                 return Err("cpu-throttle watermarks must be in range [0.0, 1.0]".into());
             }
-            if self.cpu_throttle_fair_allocation_threshold > 1.0
-                || self.cpu_throttle_fair_allocation_threshold < 0.0
+            if self.cpu_throttle.fair_allocation_threshold > 1.0
+                || self.cpu_throttle.fair_allocation_threshold < 0.0
             {
                 return Err(
-                    "cpu-throttle-fair-allocation-threshold must be in range [0.0, 1.0]".into(),
+                    "cpu-throttle.fair-allocation-threshold must be in range [0.0, 1.0]".into(),
                 );
             }
-            if self.cpu_throttle_burst_threshold > 1.0 || self.cpu_throttle_burst_threshold < 0.0 {
-                return Err("cpu-throttle-burst-threshold must be in range [0.0, 1.0]".into());
+            if self.cpu_throttle.burst_threshold > 1.0 || self.cpu_throttle.burst_threshold < 0.0 {
+                return Err("cpu-throttle.burst-threshold must be in range [0.0, 1.0]".into());
             }
-            if self.cpu_throttle_estimated_cpu_per_request_us == 0 {
-                return Err("cpu-throttle-estimated-cpu-per-request-us cannot be 0".into());
+            if self.cpu_throttle.estimated_cpu_per_request_us == 0 {
+                return Err("cpu-throttle.estimated-cpu-per-request-us cannot be 0".into());
             }
-            if self.cpu_throttle_enable_pd_service_limit {
-                if self.cpu_throttle_pd_service_limit_fetch_interval.0 < Duration::from_millis(1) {
+            if self.cpu_throttle.enable_pd_service_limit {
+                if self.cpu_throttle.pd_service_limit_fetch_interval.0 < Duration::from_millis(1) {
                     return Err(
-                        "cpu-throttle-pd-service-limit-fetch-interval cannot be less than 1 milliseconds"
+                        "cpu-throttle.pd-service-limit-fetch-interval cannot be less than 1 milliseconds"
                             .into(),
                     );
                 }
-                if self.cpu_throttle_pd_service_limit_request_timeout.0 < Duration::from_millis(1) {
+                if self.cpu_throttle.pd_service_limit_request_timeout.0 < Duration::from_millis(1) {
                     return Err(
-                        "cpu-throttle-pd-service-limit-request-timeout cannot be less than 1 milliseconds"
+                        "cpu-throttle.pd-service-limit-request-timeout cannot be less than 1 milliseconds"
                             .into(),
                     );
                 }
-                if self.cpu_throttle_pd_service_limit_ttl.0 < Duration::from_millis(1) {
+                if self.cpu_throttle.pd_service_limit_ttl.0 < Duration::from_millis(1) {
                     return Err(
-                        "cpu-throttle-pd-service-limit-ttl cannot be less than 1 milliseconds"
+                        "cpu-throttle.pd-service-limit-ttl cannot be less than 1 milliseconds"
                             .into(),
                     );
                 }
-                if self.cpu_throttle_pd_service_limit_consecutive_404 == 0 {
-                    return Err("cpu-throttle-pd-service-limit-consecutive-404 cannot be 0".into());
+                if self.cpu_throttle.pd_service_limit_consecutive_404 == 0 {
+                    return Err("cpu-throttle.pd-service-limit-consecutive-404 cannot be 0".into());
                 }
-                if !(0.0..=1.0).contains(&self.cpu_throttle_pd_service_limit_update_threshold) {
+                if !(0.0..=1.0).contains(&self.cpu_throttle.pd_service_limit_update_threshold) {
                     return Err(
-                        "cpu-throttle-pd-service-limit-update-threshold must be in range [0.0, 1.0]"
+                        "cpu-throttle.pd-service-limit-update-threshold must be in range [0.0, 1.0]"
                             .into(),
                     );
                 }
@@ -235,46 +250,50 @@ impl Config {
     }
 
     pub fn get_cpu_throttle_enabled(&self) -> bool {
-        self.enabled && self.cpu_throttle_enabled
+        self.enabled && self.cpu_throttle.enabled
     }
 
     pub fn to_cpu_throttle_config(&self) -> crate::CpuThrottleConfig {
         crate::CpuThrottleConfig {
             enabled: self.get_cpu_throttle_enabled(),
-            keyspace_cpu_quotas: self.cpu_throttle_keyspace_cpu_quotas.clone(),
-            estimated_cpu_per_request_us: self.cpu_throttle_estimated_cpu_per_request_us,
+            keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
+            estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
             keyspace_estimated_cpu_per_request_us: self
-                .cpu_throttle_keyspace_estimated_cpu_per_request_us
+                .cpu_throttle
+                .keyspace_estimated_cpu_per_request_us
                 .clone(),
             enable_adaptive_estimated_cpu_per_request_us: self
-                .cpu_throttle_enable_adaptive_estimated_cpu_per_request_us,
+                .cpu_throttle
+                .enable_adaptive_estimated_cpu_per_request_us,
             stats_interval_ms: self.stats_interval.as_millis(),
-            refill_interval_ms: self.cpu_throttle_refill_interval.as_millis(),
-            enable_dynamic_adjustment: self.cpu_throttle_enable_dynamic_adjustment,
-            high_watermark: self.cpu_throttle_high_watermark,
-            low_watermark: self.cpu_throttle_low_watermark,
-            enable_fair_allocation: self.cpu_throttle_enable_fair_allocation,
-            fair_allocation_threshold: self.cpu_throttle_fair_allocation_threshold,
-            enable_burst: self.cpu_throttle_enable_burst,
-            burst_threshold: self.cpu_throttle_burst_threshold,
-            keyspace_burst_enabled: self.cpu_throttle_keyspace_burst_enabled.clone(),
-            enable_runtime_token_management: self.cpu_throttle_enable_runtime_token_management,
-            runtime_check_interval_us: self.cpu_throttle_runtime_check_interval_us,
-            additional_allocation_threshold: self.cpu_throttle_additional_allocation_threshold,
-            per_allocation_us: self.cpu_throttle_per_allocation_us,
+            refill_interval_ms: self.cpu_throttle.refill_interval.as_millis(),
+            enable_dynamic_adjustment: self.cpu_throttle.enable_dynamic_adjustment,
+            high_watermark: self.cpu_throttle.high_watermark,
+            low_watermark: self.cpu_throttle.low_watermark,
+            enable_fair_allocation: self.cpu_throttle.enable_fair_allocation,
+            fair_allocation_threshold: self.cpu_throttle.fair_allocation_threshold,
+            enable_burst: self.cpu_throttle.enable_burst,
+            burst_threshold: self.cpu_throttle.burst_threshold,
+            keyspace_burst_enabled: self.cpu_throttle.keyspace_burst_enabled.clone(),
+            enable_runtime_token_management: self.cpu_throttle.enable_runtime_token_management,
+            runtime_check_interval_us: self.cpu_throttle.runtime_check_interval_us,
+            additional_allocation_threshold: self.cpu_throttle.additional_allocation_threshold,
+            per_allocation_us: self.cpu_throttle.per_allocation_us,
             debug: self.debug,
-            enforce_global_limit: self.cpu_throttle_enforce_global_limit,
-            enable_pd_service_limit: self.cpu_throttle_enable_pd_service_limit,
+            enforce_global_limit: self.cpu_throttle.enforce_global_limit,
+            enable_pd_service_limit: self.cpu_throttle.enable_pd_service_limit,
             pd_service_limit_fetch_interval_ms: self
-                .cpu_throttle_pd_service_limit_fetch_interval
+                .cpu_throttle
+                .pd_service_limit_fetch_interval
                 .as_millis(),
             pd_service_limit_request_timeout_ms: self
-                .cpu_throttle_pd_service_limit_request_timeout
+                .cpu_throttle
+                .pd_service_limit_request_timeout
                 .as_millis(),
-            pd_service_limit_ttl_ms: self.cpu_throttle_pd_service_limit_ttl.as_millis(),
-            pd_service_limit_consecutive_404: self.cpu_throttle_pd_service_limit_consecutive_404,
-            pd_service_limit_update_threshold: self.cpu_throttle_pd_service_limit_update_threshold,
-            pd_override_config: self.cpu_throttle_pd_override_config,
+            pd_service_limit_ttl_ms: self.cpu_throttle.pd_service_limit_ttl.as_millis(),
+            pd_service_limit_consecutive_404: self.cpu_throttle.pd_service_limit_consecutive_404,
+            pd_service_limit_update_threshold: self.cpu_throttle.pd_service_limit_update_threshold,
+            pd_override_config: self.cpu_throttle.pd_override_config,
         }
     }
 }

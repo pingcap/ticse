@@ -1271,117 +1271,122 @@
 
 ## ============ CPU Throttling Configuration ============
 
+[resource-control.cpu-throttle]
 ## Enable or disable CPU throttling feature (requires enabled = true).
-# cpu-throttle-enabled = false
+# enabled = false
 
 ## Global CPU quota in millicores (1000 millicores = 1 CPU core).
 ## 0 means no global limit.
-# cpu-throttle-global-cpu-millicores = 0
+## Optional: when not set, it is derived from cpu cores and max-read-cpu-ratio.
+# global-cpu-millicores = 0
 
 ## Per-keyspace CPU quotas in format "keyspace_id:millicores,..."
 ## Example: "1:1000,2:2000,3:500"
-# cpu-throttle-keyspace-cpu-quotas = ""
+## Suggested for testing only. In production, prefer PD RU-based allocation.
+# keyspace-cpu-quotas = ""
 
 ## Enable periodic fetching of keyspace service_limit from PD.
-# cpu-throttle-enable-pd-service-limit = false
+# enable-pd-service-limit = true
 
 ## PD service_limit fetch interval.
-# cpu-throttle-pd-service-limit-fetch-interval = "30s"
+# pd-service-limit-fetch-interval = "30s"
 
 ## PD service_limit request timeout.
-# cpu-throttle-pd-service-limit-request-timeout = "5s"
+# pd-service-limit-request-timeout = "5s"
 
 ## TTL for handling keyspace 404 responses before removing quota.
-# cpu-throttle-pd-service-limit-ttl = "10m"
+# pd-service-limit-ttl = "10m"
 
 ## Consecutive 404 threshold before removing keyspace quota.
-# cpu-throttle-pd-service-limit-consecutive-404 = 3
+# pd-service-limit-consecutive-404 = 3
 
 ## Update threshold for service_limit changes (0.0 - 1.0).
-# cpu-throttle-pd-service-limit-update-threshold = 0.01
+# pd-service-limit-update-threshold = 0.01
 
 ## Whether PD values override config quotas when enabled.
-# cpu-throttle-pd-override-config = true
+# pd-override-config = true
 
 ## Enforce global CPU limit for keyspace allocations.
 ## When false (default), keyspace quotas are enforced and global bucket is tracking-only.
 ## When true, allocations must succeed in both keyspace and global buckets.
-# cpu-throttle-enforce-global-limit = false
+# enforce-global-limit = false
 
 ## Estimated CPU time per request in microseconds.
 ## Used as initial token allocation for each request.
-# cpu-throttle-estimated-cpu-per-request-us = 1000
+# estimated-cpu-per-request-us = 1000
 
 ## Keyspace-specific estimated CPU time per request in microseconds.
 ## When adaptive estimation is enabled, these values are used as initial estimates.
 ## Format: "keyspace_id:cpu_us,..."
 ## Example: "2:1500,3:5000"
-# cpu-throttle-keyspace-estimated-cpu-per-request-us = ""
+## Suggested for testing only.
+# keyspace-estimated-cpu-per-request-us = ""
 
 ## Enable adaptive adjustment for keyspace estimated CPU per request.
 ## When enabled, estimates are updated from observed CPU usage once per stats-interval.
-# cpu-throttle-enable-adaptive-estimated-cpu-per-request-us = false
+## Recommended to enable.
+# enable-adaptive-estimated-cpu-per-request-us = true
 
 ## Token refill interval in milliseconds.
-# cpu-throttle-refill-interval = "100ms"
+# refill-interval = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
-# cpu-throttle-enable-dynamic-adjustment = true
+# enable-dynamic-adjustment = true
 
 ## High watermark threshold for CPU usage (0.0 - 1.0).
 ## When CPU usage exceeds this, refill rate will be reduced.
-# cpu-throttle-high-watermark = 0.8
+# high-watermark = 0.8
 
 ## Low watermark threshold for CPU usage (0.0 - 1.0).
 ## When CPU usage falls below this, refill rate will be restored.
-# cpu-throttle-low-watermark = 0.5
+# low-watermark = 0.5
 
 ## Enable fair allocation mechanism.
 ## When enabled and global CPU exceeds fair-allocation-threshold,
 ## remaining CPU is allocated proportionally based on keyspace quotas.
-# cpu-throttle-enable-fair-allocation = true
+# enable-fair-allocation = true
 
 ## Fair allocation threshold (0.0 - 1.0).
 ## Fair allocation kicks in when global CPU usage exceeds this.
-# cpu-throttle-fair-allocation-threshold = 0.7
+# fair-allocation-threshold = 0.7
 
 ## Enable burst capability.
 ## When enabled, keyspaces can exceed their quota if global CPU has spare capacity.
-# cpu-throttle-enable-burst = true
+# enable-burst = true
 
 ## Burst threshold (0.0 - 1.0).
 ## Burst is allowed when global CPU usage is below this threshold.
 # Burst allocations from the global bucket are capped to this fraction per refill interval.
-# cpu-throttle-burst-threshold = 0.9
+# burst-threshold = 0.9
 
 ## Keyspace-specific burst enable flags in format "keyspace_id:true/false,..."
 ## Example: "1:true,2:false"
-# cpu-throttle-keyspace-burst-enabled = ""
+# keyspace-burst-enabled = ""
 
 ## ============ Runtime CPU Token Management ============
 
 ## Enable runtime CPU token management.
 ## When enabled, tokens will be dynamically allocated during request execution
 ## to prevent requests from exceeding their CPU budget.
-# cpu-throttle-enable-runtime-token-management = true
+# enable-runtime-token-management = true
 
 ## Runtime check interval in microseconds.
 ## How often to check CPU consumption and allocate additional tokens.
 ## Default: 2000 microseconds (2 milliseconds)
-# cpu-throttle-runtime-check-interval-us = 2000
+# runtime-check-interval-us = 2000
 
 ## Additional allocation threshold (0.0 - 1.0).
 ## Allocate more tokens when used CPU exceeds this fraction of allocated tokens.
 ## Example: if 0.5, allocate more when using 50% of current allocation.
 ## Default: 0.5
-# cpu-throttle-additional-allocation-threshold = 0.5
+# additional-allocation-threshold = 0.5
 
 ## Additional CPU tokens to allocate per allocation in microseconds.
 ## Must satisfy: per-allocation-us >= runtime-check-interval-us * 2
 ## This constraint ensures tokens are allocated faster than they can be consumed,
 ## preventing requests from exceeding their token budget between checks.
 ## Default: 4000 microseconds (4 milliseconds)
-# cpu-throttle-per-allocation-us = 4000
+# per-allocation-us = 4000
 
 [import]
 ## Number of threads to handle RPC requests.
