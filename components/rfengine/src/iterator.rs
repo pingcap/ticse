@@ -1,16 +1,18 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs,
+    fs::{self, File},
     io::{BufReader, Read},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
-use tikv_util::error;
+use tikv_util::{error, warn};
 
 use crate::{
     compact_worker::wal_file_name,
+    load::is_last_wal,
     write_batch::PeerBatch,
     writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
     Error, Result, WriteBatch,
@@ -92,6 +94,53 @@ impl<R: Read> WalIterator<R> {
             });
             f(wb);
         })
+    }
+
+    /// Iterates batches and handles tail corruption by truncating the file.
+    /// Only truncates if corruption occurs in the last WAL file.
+    /// Returns Err if corruption is in a non-last WAL file (unrecoverable).
+    pub(crate) fn iterate_batch_with_recovery<F>(&mut self, wal_dir: &Path, f: F) -> Result<()>
+    where
+        F: FnMut(Bytes, u64),
+    {
+        let result = self.iterate_batch(f);
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(Error::Corruption {
+                msg,
+                offset,
+                data,
+                epoch_id,
+            }) => {
+                if !is_last_wal(wal_dir, self.epoch_id) {
+                    return Err(Error::Corruption {
+                        msg,
+                        offset,
+                        epoch_id,
+                        data,
+                    });
+                }
+
+                warn!(
+                    "wal corrupted at epoch: {}, offset: {}, msg: {}, truncating to offset {}",
+                    self.epoch_id, offset, msg, offset
+                );
+
+                Self::truncate_wal_at(wal_dir, self.epoch_id, offset)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn truncate_wal_at(wal_dir: &Path, epoch_id: u32, offset: u64) -> Result<()> {
+        let file = File::options()
+            .write(true)
+            .open(wal_file_name(wal_dir, epoch_id))?;
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
+        file.sync_all()?;
+        Ok(())
     }
 
     pub(crate) fn check_wal_header(&mut self) -> Result<()> {

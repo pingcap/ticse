@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
+use std::{collections::VecDeque, path::Path, sync::atomic::Ordering};
 
 use tikv_util::{info, warn};
 
@@ -71,11 +71,11 @@ impl RfEngineCore {
                 }
                 Err(Error::Corruption { msg, offset, .. }) => {
                     warn!(
-                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, ignoring data after offset {}",
                         epoch_id, offset, msg, offset
                     );
-                    // If the async wal file is corrupted, just ignored the data after the offset,
-                    // and the remaining data will be recovered from sync wal later.
+                    // If the async wal file is corrupted, just ignore the data after the offset.
+                    // The remaining data will be recovered from sync wal later.
                     async_offset = offset;
                 }
                 Err(e) => return Err(e),
@@ -83,7 +83,7 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id)?;
-        let result = it.iterate_batch(|data, _| {
+        it.iterate_batch_with_recovery(self.wal_dir(), |data, _| {
             sync_batch_idx += 1;
             let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
@@ -104,35 +104,7 @@ impl RfEngineCore {
                     wb: wb.into_vector().into(),
                 });
             }
-        });
-        match result {
-            Ok(_) => {}
-            Err(Error::Corruption {
-                msg, offset, data, ..
-            }) => {
-                if !is_last_wal(self.wal_dir(), epoch_id) {
-                    return Err(Error::Corruption {
-                        msg,
-                        offset,
-                        epoch_id,
-                        data,
-                    });
-                }
-
-                warn!(
-                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id, offset, msg, offset,
-                );
-                // If the write batch data corrupted and it's in the last wal file,
-                // we reset the aligned wal header to EOF.
-                let file = fs::File::options()
-                    .write(true)
-                    .open(wal_file_name(self.wal_dir(), epoch_id))?;
-                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
-                file.sync_all()?;
-            }
-            Err(e) => return Err(e),
-        }
+        })?;
 
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
@@ -249,7 +221,12 @@ pub(crate) fn rlog_files_to_load(
 #[cfg(test)]
 mod tests {
 
-    use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::FileExt,
+        sync::atomic::Ordering,
+        time::Duration,
+    };
 
     use bytes::Buf;
 
