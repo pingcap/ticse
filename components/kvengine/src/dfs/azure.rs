@@ -12,9 +12,10 @@ use std::{
 
 use async_trait::async_trait;
 use azure_core::{
-    Error as AzureError, ExponentialRetryOptions, RetryOptions,
+    ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
+    Request, RetryOptions,
     error::ErrorKind,
-    prelude::{Delimiter, MaxResults, NextMarker, Prefix, Range},
+    prelude::{Delimiter, MaxResults, Prefix, Range},
 };
 use azure_identity::DefaultAzureCredential;
 use azure_storage::{CloudLocation, ConnectionString, EndpointProtocol, StorageCredentials};
@@ -40,6 +41,33 @@ const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true"
 const TAG_DELETED_KEY: &str = "deleted";
 const MAX_DELAY_DURATION: Duration = Duration::from_secs(600);
 const AZURE_CLIENT_ID_ENV: &str = "AZURE_CLIENT_ID";
+const AZURE_START_FROM_QUERY_KEY: &str = "startFrom";
+const AZURE_START_FROM_API_VERSION: &str = "2023-05-03";
+
+#[derive(Clone, Debug)]
+struct AzureListStartFrom(String);
+
+#[derive(Clone, Debug, Default)]
+struct AzureListStartFromPolicy;
+
+#[async_trait]
+impl Policy for AzureListStartFromPolicy {
+    async fn send(
+        &self,
+        ctx: &Context,
+        request: &mut Request,
+        next: &[Arc<dyn Policy>],
+    ) -> PolicyResult {
+        if let Some(start_from) = ctx.get::<AzureListStartFrom>() {
+            request
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair(AZURE_START_FROM_QUERY_KEY, &start_from.0);
+            request.insert_header(azure_core::headers::VERSION, AZURE_START_FROM_API_VERSION);
+        }
+        next[0].send(ctx, request, &next[1..]).await
+    }
+}
 
 #[derive(Clone)]
 pub struct AzureFs {
@@ -121,6 +149,14 @@ impl AzureFsCore {
         )
     }
 
+    fn client_options(retry_options: &RetryOptions) -> ClientOptions {
+        let mut client_options = ClientOptions::default().retry(retry_options.clone());
+        client_options
+            .per_call_policies_mut()
+            .push(Arc::new(AzureListStartFromPolicy));
+        client_options
+    }
+
     fn build_container_client(
         azure: &AzureConfig,
         retry_options: &RetryOptions,
@@ -132,9 +168,10 @@ impl AzureFsCore {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             if connection_string.use_development_storage == Some(true) {
+                let options = Self::client_options(retry_options);
                 return Ok(Arc::new(
                     ClientBuilder::emulator()
-                        .retry(retry_options.clone())
+                        .client_options(options)
                         .container_client(container),
                 ));
             }
@@ -146,8 +183,9 @@ impl AzureFsCore {
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             let cloud_location =
                 Self::cloud_location_from_connection_string(&connection_string, account_name);
+            let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .retry(retry_options.clone())
+                .client_options(options)
                 .container_client(container);
             return Ok(Arc::new(container_client));
         }
@@ -168,8 +206,9 @@ impl AzureFsCore {
                     uri: azure.endpoint.clone(),
                 }
             };
+            let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .retry(retry_options.clone())
+                .client_options(options)
                 .container_client(container);
             return Ok(Arc::new(container_client));
         }
@@ -209,8 +248,9 @@ impl AzureFsCore {
             let credential = DefaultAzureCredential::default();
             let credentials = StorageCredentials::token_credential(Arc::new(credential));
 
+            let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .retry(retry_options.clone())
+                .client_options(options)
                 .container_client(container);
             return Ok(Arc::new(container_client));
         }
@@ -709,20 +749,22 @@ impl Dfs for AzureFs {
         max_keys: Option<u32>,
     ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
         let prefix = format!("{}/{}", self.prefix, prefix.unwrap_or_default());
-        let start_after = format!("{}{}", prefix, start_after);
+        let start_from = build_list_start_from(&prefix, start_after);
         let mut builder = self
             .container_client
             .list_blobs()
             .prefix(Prefix::new(prefix.clone()));
-        if let Some(max_keys) = max_keys {
-            if let Some(max_results) = NonZeroU32::new(max_keys) {
+        if let Some(request_max_keys) = build_list_request_max_keys(max_keys, start_from.is_some())
+        {
+            if let Some(max_results) = NonZeroU32::new(request_max_keys) {
                 builder = builder.max_results(MaxResults::new(max_results));
             }
         }
-        if !start_after.is_empty() {
-            builder = builder.marker(NextMarker::new(start_after.clone()));
+        let mut context = Context::new();
+        if let Some(start_from) = &start_from {
+            context.insert(AzureListStartFrom(start_from.clone()));
         }
-        let mut stream = builder.into_stream();
+        let mut stream = builder.context(context).into_stream();
         let response = match self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
                 stream.next().await.transpose()
@@ -751,11 +793,13 @@ impl Dfs for AzureFs {
             })
             .collect::<Vec<_>>();
 
-        let next_start_after = response.next_marker.as_ref().map(|marker| {
-            let marker = marker.as_str();
-            marker.strip_prefix(&prefix).unwrap_or(marker).to_string()
-        });
-        let has_more = next_start_after.is_some();
+        let (contents, has_more, next_start_after) = finalize_list_result(
+            &prefix,
+            start_from.as_deref(),
+            max_keys,
+            response.next_marker.is_some(),
+            contents,
+        );
         Ok((contents, has_more, next_start_after))
     }
 
@@ -928,6 +972,68 @@ fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -
     }
 }
 
+fn build_list_start_from(prefix: &str, start_after: &str) -> Option<String> {
+    (!start_after.is_empty()).then(|| format!("{}{}", prefix, start_after))
+}
+
+fn build_list_request_max_keys(max_keys: Option<u32>, has_start_after: bool) -> Option<u32> {
+    if !has_start_after {
+        return max_keys;
+    }
+    max_keys.map(|max_keys| {
+        if max_keys == 0 {
+            0
+        } else {
+            max_keys.saturating_add(1)
+        }
+    })
+}
+
+fn build_next_start_after(
+    prefix: &str,
+    has_more: bool,
+    contents: &[ListObjectContent],
+) -> Option<String> {
+    if !has_more {
+        return None;
+    }
+    contents.last().map(|content| {
+        content
+            .key
+            .strip_prefix(prefix)
+            .unwrap_or(&content.key)
+            .to_string()
+    })
+}
+
+fn finalize_list_result(
+    prefix: &str,
+    start_from: Option<&str>,
+    max_keys: Option<u32>,
+    response_has_more: bool,
+    mut contents: Vec<ListObjectContent>,
+) -> (Vec<ListObjectContent>, bool, Option<String>) {
+    if let Some(start_from) = start_from {
+        if contents
+            .first()
+            .is_some_and(|content| content.key == start_from)
+        {
+            contents.remove(0);
+        }
+    }
+
+    let mut has_more = response_has_more;
+    if let Some(max_keys) = max_keys.map(|max_keys| max_keys as usize) {
+        if max_keys > 0 && contents.len() > max_keys {
+            contents.truncate(max_keys);
+            has_more = true;
+        }
+    }
+
+    let next_start_after = build_next_start_after(prefix, has_more, &contents);
+    (contents, has_more, next_start_after)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -936,15 +1042,20 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use engine_traits::{GetObjectOptions, ObjectCache, ObjectCacheWithHook};
+    use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
 
-    use super::DEVELOPMENT_STORAGE_CONNECTION_STRING;
+    use super::{
+        DEVELOPMENT_STORAGE_CONNECTION_STRING, build_list_request_max_keys, build_list_start_from,
+        build_next_start_after, finalize_list_result,
+    };
     use crate::dfs::{
         FileType, Options, StorageClass,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
+
+    const REAL_AZURE_ENV: &str = "TEST_REAL_AZURE";
 
     fn azurite_config() -> Config {
         let mut rng = rand::thread_rng();
@@ -958,6 +1069,193 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_build_list_start_from() {
+        assert_eq!(build_list_start_from("root/prefix/", ""), None);
+        assert_eq!(
+            build_list_start_from("root/prefix/", "obj-001"),
+            Some("root/prefix/obj-001".to_string())
+        );
+    }
+
+    #[test]
+    fn test_build_next_start_after() {
+        let contents = vec![
+            ListObjectContent {
+                key: "root/prefix/obj-001".to_string(),
+                ..Default::default()
+            },
+            ListObjectContent {
+                key: "root/prefix/obj-002".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            build_next_start_after("root/prefix/", true, &contents),
+            Some("obj-002".to_string())
+        );
+        assert_eq!(
+            build_next_start_after("root/prefix/", false, &contents),
+            None
+        );
+        assert_eq!(build_next_start_after("root/prefix/", true, &[]), None);
+    }
+
+    #[test]
+    fn test_build_list_request_max_keys() {
+        assert_eq!(build_list_request_max_keys(None, false), None);
+        assert_eq!(build_list_request_max_keys(Some(3), false), Some(3));
+        assert_eq!(build_list_request_max_keys(Some(3), true), Some(4));
+        assert_eq!(build_list_request_max_keys(Some(0), true), Some(0));
+    }
+
+    #[test]
+    fn test_finalize_list_result_skip_start_after() {
+        let prefix = "root/prefix/";
+        let contents = vec![
+            ListObjectContent {
+                key: "root/prefix/obj-001".to_string(),
+                ..Default::default()
+            },
+            ListObjectContent {
+                key: "root/prefix/obj-002".to_string(),
+                ..Default::default()
+            },
+        ];
+        let (contents, has_more, next_start_after) =
+            finalize_list_result(prefix, Some("root/prefix/obj-001"), Some(1), true, contents);
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0].key, "root/prefix/obj-002");
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+    }
+
+    #[test]
+    fn test_finalize_list_result_trim_to_max_keys() {
+        let prefix = "root/prefix/";
+        let contents = vec![
+            ListObjectContent {
+                key: "root/prefix/obj-001".to_string(),
+                ..Default::default()
+            },
+            ListObjectContent {
+                key: "root/prefix/obj-002".to_string(),
+                ..Default::default()
+            },
+            ListObjectContent {
+                key: "root/prefix/obj-003".to_string(),
+                ..Default::default()
+            },
+        ];
+        let (contents, has_more, next_start_after) =
+            finalize_list_result(prefix, None, Some(2), false, contents);
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[1].key, "root/prefix/obj-002");
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+    }
+
+    #[test]
+    fn test_real_azure_list_api() {
+        test_util::init_log_for_test();
+
+        if std::env::var(REAL_AZURE_ENV).ok().as_deref() != Some("1") {
+            eprintln!(
+                "skip real azure list test; set {}=1 to enable",
+                REAL_AZURE_ENV
+            );
+            return;
+        }
+        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        let mut dfs_config = Config::default();
+        dfs_config.override_from_env();
+
+        let dfs = new_dfs_from_config(dfs_config);
+        let runtime = dfs.get_runtime();
+
+        let mut rng = rand::thread_rng();
+        let list_prefix = format!("list-api-{}/", rng.gen::<u64>());
+        let object_prefix = format!("{}/{}", dfs.get_prefix(), list_prefix);
+        let object_names = ["obj-001", "obj-002", "obj-003"];
+
+        for name in object_names {
+            let relative_key = format!("{}{}", list_prefix, name);
+            let full_key = format!("{}/{}", dfs.get_prefix(), relative_key);
+            runtime
+                .block_on(dfs.put_object(
+                    full_key,
+                    Bytes::from(name.as_bytes().to_vec()),
+                    name.to_string(),
+                ))
+                .unwrap();
+        }
+
+        let (all_contents, has_more, next_start_after) = runtime
+            .block_on(dfs.list("", Some(&list_prefix), None))
+            .unwrap();
+        let mut listed_keys = all_contents
+            .iter()
+            .map(|content| content.key.clone())
+            .collect::<Vec<_>>();
+        listed_keys.sort();
+        assert_eq!(
+            listed_keys,
+            vec![
+                format!("{}obj-001", object_prefix),
+                format!("{}obj-002", object_prefix),
+                format!("{}obj-003", object_prefix),
+            ]
+        );
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        // Existing start_after: should exclude the start key and report the next key.
+        let (from_existing, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001", Some(&list_prefix), Some(1)))
+            .unwrap();
+        assert_eq!(from_existing.len(), 1);
+        assert!(from_existing[0].key.ends_with("obj-002"));
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+
+        // Missing start_after: validates the branch where no first-element filtering is
+        // needed.
+        let (from_missing, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001-zzz", Some(&list_prefix), Some(1)))
+            .unwrap();
+        assert_eq!(from_missing.len(), 1);
+        assert!(from_missing[0].key.ends_with("obj-002"));
+        assert!(has_more);
+        assert_eq!(next_start_after, Some("obj-002".to_string()));
+
+        // max_keys=0: list does not truncate after start_after filtering.
+        let (max_zero, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-001", Some(&list_prefix), Some(0)))
+            .unwrap();
+        assert_eq!(max_zero.len(), 2);
+        assert!(
+            max_zero
+                .iter()
+                .all(|content| !content.key.ends_with("obj-001"))
+        );
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        let (after_last, has_more, next_start_after) = runtime
+            .block_on(dfs.list("obj-003", Some(&list_prefix), None))
+            .unwrap();
+        assert!(after_last.is_empty());
+        assert!(!has_more);
+        assert_eq!(next_start_after, None);
+
+        for name in object_names {
+            let full_key = format!("{}/{list_prefix}{name}", dfs.get_prefix());
+            runtime
+                .block_on(dfs.delete_object(full_key, name.to_string()))
+                .unwrap();
         }
     }
 
