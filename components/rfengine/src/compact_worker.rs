@@ -33,6 +33,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
+    errors::Context as _,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -335,7 +336,7 @@ impl CompactWorker {
 
         fail::fail_point!("rfengine::compact_before_sync_dir");
 
-        let _ = file_system::sync_dir(self.dir.as_path());
+        file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
         self.manifest.handle_compaction(change_set)?;
 
         fail::fail_point!("rfengine::compact_after_manifest_persist");
