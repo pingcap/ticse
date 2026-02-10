@@ -1247,7 +1247,7 @@ impl TxnFilePessimisticActionChecker {
                 let raw_key = self.to_raw_key(key);
                 return Err(match action {
                     DoCheck => ErrorInner::PessimisticLockNotFound {
-                        start_ts: t,
+                        start_ts: self.start_ts,
                         key: raw_key,
                     }
                     .into(),
