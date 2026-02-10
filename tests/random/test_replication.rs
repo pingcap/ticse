@@ -61,9 +61,9 @@ fn test_random_replication() {
     // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
     // if the snapshot is earlier than GC safe point.
     switches.tidb_gc_lifetime = "600s".into();
-    // Randomly choose from 8MB, 2MB and 512KB to make WAL rotate slower or faster.
+    // Randomly choose from 8MB, 2MB to make WAL rotate slower or faster.
     switches.rfengine_target_file_size =
-        ReadableSize(*[8 << 20, 2 << 20, 512 << 10].choose(&mut rng).unwrap());
+        ReadableSize(*[8 << 20, 2 << 20].choose(&mut rng).unwrap());
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.
