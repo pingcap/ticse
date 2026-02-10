@@ -1277,7 +1277,9 @@ impl ReplicationWorker {
                             .or_default()
                             .push(region_id);
                         req_info.resolved_ts = ts;
-                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                    } else if let Some(init_id) =
+                        req_info.state.can_resume_by_safe_target_ts(safe_target_ts)
+                    {
                         resume_reqs.push((*req_key, init_id));
                     }
                 }
