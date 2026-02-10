@@ -253,11 +253,12 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                     ))
                 })?;
                 self.row_value_buf = blob_tbl
-                    .get(
+                    .get_by_ref_async(
                         &blob_ref,
                         &mut self.decryption_buf,
                         self.encryption_key.clone(),
                     )
+                    .await
                     .map_err(|e| Error::Other(e.to_string()))?;
             } else {
                 self.row_value_buf.extend_from_slice(val.get_value());
