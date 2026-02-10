@@ -470,7 +470,7 @@ impl ReplicationService {
     ) -> Result<()> {
         // Downstream TiCDC is not able to solve region/key errors.
         // So just return a retryable error to trigger TiCDC retry.
-        error!("{}: from upstream failed: {:?}", op, err);
+        warn!("{}: from upstream failed: {:?}", op, err);
         match err {
             TikvClientError::RegionError(e) => {
                 let mut region_err = errorpb::Error::default();
