@@ -1395,7 +1395,9 @@ impl<'a> StoreMsgHandler<'a> {
                 let pending_snap = peer_fsm.peer.has_pending_snapshot();
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
-                let peer_id_changed = !region_has_peer(&new_region, peer_fsm.peer_id());
+                let existing_peer_id = peer_fsm.peer_id();
+                drop(peer_fsm);
+                let peer_id_changed = !region_has_peer(&new_region, existing_peer_id);
                 if pending_snap || initialized || pending_remove || peer_id_changed {
                     // We already received the snapshot, the snapshot must be newer than the newly
                     // split one, we should keep the newer peer.
@@ -1404,6 +1406,15 @@ impl<'a> StoreMsgHandler<'a> {
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
                     self.ctx.remove_dependent(region_id, new_region_id);
+                    if peer_id_changed && new_peer_id < existing_peer_id {
+                        // Clear the stale peer created by `preprocess_pending_splits`.
+                        // The scene happens when the split admin request applied after the peer has
+                        // been created by add peer.
+                        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319
+                        info!("{} clear stale peer created by split", tag;
+                            "stale_peer" => new_peer_id, "existing_peer" => existing_peer_id);
+                        self.clear_stale_peer(new_peer_id, &new_region);
+                    }
                     continue;
                 }
             } else if load_last_peer_state(&self.ctx.global.engines.raft, new_peer_id)
@@ -1492,6 +1503,27 @@ impl<'a> StoreMsgHandler<'a> {
             self.register(new_peer);
         }
         fail_point!("after_split", self.ctx.store_id() == 3, |_| {});
+    }
+
+    fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
+        // Clone to pass borrow check.
+        let raft = self.ctx.global.engines.raft.clone();
+        let raft_wb = &mut self.ctx.raft_wb;
+
+        raft_wb.clear_peer(peer_id);
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
+        raft.iterate_peer_states(peer_id, false, |k, _| {
+            raft_wb.set_state_bytes(
+                peer_id,
+                region.id,
+                keyspace_id,
+                k.clone(),
+                bytes::Bytes::new(),
+            );
+            true
+        });
+        write_peer_state(raft_wb, peer_id, region, PeerState::Tombstone, None);
+        raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
