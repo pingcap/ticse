@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, must_wait};
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
@@ -30,6 +30,10 @@ fn test_node_async_fetch() {
     });
     cluster.wait_region_replicated(&[], nodes.len());
     cluster.get_pd_client().disable_default_operator();
+    let node_store_ids: Vec<(u16, u64)> = nodes
+        .iter()
+        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
+        .collect();
 
     let mut client = cluster.new_client();
 
@@ -40,7 +44,34 @@ fn test_node_async_fetch() {
     cluster.stop_node(stopped_node_id);
 
     // Generate more entries while node is down.
-    client.put_kv(2..60, i_to_key, |i| format!("v{i}").into_bytes());
+    let large_value = vec![b'x'; 1024];
+    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
+
+    // Ensure raft logs are already offloaded on the leader before restarting the
+    // lagging peer, so the catch-up path can trigger async fetch.
+    let region = client.get_region_by_key(&[]);
+    let leader_store_id = region.get_leader().get_store_id();
+    let leader_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| (store_id == leader_store_id).then_some(node_id))
+        .unwrap();
+    let leader_peer_id = client.get_peer_id(&[], leader_store_id);
+    must_wait(
+        || {
+            cluster
+                .get_rfengine(leader_node_id)
+                .get_peer_stats(leader_peer_id)
+                .num_logs_offloaded
+                > 0
+        },
+        30,
+        || {
+            format!(
+                "wait for leader offload timeout, leader_node_id={}, leader_peer_id={}",
+                leader_node_id, leader_peer_id
+            )
+        },
+    );
 
     // Set up callback to detect async fetch completion
     let (sender, receiver) = mpsc::channel();
