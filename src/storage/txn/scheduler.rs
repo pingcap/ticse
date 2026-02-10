@@ -1679,9 +1679,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // finishes applying. See the comments in `PeerPessimisticLocks` for how this
         // flag is used.
         //
-        // IMPORTANT: Make sure lock guards do not live across `.await` points. The async write
-        // event stream below is awaited and is spawned into the sched pool, so the whole future
-        // must be `Send`.
+        // IMPORTANT: Make sure lock guards do not live across `.await` points. The
+        // async write event stream below is awaited and is spawned into the
+        // sched pool, so the whole future must be `Send`.
         let mut res = {
             let txn_ext2 = txn_ext.clone();
             let mut pessimistic_locks_guard = txn_ext2
