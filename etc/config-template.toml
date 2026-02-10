@@ -1204,6 +1204,7 @@
 # dry-run = false
 
 ## Enable or disable debug logging.
+## Hot update supported.
 # debug = false
 
 ## Time window size for resource statistics collection.
@@ -1283,6 +1284,7 @@
 ## Per-keyspace CPU quotas in format "keyspace_id:millicores,..."
 ## Example: "1:1000,2:2000,3:500"
 ## Suggested for testing only. In production, prefer PD RU-based allocation.
+## Hot update supported.
 # keyspace-cpu-quotas = ""
 
 ## Enable periodic fetching of keyspace service_limit from PD.
@@ -1309,6 +1311,7 @@
 ## Enforce global CPU limit for keyspace allocations.
 ## When false (default), keyspace quotas are enforced and global bucket is tracking-only.
 ## When true, allocations must succeed in both keyspace and global buckets.
+## Hot update supported.
 # enforce-global-limit = false
 
 ## Estimated CPU time per request in microseconds.
@@ -1331,36 +1334,44 @@
 # refill-interval = "100ms"
 
 ## Enable dynamic refill rate adjustment based on CPU watermarks.
-# enable-dynamic-adjustment = true
+## Hot update supported.
+# enable-dynamic-adjustment = false
 
 ## High watermark threshold for CPU usage (0.0 - 1.0).
 ## When CPU usage exceeds this, refill rate will be reduced.
+## Hot update supported.
 # high-watermark = 0.8
 
 ## Low watermark threshold for CPU usage (0.0 - 1.0).
 ## When CPU usage falls below this, refill rate will be restored.
+## Hot update supported.
 # low-watermark = 0.5
 
 ## Enable fair allocation mechanism.
 ## When enabled and global CPU exceeds fair-allocation-threshold,
 ## remaining CPU is allocated proportionally based on keyspace quotas.
-# enable-fair-allocation = true
+## Hot update supported.
+# enable-fair-allocation = false
 
 ## Fair allocation threshold (0.0 - 1.0).
 ## Fair allocation kicks in when global CPU usage exceeds this.
+## Hot update supported.
 # fair-allocation-threshold = 0.7
 
 ## Enable burst capability.
 ## When enabled, keyspaces can exceed their quota if global CPU has spare capacity.
-# enable-burst = true
+## Hot update supported.
+# enable-burst = false
 
 ## Burst threshold (0.0 - 1.0).
 ## Burst is allowed when global CPU usage is below this threshold.
 # Burst allocations from the global bucket are capped to this fraction per refill interval.
+## Hot update supported.
 # burst-threshold = 0.9
 
 ## Keyspace-specific burst enable flags in format "keyspace_id:true/false,..."
 ## Example: "1:true,2:false"
+## Hot update supported.
 # keyspace-burst-enabled = ""
 
 ## ============ Runtime CPU Token Management ============

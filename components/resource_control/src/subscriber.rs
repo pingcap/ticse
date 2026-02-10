@@ -5,12 +5,13 @@ use std::{
     time::Instant,
 };
 
-use tikv_util::{info, sys::SysQuota};
+use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
     metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
     usage::{KeyspaceInstantUsages, Usages},
-    Config, ReadLimiter, ResourceEvent, Severity, SeverityThreshold, ACTIVE_KEYSPACE_READ_BYTES,
+    Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
+    ACTIVE_KEYSPACE_READ_BYTES,
 };
 
 #[async_trait::async_trait]
@@ -78,6 +79,69 @@ impl ReadSubscriberData {
         if self.config.max_read_wait_time != new_config.max_read_wait_time {
             self.read_limiter
                 .update_max_wait_time(new_config.max_read_wait_time.0);
+        }
+        if let Some(ref manager) = self.cpu_throttle_manager {
+            let old_cpu = &self.config.cpu_throttle;
+            let new_cpu = &new_config.cpu_throttle;
+
+            if self.config.debug != new_config.debug {
+                manager.update_debug(new_config.debug);
+            }
+
+            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
+                let refill_interval_ms = manager.refill_interval_ms();
+                let quotas = CpuThrottleConfig::parse_keyspace_quotas(
+                    &new_cpu.keyspace_cpu_quotas,
+                    refill_interval_ms,
+                );
+                manager.update_config_keyspace_quotas(quotas);
+            }
+
+            if old_cpu.enable_dynamic_adjustment != new_cpu.enable_dynamic_adjustment
+                || old_cpu.high_watermark != new_cpu.high_watermark
+                || old_cpu.low_watermark != new_cpu.low_watermark
+            {
+                manager.update_dynamic_adjustment(
+                    new_cpu.enable_dynamic_adjustment,
+                    new_cpu.high_watermark,
+                    new_cpu.low_watermark,
+                );
+            }
+
+            if old_cpu.enable_fair_allocation != new_cpu.enable_fair_allocation
+                || old_cpu.fair_allocation_threshold != new_cpu.fair_allocation_threshold
+            {
+                manager.update_fair_allocation(
+                    new_cpu.enable_fair_allocation,
+                    new_cpu.fair_allocation_threshold,
+                );
+            }
+
+            if old_cpu.enforce_global_limit != new_cpu.enforce_global_limit {
+                manager.update_enforce_global_limit(new_cpu.enforce_global_limit);
+            }
+
+            if old_cpu.enable_burst != new_cpu.enable_burst
+                || old_cpu.burst_threshold != new_cpu.burst_threshold
+                || old_cpu.keyspace_burst_enabled != new_cpu.keyspace_burst_enabled
+            {
+                let keyspace_burst_enabled = CpuThrottleConfig::parse_keyspace_burst_enabled(
+                    &new_cpu.keyspace_burst_enabled,
+                );
+                manager.update_burst_settings(
+                    new_cpu.enable_burst,
+                    new_cpu.burst_threshold,
+                    keyspace_burst_enabled,
+                );
+            }
+
+            if old_cpu.refill_interval != new_cpu.refill_interval {
+                warn!(
+                    "[CPU throttle] refill-interval change requires restart to take effect";
+                    "old" => ?old_cpu.refill_interval,
+                    "new" => ?new_cpu.refill_interval,
+                );
+            }
         }
         self.config = new_config.clone()
     }

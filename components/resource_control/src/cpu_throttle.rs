@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use tikv_util::info;
 
 use crate::{
@@ -227,14 +227,18 @@ pub struct CpuUsageMonitor {
     pub keyspace_usage_ratios: std::collections::HashMap<u32, f64>,
     /// Last update time
     pub last_update: Instant,
+    /// Last log time for rate limiting
+    pub last_log_time: Instant,
 }
 
 impl Default for CpuUsageMonitor {
     fn default() -> Self {
+        let now = Instant::now();
         CpuUsageMonitor {
             global_usage_ratio: 0.0,
             keyspace_usage_ratios: std::collections::HashMap::new(),
-            last_update: Instant::now(),
+            last_update: now,
+            last_log_time: now,
         }
     }
 }
@@ -392,7 +396,7 @@ pub struct CpuTokenBucket {
     /// Tokens allocated in current refill interval (for burst limiting)
     allocated_in_interval: AtomicU64,
     /// Allocation limit per interval (0 = disabled)
-    interval_allocation_limit: u64,
+    interval_allocation_limit: AtomicU64,
     /// Last interval ID for reset detection
     last_interval_id: AtomicU64,
     /// Creation instant for window ID calculation
@@ -423,7 +427,7 @@ impl CpuTokenBucket {
             last_refill: RwLock::new(Instant::now()),
             enabled: AtomicBool::new(true),
             allocated_in_interval: AtomicU64::new(0),
-            interval_allocation_limit,
+            interval_allocation_limit: AtomicU64::new(interval_allocation_limit),
             last_interval_id: AtomicU64::new(0),
             start_instant: Instant::now(),
         }
@@ -545,7 +549,8 @@ impl CpuTokenBucket {
     /// Self-resetting: detects window change and resets counter if needed.
     /// Uses CAS loop to atomically check-and-add, with retry on window changes.
     pub fn try_allocate_in_interval(&self, amount: u64) -> Option<u64> {
-        if self.interval_allocation_limit == 0 {
+        let interval_limit = self.interval_allocation_limit.load(Ordering::Acquire);
+        if interval_limit == 0 {
             return Some(0); // Limit disabled, return dummy window_id
         }
 
@@ -581,7 +586,7 @@ impl CpuTokenBucket {
             // Inner loop: atomic check-and-add via CAS
             loop {
                 let current = self.allocated_in_interval.load(Ordering::Acquire);
-                if current.saturating_add(amount) > self.interval_allocation_limit {
+                if current.saturating_add(amount) > interval_limit {
                     return None;
                 }
 
@@ -640,7 +645,7 @@ impl CpuTokenBucket {
     /// fails. Validates window_id to prevent underflow if window was reset
     /// between allocation and rollback.
     pub fn release_in_interval(&self, amount: u64, window_id: u64) {
-        if self.interval_allocation_limit == 0 {
+        if self.interval_allocation_limit.load(Ordering::Acquire) == 0 {
             return; // Limit disabled, nothing to rollback
         }
 
@@ -682,6 +687,12 @@ impl CpuTokenBucket {
                 return;
             }
         }
+    }
+
+    /// Update per-interval allocation limit (0 = disabled)
+    pub fn set_interval_allocation_limit(&self, new_limit: u64) {
+        self.interval_allocation_limit
+            .store(new_limit, Ordering::Release);
     }
 
     /// Set refill rate dynamically
@@ -1246,16 +1257,36 @@ pub struct CpuThrottleManager {
     burst_usage_tracker: Arc<BurstUsageTracker>,
     /// Keyspace quotas (keyspace_id -> quota in millicores)
     keyspace_quotas: Arc<DashMap<u32, u64>>,
+    /// Keyspaces configured via config keyspace_cpu_quotas
+    config_keyspaces: DashSet<u32>,
     /// Per-keyspace inflight allocated tokens (microseconds)
     keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
     /// Token refill interval in milliseconds
     refill_interval_ms: u64,
     /// Configuration
     config: Arc<CpuThrottleConfig>,
+    /// Dynamic adjustment enabled flag
+    dynamic_adjustment_enabled: AtomicBool,
+    /// High watermark for dynamic adjustment (f64 bits)
+    high_watermark_bits: AtomicU64,
+    /// Low watermark for dynamic adjustment (f64 bits)
+    low_watermark_bits: AtomicU64,
+    /// Fair allocation enabled flag
+    fair_allocation_enabled: AtomicBool,
+    /// Fair allocation threshold (f64 bits)
+    fair_allocation_threshold_bits: AtomicU64,
+    /// Burst enabled flag
+    burst_enabled: AtomicBool,
+    /// Burst threshold (f64 bits)
+    burst_threshold_bits: AtomicU64,
+    /// Enforce global limit flag
+    enforce_global_limit_enabled: AtomicBool,
+    /// Debug logging enabled flag
+    debug_enabled: AtomicBool,
     /// Keyspace overrides for estimated CPU time per request
     keyspace_estimated_cpu_per_request_us: Arc<std::collections::HashMap<u32, u64>>,
     /// Keyspace-specific burst enable flags
-    keyspace_burst_enabled: Arc<std::collections::HashMap<u32, bool>>,
+    keyspace_burst_enabled: DashMap<u32, bool>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
@@ -1268,6 +1299,8 @@ pub struct CpuThrottleManager {
     last_fair_share_exceeded_log: Arc<RwLock<Instant>>,
     /// Last time "CPU token periodic allocation succeeded" log was printed
     last_periodic_allocation_log: Arc<RwLock<Instant>>,
+    /// Last time global refill rate adjustment log was printed
+    last_global_refill_rate_log: Arc<RwLock<Instant>>,
 }
 
 impl CpuThrottleManager {
@@ -1322,12 +1355,24 @@ impl CpuThrottleManager {
 
         // Initialize keyspace quotas (convert us to millicores for fair allocation)
         let keyspace_quotas = Arc::new(DashMap::new());
+        let config_keyspaces = DashSet::new();
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             // quota_us per interval -> millicores
             let millicores = quota_us / refill_interval_ms;
             keyspace_quotas.insert(*keyspace_id, millicores);
+            config_keyspaces.insert(*keyspace_id);
         }
         let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+        let dynamic_adjustment_enabled = AtomicBool::new(config.enable_dynamic_adjustment);
+        let high_watermark_bits = AtomicU64::new(config.high_watermark.to_bits());
+        let low_watermark_bits = AtomicU64::new(config.low_watermark.to_bits());
+        let fair_allocation_enabled = AtomicBool::new(config.enable_fair_allocation);
+        let fair_allocation_threshold_bits =
+            AtomicU64::new(config.fair_allocation_threshold.to_bits());
+        let burst_enabled = AtomicBool::new(config.enable_burst);
+        let burst_threshold_bits = AtomicU64::new(config.burst_threshold.to_bits());
+        let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
+        let debug_enabled = AtomicBool::new(config.debug);
 
         let keyspace_estimated_cpu_per_request_us_map =
             CpuThrottleConfig::parse_keyspace_estimated_cpu_per_request_us(
@@ -1344,9 +1389,12 @@ impl CpuThrottleManager {
         };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
-        let keyspace_burst_enabled = Arc::new(CpuThrottleConfig::parse_keyspace_burst_enabled(
-            &config.keyspace_burst_enabled,
-        ));
+        let keyspace_burst_enabled = DashMap::new();
+        for (keyspace_id, enabled) in
+            CpuThrottleConfig::parse_keyspace_burst_enabled(&config.keyspace_burst_enabled)
+        {
+            keyspace_burst_enabled.insert(keyspace_id, enabled);
+        }
 
         // Check for quota oversubscription
         let sum_quotas_us: u64 = keyspace_cpu_us.values().sum();
@@ -1398,9 +1446,19 @@ impl CpuThrottleManager {
             cpu_usage_monitor: Arc::new(RwLock::new(CpuUsageMonitor::default())),
             burst_usage_tracker,
             keyspace_quotas,
+            config_keyspaces,
             keyspace_inflight_allocated_us,
             refill_interval_ms,
             config: Arc::new(config),
+            dynamic_adjustment_enabled,
+            high_watermark_bits,
+            low_watermark_bits,
+            fair_allocation_enabled,
+            fair_allocation_threshold_bits,
+            burst_enabled,
+            burst_threshold_bits,
+            enforce_global_limit_enabled,
+            debug_enabled,
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
             adaptive_estimator,
@@ -1409,6 +1467,7 @@ impl CpuThrottleManager {
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
             last_fair_share_exceeded_log: Arc::new(RwLock::new(Instant::now())),
             last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_global_refill_rate_log: Arc::new(RwLock::new(Instant::now())),
         }
     }
 
@@ -1457,7 +1516,7 @@ impl CpuThrottleManager {
     fn is_keyspace_burst_allowed(&self, keyspace_id: u32) -> bool {
         self.keyspace_burst_enabled
             .get(&keyspace_id)
-            .copied()
+            .map(|entry| *entry.value())
             .unwrap_or(true)
     }
 
@@ -1469,7 +1528,7 @@ impl CpuThrottleManager {
     /// # Returns
     /// `true` if burst is allowed, `false` otherwise
     fn can_burst(&self, keyspace_id: u32) -> bool {
-        if !self.config.enable_burst {
+        if !self.burst_enabled.load(Ordering::Acquire) {
             return false;
         }
 
@@ -1480,10 +1539,12 @@ impl CpuThrottleManager {
         let monitor = self.cpu_usage_monitor.read().unwrap();
         let global_ratio = monitor.global_usage_ratio;
 
+        let burst_threshold = f64::from_bits(self.burst_threshold_bits.load(Ordering::Acquire));
+
         // Burst conditions:
         // 1. Global CPU usage < burst_threshold (default 90%)
         // 2. Global bucket has available tokens
-        global_ratio < self.config.burst_threshold && self.global_bucket.available() > 0
+        global_ratio < burst_threshold && self.global_bucket.available() > 0
     }
 
     /// Try to allocate CPU tokens with burst support
@@ -1509,6 +1570,12 @@ impl CpuThrottleManager {
         }
 
         let keyspace_burst_allowed = self.is_keyspace_burst_allowed(keyspace_id);
+        let debug_enabled = self.debug_enabled.load(Ordering::Acquire);
+        let enforce_global_limit = self.enforce_global_limit_enabled.load(Ordering::Acquire);
+        let burst_threshold = f64::from_bits(self.burst_threshold_bits.load(Ordering::Acquire));
+        let fair_allocation_enabled = self.fair_allocation_enabled.load(Ordering::Acquire);
+        let fair_allocation_threshold =
+            f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
 
         // 0. Skip throttle for keyspaces without configured quotas
         if !self.keyspace_quotas.contains_key(&keyspace_id) {
@@ -1546,7 +1613,7 @@ impl CpuThrottleManager {
             if bucket.try_allocate(estimated_cpu_us) {
                 // Normal mode: keyspace allocation succeeded
                 let mut global_tracked_us = 0;
-                if self.config.enforce_global_limit {
+                if enforce_global_limit {
                     if !self.global_bucket.try_allocate(estimated_cpu_us) {
                         // Global exhausted, rollback keyspace allocation
                         bucket.release(estimated_cpu_us);
@@ -1554,7 +1621,7 @@ impl CpuThrottleManager {
                             .with_label_values(&["global_exhausted"])
                             .inc();
 
-                        let should_log = if self.config.debug {
+                        let should_log = if debug_enabled {
                             true
                         } else {
                             let mut last_log = self.last_global_exhausted_log.write().unwrap();
@@ -1602,7 +1669,7 @@ impl CpuThrottleManager {
                     skip_throttle: false,
                     keyspace_burst_allowed,
                     cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-                    config: Some(self.config.clone()),
+                    config: Some(self.build_handle_config()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token: None,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
@@ -1621,7 +1688,7 @@ impl CpuThrottleManager {
                 match reserve_burst_budget(
                     &self.burst_usage_tracker,
                     self.global_bucket.capacity(),
-                    self.config.burst_threshold,
+                    burst_threshold,
                     estimated_cpu_us,
                 ) {
                     Ok(window_id) => burst_budget_window = window_id,
@@ -1663,7 +1730,7 @@ impl CpuThrottleManager {
                         .with_label_values(&["global_exhausted"])
                         .inc();
 
-                    let should_log = if self.config.debug {
+                    let should_log = if debug_enabled {
                         true
                     } else {
                         let mut last_log = self.last_global_exhausted_log.write().unwrap();
@@ -1688,14 +1755,14 @@ impl CpuThrottleManager {
                 }
 
                 // Global allocation succeeded, setup burst with fair allocation check
-                let burst_usage_token = if self.config.enable_fair_allocation {
+                let burst_usage_token = if fair_allocation_enabled {
                     let window_id = self.burst_usage_tracker.current_window_id();
                     let current_burst_us = self
                         .burst_usage_tracker
                         .usage_in_window(keyspace_id, window_id);
                     let enforce_fair_allocation = {
                         let monitor = self.cpu_usage_monitor.read().unwrap();
-                        monitor.global_usage_ratio >= self.config.fair_allocation_threshold
+                        monitor.global_usage_ratio >= fair_allocation_threshold
                     };
 
                     if enforce_fair_allocation {
@@ -1721,7 +1788,7 @@ impl CpuThrottleManager {
                                     .with_label_values(&[&keyspace_id.to_string()])
                                     .inc();
 
-                                let should_log = if self.config.debug {
+                                let should_log = if debug_enabled {
                                     true
                                 } else {
                                     let mut last_log =
@@ -1775,7 +1842,7 @@ impl CpuThrottleManager {
                     .with_label_values(&[&keyspace_id.to_string()])
                     .inc_by(estimated_cpu_us);
 
-                let should_log = if self.config.debug {
+                let should_log = if debug_enabled {
                     true
                 } else {
                     let mut last_log = self.last_burst_activated_log.write().unwrap();
@@ -1808,7 +1875,7 @@ impl CpuThrottleManager {
                     skip_throttle: false,
                     keyspace_burst_allowed,
                     cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-                    config: Some(self.config.clone()),
+                    config: Some(self.build_handle_config()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
@@ -1823,7 +1890,7 @@ impl CpuThrottleManager {
                     .with_label_values(&["keyspace_exhausted"])
                     .inc();
 
-                let should_log = if self.config.debug {
+                let should_log = if debug_enabled {
                     true
                 } else {
                     let mut last_log = self.last_keyspace_exhausted_log.write().unwrap();
@@ -1841,6 +1908,9 @@ impl CpuThrottleManager {
                         "keyspace_id" => keyspace_id,
                         "estimated_cpu_us" => estimated_cpu_us,
                         "keyspace_available" => bucket.available(),
+                        "keyspace_capacity" => bucket.capacity(),
+                        "global_available" => self.global_bucket.available(),
+                        "global_capacity" => self.global_bucket.capacity(),
                         "global_ratio" => self.cpu_usage_monitor.read().unwrap().global_usage_ratio,
                     );
                 }
@@ -1853,7 +1923,7 @@ impl CpuThrottleManager {
                     .with_label_values(&["global_exhausted"])
                     .inc();
 
-                let should_log = if self.config.debug {
+                let should_log = if debug_enabled {
                     true
                 } else {
                     let mut last_log = self.last_global_exhausted_log.write().unwrap();
@@ -1894,7 +1964,7 @@ impl CpuThrottleManager {
                 skip_throttle: false,
                 keyspace_burst_allowed,
                 cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-                config: Some(self.config.clone()),
+                config: Some(self.build_handle_config()),
                 adaptive_estimator: self.adaptive_estimator.clone(),
                 burst_usage_token: None,
                 burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
@@ -1942,11 +2012,21 @@ impl CpuThrottleManager {
         monitor.keyspace_usage_ratios = keyspace_ratios;
         monitor.last_update = Instant::now();
 
-        info!(
-            "[CPU throttle] Manager updated usage";
-            "global_ratio" => global_ratio,
-            "keyspace_count" => monitor.keyspace_usage_ratios.len(),
-        );
+        // Rate limit logging: only log once every 5 seconds
+        const LOG_INTERVAL_SECS: u64 = 5;
+        if monitor
+            .last_update
+            .duration_since(monitor.last_log_time)
+            .as_secs()
+            >= LOG_INTERVAL_SECS
+        {
+            info!(
+                "[CPU throttle] Manager updated usage";
+                "global_ratio" => global_ratio,
+                "keyspace_count" => monitor.keyspace_usage_ratios.len(),
+            );
+            monitor.last_log_time = monitor.last_update;
+        }
     }
 
     /// Update only global CPU usage ratio without clearing keyspace ratios
@@ -1958,27 +2038,38 @@ impl CpuThrottleManager {
         monitor.global_usage_ratio = global_ratio;
         monitor.last_update = Instant::now();
 
-        info!(
-            "[CPU throttle] Manager updated global ratio";
-            "global_ratio" => global_ratio,
-            "keyspace_count" => monitor.keyspace_usage_ratios.len(),
-        );
+        // Rate limit logging: only log once every 5 seconds
+        const LOG_INTERVAL_SECS: u64 = 5;
+        if monitor
+            .last_update
+            .duration_since(monitor.last_log_time)
+            .as_secs()
+            >= LOG_INTERVAL_SECS
+        {
+            info!(
+                "[CPU throttle] Manager updated global ratio";
+                "global_ratio" => global_ratio,
+                "keyspace_count" => monitor.keyspace_usage_ratios.len(),
+            );
+            monitor.last_log_time = monitor.last_update;
+        }
     }
 
     /// Adjust refill rates based on CPU usage (for dynamic adjustment feature)
     pub fn adjust_refill_rates(&self) {
-        if !self.config.enable_dynamic_adjustment {
+        if !self.dynamic_adjustment_enabled.load(Ordering::Acquire) {
             return;
         }
 
+        let high_watermark = f64::from_bits(self.high_watermark_bits.load(Ordering::Acquire));
+        let low_watermark = f64::from_bits(self.low_watermark_bits.load(Ordering::Acquire));
         let monitor = self.cpu_usage_monitor.read().unwrap();
         let global_ratio = monitor.global_usage_ratio;
 
         // Adjust global bucket refill rate
-        if global_ratio > self.config.high_watermark {
+        if global_ratio > high_watermark {
             // High watermark: reduce refill rate
-            let reduction =
-                (global_ratio - self.config.high_watermark) / (1.0 - self.config.high_watermark);
+            let reduction = (global_ratio - high_watermark) / (1.0 - high_watermark);
             let new_rate =
                 (self.global_bucket.base_refill_rate() as f64 * (1.0 - reduction * 0.5)) as u64;
             self.global_bucket.set_refill_rate(new_rate);
@@ -1987,12 +2078,26 @@ impl CpuThrottleManager {
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "decrease"])
                 .inc();
-            info!(
-                "[CPU throttle] Reducing global refill rate";
-                "global_ratio" => global_ratio,
-                "new_rate" => new_rate,
-            );
-        } else if global_ratio < self.config.low_watermark {
+
+            // Rate limit logging: only log once every 5 seconds
+            let should_log = {
+                let mut last_log = self.last_global_refill_rate_log.write().unwrap();
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    *last_log = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_log {
+                info!(
+                    "[CPU throttle] Reducing global refill rate";
+                    "global_ratio" => global_ratio,
+                    "new_rate" => new_rate,
+                );
+            }
+        } else if global_ratio < low_watermark {
             // Low watermark: restore base rate
             self.global_bucket.restore_base_rate();
             CPU_THROTTLE_GLOBAL_REFILL_RATE
@@ -2000,10 +2105,24 @@ impl CpuThrottleManager {
             CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                 .with_label_values(&["global", "increase"])
                 .inc();
-            info!(
-                "[CPU throttle] Restoring global refill rate";
-                "global_ratio" => global_ratio,
-            );
+
+            // Rate limit logging: only log once every 5 seconds
+            let should_log = {
+                let mut last_log = self.last_global_refill_rate_log.write().unwrap();
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    *last_log = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_log {
+                info!(
+                    "[CPU throttle] Restoring global refill rate";
+                    "global_ratio" => global_ratio,
+                );
+            }
         }
 
         let refill_interval_ms = self.refill_interval_ms.max(1);
@@ -2043,10 +2162,10 @@ impl CpuThrottleManager {
 
                     let normalized_ratio = keyspace_ratio / quota_ratio;
 
-                    if normalized_ratio > self.config.high_watermark {
+                    if normalized_ratio > high_watermark {
                         // Keyspace usage exceeds high watermark, reduce refill rate.
-                        let reduction = (normalized_ratio - self.config.high_watermark)
-                            / (1.0 - self.config.high_watermark);
+                        let reduction =
+                            (normalized_ratio - high_watermark) / (1.0 - high_watermark);
                         let new_rate =
                             (bucket.base_refill_rate() as f64 * (1.0 - reduction * 0.5)) as u64;
                         bucket.set_refill_rate(new_rate);
@@ -2056,7 +2175,7 @@ impl CpuThrottleManager {
                         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                             .with_label_values(&["keyspace", "decrease"])
                             .inc();
-                    } else if normalized_ratio < self.config.low_watermark {
+                    } else if normalized_ratio < low_watermark {
                         // Restore base rate when below low watermark.
                         bucket.restore_base_rate();
                         CPU_THROTTLE_KEYSPACE_REFILL_RATE
@@ -2069,6 +2188,87 @@ impl CpuThrottleManager {
                 }
             }
         }
+    }
+
+    /// Update dynamic adjustment settings (hot update for watermarks)
+    pub fn update_dynamic_adjustment(
+        &self,
+        enabled: bool,
+        high_watermark: f64,
+        low_watermark: f64,
+    ) {
+        self.dynamic_adjustment_enabled
+            .store(enabled, Ordering::Release);
+        self.high_watermark_bits
+            .store(high_watermark.to_bits(), Ordering::Release);
+        self.low_watermark_bits
+            .store(low_watermark.to_bits(), Ordering::Release);
+    }
+
+    /// Update fair allocation settings (hot update)
+    pub fn update_fair_allocation(&self, enabled: bool, threshold: f64) {
+        self.fair_allocation_enabled
+            .store(enabled, Ordering::Release);
+        self.fair_allocation_threshold_bits
+            .store(threshold.to_bits(), Ordering::Release);
+    }
+
+    /// Update burst settings (hot update)
+    pub fn update_burst_settings(
+        &self,
+        enabled: bool,
+        threshold: f64,
+        keyspace_burst_enabled: std::collections::HashMap<u32, bool>,
+    ) {
+        self.burst_enabled.store(enabled, Ordering::Release);
+        self.burst_threshold_bits
+            .store(threshold.to_bits(), Ordering::Release);
+        let interval_limit = burst_cap_us(self.global_bucket.capacity(), threshold);
+        self.global_bucket
+            .set_interval_allocation_limit(interval_limit);
+        self.update_keyspace_burst_enabled(keyspace_burst_enabled);
+    }
+
+    /// Update enforce global limit setting (hot update)
+    pub fn update_enforce_global_limit(&self, enabled: bool) {
+        self.enforce_global_limit_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Update debug logging setting (hot update)
+    pub fn update_debug(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::Release);
+    }
+
+    fn update_keyspace_burst_enabled(&self, new_values: std::collections::HashMap<u32, bool>) {
+        let new_keyspaces: std::collections::HashSet<u32> = new_values.keys().copied().collect();
+
+        for (keyspace_id, enabled) in new_values {
+            self.keyspace_burst_enabled.insert(keyspace_id, enabled);
+        }
+
+        let mut to_remove = Vec::new();
+        for entry in self.keyspace_burst_enabled.iter() {
+            let keyspace_id = *entry.key();
+            if !new_keyspaces.contains(&keyspace_id) {
+                to_remove.push(keyspace_id);
+            }
+        }
+        for keyspace_id in to_remove {
+            self.keyspace_burst_enabled.remove(&keyspace_id);
+        }
+    }
+
+    fn build_handle_config(&self) -> Arc<CpuThrottleConfig> {
+        let mut config = (*self.config).clone();
+        config.enable_fair_allocation = self.fair_allocation_enabled.load(Ordering::Acquire);
+        config.fair_allocation_threshold =
+            f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
+        config.enable_burst = self.burst_enabled.load(Ordering::Acquire);
+        config.burst_threshold = f64::from_bits(self.burst_threshold_bits.load(Ordering::Acquire));
+        config.enforce_global_limit = self.enforce_global_limit_enabled.load(Ordering::Acquire);
+        config.debug = self.debug_enabled.load(Ordering::Acquire);
+        Arc::new(config)
     }
 
     /// Perform refill on all buckets
@@ -2137,7 +2337,7 @@ impl CpuThrottleManager {
 
         if sum_quotas_us > global_cap_us {
             let oversubscription_ratio = sum_quotas_us as f64 / global_cap_us as f64;
-            if self.config.enforce_global_limit {
+            if self.enforce_global_limit_enabled.load(Ordering::Acquire) {
                 tikv_util::warn!(
                     "[CPU throttle] Quota update: sum exceeds global (global limit enforced)";
                     "keyspace_id" => keyspace_id,
@@ -2169,6 +2369,29 @@ impl CpuThrottleManager {
             .with_label_values(&[&keyspace_id_str])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
         update_keyspace_inflight_metrics(keyspace_id, inflight_us, quota_us);
+    }
+
+    /// Update config-managed keyspace quotas (hot update)
+    pub fn update_config_keyspace_quotas(&self, new_quotas: std::collections::HashMap<u32, u64>) {
+        let new_keyspaces: std::collections::HashSet<u32> = new_quotas.keys().copied().collect();
+        let mut to_remove = Vec::new();
+
+        for entry in self.config_keyspaces.iter() {
+            let keyspace_id = *entry.key();
+            if !new_keyspaces.contains(&keyspace_id) {
+                to_remove.push(keyspace_id);
+            }
+        }
+
+        for keyspace_id in to_remove {
+            self.config_keyspaces.remove(&keyspace_id);
+            self.remove_keyspace(keyspace_id);
+        }
+
+        for (keyspace_id, quota_us) in new_quotas {
+            self.update_keyspace_quota(keyspace_id, quota_us);
+            self.config_keyspaces.insert(keyspace_id);
+        }
     }
 
     /// Remove keyspace bucket
