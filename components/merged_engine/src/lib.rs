@@ -2294,7 +2294,7 @@ fn fetch_raft_entries_to_region_progress(
     region_progress: &mut RegionProgress,
 ) -> Result<()> {
     let mut entry_buf = Vec::with_capacity((high_idx - low_idx) as usize);
-    box_try!(raft.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
+    box_try!(raft.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf, None)
         .map_err(|err| {
             let stats = raft.get_peer_stats(peer_id);
             let truncated_state = rfstore::store::load_raft_truncated_state(raft, peer_id);

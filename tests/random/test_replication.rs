@@ -324,7 +324,7 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
-        "debug".into(),
+        switches.rep_log_level.clone(),
     );
 
     // Start workload.
