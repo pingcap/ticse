@@ -2,6 +2,7 @@
 
 use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 
+use batch_system::Config as BatchSystemConfig;
 use collections::{HashMap, HashSet};
 use encryption::{EncryptionConfig, FileConfig, MasterKeyConfig};
 use engine_rocks::{
@@ -14,10 +15,8 @@ use engine_rocks::{
 use file_system::{IoPriority, IoRateLimitMode};
 use kvproto::encryptionpb::EncryptionMethod;
 use pd_client::Config as PdConfig;
-use raftstore::{
-    coprocessor::{Config as CopConfig, ConsistencyCheckMethod},
-    store::{Config as RaftstoreConfig, config::BatchSystemConfig},
-};
+use raftstore::coprocessor::{Config as CopConfig, ConsistencyCheckMethod};
+use rfstore::store::config::Config as RaftstoreConfig;
 use security::SecurityConfig;
 use slog::Level;
 use tikv::{
@@ -267,7 +266,8 @@ fn test_serde_custom_tikv_config() {
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
-        skip_store_size_metrics_threshold: ReadableSize::mb(50),
+        skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+        ..Default::default()
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {

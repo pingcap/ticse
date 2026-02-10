@@ -539,6 +539,8 @@ pub fn configure_for_snapshot<T: Simulator>(cluster: &mut Cluster<T>) {
 
 pub fn configure_for_merge<T: Simulator>(cluster: &mut Cluster<T>) {
     // Avoid log compaction which will prevent merge.
+    cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
+    cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(90);
     cluster.cfg.raft_store.raft_log_gc_threshold = 1000;
     cluster.cfg.raft_store.raft_log_gc_count_limit = Some(1000);
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));

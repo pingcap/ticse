@@ -2,6 +2,7 @@
 
 use std::{cmp::min, time::Duration};
 
+use batch_system::Config as BatchSystemConfig;
 use lazy_static::lazy_static;
 use online_config::OnlineConfig;
 use prometheus::register_gauge_vec;
@@ -26,24 +27,6 @@ lazy_static! {
         &["name"]
     )
     .unwrap();
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct BatchSystemConfig {
-    pub pool_size: usize,
-    #[online_config(skip)]
-    pub low_priority_pool_size: usize,
-}
-
-impl Default for BatchSystemConfig {
-    fn default() -> BatchSystemConfig {
-        BatchSystemConfig {
-            pool_size: 1,
-            low_priority_pool_size: 1,
-        }
-    }
 }
 
 with_prefix!(prefix_apply "apply-");
@@ -358,13 +341,6 @@ pub struct Config {
 
     /// The maximum batch size for raft worker.
     pub raft_worker_max_batch_size: ReadableSize,
-
-    /// The minimum duration for IO worker to write data.
-    /// This is used to avoid too frequent writes to avoid write amplification.
-    pub io_worker_min_write_duration: ReadableDuration,
-    /// When the storage size of a whole keyspace is smaller than this value,
-    /// skip reporting.
-    pub skip_store_size_metrics_threshold: ReadableSize,
 }
 
 impl Default for Config {
@@ -441,6 +417,7 @@ impl Default for Config {
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 4).max(1),
                 low_priority_pool_size: (num_cpus / 4).max(1),
+                ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
             store_io_pool_size: 0,
@@ -492,8 +469,6 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             raft_worker_max_batch_size: ReadableSize::mb(1),
-            io_worker_min_write_duration: ReadableDuration::millis(1),
-            skip_store_size_metrics_threshold: ReadableSize::mb(50),
         }
     }
 }
