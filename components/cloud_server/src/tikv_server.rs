@@ -276,9 +276,7 @@ impl TikvServer {
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let rfstore_conf =
-            rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &config.raft_store);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -733,13 +731,12 @@ impl TikvServer {
             .raft_store
             .validate(
                 self.config.coprocessor.region_split_size,
+                self.config.coprocessor.region_split_keys,
                 self.config.coprocessor.enable_region_bucket,
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raftstore_conf =
-            rfstore::store::Config::from_old(&self.config.raft_store, &self.config.coprocessor);
-        let raft_store = Arc::new(VersionTrack::new(raftstore_conf));
+        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
