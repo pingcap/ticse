@@ -417,12 +417,32 @@
 - The store heartbeat is also periodically sent to keep the merged store alive.
 
 ## Read RPCs (kv_get / kv_scan)
-- The gRPC `Tikv` service reads from merged_engine snapshots.
-- It verifies region epoch using merged_engine shard metadata.
-- It prepends keyspace prefixes for internal reads and strips them for replies.
-- It does not resolve locks; callers must tolerate stale or locked data.
-- This is a deliberate simplification because replication_worker is not a full
-  transactional read path.
+- The gRPC `Tikv` service proxies `kv_get`/`kv_scan` to upstream TiKV using
+  `tikv-client` snapshot reads (API V2 no-prefix mode).
+- It validates `context.region_id` and `context.region_epoch.version` against
+  merged region metadata (via `RegionInfoAccessor`) and returns `RegionNotFound`
+  or `EpochNotMatch` on mismatch.
+- It derives `keyspace_id` from the region's `start_key` (from
+  `RegionInfoAccessor`), because `kv_get`/`kv_scan` request keys do **not**
+  include keyspace prefixes.
+- It generates upstream keys/ranges with keyspace prefixes and strips keyspace
+  prefixes for reply keys.
+- For `kv_scan`, an empty `end_key` means "scan to the validated region end"
+  (not "scan to the keyspace end") to preserve region-scoped semantics.
+- **Consistency caveat:** these read RPCs query upstream state at the requested
+  `version`. They are not tied to merged_engine materialization progress or the
+  CDC resolved-ts flow. Callers must not assume the results are consistent with
+  the CDC event stream unless they ensure the read ts is not ahead of the
+  worker's replication progress.
+- Lock handling is delegated to `tikv-client` snapshot reads (which may resolve
+  locks and retry internally). If the client fails to resolve locks, the error
+  is translated into a retryable `KeyError` instead of being returned in
+  structured form.
+- For TiCDC compatibility, upstream errors are mapped into retry-oriented
+  responses:
+  - Upstream region errors are converted into `region_error` (message-only).
+  - Upstream key/lock errors are converted into `KeyError.retryable`
+    (string-only).
 
 ## Backpressure and resource control
 - CDC channels are memory-quotad to prevent unbounded buffering.

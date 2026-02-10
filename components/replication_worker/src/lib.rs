@@ -19,6 +19,7 @@ mod worker;
 
 use std::{
     collections::{HashMap, HashMap as StdHashMap},
+    result::Result as StdResult,
     sync::Arc,
 };
 
@@ -32,17 +33,15 @@ pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
+use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, table::SnapVersion};
 use kvproto::{
-    cdcpb,
-    cdcpb::{ChangeDataEvent, ChangeDataRequest},
+    cdcpb::{self, ChangeDataEvent, ChangeDataRequest},
     cdcpb_grpc::ChangeData,
-    errorpb::EpochNotMatch,
+    errorpb::{self, EpochNotMatch},
     kvrpcpb::{
-        GetRequest, GetResponse, ScanLockRequest, ScanLockResponse, ScanRequest, ScanResponse,
+        self, GetRequest, GetResponse, ScanLockRequest, ScanLockResponse, ScanRequest, ScanResponse,
     },
-    metapb,
-    metapb::{NodeState, RegionEpoch},
+    metapb::{self, NodeState, RegionEpoch},
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
@@ -50,15 +49,17 @@ use merged_engine::MergedEngineConfig;
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
+use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 pub use scheduler::*;
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
 use tikv_client::{
-    Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
-    backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
+    Error as TikvClientError, Timestamp as TxnTimestamp, TimestampExt as _,
+    TransactionClient as TxnClient, TransactionOptions, backoff::OPTIMISTIC_BACKOFF,
+    transaction::ProtoLockInfo as TxnLockInfo,
 };
-use tikv_util::{box_err, box_try, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{box_err, box_try, codec, config::ReadableDuration, debug, error, info, warn};
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::ReplicationWorker;
@@ -323,6 +324,7 @@ pub enum Deregister {
 #[derive(Clone)]
 struct ReplicationService {
     kv: kvengine::Engine,
+    region_info_accessor: RegionInfoAccessor,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
@@ -330,9 +332,35 @@ struct ReplicationService {
     enable_resolve_lock: bool,
 }
 
+trait KvReadResponse {
+    fn set_region_error_pb(&mut self, err: errorpb::Error);
+    fn set_key_error_pb(&mut self, err: kvrpcpb::KeyError);
+}
+
+impl KvReadResponse for GetResponse {
+    fn set_region_error_pb(&mut self, err: errorpb::Error) {
+        self.set_region_error(err);
+    }
+
+    fn set_key_error_pb(&mut self, err: kvrpcpb::KeyError) {
+        self.set_error(err);
+    }
+}
+
+impl KvReadResponse for ScanResponse {
+    fn set_region_error_pb(&mut self, err: errorpb::Error) {
+        self.set_region_error(err);
+    }
+
+    fn set_key_error_pb(&mut self, err: kvrpcpb::KeyError) {
+        self.set_error(err);
+    }
+}
+
 impl ReplicationService {
     pub fn new(
         kv: kvengine::Engine,
+        region_info_accessor: RegionInfoAccessor,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
@@ -363,6 +391,7 @@ impl ReplicationService {
         );
         Ok(Self {
             kv,
+            region_info_accessor,
             scheduler,
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
@@ -371,31 +400,227 @@ impl ReplicationService {
         })
     }
 
-    fn prepend_keyspace_prefix(shard: &Shard, req_key: &[u8]) -> Option<Bytes> {
+    fn validate_region_ctx(
+        region_info_accessor: &RegionInfoAccessor,
+        ctx: &kvrpcpb::Context,
+    ) -> StdResult<raftstore::RegionInfo, errorpb::Error> {
+        let region_id = ctx.get_region_id();
+        let Some(info) = region_info_accessor.find_region_by_id(region_id) else {
+            let mut region_err = errorpb::Error::default();
+            region_err.mut_region_not_found().set_region_id(region_id);
+            return Err(region_err);
+        };
+        if info.region.get_region_epoch().get_version() != ctx.get_region_epoch().get_version() {
+            let mut region_err = errorpb::Error::default();
+            let mut epoch_not_match = EpochNotMatch::default();
+            epoch_not_match
+                .mut_current_regions()
+                .push(info.region.clone());
+            region_err.set_epoch_not_match(epoch_not_match);
+            return Err(region_err);
+        }
+        Ok(info)
+    }
+
+    fn get_region_keyspace_id(region: &metapb::Region) -> u32 {
+        ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default()
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Result<Vec<u8>> {
+        if encoded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slice = encoded;
+        Ok(box_try!(codec::bytes::decode_bytes(&mut slice, false)))
+    }
+
+    fn append_keyspace_for_txn_key(keyspace_id: u32, key: &[u8]) -> Vec<u8> {
+        let mut encoded = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        encoded.extend_from_slice(key);
+        encoded
+    }
+
+    fn append_keyspace_for_txn_key_opt(keyspace_id: u32, req_key: &[u8]) -> Option<Bytes> {
         if req_key.is_empty() {
             None
         } else {
-            let mut outer_req_key = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id);
-            outer_req_key.extend_from_slice(req_key);
-            Some(outer_req_key.into())
+            Some(Self::append_keyspace_for_txn_key(keyspace_id, req_key).into())
         }
+    }
+
+    fn trim_keyspace_prefix(keyspace_id: u32, key: Vec<u8>) -> Result<Vec<u8>> {
+        let prefix_len = crate::util::keyspace_prefix_len(keyspace_id);
+        if prefix_len == 0 {
+            return Ok(key);
+        }
+        if key.len() < prefix_len {
+            return Err(box_err!(
+                "key too short for keyspace prefix: {} < {}",
+                key.len(),
+                prefix_len
+            ));
+        }
+        Ok(key[prefix_len..].to_vec())
+    }
+
+    fn handle_upstream_kv_error(
+        resp: &mut impl KvReadResponse,
+        op: &'static str,
+        err: TikvClientError,
+    ) -> Result<()> {
+        // Downstream TiCDC is not able to solve region/key errors.
+        // So just return a retryable error to trigger TiCDC retry.
+        warn!("{}: from upstream failed: {:?}", op, err);
+        match err {
+            TikvClientError::RegionError(e) => {
+                let mut region_err = errorpb::Error::default();
+                region_err.set_message(format!("{:?}", e));
+                resp.set_region_error_pb(region_err);
+                Ok(())
+            }
+            TikvClientError::KeyError(e) => {
+                let mut key_err = kvrpcpb::KeyError::default();
+                key_err.set_retryable(format!("{:?}", e));
+                resp.set_key_error_pb(key_err);
+                Ok(())
+            }
+            e @ TikvClientError::ResolveLockError(_) => {
+                let mut key_err = kvrpcpb::KeyError::default();
+                key_err.set_retryable(format!("{:?}", e));
+                resp.set_key_error_pb(key_err);
+                Ok(())
+            }
+            err => Err(box_err!("{} from upstream failed: {:?}", op, err)),
+        }
+    }
+
+    async fn kv_get_impl(
+        region_info_accessor: RegionInfoAccessor,
+        txn_client: Arc<TxnClient>,
+        req: GetRequest,
+    ) -> Result<GetResponse> {
+        let region_id = req.get_context().get_region_id();
+        tikv_util::set_current_region(region_id);
+
+        let mut resp = GetResponse::default();
+        if req.get_key().is_empty() {
+            return Err(box_err!("kv_get: empty key"));
+        }
+
+        let keyspace_id = match Self::validate_region_ctx(&region_info_accessor, req.get_context())
+        {
+            Ok(info) => Self::get_region_keyspace_id(&info.region),
+            Err(region_err) => {
+                resp.set_region_error(region_err);
+                return Ok(resp);
+            }
+        };
+        let appended_key = Self::append_keyspace_for_txn_key(keyspace_id, req.get_key());
+        let ts = TxnTimestamp::from_version(req.get_version());
+        let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
+
+        match snapshot.get(appended_key).await {
+            Ok(Some(value)) => resp.set_value(value),
+            Ok(None) => resp.set_not_found(true),
+            Err(err) => {
+                Self::handle_upstream_kv_error(&mut resp, "kv_get", err)?;
+            }
+        }
+        Ok(resp)
+    }
+
+    async fn kv_scan_impl(
+        region_info_accessor: RegionInfoAccessor,
+        txn_client: Arc<TxnClient>,
+        req: ScanRequest,
+    ) -> Result<ScanResponse> {
+        const MAX_CAPACITY: u32 = 65536;
+        let region_id = req.get_context().get_region_id();
+        tikv_util::set_current_region(region_id);
+
+        let mut resp = ScanResponse::default();
+        let (keyspace_id, region_end_key) =
+            match Self::validate_region_ctx(&region_info_accessor, req.get_context()) {
+                Ok(info) => (
+                    Self::get_region_keyspace_id(&info.region),
+                    Self::decode_encoded_key(info.region.get_end_key())?,
+                ),
+                Err(region_err) => {
+                    resp.set_region_error(region_err);
+                    return Ok(resp);
+                }
+            };
+        let appended_start = Self::append_keyspace_for_txn_key(keyspace_id, req.get_start_key());
+        // Keep kv_scan region-scoped: for empty `end_key`, use the region end key.
+        let appended_end = if req.get_end_key().is_empty() {
+            region_end_key
+        } else {
+            Self::append_keyspace_for_txn_key(keyspace_id, req.get_end_key())
+        };
+        let ts = TxnTimestamp::from_version(req.get_version());
+        let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
+
+        let mut kv_pairs = Vec::with_capacity(req.get_limit().min(MAX_CAPACITY) as usize);
+        if req.get_key_only() {
+            let keys = match snapshot
+                .scan_keys(appended_start..appended_end, req.get_limit())
+                .await
+            {
+                Ok(keys) => keys,
+                Err(err) => {
+                    Self::handle_upstream_kv_error(&mut resp, "kv_scan", err)?;
+                    return Ok(resp);
+                }
+            };
+            for key in keys {
+                let key: Vec<u8> = key.into();
+                let trimmed_key = Self::trim_keyspace_prefix(keyspace_id, key)?;
+
+                let mut kv_pair = kvrpcpb::KvPair::default();
+                kv_pair.set_key(trimmed_key);
+                kv_pairs.push(kv_pair);
+            }
+        } else {
+            let pairs = match snapshot
+                .scan(appended_start..appended_end, req.get_limit())
+                .await
+            {
+                Ok(pairs) => pairs,
+                Err(err) => {
+                    Self::handle_upstream_kv_error(&mut resp, "kv_scan", err)?;
+                    return Ok(resp);
+                }
+            };
+            for pair in pairs {
+                let (key, value): (tikv_client::Key, tikv_client::Value) = pair.into();
+                let key: Vec<u8> = key.into();
+                let trimmed_key = Self::trim_keyspace_prefix(keyspace_id, key)?;
+
+                let mut kv_pair = kvrpcpb::KvPair::default();
+                kv_pair.set_key(trimmed_key);
+                kv_pair.set_value(value);
+                kv_pairs.push(kv_pair);
+            }
+        }
+        resp.set_pairs(kv_pairs.into());
+        Ok(resp)
     }
 
     fn get_shard(
         kv: &kvengine::Engine,
-        ctx: &kvproto::kvrpcpb::Context,
-    ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
+        ctx: &kvrpcpb::Context,
+    ) -> std::result::Result<Arc<Shard>, errorpb::Error> {
         let region_id = ctx.get_region_id();
         let shard = match kv.get_shard(region_id) {
             Some(shard) => shard,
             None => {
-                let mut region_err = kvproto::errorpb::Error::default();
+                let mut region_err = errorpb::Error::default();
                 region_err.mut_region_not_found().set_region_id(region_id);
                 return Err(region_err);
             }
         };
         if shard.ver != ctx.get_region_epoch().get_version() {
-            let mut region_err = kvproto::errorpb::Error::default();
+            let mut region_err = errorpb::Error::default();
             let mut epoch_not_match = EpochNotMatch::default();
 
             let mut current_region = metapb::Region::default();
@@ -441,9 +666,10 @@ impl ReplicationService {
         };
         let tag = shard.tag();
         let keyspace_id = shard.keyspace_id;
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
+        let outer_start_key =
+            Self::append_keyspace_for_txn_key_opt(keyspace_id, req.get_start_key())
+                .unwrap_or_else(|| shard.outer_start.clone());
+        let outer_end_key = Self::append_keyspace_for_txn_key_opt(keyspace_id, req.get_end_key())
             .unwrap_or_else(|| shard.outer_end.clone());
         let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
@@ -513,7 +739,7 @@ impl ReplicationService {
         outer_end_key: Bytes,
         max_version: TimeStamp,
         limit: usize,
-    ) -> Result<Vec<kvproto::kvrpcpb::LockInfo>> {
+    ) -> Result<Vec<kvrpcpb::LockInfo>> {
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(outer_start_key, outer_end_key);
         let mut locks = Vec::new();
@@ -688,61 +914,25 @@ impl Tikv for ReplicationService {
             );
             return;
         }
-        let mut resp = ScanResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
-            .unwrap_or_else(|| shard.outer_end.clone());
-        let read_ts = Some(req.get_version());
-        let snap_access = shard.new_snap_access();
-        let task = async move {
-            tikv_util::set_current_region(region_id);
-            // TODO: handle locks.
-            let mut iter = snap_access
-                .new_iterator_async(WRITE_CF, false, false, read_ts, false)
-                .await;
-            iter.set_range_async(outer_start_key, outer_end_key).await;
-            let mut kv_pairs = vec![];
-            let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
-            while iter.valid() {
-                if kv_pairs.len() == req.get_limit() as usize {
-                    break;
-                }
-                let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
-                let key = iter.key();
-                // trim keyspace prefix.
-                kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
-                let val = iter.val();
-                if val.is_empty() {
-                    iter.next_async().await;
-                    continue;
-                }
-                kv_pair.set_value(val.to_vec());
-                kv_pairs.push(kv_pair);
-                iter.next_async().await;
-            }
-            resp.set_pairs(kv_pairs.into());
-            resp
-        };
+        let tag = ShardTag::from_pb_ctx(req.get_context());
+        debug!("{} kv_scan", tag; "req" => ?req);
+        let task = Self::kv_scan_impl(
+            self.region_info_accessor.clone(),
+            self.txn_client.clone(),
+            req,
+        );
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {
             match resp.await {
-                Ok(resp) => sink.success(resp).await,
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    error!("{} kv_scan failed", tag; "error" => ?err);
+                    let mut resp = ScanResponse::default();
+                    let mut region_err = errorpb::Error::default();
+                    region_err.set_message(format!("{}", err));
+                    resp.set_region_error(region_err);
+                    sink.success(resp).await
+                }
                 Err(err) if err.is_panic() => {
                     panic!("kv_scan panic");
                 }
@@ -762,41 +952,25 @@ impl Tikv for ReplicationService {
     }
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
-        let mut resp = GetResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
-        let snap_access = shard.new_snap_access();
-        let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
-        let task = async move {
-            tikv_util::set_current_region(region_id);
-            // TODO: handle locks.
-            let item = snap_access
-                .get_async(WRITE_CF, &key, req.get_version())
-                .await;
-            if !item.get_value().is_empty() {
-                resp.set_value(item.get_value().to_vec());
-            } else {
-                resp.set_not_found(true);
-            }
-            resp
-        };
+        let tag = ShardTag::from_pb_ctx(req.get_context());
+        debug!("{} kv_get", tag; "req" => ?req);
+        let task = Self::kv_get_impl(
+            self.region_info_accessor.clone(),
+            self.txn_client.clone(),
+            req,
+        );
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {
             match resp.await {
-                Ok(resp) => sink.success(resp).await,
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    error!("{} kv_get failed", tag; "error" => ?err);
+                    let mut resp = GetResponse::default();
+                    let mut region_err = errorpb::Error::default();
+                    region_err.set_message(format!("{}", err));
+                    resp.set_region_error(region_err);
+                    sink.success(resp).await
+                }
                 Err(err) if err.is_panic() => {
                     panic!("kv_get panic");
                 }
@@ -847,7 +1021,7 @@ impl Tikv for ReplicationService {
                 Ok(Err(err)) => {
                     error!("{} kv_scan_lock failed", tag; "error" => ?err);
                     let mut resp = ScanLockResponse::default();
-                    let mut region_err = kvproto::errorpb::Error::default();
+                    let mut region_err = errorpb::Error::default();
                     region_err.set_message(format!("{}", err));
                     resp.set_region_error(region_err);
                     sink.success(resp).await
@@ -898,7 +1072,7 @@ pub async fn bootstrap(
     Ok(())
 }
 
-fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
+fn convert_lock_info(mut lock: kvrpcpb::LockInfo) -> TxnLockInfo {
     TxnLockInfo {
         primary_lock: lock.take_primary_lock(),
         lock_version: lock.get_lock_version(),
@@ -912,5 +1086,45 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_append_keyspace_for_txn_key() {
+        let key = b"t123".to_vec();
+        assert_eq!(
+            ReplicationService::append_keyspace_for_txn_key(0, &key),
+            key
+        );
+
+        let keyspace_id = 1;
+        let mut expected = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        expected.extend_from_slice(&key);
+        assert_eq!(
+            ReplicationService::append_keyspace_for_txn_key(keyspace_id, &key),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix() {
+        let keyspace_id = 1;
+        let mut encoded = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        encoded.extend_from_slice(b"t123");
+        assert_eq!(
+            ReplicationService::trim_keyspace_prefix(keyspace_id, encoded).unwrap(),
+            b"t123".to_vec()
+        );
+
+        ReplicationService::trim_keyspace_prefix(keyspace_id, b"t12".to_vec()).unwrap_err();
+
+        assert_eq!(
+            ReplicationService::trim_keyspace_prefix(0, b"t123".to_vec()).unwrap(),
+            b"t123".to_vec()
+        );
     }
 }
