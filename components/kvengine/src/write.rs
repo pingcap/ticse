@@ -4,6 +4,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BytesMut};
+use cloud_encryption::current_data_key_from_encryption_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -290,6 +291,36 @@ impl Engine {
 
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
+                }
+                ENCRYPTION_META_KEY => {
+                    if v.is_empty() {
+                        // NOTE: In the normal raft ChangeSet flow, empty encryption meta should
+                        // be rejected at preprocess stage
+                        warn!(
+                            "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
+                            shard.tag()
+                        );
+                        continue;
+                    } else {
+                        match current_data_key_from_encryption_meta_bytes(
+                            self.encryption_key_manager.clone(),
+                            v.chunk(),
+                        ) {
+                            Ok(key) => {
+                                shard.set_encryption_key(Some(key.clone()));
+                                self.encryption_key_manager
+                                    .register_current_key_for_shard(shard.id, key);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "{} kvengine::write: failed to update encryption key from encryption meta",
+                                    shard.tag();
+                                    "err" => ?e,
+                                );
+                            }
+                        }
+                    }
+                    shard.properties.set(k.as_str(), v.chunk());
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
