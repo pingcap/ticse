@@ -501,8 +501,11 @@ pub struct InPlaceCompactionCtx {
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
     columnar_table_ids: Vec<i64>,
+    #[serde(default)]
     fts_tasks: Vec<FtsInplaceTask>,
+    #[serde(default)]
     fts_packed_build_opts: PackedFileBuilderOptions,
+    #[serde(default)]
     fts_dedicated_build_opts: DedicatedFileBuilderOptions,
     spec: InPlaceCompaction,
 }
@@ -7539,5 +7542,43 @@ mod tests {
                 "target_level": 0
             }} }} }}"#
         );
+    }
+
+    #[test]
+    fn test_inplace_compaction_ctx_fts_fields_serde_backward_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let inplace_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("InPlaceWithColumnar"))
+            .and_then(|v| v.as_object_mut())
+            .expect("InPlaceWithColumnar JSON object");
+
+        // Simulate an older request payload by dropping newly-added fields.
+        assert!(inplace_obj.contains_key("fts_tasks"));
+        assert!(inplace_obj.contains_key("fts_packed_build_opts"));
+        assert!(inplace_obj.contains_key("fts_dedicated_build_opts"));
+        inplace_obj.remove("fts_tasks");
+        inplace_obj.remove("fts_packed_build_opts");
+        inplace_obj.remove("fts_dedicated_build_opts");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::InPlaceWithColumnar(ctx) => {
+                assert!(ctx.fts_tasks.is_empty());
+                assert_eq!(
+                    ctx.fts_packed_build_opts,
+                    PackedFileBuilderOptions::default()
+                );
+                assert_eq!(
+                    ctx.fts_dedicated_build_opts,
+                    DedicatedFileBuilderOptions::default()
+                );
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
     }
 }
