@@ -34,8 +34,13 @@ This makes replication_worker memory usage proportional to total regions in the 
 - **CDC register requires shard to exist**
   - `components/replication_worker/src/worker.rs`: `ReplicationWorker::handle_register` uses `kv.get_shard(region_id)` and returns a CDC `region_not_found` error event if missing.
 
-- **`kv_get` / `kv_scan` currently require local shard**
-  - `components/replication_worker/src/lib.rs`: `ReplicationService::{kv_get, kv_scan}` reads from local kvengine snapshots via `kv.get_shard_with_ver(...)`.
+- **Region reporting is decoupled from loaded shards**
+  - `components/replication_worker/src/worker.rs`: `report_regions_loop` / `collect_report_regions` iterate regions via `RegionInfoAccessor::seek_region`, not `kv.get_keyspace_shards(...)`.
+  - `components/merged_engine/src/lib.rs`: `MergedEngine::get_region_info_accessor`
+
+- **`kv_get` / `kv_scan` do not require local shards**
+  - `components/replication_worker/src/lib.rs`: `ReplicationService::{kv_get_impl, kv_scan_impl}` proxy reads to upstream via `txn_client.snapshot(...)`.
+  - `tests/cloud_engine/cdc/kv_get_scan.rs`: integration coverage for proxy reads and keyspace-prefix trimming.
   - `kv_scan_lock` is intentionally unchanged in this design (see below).
 
 ## Goals
@@ -68,7 +73,7 @@ Merged_engine uses rfengine’s dependency tracking (`RfEngine::has_dependents`)
 - Block truncation for regions that still have dependents (`truncate_region_raft_log`).
 - Delay-destroy tombstone regions until dependents are removed (startup destroy and normal destroy).
 
-Today, dependencies are established during shard-meta iteration (recover handler) and/or when regions are recovered, before tombstone destroy proceeds.
+Today, dependencies are established during shard-meta iteration (recover handler) and during preprocessing of topology-change logs (e.g. split), before truncation/destroy proceeds.
 
 Lazy loading must not break this dependency setup, otherwise parent logs may be truncated too early and later on-demand recovery can fail.
 
@@ -77,6 +82,7 @@ Relevant code:
 - `components/merged_engine/src/lib.rs`: `truncate_region_raft_log` (checks `raft.has_dependents`)
 - `components/merged_engine/src/lib.rs`: `destroy_regions_on_startup` / `destroy_regions`
 - `components/rfstore/src/store/recover.rs`: `RecoverHandler::iterate` (adds `rf_engine.add_dependent(parent, child)`)
+- `components/rfstore/src/store/peer.rs`: `PreprocessRef::preprocess_pending_splits` (calls `ctx.raft.add_dependent(parent, child)`)
 
 ## Proposed design: load shards on CDC register
 
@@ -87,8 +93,6 @@ Relevant code:
    - **Do not load all shards on keyspace add.**
    - **Do not auto-load all shards on merged_engine startup.**
    - **Load per-region shard on-demand when TiCDC registers that region.**
-3. Decouple region reporting from “loaded shards” so TiCDC can still locate regions even when nothing is loaded yet.
-4. Proxy `kv_get` / `kv_scan` to upstream using `ReplicationService::txn_client` so these RPCs no longer require local shards.
 
 ### Flow overview (ASCII)
 
@@ -99,7 +103,7 @@ POST /cdc/keyspace
   -> handle_add_keyspace
      -> prepare metas (all regions in keyspace)
      -> load_shards(keyspace)      [loads ALL shards]
-     -> start report_regions_loop  [kv-based listing]
+     -> start report_regions_loop  [RegionInfoAccessor-based listing]
 ```
 
 Proposed (lazy mode):
@@ -107,7 +111,7 @@ Proposed (lazy mode):
 ```
 POST /cdc/keyspace
   -> start keyspace service + persist states
-  -> start report_regions_loop  [raft/merged_engine based listing]
+  -> start report_regions_loop  [RegionInfoAccessor-based listing]
 
 TiCDC Register(region X)
   -> if shard loaded: proceed
@@ -177,36 +181,37 @@ Why required:
 
 ### 3) Region reporting loop: decouple from loaded shards
 
-Update `components/replication_worker/src/worker.rs` `report_regions_loop`:
+This is already implemented via `RegionInfoAccessor`, so region reporting no longer depends on loaded kvengine shards.
 
-Note: the loop is started both on keyspace add (`ReplicationWorker::handle_load_keyspace_shards`) and on restart for persisted keyspaces (`ReplicationWorker::new`).
+Code locations:
 
-Current implementation is kv-based:
+- `components/replication_worker/src/worker.rs`: `report_regions_loop` / `collect_report_regions`
+- `components/merged_engine/src/lib.rs`: `MergedEngine::get_region_info_accessor`
+- `components/raftstore/src/coprocessor/region_info_accessor.rs`: `RegionInfoAccessor::{seek_region, find_region_by_id}`
 
-- `kv.get_keyspace_shards(keyspace_id)` only contains loaded shards.
-- In lazy mode, this would often be empty and the loop would exit, preventing TiCDC from locating regions.
+How it works:
 
-Proposed:
+- `merged_engine` maintains a `RegionInfoAccessor` (backed by an in-memory range index) and updates it on region changes (`Create`/`Update`/`Destroy`) during `MergedEngine::sync_region` and `MergedEngine::destroy_regions`.
+- The per-keyspace reporting task computes the keyspace's encoded key range:
+  - `ApiV2::get_keyspace_range_by_id(keyspace_id)` (raw)
+  - `tikv_util::codec::bytes::encode_bytes(...)` (encoded; matches region key encoding in merged_engine)
+- Each report cycle scans regions in `[keyspace_start, keyspace_end)` using:
+  - `RegionInfoAccessor::seek_region(from, callback)` and collects up to a fixed batch size.
+  - Filters:
+    - skip uninitialized regions (`raftstore::store::util::is_region_initialized`)
+    - trim keyspace prefix and verify `keyspace_id` (`trim_keyspace_prefix_for_encoded_range`)
+    - stop when `region.start_key >= keyspace_end`
+- Heartbeats are then sent to rep-pd for each collected region.
 
-- Drive reporting from rfengine metadata (no dependence on loaded shards and no need to access merged_engine internals from the async task):
-  - Enumerate region IDs for the keyspace by scanning `raft.get_region_peer_map()` and checking each region’s persisted shard meta:
-    - `rfstore::store::load_engine_meta(&raft, merged_store_id, peer_id)` returns `ShardMeta` whose `range.keyspace_id` identifies the keyspace.
-    - (In merged_engine `peer_id == region_id`; use the `peer_id` from the peer map to avoid assuming this in helpers.)
-  - For each region ID, load region local state from rfengine:
-    - `rfstore::store::load_last_peer_state(&raft, region_id)`
-    - Skip `peer_is_skippable(...)` as today (see `components/merged_engine/src/lib.rs`: `peer_is_skippable`).
-  - Trim keyspace prefixes as today (`trim_keyspace_prefix`).
+Edge conditions:
+
+- If no regions are found, the loop sleeps and retries; keyspace removal aborts the `JoinHandle` (`Keyspace::destroy`).
+- The implementation explicitly checks that the pagination key advances; otherwise it warns and breaks the scan to avoid an infinite loop.
 
 Performance note:
 
-- This approach is an O(all regions) scan per report interval **per keyspace loop**.
-- If the number of keyspaces is large, consider a follow-up optimization:
-  - Maintain a lightweight keyspace -> region_id index in merged_engine (updated as regions are created/destroyed), or
-  - Consolidate reporting into a single worker-driven loop that scans once per interval and dispatches heartbeats to each keyspace PD client.
-
-Loop termination:
-
-- Keyspace removal already aborts the per-keyspace report-loop `JoinHandle` (`Keyspace::destroy`), so the loop should treat “no regions found” as “nothing to report” (sleep and retry) rather than as a removal signal.
+- `RegionInfoAccessor` range scans avoid an O(all-regions) full scan; the dominant cost is still the per-region heartbeat RPCs.
+- `seek_region` requires a `'static` callback, so the current collector uses a shared buffer (`Arc<Mutex<...>>`). This is off the hot path (report interval is typically seconds+) and is acceptable.
 
 ### 4) Shard load primitive: load a single region shard from raft metadata
 
@@ -242,6 +247,7 @@ Reliability note: make kvengine load error-propagating (required)
   - Every per-shard worker must report success/failure back to the caller.
   - The outer `load_shards` must not wait on “missing tokens” if a worker panics.
   - The caller (replication_worker) must be able to turn a load failure into a retryable CDC error instead of hanging.
+- `kvengine::Engine::prepare_shards` has a similar risk profile (spawns background threads and uses `unwrap()` on `recv()` results; see `components/kvengine/src/engine.rs`: `Engine::prepare_shards`). For lazy load to be production-safe, it should also become fully error-propagating and never panic on background failures.
 
 ### 5) CDC register: load before using shard (no immediate `server_is_busy`)
 
@@ -350,47 +356,31 @@ Load attempt details:
 
 ### 7) Tikv `kv_get` / `kv_scan`: proxy to upstream using `txn_client`
 
-Update `components/replication_worker/src/lib.rs` (`ReplicationService`) so `kv_get` / `kv_scan` no longer require local shards.
+This is already implemented and does not require local kvengine shards.
 
-Key points:
+Code locations:
 
-- Use the already-initialized `ReplicationService::txn_client` (a `tikv_client::TransactionClient`).
-- Use `req.get_version()` as the snapshot timestamp (`TxnTimestamp::from_version(req.get_version())`), and create a snapshot via `txn_client.snapshot(..., TransactionOptions::new_pessimistic())` (see `components/cloud_worker/src/schema_manager.rs` for the pattern).
-- Use `req.get_context().get_keyspace_id()` to derive the API v2 keyspace prefix for transactional keys:
-  - `ApiV2::get_keyspace_prefix_by_id(keyspace_id)` (empty for default keyspace).
-  - For requests, prepend the prefix to `key` / `start_key` / `end_key`.
-  - For `kv_scan` responses, trim the prefix from returned keys.
+- `components/replication_worker/src/lib.rs`: `ReplicationService::{kv_get_impl, kv_scan_impl, validate_region_ctx, handle_upstream_kv_error}`
+- `tests/cloud_engine/cdc/kv_get_scan.rs`: integration coverage (proxy reads, keyspace-prefix trimming, and empty `end_key` behavior)
 
-Implementation sketch:
+Implementation details:
 
-- Keep eager mode behavior unchanged by default for risk control; enable proxy reads when `replication_worker.lazy_load_shards = true` (or as a fallback only when the local shard is missing).
+- Both RPCs validate region existence/epoch via `RegionInfoAccessor::find_region_by_id` (`validate_region_ctx`).
+  - This avoids any dependence on `kv.get_shard(...)` for these reads.
+- Keyspace handling:
+  - Derive `keyspace_id` from the *region* start key (`ApiV2::get_u32_keyspace_id_by_key(region.start_key)`).
+  - Prepend `ApiV2::get_keyspace_prefix_by_id(keyspace_id)` to request keys.
+  - Trim the prefix from returned keys to match downstream expectations.
 - `kv_get`:
-  - Validate epoch using rfengine region metadata (no local shard required).
-  - `snapshot.get(outer_key).await` and fill `GetResponse` (`not_found` vs `value`).
+  - Reject empty keys.
+  - Reads from upstream snapshot `snapshot.get(...)` at `TxnTimestamp::from_version(req.version)`.
 - `kv_scan`:
-  - Validate epoch using rfengine region metadata (no local shard required).
-  - If `start_key`/`end_key` are empty, use region boundaries from rfengine:
-    - `rfstore::store::load_last_peer_state(&raft, region_id)` returns `RegionLocalState` whose region keys are encoded; decode via `tikv_util::codec::bytes::decode_bytes(...)` to raw keys.
-    - Use the decoded raw keys (with keyspace prefix) as scan bounds.
-  - Otherwise, scan `[prefix + start_key, prefix + end_key)`.
-  - Use `snapshot.scan(range, limit).await` and copy results into `ScanResponse`, trimming the keyspace prefix for returned keys to match existing behavior.
-
-Implementation note:
-
-- `ReplicationService` currently only holds `kv` and `txn_client`. The proxy path needs rfengine access for region epoch/range checks:
-  - Add `raft: RfEngine` to `ReplicationService`.
-  - Pass it from `ReplicationWorker::new` when constructing the gRPC services (`merged_engine.get_raft()`).
-
-Error mapping:
-
-- If upstream returns `tikv_client::Error::RegionError(e)`: set `resp.region_error = e`.
-- If upstream returns `tikv_client::Error::KeyError(e)`: set `resp.error = e` (for `GetResponse`) or `resp.error = e` (for `ScanResponse` if applicable).
-- For other upstream errors: return a `region_error.message` describing the failure.
-
-Behavioral note:
-
-- In lazy mode, this changes `kv_get` / `kv_scan` from “read from local merged snapshot” to “read from upstream at ts”.
-- This removes the need to load local shards solely for these RPCs and avoids coupling them to kvengine memory usage.
+  - Reject `reverse` scans (unsupported).
+  - Keep the scan region-scoped: when `end_key` is empty, use the region end key (decoded from encoded bytes) as the end bound so the scan cannot cross regions.
+  - Uses `scan_keys` when `key_only=true`, otherwise `scan`, and caps pre-allocation to bound memory (`MAX_CAPACITY`).
+- Error handling is intentionally “retry-first”:
+  - `RegionError`, `KeyError`, and `ResolveLockError` from upstream are mapped into retryable errors (via `region_error.message` or `key_error.retryable`) because downstream TiCDC cannot reliably handle these errors locally.
+  - Other errors are surfaced as a retryable `region_error.message`.
 
 ### 8) `kv_scan_lock` is unchanged
 
@@ -486,7 +476,10 @@ Add metrics:
     - Force shard-load to be slow (e.g., by throttling DFS mock or injecting delay in load path).
     - Assert register does not receive immediate `server_is_busy`, and initialization continues after load.
   - **Proxy read test**
-    - Verify `kv_get` / `kv_scan` returns correct upstream data without requiring local shard load.
+    - Already covered by `tests/cloud_engine/cdc/kv_get_scan.rs`:
+      - `kv_get` / `kv_scan` proxy reads from upstream without requiring local shard load.
+      - keyspace-prefix trimming in responses.
+      - empty `end_key` is treated as "scan to this region's end" (region-scoped; does not cross regions).
   - **Merge target not loaded test**
     - Subscribe source region, keep target unloaded.
     - Perform merge and verify the post-sync delegate liveness check sends `region_not_found` for the source, so TiCDC re-registers for the new topology without relying on `AppliedAdmin(commit_merge)` from the unloaded target.
