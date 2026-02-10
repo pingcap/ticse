@@ -9833,6 +9833,7 @@ dependencies = [
  "api_version",
  "arrow",
  "async-trait",
+ "batch-system",
  "bincode",
  "byteorder",
  "bytes",

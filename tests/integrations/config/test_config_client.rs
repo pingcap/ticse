@@ -86,8 +86,8 @@ fn test_dispatch_change() {
 
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
     cfg.validate().unwrap();
-    let cfg_controller = ConfigController::new(cfg);
     let raftstore_cfg = TikvConfig::compatible_adjust_to_raftstore(&cfg.raft_store);
+    let cfg_controller = ConfigController::new(cfg);
     let mut cfg = cfg_controller.get_current();
     let mgr = CfgManager(Arc::new(Mutex::new(raftstore_cfg.clone())));
     cfg_controller.register(Module::Raftstore, Box::new(mgr.clone()));

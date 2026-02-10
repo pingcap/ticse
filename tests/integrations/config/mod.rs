@@ -225,10 +225,12 @@ fn test_serde_custom_tikv_config() {
         store_batch_system: BatchSystemConfig {
             pool_size: 5,
             low_priority_pool_size: 6,
+            ..Default::default()
         },
         apply_batch_system: BatchSystemConfig {
             pool_size: 4,
             low_priority_pool_size: 3,
+            ..Default::default()
         },
         store_io_pool_size: 5,
         store_io_notify_capacity: 123456,

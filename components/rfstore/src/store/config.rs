@@ -34,6 +34,7 @@ with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct Config {
     // =====================================================================
     // Deprecated configs (for compatibility with Raftstore)
@@ -42,14 +43,11 @@ pub struct Config {
     // They may be ignored or have no effect in next-gen implementations.
     // =====================================================================
     // Interval to compact unnecessary raft log.
-    #[online_config(skip)]
     pub raft_log_compact_sync_interval: ReadableDuration,
     // A threshold to gc stale raft log, must >= 1.
-    #[online_config(skip)]
     pub raft_log_gc_threshold: u64,
     // Deprecated in next-gen.
     // When entry count exceed this value, gc will be forced trigger.
-    #[online_config(skip)]
     pub raft_log_gc_count_limit: Option<u64>,
     // Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
     // GC them after ticks `raft_log_reserve_max_ticks` times.
@@ -57,10 +55,8 @@ pub struct Config {
     #[online_config(hidden)]
     pub raft_log_reserve_max_ticks: usize,
     // Old logs in Raft engine needs to be purged peridically.
-    #[online_config(skip)]
     pub raft_engine_purge_interval: ReadableDuration,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
-    #[online_config(skip)]
     pub raft_entry_cache_life_time: ReadableDuration,
     // Deprecated! The configuration has no effect.
     // They are preserved for compatibility check.
@@ -71,20 +67,16 @@ pub struct Config {
     pub raft_reject_transfer_leader_duration: ReadableDuration,
     /// When size change of region exceed the diff since last check, it
     /// will be checked again whether it should be split.
-    #[online_config(skip)]
     pub region_split_check_diff: Option<ReadableSize>,
     /// Interval (ms) to check whether start compaction for a region.
-    #[online_config(skip)]
     pub region_compact_check_interval: ReadableDuration,
     /// Number of regions for each time checking.
-    #[online_config(skip)]
     pub region_compact_check_step: u64,
     /// Minimum number of tombstones to trigger manual compaction.
-    #[online_config(skip)]
     pub region_compact_min_tombstones: u64,
     /// Minimum percentage of tombstones to trigger manual compaction.
-    #[online_config(skip)]
     /// Should between 1 and 100.
+    #[online_config(hidden)]
     pub region_compact_tombstones_percent: u64,
     // used to periodically check whether schedule pending applies in region runner
     #[doc(hidden)]

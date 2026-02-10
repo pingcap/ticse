@@ -241,6 +241,7 @@ members = [
     "cmd/tikv-worker",
     "components/api_version",
     "components/backup",
+    "components/batch-system",
     "components/builtin_dfs",
     "components/case_macros",
     "components/cdc",
