@@ -1682,87 +1682,104 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let (version, term) = (ctx.get_region_epoch().get_version(), ctx.get_term());
+
         // Mutations on the lock CF should overwrite the memory locks.
         // We only set a deleted flag here, and the lock will be finally removed when it
         // finishes applying. See the comments in `PeerPessimisticLocks` for how this
         // flag is used.
-        let txn_ext2 = txn_ext.clone();
-        let mut pessimistic_locks_guard = txn_ext2
-            .as_ref()
-            .map(|txn_ext| txn_ext.pessimistic_locks.write());
-        let removed_pessimistic_locks = match pessimistic_locks_guard.as_mut() {
-            Some(locks)
-                // If there is a leader or region change, removing the locks is unnecessary.
-                if locks.term == term && locks.version == version && !locks.is_empty() =>
-            {
-                to_be_write
-                    .modifies
-                    .iter()
-                    .filter_map(|write| match write {
-                        Modify::Put(cf, key, ..) | Modify::Delete(cf, key) if *cf == CF_LOCK => {
-                            locks.get_mut(key).map(|(_, deleted)| {
-                                *deleted = true;
-                                key.to_owned()
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            }
-            _ => vec![],
-        };
-        // Keep the read lock guard of the pessimistic lock table until the request is
-        // sent to the raftstore.
         //
-        // If some in-memory pessimistic locks need to be proposed, we will propose
-        // another TransferLeader command. Then, we can guarentee even if the proposed
-        // locks don't include the locks deleted here, the response message of the
-        // transfer leader command must be later than this write command because this
-        // write command has been sent to the raftstore. Then, we don't need to worry
-        // this request will fail due to the voluntary leader transfer.
-        let downgraded_guard = pessimistic_locks_guard.and_then(|guard| {
-            (!removed_pessimistic_locks.is_empty()).then(|| RwLockWriteGuard::downgrade(guard))
-        });
-        let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
-        let on_applied = Box::new(move |res: &mut kv::Result<()>| {
-            drop(backup_ts_checked);
-            if res.is_ok() && !removed_pessimistic_locks.is_empty() {
-                // Removing pessimistic locks when it succeeds to apply. This should be done in
-                // the apply thread, to make sure it happens before other admin commands are
-                // executed.
-                if let Some(mut pessimistic_locks) = txn_ext
-                    .as_ref()
-                    .map(|txn_ext| txn_ext.pessimistic_locks.write())
+        // IMPORTANT: Make sure lock guards do not live across `.await` points. The
+        // async write event stream below is awaited and is spawned into the
+        // sched pool, so the whole future must be `Send`.
+        let mut res = {
+            let txn_ext2 = txn_ext.clone();
+            let mut pessimistic_locks_guard = txn_ext2
+                .as_ref()
+                .map(|txn_ext| txn_ext.pessimistic_locks.write());
+
+            let removed_pessimistic_locks = match pessimistic_locks_guard.as_mut() {
+                Some(locks)
+                    // If there is a leader or region change, removing the locks is unnecessary.
+                    if locks.term == term && locks.version == version && !locks.is_empty() =>
                 {
-                    // If epoch version or term does not match, region or leader change has
-                    // happened, so we needn't remove the key.
-                    if pessimistic_locks.term == term && pessimistic_locks.version == version {
-                        for key in removed_pessimistic_locks {
-                            pessimistic_locks.remove(&key);
+                    to_be_write
+                        .modifies
+                        .iter()
+                        .filter_map(|write| match write {
+                            Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
+                                if *cf == CF_LOCK =>
+                            {
+                                locks.get_mut(key).map(|(_, deleted)| {
+                                    *deleted = true;
+                                    key.to_owned()
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                }
+                _ => vec![],
+            };
+
+            // Keep the read lock guard of the pessimistic lock table until the request is
+            // sent to the raftstore.
+            //
+            // If some in-memory pessimistic locks need to be proposed, we will propose
+            // another TransferLeader command. Then, we can guarantee even if the proposed
+            // locks don't include the locks deleted here, the response message of the
+            // transfer leader command must be later than this write command because this
+            // write command has been sent to the raftstore. Then, we don't need to worry
+            // this request will fail due to the voluntary leader transfer.
+            let has_removed_pessimistic_locks = !removed_pessimistic_locks.is_empty();
+            let downgraded_guard = pessimistic_locks_guard.and_then(|guard| {
+                has_removed_pessimistic_locks.then(|| RwLockWriteGuard::downgrade(guard))
+            });
+
+            let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
+            let on_applied = Box::new(move |res: &mut kv::Result<()>| {
+                drop(backup_ts_checked);
+                if res.is_ok() && has_removed_pessimistic_locks {
+                    // Removing pessimistic locks when it succeeds to apply. This should be done
+                    // in the apply thread, to make sure it happens before other admin commands
+                    // are executed.
+                    if let Some(mut pessimistic_locks) = txn_ext
+                        .as_ref()
+                        .map(|txn_ext| txn_ext.pessimistic_locks.write())
+                    {
+                        // If epoch version or term does not match, region or leader change has
+                        // happened, so we needn't remove the key.
+                        if pessimistic_locks.term == term && pessimistic_locks.version == version {
+                            for key in removed_pessimistic_locks {
+                                pessimistic_locks.remove(&key);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        let mut res = unsafe {
-            with_tls_engine(|e: &mut E| {
-                tikv_util::set_current_region(region_id);
-                // Probe hook for old_value testing (always compiled for test package)
-                if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-                    tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[]);
-                }
-
-                e.async_write(
-                    &ctx,
-                    to_be_write,
-                    subscribed,
-                    Some(on_applied),
-                    Some(tracker),
-                )
-            })
+            let new_res = unsafe {
+                with_tls_engine(|e: &mut E| {
+                    tikv_util::set_current_region(region_id);
+                    // Probe hook for old_value testing (always compiled for test package)
+                    if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tikv_kv::populate_old_values_probe_cache(
+                            &to_be_write.extra.old_values,
+                            &[],
+                        );
+                    }
+                    e.async_write(
+                        &ctx,
+                        to_be_write,
+                        subscribed,
+                        Some(on_applied),
+                        Some(tracker),
+                    )
+                })
+            };
+            drop(downgraded_guard);
+            new_res
         };
-        drop(downgraded_guard);
 
         while let Some(ev) = res.next().await {
             match ev {
