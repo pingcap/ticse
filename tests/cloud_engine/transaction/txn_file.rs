@@ -1052,7 +1052,10 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 fn test_txn_file_abnormal_pessimistic() {
     test_util::init_log_for_test();
 
-    let cases = vec![10];
+    let cases = vec![
+        (10, TxnWriteMethod::Normal),
+        (10, TxnWriteMethod::FileBased),
+    ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .thread_name("test-txn-file-abnormal-pessimistic")
@@ -1062,15 +1065,15 @@ fn test_txn_file_abnormal_pessimistic() {
         .unwrap();
     let handles = cases
         .into_iter()
-        .map(|data_count| {
-            rt.spawn_blocking(move || test_txn_file_abnormal_pessimistic_impl(data_count))
+        .map(|(data_count, method)| {
+            rt.spawn_blocking(move || test_txn_file_abnormal_pessimistic_impl(data_count, method))
         })
         .collect::<Vec<_>>();
     rt.block_on(join_all(handles));
 }
 
-fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
-    let write_method = TxnWriteMethod::FileBased;
+fn test_txn_file_abnormal_pessimistic_impl(data_count: usize, write_method: TxnWriteMethod) {
+    let is_txn_file = write_method == TxnWriteMethod::FileBased;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -1206,7 +1209,7 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
         assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
         let err =
             pessimistic_prewrite(&mut client, txn_muts1, start_ts1, for_update_ts1).unwrap_err();
-        assert_matches!(err, ClientError::WriteConflict(_));
+        assert_matches!(err, ClientError::AlreadyExist(_));
         client.verify_data_with_ref_store();
     }
 
@@ -1411,12 +1414,12 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
         pessimistic_prewrite(&mut client, txn_muts.clone(), start_ts, for_update_ts).unwrap();
         // Rollback the not committed txn.
         client
-            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), is_txn_file)
             .unwrap();
 
         // Duplicated resolve lock.
         client
-            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), is_txn_file)
             .unwrap();
 
         // Commit after rollback.
@@ -1447,7 +1450,7 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
             .unwrap();
         // Rollback after committed.
         let err = client
-            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+            .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), is_txn_file)
             .unwrap_err();
         expect_err_msg(&err, "Committed");
 
@@ -1457,7 +1460,7 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
                 start_ts.into_inner(),
                 Some(commit_ts.into_inner()),
                 muts.clone(),
-                true,
+                is_txn_file,
             )
             .unwrap();
         let commit_ts = client.get_ts();
@@ -1466,7 +1469,7 @@ fn test_txn_file_abnormal_pessimistic_impl(data_count: usize) {
                 start_ts.into_inner(),
                 Some(commit_ts.into_inner()),
                 muts.clone(),
-                true,
+                is_txn_file,
             )
             .unwrap();
 

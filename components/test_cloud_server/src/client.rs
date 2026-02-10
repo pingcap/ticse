@@ -315,12 +315,11 @@ impl Clone for ClusterClient {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct PrewriteExt {
     pub resolve_lock: bool,
     pub lock_ttl: Duration,
     pub for_update_ts: TimeStamp,
-    pub pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
 }
 
 impl Default for PrewriteExt {
@@ -329,7 +328,6 @@ impl Default for PrewriteExt {
             resolve_lock: true,
             lock_ttl: Duration::from_secs(3),
             for_update_ts: TimeStamp::zero(),
-            pessimistic_actions: vec![],
         }
     }
 }
@@ -615,8 +613,12 @@ impl ClusterClient {
         let mut prewrite_ext = PrewriteExt::default();
         prewrite_ext.lock_ttl = lock_ttl;
         prewrite_ext.for_update_ts = for_update_ts;
-        prewrite_ext.pessimistic_actions = pessimistic_actions;
-        let commit_ts = self.prewrite_and_commit(mutations, options, prewrite_ext)?;
+        let commit_ts = self.prewrite_pessimistic_and_commit(
+            mutations,
+            pessimistic_actions,
+            options,
+            prewrite_ext,
+        )?;
 
         if !no_commit && !no_verify {
             self.verify_key_value(
@@ -655,11 +657,22 @@ impl ClusterClient {
         &mut self,
         mutations: Vec<Mutation>,
         options: MutateOptions,
-        mut ext: PrewriteExt,
+        ext: PrewriteExt,
+    ) -> Result<TimeStamp /* commit_ts */> {
+        // the only difference between pessimistic and optimistic interface is that
+        // optimistic txn's for_update_ts and pessimistic_actions are empty value.
+        self.prewrite_pessimistic_and_commit(mutations, vec![], options, ext)
+    }
+
+    pub fn prewrite_pessimistic_and_commit(
+        &mut self,
+        mutations: Vec<Mutation>,
+        pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
+        options: MutateOptions,
+        ext: PrewriteExt,
     ) -> Result<TimeStamp /* commit_ts */> {
         let start_ts = options.start_ts.unwrap_or_else(|| self.get_ts());
 
-        let pessimistic_actions = std::mem::take(&mut ext.pessimistic_actions);
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
             pessimistic_actions,
@@ -812,15 +825,13 @@ impl ClusterClient {
             prewrite_req.use_async_commit = txn.async_commit;
             prewrite_req.assertion_level = kvrpcpb::AssertionLevel::Strict;
             if ext.for_update_ts.into_inner() > 0 {
-                let mut actions = ext.pessimistic_actions.clone();
-                if actions.is_empty() {
-                    actions = vec![
-                        PrewriteRequestPessimisticAction::DoPessimisticCheck;
-                        prewrite_req.mutations.len()
-                    ];
-                }
                 prewrite_req.set_for_update_ts(ext.for_update_ts.into_inner());
-                prewrite_req.set_pessimistic_actions(actions);
+                if prewrite_req.get_pessimistic_actions().is_empty() {
+                    prewrite_req.set_pessimistic_actions(vec![
+                        kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck;
+                        prewrite_req.mutations.len()
+                    ]);
+                }
             }
             if let Some(secondary_keys) = secondary_keys {
                 if muts.primary() == pk {
@@ -2866,7 +2877,7 @@ impl ClusterTxnClient {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnWriteMethod {
     Normal,
     FileBased,
