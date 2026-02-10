@@ -156,7 +156,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -315,7 +315,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key,
+            encryption_key: encryption_key.into(),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -2252,11 +2252,15 @@ impl Shard {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.clone()
+        self.encryption_key.read().unwrap().clone()
+    }
+
+    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
+        *self.encryption_key.write().unwrap() = encryption_key;
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key.is_some()
+        self.encryption_key.read().unwrap().is_some()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than

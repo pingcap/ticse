@@ -11,7 +11,7 @@ use std::{
 use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
@@ -2477,6 +2477,21 @@ impl PreprocessRef<'_> {
         if let Some(rejected) = rejected {
             return rejected;
         }
+        if cs.get_property_key() == ENCRYPTION_META_KEY && cs.get_property_value().is_empty() {
+            warn!(
+                "[CMEK] preprocess change set: empty encryption meta is invalid";
+                "region" => tag,
+                "seq" => entry.index,
+            );
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::PreprocessError,
+                report_err: Some(Error::Other(box_err!(
+                    "preprocess change set: empty encryption meta is invalid, region_id {}, seq {}",
+                    region_id,
+                    entry.index
+                ))),
+            };
+        }
         if cs.has_restore_shard() {
             match ctx.scene {
                 PreprocessScene::Restore => {
@@ -2505,36 +2520,83 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let shard_meta = self.mut_shard_meta();
-        shard_meta.apply_change_set(&cs);
-        info!(
-            "shard meta apply change set {:?}", &cs;
-            "region" => tag,
-            "max_ts" => shard_meta.max_ts,
-        );
-        // During the cs process of updating the storage class property, we instantly
-        // reload all the existing files `reload_snap`.
-        // After cs of updating the storage class property, the new files of other cs
-        // will be directly loaded according to the target storage class
-        // `shard_use_ia` and applied normally.
-        let reload_snap =
-            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+        let (reload_snap, prepare_type) = {
+            let shard_meta = self.mut_shard_meta();
+            shard_meta.apply_change_set(&cs);
+            info!(
+                "shard meta apply change set {:?}", &cs;
+                "region" => tag,
+                "max_ts" => shard_meta.max_ts,
+            );
+            // During the cs process of updating the storage class property, we instantly
+            // reload all the existing files `reload_snap`.
+            // After cs of updating the storage class property, the new files of other cs
+            // will be loaded according to the target storage class reflected in
+            // `prepare_type` and applied normally.
+            let reload_snap = if !cs.get_property_key().is_empty()
+                && cs.get_property_key() == STORAGE_CLASS_KEY
+            {
                 shard_meta.collect_files_for_storage_class(&cs)
             } else {
                 None
             };
-        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
-        if ctx.cfg.enable_kv_engine_meta_diff {
-            write_engine_meta_diff(
-                ctx.raft,
-                ctx.raft_wb,
-                peer_id,
-                shard_meta,
-                Some(&cs),
-                ctx.cfg.kv_engine_meta_diff_rewrite_percent,
-            );
-        } else {
-            write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+            let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
+            if ctx.cfg.enable_kv_engine_meta_diff {
+                write_engine_meta_diff(
+                    ctx.raft,
+                    ctx.raft_wb,
+                    peer_id,
+                    shard_meta,
+                    Some(&cs),
+                    ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+                );
+            } else {
+                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+            }
+            (reload_snap, prepare_type)
+        };
+        // If encryption meta is updated, update the in-memory encryption key
+        // immediately at the preprocess stage.
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
+            if let Some(kv) = ctx.kv() {
+                let meta_bytes = cs.get_property_value();
+                debug_assert!(
+                    !meta_bytes.is_empty(),
+                    "empty encryption meta should have been rejected at preprocess stage"
+                );
+                match current_data_key_from_encryption_meta_bytes(
+                    kv.get_encryption_key_manager(),
+                    meta_bytes,
+                ) {
+                    Ok(key) => match key.get_key_id() {
+                        Ok(data_key_id) => {
+                            *self.encryption_key = Some(key);
+                            info!(
+                                "[CMEK] preprocess change set: encryption_key updated";
+                                "region" => tag,
+                                "seq" => entry.index,
+                                "data_key_id" => data_key_id,
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[CMEK] preprocess change set: encryption key missing data key id, keep previous";
+                                "region" => tag,
+                                "seq" => entry.index,
+                                "err" => ?e,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                            "[CMEK] preprocess change set: failed to update encryption_key from encryption meta, keep previous";
+                            "region" => tag,
+                            "seq" => entry.index,
+                            "err" => ?e,
+                        );
+                    }
+                }
+            }
         }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
