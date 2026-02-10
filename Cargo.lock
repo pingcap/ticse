@@ -4668,7 +4668,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#1907922fbd18b46f00651f2d11ab5876a008e7c8"
+source = "git+https://github.com/pingcap/kvproto.git#f3cc977452223626ecf070d9780eed5d3915ff9b"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5404,6 +5404,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "proptest",
@@ -5414,6 +5415,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -9300,6 +9302,7 @@ dependencies = [
  "libc 0.2.172",
  "load_data",
  "log_wrappers",
+ "native_br",
  "nix 0.24.3",
  "pd_client",
  "protobuf 2.8.0",

@@ -375,7 +375,7 @@ impl RemoteDagDispatcher {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    error!(
+                    warn!(
                         "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
                         self.tag,
                         err,

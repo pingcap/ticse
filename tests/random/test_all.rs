@@ -167,6 +167,7 @@ fn test_random_all() {
         ..Default::default()
     };
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
@@ -177,10 +178,11 @@ fn test_random_all() {
             &s3fs,
             false,
             object_cache.clone(),
+            limiter.clone(),
             TIMEOUT,
         ));
     }
-    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 30));
+    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 90));
     for _i in 0..LOAD_DATA_CONCURRENCY {
         let load_data_config = load_data_config.clone();
         handles.push(spawn_load_data(

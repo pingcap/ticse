@@ -36,6 +36,7 @@ use crate::{
     backup::packed_backup_prefixed,
     common::{create_pd_client, PACKED_META_NAME_FORMAT},
     error::Error,
+    limiter::ThroughputLimiter,
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
@@ -464,9 +465,11 @@ pub struct RestorePackEnv<'a> {
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,
-    pub reporter: &'a dyn ReportRestoreStepTrait,
+    pub reporter: Arc<dyn ReportRestoreStepTrait>,
     pub restore_config: RestoreConfig,
     pub data_dir: &'a Path,
+    pub truncate_ts: Option<u64>,
+    pub limiter: Option<Arc<ThroughputLimiter>>,
 }
 
 impl<'a> RestorePackEnv<'a> {
@@ -486,14 +489,15 @@ impl<'a> RestorePackEnv<'a> {
             self.dfs.clone(),
             self.restore_config.clone(),
             self.target_keyspace,
-            packed.backup_ts,
+            self.truncate_ts.unwrap_or(packed.backup_ts),
         )?;
 
         restore_keyspace::prepare_and_restore_cluster(
             &mut cluster,
-            RestoreConfig::default(),
+            self.restore_config.clone(),
             self.dfs.get_runtime(),
-            self.reporter,
+            &self.reporter,
+            &self.limiter,
         )
     }
 }
