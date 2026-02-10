@@ -19,8 +19,9 @@ use crate::table::{
     ChecksumType,
     file::{File, InMemFile},
     fts::{
-        FtsCache,
+        FtsCache, FtsCacheConfig,
         iter::{CommonPk, IntPk, PkReader},
+        test_util::{CountingFile, new_ded},
     },
 };
 
@@ -38,6 +39,30 @@ impl DedicatedFile<()> {
 pub fn dummy_tantivy_dir() -> clara_fts::TrackedDirectory<tantivy::directory::RamDirectory> {
     let writer = clara_fts::TantivyIndexWriter::new_in_memory("STANDARD_V1").unwrap();
     writer.finalize_as_dir().unwrap()
+}
+
+#[test]
+fn test_dedicated_meta_cache_skips_meta_reads() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let cache = FtsCache::new(FtsCacheConfig::default(), runtime.handle().clone());
+
+    let bytes = new_ded(20)
+        .lp(100, 0, |d| {
+            d(1, 10, false, "doc1");
+        })
+        .finish_as_bytes();
+    let file_id = 20;
+
+    let inner = Arc::new(InMemFile::new(file_id, bytes.clone()));
+    let file = Arc::new(CountingFile::new(inner));
+    let _ = EDedicatedFile::new(file.clone(), cache.clone())?;
+    assert!(file.meta_reads() > 0);
+
+    let inner = Arc::new(InMemFile::new(file_id, bytes));
+    let file = Arc::new(CountingFile::new(inner));
+    let _ = EDedicatedFile::new(file.clone(), cache)?;
+    assert_eq!(file.meta_reads(), 0);
+    Ok(())
 }
 
 #[tokio::test]

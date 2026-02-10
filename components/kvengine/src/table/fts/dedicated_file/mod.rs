@@ -18,7 +18,7 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, FtsCache, FtsCacheValue},
+        fts::{CacheKeyRef, DedicatedMeta, FtsCache, FtsCacheValue, MetaKey},
     },
 };
 
@@ -238,7 +238,7 @@ struct DedicatedFileCore<Pk> {
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
-    props: ftspb::DedFilePropBlock,
+    props: Arc<ftspb::DedFilePropBlock>,
     footer: DedicatedFileFooter,
     hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
@@ -256,6 +256,42 @@ impl DedicatedFile<()> {
         Self::validate_footer_offsets(file, &footer)?;
         Self::verify_meta_checksum(file, &footer)?;
         Ok(footer)
+    }
+
+    fn load_footer_and_props_with_cache(
+        file: &dyn File,
+        cache: Option<&FtsCache>,
+    ) -> Result<(DedicatedFileFooter, Arc<ftspb::DedFilePropBlock>)> {
+        let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
+        let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
+        let props = if let Some(cache) = cache {
+            let footer_start = file
+                .size()
+                .saturating_sub(FTS_DEDICATED_FILE_FOOTER_SIZE as u64);
+            let meta_start = footer.metadata_offset();
+            let meta_len = footer_start.saturating_sub(meta_start);
+            let meta_key = CacheKeyRef::DedicatedMeta(MetaKey {
+                file_id: file.id(),
+                meta_start,
+                meta_len,
+                checksum_other_meta: footer.checksum_other_meta,
+                checksum_type: footer.checksum_type.value(),
+            });
+            let meta = cache.get_with::<DedicatedMeta>(meta_key, || {
+                Self::validate_footer_offsets(file, &footer)?;
+                Self::verify_meta_checksum(file, &footer)?;
+                let props = Self::load_props(file, &footer)?;
+                Ok(FtsCacheValue::new(Arc::new(DedicatedMeta {
+                    props: Arc::new(props),
+                })))
+            })?;
+            meta.props.clone()
+        } else {
+            Self::validate_footer_offsets(file, &footer)?;
+            Self::verify_meta_checksum(file, &footer)?;
+            Arc::new(Self::load_props(file, &footer)?)
+        };
+        Ok((footer, props))
     }
 
     /// Load the properties block from the dedicated file.
@@ -596,8 +632,8 @@ impl BoundedDataSet for EDedicatedFile {
 
 impl EDedicatedFile {
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
-        let footer = DedicatedFile::load_footer(file.as_ref())?;
-        let props = DedicatedFile::load_props(file.as_ref(), &footer)?;
+        let (footer, props) =
+            DedicatedFile::load_footer_and_props_with_cache(file.as_ref(), Some(&cache))?;
 
         let is_int_handle = props.get_is_int_handle();
 
@@ -725,7 +761,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         DedicatedFile::info(
             self.id(),
             self.0.footer.metadata_offset() as u32,
-            self.0.props.clone(),
+            (*self.0.props).clone(),
         )
     }
 
@@ -774,7 +810,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     /// Get property block.
     #[inline]
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
-        &self.0.props
+        self.0.props.as_ref()
     }
 
     /// Build a Tantivy reader backed by this dedicated file.

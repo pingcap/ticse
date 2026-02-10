@@ -18,7 +18,9 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, FtsCache, FtsCacheValue, dedicated_file::BytesDirRO},
+        fts::{
+            CacheKeyRef, FtsCache, FtsCacheValue, MetaKey, PackedMeta, dedicated_file::BytesDirRO,
+        },
     },
 };
 
@@ -204,7 +206,7 @@ struct PackedFileCore {
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
-    props: ftspb::PackedFilePropBlock,
+    props: Arc<ftspb::PackedFilePropBlock>,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
 }
@@ -212,8 +214,8 @@ struct PackedFileCore {
 impl PackedFile {
     /// Create a new PackedFile from a file handle.
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
-        let footer = PackedFile::load_footer(file.as_ref())?;
-        let props = PackedFile::load_props(file.as_ref(), &footer)?;
+        let (footer, props) =
+            PackedFile::load_footer_and_props_with_cache(file.as_ref(), Some(&cache))?;
         Ok(Self(Arc::new(PackedFileCore {
             file,
             cache,
@@ -267,6 +269,42 @@ impl PackedFile {
         Self::verify_meta_checksum(file, &footer)?;
         Self::validate_footer_offsets(file, &footer)?;
         Ok(footer)
+    }
+
+    fn load_footer_and_props_with_cache(
+        file: &dyn File,
+        cache: Option<&FtsCache>,
+    ) -> Result<(PackedFileFooter, Arc<ftspb::PackedFilePropBlock>)> {
+        let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
+        let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
+        let props = if let Some(cache) = cache {
+            let footer_start = file
+                .size()
+                .saturating_sub(FTS_PACKED_FILE_FOOTER_SIZE as u64);
+            let meta_start = footer.metadata_offset();
+            let meta_len = footer_start.saturating_sub(meta_start);
+            let meta_key = CacheKeyRef::PackedMeta(MetaKey {
+                file_id: file.id(),
+                meta_start,
+                meta_len,
+                checksum_other_meta: footer.checksum_other_meta,
+                checksum_type: footer.checksum_type.value(),
+            });
+            let meta = cache.get_with::<PackedMeta>(meta_key, || {
+                Self::verify_meta_checksum(file, &footer)?;
+                Self::validate_footer_offsets(file, &footer)?;
+                let props = Self::load_props(file, &footer)?;
+                Ok(FtsCacheValue::new(Arc::new(PackedMeta {
+                    props: Arc::new(props),
+                })))
+            })?;
+            meta.props.clone()
+        } else {
+            Self::verify_meta_checksum(file, &footer)?;
+            Self::validate_footer_offsets(file, &footer)?;
+            Arc::new(Self::load_props(file, &footer)?)
+        };
+        Ok((footer, props))
     }
 
     /// Load the properties block from the packed file.
@@ -466,7 +504,7 @@ impl PackedFile {
     /// Returns the property block.
     #[inline]
     pub fn props(&self) -> &ftspb::PackedFilePropBlock {
-        &self.0.props
+        self.0.props.as_ref()
     }
 
     /// Builds a protobuf info message for a packed file based on the provided
@@ -494,7 +532,7 @@ impl PackedFile {
         Self::info(
             self.id(),
             self.0.footer.metadata_offset() as u32,
-            self.0.props.clone(),
+            (*self.0.props).clone(),
         )
     }
 
