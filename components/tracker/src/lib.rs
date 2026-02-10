@@ -74,7 +74,6 @@ impl Tracker {
 
     pub fn write_ru_v2(&self, detail: &mut pb::Ruv2) {
         detail.set_kv_engine_cache_miss(self.metrics.kv_engine_cache_miss);
-        detail.set_resource_manager_write_cnt(self.metrics.resource_manager_write_cnt);
         detail.set_coprocessor_executor_iterations(self.metrics.coprocessor_executor_iterations);
         detail.set_coprocessor_response_bytes(self.metrics.coprocessor_response_bytes);
         detail.set_raftstore_store_write_trigger_wb_bytes(

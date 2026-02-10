@@ -32,7 +32,7 @@ The mapping is based on `.agents/todo/config.yaml` and follows the kvproto RU v2
 - `kv_engine_cache_miss`
   - Incremented on block cache miss in `components/kvengine/src/table/sstable/sstable.rs`.
 - `resource_manager_write_cnt`
-  - Incremented once per write txn command in `src/storage/mod.rs::sched_txn_command`.
+  - Counted on the TiDB side and not populated by TiKV.
 - `executor_inputs.*`
   - Sourced from `tidb_query_common::metrics` when executor work is recorded:
     - batch index scan
