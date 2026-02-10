@@ -699,7 +699,7 @@ impl Switches {
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
-        let enable_blob = env_switch_opt("ENABLE_BLOB", 0);
+        let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let lower_memory = rng.gen_bool(0.5);
 
         Self {
