@@ -2115,7 +2115,12 @@ impl Default for BackupStreamConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CdcConfig {
+    #[online_config(skip)]
+    pub enable: bool,
     pub min_ts_interval: ReadableDuration,
+    // TOOD: `hibernate_regions_compatible` is not verified currently, so
+    // we do not support change its value.
+    #[online_config(skip)]
     pub hibernate_regions_compatible: bool,
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
@@ -2155,6 +2160,7 @@ impl Default for CdcConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
+            enable: false,
             min_ts_interval: ReadableDuration::secs(1),
             // TODO: currently, we use resolve_by_raft by default,
             // we may switch to check_leader if it's performance is better.
@@ -2221,6 +2227,12 @@ impl CdcConfig {
                 default_cfg.incremental_scan_ts_filter_ratio
             );
             self.incremental_scan_ts_filter_ratio = default_cfg.incremental_scan_ts_filter_ratio;
+        }
+
+        // TOOD: remove this force disable once we carefully test the CheckLeader API.
+        if self.hibernate_regions_compatible {
+            warn!("feature 'hibernate_regions_compatible' is not available.");
+            self.hibernate_regions_compatible = false;
         }
 
         Ok(())

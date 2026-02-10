@@ -798,6 +798,7 @@ fn test_serde_custom_tikv_config() {
         in_memory: false,
     };
     value.cdc = CdcConfig {
+        enable: true,
         min_ts_interval: ReadableDuration::secs(4),
         hibernate_regions_compatible: false,
         incremental_scan_threads: 3,

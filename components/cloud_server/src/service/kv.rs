@@ -87,7 +87,7 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     proxy: Proxy,
 
     // For handling `CheckLeader` request.
-    check_leader_scheduler: Scheduler<CheckLeaderTask>,
+    check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -117,7 +117,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         grpc_thread_load: Arc<ThreadLoadPool>,
         enable_req_batch: bool,
         proxy: Proxy,
-        check_leader_scheduler: Scheduler<CheckLeaderTask>,
+        check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
     ) -> Self {
         Service {
             store_id,
@@ -844,12 +844,17 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut request: CheckLeaderRequest,
         sink: UnarySink<CheckLeaderResponse>,
     ) {
+        let check_leader_scheduler = if let Some(s) = &self.check_leader_scheduler {
+            s.clone()
+        } else {
+            fail_unimplemented!(ctx, sink, stringify!(check_leader));
+            return;
+        };
         let begin_instant = Instant::now();
         let addr = ctx.peer();
         let ts = request.get_ts();
         let leaders = request.take_regions().into();
         let (cb, resp) = paired_future_callback();
-        let check_leader_scheduler = self.check_leader_scheduler.clone();
         let task = async move {
             check_leader_scheduler
                 .schedule(CheckLeaderTask::CheckLeader { leaders, cb })

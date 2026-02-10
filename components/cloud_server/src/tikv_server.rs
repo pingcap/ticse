@@ -370,7 +370,8 @@ impl TikvServer {
         let resource_controller = Self::init_resource_controller(&config);
 
         let mut causal_ts_provider = None;
-        if config.storage.api_version() == ApiVersion::V2 {
+        // Currently, casual ts is only used in cdc.
+        if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
             let causal_ts_cfg = causal_ts::Config::default();
             let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
                 pd_client.clone(),
@@ -843,11 +844,15 @@ impl TikvServer {
             Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
         );
 
-        let check_leader_runner =
+        let check_leader_scheduler = if self.config.cdc.enable {
+            let check_leader_runner =
             CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
-        let check_leader_scheduler = self
-            .check_leader_worker
-            .start("check-leader", check_leader_runner);
+            Some(self
+                .check_leader_worker
+                .start("check-leader", check_leader_runner))
+        } else {
+            None
+        };
 
         let region_info_accessor = if self.config.server.enable_index_lookup_pushdown {
             Some(self.region_info_accessor.clone())
@@ -938,34 +943,36 @@ impl TikvServer {
         initial_metric(&self.config.metric);
 
         // Start CDC.
-        #[allow(unused_mut)]
-        let mut cdc_endpoint = cdc::Endpoint::new(
-            self.config.server.cluster_id,
-            &self.config.cdc,
-            &self.config.resolved_ts,
-            self.config.storage.api_version(),
-            self.pd_client.clone(),
-            cdc_scheduler.clone(),
-            CdcRaftRouter(self.router.clone()),
-            cdc_ob.clone(),
-            store_meta.clone(),
-            self.concurrency_manager.clone(),
-            server.env(),
-            self.security_mgr.clone(),
-            cdc_memory_quota.clone(),
-            self.causal_ts_provider.clone(),
-        );
-        #[cfg(feature = "testexport")]
-        if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
-            on_cdc_creation(CdcCreationContext {
-                endpoint: &mut cdc_endpoint,
-                scheduler: &cdc_scheduler,
-                observer: &cdc_ob,
-            });
-        }
+        if self.config.cdc.enable {
+            #[allow(unused_mut)]
+            let mut cdc_endpoint = cdc::Endpoint::new(
+                self.config.server.cluster_id,
+                &self.config.cdc,
+                &self.config.resolved_ts,
+                self.config.storage.api_version(),
+                self.pd_client.clone(),
+                cdc_scheduler.clone(),
+                CdcRaftRouter(self.router.clone()),
+                cdc_ob.clone(),
+                store_meta.clone(),
+                self.concurrency_manager.clone(),
+                server.env(),
+                self.security_mgr.clone(),
+                cdc_memory_quota.clone(),
+                self.causal_ts_provider.clone(),
+            );
+            #[cfg(feature = "testexport")]
+            if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {
+                on_cdc_creation(CdcCreationContext {
+                    endpoint: &mut cdc_endpoint,
+                    scheduler: &cdc_scheduler,
+                    observer: &cdc_ob,
+                });
+            }
 
-        cdc_worker.start_with_timer(cdc_endpoint);
-        self.to_stop.push(cdc_worker);
+            cdc_worker.start_with_timer(cdc_endpoint);
+            self.to_stop.push(cdc_worker);
+        }
 
         self.servers = Some(Servers {
             cdc_scheduler,
