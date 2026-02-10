@@ -198,7 +198,7 @@ fn test_resolve_lock() {
                 commit_action: CommitAction::NoCommit,
                 ..Default::default()
             },
-            lock_ttl.clone(),
+            lock_ttl,
         )
         .unwrap();
 
@@ -216,7 +216,7 @@ fn test_resolve_lock() {
                 commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                 ..Default::default()
             },
-            lock_ttl.clone(),
+            lock_ttl,
         )
         .unwrap();
 

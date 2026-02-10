@@ -768,14 +768,7 @@ impl ClusterClient {
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(
-                id_ver,
-                pk.clone(),
-                secondaries,
-                group_muts,
-                txn,
-                ext.clone(),
-            )?;
+            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, txn, ext)?;
         }
         Ok(())
     }
