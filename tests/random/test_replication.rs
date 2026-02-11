@@ -5,13 +5,11 @@ use std::{io::Write, sync::Arc, thread, time::Duration};
 use api_version::ApiV2;
 use chrono::Utc;
 use cloud_worker::CloudWorker;
-use engine_traits::GetObjectOptions;
 use futures::executor::block_on;
-use kvengine::{dfs::new_dfs_from_config, table::tiny_meta::MetaPackConfig};
+use kvengine::table::tiny_meta::MetaPackConfig;
 use log_wrappers::Value as LogValue;
-use native_br::{backup::IncrementalBackupFile, common::get_all_incremental_backups};
+use native_br::common::get_latest_backup_meta;
 use pd_client::{PdClient, RpcClient};
-use protobuf::Message;
 use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig, WalConfig};
 use rfenginepb::ClusterBackupMeta;
 use security::{HttpClient, SecurityManager};
@@ -99,9 +97,9 @@ fn test_random_replication() {
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
 
-    let dfs = new_dfs_from_config(dfs_conf.clone());
-    let first_backup = fetch_first_backup(dfs.as_ref());
-    let backup_ts = first_backup.backup_ts;
+    let dfs = cluster.get_dfs().unwrap();
+    let latest_backup = fetch_latest_backup(dfs.as_ref(), pd_client.get_cluster_id().unwrap());
+    let backup_ts = latest_backup.backup_ts;
 
     // Prepare workloads.
     info!("prepare workloads");
@@ -674,50 +672,15 @@ fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
     encode_bytes(&raw_split_key)
 }
 
-fn fetch_first_backup(dfs: &dyn Dfs) -> ClusterBackupMeta {
-    let (backup_file, backup_meta) = must_wait_result(
+fn fetch_latest_backup(dfs: &dyn Dfs, cluster_id: u64) -> ClusterBackupMeta {
+    let meta = must_wait_result(
         || {
-            let start_date = (Utc::now() - chrono::Duration::days(1)).date_naive();
-            let (mut backups, _) = dfs
-                .get_runtime()
-                .block_on(get_all_incremental_backups(
-                    dfs,
-                    &start_date,
-                    None,
-                    usize::MAX,
-                ))
-                .map_err(|e| format!("get_all_incremental_backups failed: {e}"))?;
-            if backups.is_empty() {
-                return Err("no backup found".to_string());
-            }
-            backups.sort_by(|a, b| a.name().cmp(b.name()));
-            let backup_file = backups.into_iter().next().unwrap();
-            let meta = fetch_backup_meta(dfs, &backup_file)?;
-            Ok((backup_file, meta))
+            dfs.get_runtime()
+                .block_on(get_latest_backup_meta(dfs, cluster_id))
         },
         60,
         || "wait for first incremental backup".into(),
     );
-    info!(
-        "first incremental backup";
-        "name" => backup_file.name(),
-        "backup_ts" => backup_meta.backup_ts,
-        "safe_ts" => backup_meta.safe_ts,
-    );
-    backup_meta
-}
-
-fn fetch_backup_meta(
-    dfs: &dyn kvengine::dfs::Dfs,
-    backup: &IncrementalBackupFile,
-) -> std::result::Result<ClusterBackupMeta, String> {
-    let full_path = backup.full_path(&dfs.get_prefix());
-    let object = dfs
-        .get_runtime()
-        .block_on(dfs.get_object(full_path.clone(), full_path, GetObjectOptions::default()))
-        .map_err(|e| format!("get backup meta failed: {e}"))?;
-    let mut meta = ClusterBackupMeta::new();
-    meta.merge_from_bytes(&object)
-        .map_err(|e| format!("parse backup meta failed: {e}"))?;
-    Ok(meta)
+    info!("latest backup: {}", meta);
+    meta
 }
