@@ -964,6 +964,8 @@ impl ServerCluster {
                     backup_batch_interval: ReadableDuration::secs(1),
                     #[cfg(feature = "testexport")]
                     backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
+                    backup_tolerate_err: true,
+                    restore_tolerate_err: true,
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
