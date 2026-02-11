@@ -200,6 +200,10 @@ fn test_backup_and_import() {
     // split again make sure the files to be back up ed are same.
     client2.split(b"t_key");
 
+    // Wait split applied and PD notified. Otherwise the backup can race with the
+    // split.
+    cluster2.wait_pd_region_count(2);
+
     // Backup file should have same contents.
     let resps2 = backup(
         &mut client2,

@@ -2,12 +2,12 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -89,6 +89,18 @@ impl ShardPendingOperations {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingFileType {
+    ChangeSet,
+    TxnFile,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFileInfo {
+    pub file_type: PendingFileType,
+    pub file_ids: Vec<u64>,
+}
+
 pub struct Shard {
     pub engine_id: u64,
     pub id: u64,
@@ -147,6 +159,25 @@ pub struct Shard {
 
     pub(crate) checked_schema_ver: AtomicI64,
     pub(crate) last_transit_storage_class_instant_sec: AtomicI64,
+
+    /// Tracks files that are being processed but not yet applied. The key is
+    /// the raft log sequence number, and the value contains file type
+    /// (ChangeSet/TxnFile) and file IDs.
+    ///
+    /// Insert timing:
+    /// - During prepare of ChangeSet/TxnFile, before downloading files
+    ///
+    /// Cleanup timing:
+    /// - After successful apply of ChangeSet/TxnFile
+    /// - During apply of subsequent operations (cleans up files from aborted
+    ///   ChangeSet/TxnFile operations), files with sequence numbers <= current
+    ///   operation's sequence are cleaned
+    ///
+    /// This tracking is critical for:
+    /// 1. Protecting files from GC during the download -> apply lifecycle
+    /// 2. Performance impact is minimal as the map is usually empty in normal
+    ///    cases
+    pub(crate) unapplied_pending_files: Mutex<BTreeMap<u64, PendingFileInfo>>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -274,6 +305,7 @@ impl Shard {
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
+            unapplied_pending_files: Mutex::new(BTreeMap::new()),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -911,6 +943,17 @@ impl Shard {
     pub fn get_all_fts_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_fts_files()
+    }
+
+    pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {
+        let pending_files = self.unapplied_pending_files.lock().unwrap();
+        let mut all_files = HashSet::new();
+
+        for info in pending_files.values() {
+            all_files.extend(&info.file_ids);
+        }
+
+        all_files
     }
 
     #[inline]
@@ -1762,6 +1805,7 @@ impl Shard {
                     id: f.id(),
                     pk_total: f.props().get_pk_total(),
                     size: f.file().size(),
+                    snap_version: f.props().get_snap_version(),
                 })
                 .collect();
 

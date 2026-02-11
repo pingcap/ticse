@@ -9,8 +9,6 @@ failpoints = ["fail/failpoints"]
 test-cgroup = []
 env-logger = ["dep:slog-envlogger"]
 testexport = []
-# For jepsen testing debug logging
-jepsen-debug = []
 
 [dependencies]
 async-speed-limit = "0.4.0"

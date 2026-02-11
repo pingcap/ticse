@@ -501,8 +501,11 @@ pub struct InPlaceCompactionCtx {
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
     columnar_table_ids: Vec<i64>,
+    #[serde(default)]
     fts_tasks: Vec<FtsInplaceTask>,
+    #[serde(default)]
     fts_packed_build_opts: PackedFileBuilderOptions,
+    #[serde(default)]
     fts_dedicated_build_opts: DedicatedFileBuilderOptions,
     spec: InPlaceCompaction,
 }
@@ -3709,6 +3712,12 @@ impl LocalIdAllocator {
     }
 }
 
+impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
+    async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
+        Ok(self.alloc_id().await)
+    }
+}
+
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
@@ -5006,7 +5015,7 @@ async fn compact_for_cf(
     cf: usize,
     target_lvl: u32,
     sst_config: &TableBuilderOptions,
-    bt_config: &Option<BlobTableBuildOptions>,
+    bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
@@ -5036,7 +5045,8 @@ async fn compact_for_cf(
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
-    let mut blob_table_builder = if let Some(config) = bt_config {
+    let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
+    let mut blob_table_builder = if let Some(config) = effective_bt_config {
         cur_blob_table_id = id_allocator.alloc_id().await;
         Some((
             config,
@@ -5337,7 +5347,7 @@ async fn l0_compact(
             cf,
             1,
             &l0_compaction.sst_config,
-            &l0_compaction.bt_config,
+            l0_compaction.bt_config,
             //&None,
             true,
             &HashMap::new(),
@@ -5392,7 +5402,7 @@ async fn l1_plus_compact(
         l1_plus_compaction.cf as usize,
         l1_plus_compaction.level as u32 + 1,
         &l1_plus_compaction.sst_config,
-        &None,
+        None,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
@@ -5486,7 +5496,7 @@ async fn major_compact(
             cf,
             CF_LEVELS[cf] as u32,
             &major_compaction.sst_config,
-            &major_compaction.bt_config,
+            major_compaction.bt_config,
             false,
             &blob_tables,
             id_allocator,
@@ -6844,12 +6854,14 @@ async fn fts_l0_compact(
         pack_opt: PackedFileBuilderOptions::default(),
         ded_opt: DedicatedFileBuilderOptions::default(),
     };
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
         &tracked_indexes,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
@@ -6920,11 +6932,13 @@ async fn fts_l2_compact(
         return Ok(ret);
     }
 
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merged = merge_fts_l2_files(
         dedicated_files.as_slice(),
         ctx.req.safe_ts,
         DedicatedFileBuilderOptions::default(),
         req.drop_delete_below_safe_ts,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge dedicated files: {}", e) })?;
@@ -7530,5 +7544,43 @@ mod tests {
                 "target_level": 0
             }} }} }}"#
         );
+    }
+
+    #[test]
+    fn test_inplace_compaction_ctx_fts_fields_serde_backward_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let inplace_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("InPlaceWithColumnar"))
+            .and_then(|v| v.as_object_mut())
+            .expect("InPlaceWithColumnar JSON object");
+
+        // Simulate an older request payload by dropping newly-added fields.
+        assert!(inplace_obj.contains_key("fts_tasks"));
+        assert!(inplace_obj.contains_key("fts_packed_build_opts"));
+        assert!(inplace_obj.contains_key("fts_dedicated_build_opts"));
+        inplace_obj.remove("fts_tasks");
+        inplace_obj.remove("fts_packed_build_opts");
+        inplace_obj.remove("fts_dedicated_build_opts");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::InPlaceWithColumnar(ctx) => {
+                assert!(ctx.fts_tasks.is_empty());
+                assert_eq!(
+                    ctx.fts_packed_build_opts,
+                    PackedFileBuilderOptions::default()
+                );
+                assert_eq!(
+                    ctx.fts_dedicated_build_opts,
+                    DedicatedFileBuilderOptions::default()
+                );
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
     }
 }
