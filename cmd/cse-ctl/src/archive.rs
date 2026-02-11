@@ -19,7 +19,7 @@ use native_br::{
     },
     common::INCREMENTAL_BACKUP_FOLDER_FORMAT,
 };
-use tikv_util::{config::ReadableDuration, info};
+use tikv_util::{config::{ReadableDuration, ReadableSize}, info};
 
 use crate::{
     backup::ShowBackupConfig,
@@ -73,6 +73,9 @@ pub struct ArchiveArgs {
     /// The timeout for fetching WAL chunks.
     #[clap(long, default_value = "10m")]
     pub fetch_wal_timeout: ReadableDuration,
+    /// Max throughput for S3 operations (e.g. "500MB"). 0 means unlimited.
+    #[clap(long, default_value = "0")]
+    pub max_throughput: ReadableSize,
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
@@ -124,6 +127,7 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.security.override_from_env();
     config.data_dir = args.data_dir.clone();
     config.fetch_wal_timeout = args.fetch_wal_timeout.0;
+    config.max_throughput = args.max_throughput;
     config.check_data_dir();
     config
 }
