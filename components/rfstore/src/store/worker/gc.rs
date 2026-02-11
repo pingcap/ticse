@@ -310,8 +310,7 @@ impl GcRunner {
                 let meta =
                     fs::metadata(path).with_ctx(|| format!("gc.tmp.metadata: {path_str}"))?;
                 if self.is_old_file(meta) {
-                    self.kv
-                        .remove_file(store_id, path, LocalFileType::Temp)
+                    Self::remove_file(store_id, path, LocalFileType::Temp)
                         .with_ctx(|| format!("gc.tmp.remove_file: {path_str}"))?;
                 } else {
                     pending_gc_file_count += 1;
@@ -331,8 +330,7 @@ impl GcRunner {
                 let meta = fs::metadata(path).table_ctx(id, "gc.sst.metadata")?;
                 if self.is_old_file(meta) {
                     self.kv.remove_fd_cache(id);
-                    self.kv
-                        .remove_file(store_id, path, LocalFileType::Sst)
+                    Self::remove_file(store_id, path, LocalFileType::Sst)
                         .table_ctx(id, "gc.sst.remove_file")?;
                 } else {
                     pending_gc_file_count += 1;
@@ -350,8 +348,7 @@ impl GcRunner {
                 if self.is_old_file(meta) {
                     self.kv.remove_fd_cache(id);
                     self.kv.remove_schema_file(id);
-                    self.kv
-                        .remove_file(store_id, path, LocalFileType::Schema)
+                    Self::remove_file(store_id, path, LocalFileType::Schema)
                         .table_ctx(id, "gc.schema.remove_file")?;
                 } else {
                     pending_gc_file_count += 1;
@@ -368,8 +365,7 @@ impl GcRunner {
                 let meta = fs::metadata(path).table_ctx(id, "gc.vec.metadata")?;
                 if self.is_old_file(meta) {
                     self.kv.remove_fd_cache(id);
-                    self.kv
-                        .remove_file(store_id, path, LocalFileType::VecIdx)
+                    Self::remove_file(store_id, path, LocalFileType::VecIdx)
                         .table_ctx(id, "gc.vec.remove_file")?;
                 } else {
                     pending_gc_file_count += 1;
@@ -378,7 +374,7 @@ impl GcRunner {
                 warn!("unexpected file {:?}", path);
             }
         }
-        Ok((pending_gc_file_count))
+        Ok(pending_gc_file_count)
     }
 
     fn remove_file(store_id: u64, file: &Path, file_type: LocalFileType) -> std::io::Result<()> {
@@ -432,8 +428,7 @@ impl GcRunner {
                 .unwrap_or_default();
             if filename.ends_with(".tmp") {
                 if self.is_old_file(meta) {
-                    self.kv
-                        .remove_file(store_id, path, LocalFileType::Temp)
+                    Self::remove_file(store_id, path, LocalFileType::Temp)
                         .with_ctx(|| format!("gc.txn.tmp.remove_file: {path:?}"))?;
                 } else {
                     pending_gc_file_count += 1;
