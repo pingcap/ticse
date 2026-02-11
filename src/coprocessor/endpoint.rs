@@ -30,7 +30,7 @@ use kvengine::{
 };
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
-    kvrpcpb::{ScanDetailV2, TimeDetail},
+    kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
     metapb,
 };
 use overload_protector::{CopTaskStats, OverloadProtector};
@@ -798,6 +798,41 @@ impl<E: Engine> Endpoint<E> {
                 .boxed();
             }
         }
+        {
+            let ctx_ref = req.get_context();
+            let keyspace_id = ctx_ref.get_keyspace_id();
+            let region_id = ctx_ref.get_region_id();
+            let range_count = req.get_ranges().len();
+            let first_range = req
+                .get_ranges()
+                .first()
+                .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
+            let last_range = req
+                .get_ranges()
+                .last()
+                .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
+            txn_debug!(
+                "Coprocessor request entry";
+                "start_ts" => req.start_ts,
+                "keyspace_id" => keyspace_id,
+                "region_id" => region_id,
+                "range_count" => range_count,
+                "first_range_start" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "first_range_end" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "last_range_start" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "last_range_end" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "request_source" => %ctx_ref.get_request_source(),
+                "peer" => ?peer
+            );
+        }
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::Unknown,
@@ -1345,6 +1380,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     let mut time_detail = TimeDetail::default();
     time_detail.set_process_wall_time_ms((exec_summary.time_processed_ns / 1000000) as u64);
 
+    let mut time_detail_v2 = TimeDetailV2::default();
+    time_detail_v2.set_process_wall_time_ns(exec_summary.time_processed_ns as u64);
+
     let mut storage_stats = Statistics::default();
     handler.collect_scan_statistics(&mut storage_stats);
 
@@ -1356,6 +1394,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
+    exec_details_v2.set_time_detail_v2(time_detail_v2);
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
 }

@@ -153,6 +153,9 @@ while [[ $# -gt 0 ]]; do
 	--disable-columnar-partition-workload)
 		RUN_ARGS+=("--disable-columnar-partition-workload")
 		;;
+    --disable-columnar-fulltext-workload)
+        RUN_ARGS+=("--disable-columnar-fulltext-workload")
+        ;;
 	--enable-blob)
 		RUN_ARGS+=("--enable-blob")
 		;;

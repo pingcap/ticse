@@ -598,7 +598,7 @@ fn build_vector_schema(table_id: i64, metric: tipb::VectorDistanceMetric) -> Sch
         version_column,
         columns,
         pk_col_ids,
-        0,
+        2,
         vector_indexes,
         vec![],
         StorageClassSpec::default(),
@@ -607,7 +607,7 @@ fn build_vector_schema(table_id: i64, metric: tipb::VectorDistanceMetric) -> Sch
     .into()
 }
 
-fn build_empty_schema(table_id: i64) -> Schema {
+fn build_empty_schema(table_id: i64, max_col_id: i64) -> Schema {
     let pk_col_ids = vec![1];
     let mut handle_column = new_int_handle_column_info();
     handle_column.set_column_id(1);
@@ -622,7 +622,7 @@ fn build_empty_schema(table_id: i64) -> Schema {
         version_column,
         columns,
         pk_col_ids,
-        0,
+        max_col_id,
         vector_indexes,
         fulltext_indexes,
         StorageClassSpec::default(),
@@ -1284,7 +1284,7 @@ fn test_drop_vector_index() {
     );
 
     // Drop vector index in schema
-    let no_vector_index_schema = build_empty_schema(t1);
+    let no_vector_index_schema = build_empty_schema(t1, 2);
     let schema_file_data = build_schema_file(keyspace_id, 11, vec![no_vector_index_schema], 0);
     let new_schema_file_id = schema_file_id + 1;
     dfs.get_runtime()

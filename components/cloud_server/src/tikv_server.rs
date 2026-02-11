@@ -64,12 +64,13 @@ use rfstore::{
     store::{
         BlackList, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator,
         RaftBatchSystem, StoreMeta, StoreMsg, load_raft_engine_meta,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, TikvConfig},
+    config::{ConfigController, LogConfigManager, TikvConfig},
     coprocessor,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
@@ -98,6 +99,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    memory::MemoryTraceManager,
     node::*,
     raftkv::*,
     resolve,
@@ -197,13 +199,10 @@ impl TikvServer {
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
         );
-        let cpu_cores = SysQuota::cpu_cores_quota();
-        let grpc_concurrency =
-            (cpu_cores * config.server.grpc_concurrency_factor).max(1.0) as usize;
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(grpc_concurrency)
+                .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
@@ -277,9 +276,7 @@ impl TikvServer {
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let rfstore_conf =
-            rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &config.raft_store);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -608,6 +605,7 @@ impl TikvServer {
                 &self.quota_limiter,
             ))),
         );
+        cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
@@ -733,13 +731,12 @@ impl TikvServer {
             .raft_store
             .validate(
                 self.config.coprocessor.region_split_size,
+                self.config.coprocessor.region_split_keys,
                 self.config.coprocessor.enable_region_bucket,
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raftstore_conf =
-            rfstore::store::Config::from_old(&self.config.raft_store, &self.config.coprocessor);
-        let raft_store = Arc::new(VersionTrack::new(raftstore_conf));
+        let raft_store = Arc::new(VersionTrack::new(self.config.raft_store.clone()));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
@@ -947,10 +944,13 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
+        let mut mem_trace_metrics = MemoryTraceManager::default();
+        mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
                 io_metrics.flush(now);
+                mem_trace_metrics.flush(now);
             });
     }
 
@@ -1182,6 +1182,7 @@ impl TikvServer {
             .low_space_threshold
             .as_disks_size(&kv_opts.local_dirs)
             .ctx("get_disks_stats")?;
+        kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));

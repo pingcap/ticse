@@ -34,6 +34,25 @@ pub struct FtsBuildOptions {
     /// Skip intra-L2 merge consideration for segments larger than this many
     /// docs.
     pub l2_max_docs_before_merge: u64,
+
+    /// Trigger a full L2 compaction for a logical partition when the estimated
+    /// dead ratio exceeds this threshold.
+    ///
+    /// "Dead ratio" is estimated using file-level `pk_total` and
+    /// `pk_live_unique` and therefore includes both tombstones and older MVCC
+    /// versions.
+    ///
+    /// Set to `0.0` to disable.
+    pub l2_full_compact_dead_ratio: f64,
+
+    /// Trigger a full L2 compaction for a logical partition when the estimated
+    /// dead bytes exceeds this threshold.
+    ///
+    /// Estimated dead bytes is computed as:
+    /// `sum(file_size_bytes * dead_ratio_estimate)`.
+    ///
+    /// Set to `0` to disable.
+    pub l2_full_compact_dead_bytes: ReadableSize,
 }
 
 impl Default for FtsBuildOptions {
@@ -50,6 +69,8 @@ impl Default for FtsBuildOptions {
             l2_min_layer_docs: 10_000,
             l2_level_log_size: 0.75,
             l2_max_docs_before_merge: 10_000_000,
+            l2_full_compact_dead_ratio: 0.5,
+            l2_full_compact_dead_bytes: ReadableSize::mb(256),
         }
     }
 }

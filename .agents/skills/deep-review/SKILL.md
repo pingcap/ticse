@@ -13,7 +13,7 @@ Write a production-critical review that explains the problem, the solution mecha
 
 - Determine the repository root and the target output folder.
 - If the target folder is not provided, use `./target`.
-- If the filename is not provided, use `review-report.md`; do not overwrite an existing file.
+- If the filename is not provided, use `review-report` prefix, system date and summary changes in a few words with `.md` suffix. e.g. `review-report-20260205-<summary-changes-in-words>.md`; do not overwrite an existing file.
 
 ## Workflow
 
@@ -60,18 +60,18 @@ Write a production-critical review that explains the problem, the solution mecha
 ## Review Output Template
 
 ```markdown
-# Deep Review
+### Deep Review
 
-## Problem Summary
+#### Problem Summary
 - [Explain the concrete problem the change targets]
 
-## Solution Walkthrough
+#### Solution Walkthrough
 - [Explain how the change solves the problem; cover all non-obvious logic]
 
-## Findings (ordered by severity)
+#### Findings (ordered by severity)
 - [Issue or risk with file/line references]
 
-## Costs and Negative Impacts
+#### Costs and Negative Impacts
 - Correctness:
 - Security:
 - Compatibility:
@@ -81,12 +81,12 @@ Write a production-critical review that explains the problem, the solution mecha
 - Memory:
 - Log Volume:
 
-## Engineering Rules Check
+#### Engineering Rules Check
 - [List code that breaks the engineering rules, or "None"]
 
-## Questions and Assumptions
+#### Questions and Assumptions
 - [List unknowns or assumptions made]
 
-## Suggested Tests / Validation
+#### Suggested Tests / Validation
 - [Targeted tests or checks to validate behavior]
 ```

@@ -2,6 +2,7 @@
 
 use std::{cmp::min, time::Duration};
 
+use batch_system::Config as BatchSystemConfig;
 use lazy_static::lazy_static;
 use online_config::OnlineConfig;
 use prometheus::register_gauge_vec;
@@ -10,6 +11,7 @@ use serde_with::with_prefix;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
+    sys::SysQuota,
     warn,
 };
 use time::Duration as TimeDuration;
@@ -195,6 +197,14 @@ pub struct Config {
     /// Maximum size of every local read task batch.
     pub local_read_batch_size: u64,
 
+    #[online_config(submodule)]
+    #[serde(flatten, with = "prefix_apply")]
+    pub apply_batch_system: BatchSystemConfig,
+
+    #[online_config(submodule)]
+    #[serde(flatten, with = "prefix_store")]
+    pub store_batch_system: BatchSystemConfig,
+
     /// If it is 0, it means io tasks are handled in store threads.
     #[online_config(skip)]
     pub store_io_pool_size: usize,
@@ -331,17 +341,11 @@ pub struct Config {
 
     /// The maximum batch size for raft worker.
     pub raft_worker_max_batch_size: ReadableSize,
-
-    /// The minimum duration for IO worker to write data.
-    /// This is used to avoid too frequent writes to avoid write amplification.
-    pub io_worker_min_write_duration: ReadableDuration,
-    /// When the storage size of a whole keyspace is smaller than this value,
-    /// skip reporting.
-    pub skip_store_size_metrics_threshold: ReadableSize,
 }
 
 impl Default for Config {
     fn default() -> Config {
+        let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
         Config {
             prevote: true,
             raftdb_path: String::new(),
@@ -410,6 +414,12 @@ impl Default for Config {
             snap_generator_pool_size: 2,
             cleanup_import_sst_interval: ReadableDuration::minutes(10),
             local_read_batch_size: 1024,
+            apply_batch_system: BatchSystemConfig {
+                pool_size: (num_cpus / 4).max(1),
+                low_priority_pool_size: (num_cpus / 4).max(1),
+                ..Default::default()
+            },
+            store_batch_system: BatchSystemConfig::default(),
             store_io_pool_size: 0,
             store_io_notify_capacity: 40960,
             future_poll_size: 1,
@@ -459,8 +469,6 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             raft_worker_max_batch_size: ReadableSize::mb(1),
-            io_worker_min_write_duration: ReadableDuration::millis(1),
-            skip_store_size_metrics_threshold: ReadableSize::mb(50),
         }
     }
 }
@@ -683,6 +691,28 @@ impl Config {
 
         if self.local_read_batch_size == 0 {
             return Err(box_err!("local-read-batch-size must be greater than 0"));
+        }
+
+        // Since the following configuration supports online update, in order to
+        // prevent mistakenly inputting too large values, the max limit is made
+        // according to the cpu quota * 10. Notice 10 is only an estimate, not an
+        // empirical value.
+        let limit = SysQuota::cpu_cores_quota() as usize * 10;
+        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
+            return Err(box_err!(
+                "apply-pool-size should be greater than 0 and less than or equal to: {}",
+                limit
+            ));
+        }
+        if self.store_batch_system.pool_size == 0 || self.store_batch_system.pool_size > limit {
+            return Err(box_err!(
+                "store-pool-size should be greater than 0 and less than or equal to: {}",
+                limit
+            ));
+        }
+        if self.store_batch_system.low_priority_pool_size > 0 {
+            // The store thread pool doesn't need a low-priority thread currently.
+            self.store_batch_system.low_priority_pool_size = 0;
         }
 
         if self.store_io_notify_capacity == 0 {
@@ -940,6 +970,15 @@ impl Config {
         CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["apply_yield_write_size"])
             .set(self.apply_yield_write_size.0 as f64);
+        CONFIG_RAFTSTORE_GAUGE
+            .with_label_values(&["apply_pool_size"])
+            .set(self.apply_batch_system.pool_size as f64);
+        CONFIG_RAFTSTORE_GAUGE
+            .with_label_values(&["apply_low_priority_pool_size"])
+            .set(self.apply_batch_system.low_priority_pool_size as f64);
+        CONFIG_RAFTSTORE_GAUGE
+            .with_label_values(&["store_pool_size"])
+            .set(self.store_batch_system.pool_size as f64);
         CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["store_io_pool_size"])
             .set(self.store_io_pool_size as f64);

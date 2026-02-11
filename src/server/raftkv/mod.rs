@@ -22,7 +22,7 @@ use raftstore::{
     store::RegionSnapshot,
 };
 use thiserror::Error;
-use tikv_kv::{Modify, OnAppliedCb, WriteEvent};
+use tikv_kv::{Modify, OnAppliedCb, TrackerToken, WriteEvent};
 use txn_types::{TxnExtra, TxnExtraScheduler};
 
 use crate::storage::{
@@ -147,6 +147,7 @@ where
         _batch: WriteData,
         _subscribed: u8,
         _on_applied: Option<OnAppliedCb>,
+        _tracker: Option<TrackerToken>,
     ) -> Self::WriteRes {
         empty()
     }

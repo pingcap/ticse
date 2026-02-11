@@ -137,6 +137,9 @@ pub struct RfEngineCore {
     /// Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
+    /// DFS statistics collected by DFS worker.
+    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 
     #[cfg(any(test, feature = "testexport"))]
@@ -241,6 +244,7 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
+            dfs_statistics: Arc::default(),
             _lock: lock,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
@@ -309,6 +313,9 @@ impl RfEngineCore {
                 compact_force_stop,
                 peer_rlog_files,
             );
+            if let Some(dfs_statistic) = service_worker.dfs_statistic() {
+                en.dfs_statistics = dfs_statistic
+            }
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
@@ -355,11 +362,10 @@ impl RfEngineCore {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1,
+                cache_wb_for_compact: true,
             });
         }
-        if self.is_async_wal_enabled() {
-            self.try_send_task(ServiceTask::Write { wb });
-        }
+        self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         if rotated {
             return Ok(4096);
@@ -502,6 +508,16 @@ impl RfEngineCore {
             num_files,
             pending_compaction_wals,
             top_10_size_peers: peers_stats,
+        }
+    }
+
+    pub fn take_dfs_stats(&self) -> EngineDfsStats {
+        let dfs = self.dfs_statistics.record_and_reset();
+        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
+        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
+        EngineDfsStats {
+            requests: dfs.request_count,
+            uploaded_bytes: dfs.uploaded_bytes,
         }
     }
 
@@ -1122,6 +1138,14 @@ pub struct EngineStats {
     pub top_10_size_peers: Vec<PeerStats>,
 }
 
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct EngineDfsStats {
+    pub uploaded_bytes: u64,
+    pub requests: u64,
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1166,7 +1190,6 @@ mod tests {
     };
 
     use ::test_util::eventually;
-    use engine_traits::Error as TraitError;
     use eraftpb::{Entry, EntryType};
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
@@ -1426,7 +1449,7 @@ mod tests {
                 for high in low + 1..=11 {
                     assert_eq!(
                         engine
-                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf, None)
                             .unwrap(),
                         (high - low) as usize
                     );
@@ -1443,15 +1466,15 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
         assert_matches!(
-            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
@@ -1460,7 +1483,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -1471,7 +1494,7 @@ mod tests {
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2114,7 +2137,7 @@ mod tests {
         for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2001)] {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, low, high, None, &mut buf)
+                    .fetch_raft_entries_to(1, low, high, None, &mut buf, None)
                     .unwrap(),
                 (high - low) as usize
             );
@@ -2127,15 +2150,15 @@ mod tests {
 
         // Test fetch unavailable entries.
         assert!(matches!(
-            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         // Test fetch empty logs.
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf, None)
                 .unwrap(),
             0
         );
@@ -2146,7 +2169,7 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf, None)
                     .unwrap(),
                 1
             );
@@ -2163,7 +2186,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf, None)
                     .unwrap(),
                 i + 1
             );
@@ -2177,14 +2200,14 @@ mod tests {
         assert_eq!(engine.get_term(2, 500), Some(10));
         assert_eq!(engine.get_term(2, 501), None);
         assert!(matches!(
-            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf),
-            Err(TraitError::EntriesUnavailable),
+            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf, None),
+            Err(Error::EntriesUnavailable),
         ));
 
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(2, 1, 501, None, &mut buf)
+                .fetch_raft_entries_to(2, 1, 501, None, &mut buf, None)
                 .unwrap(),
             500
         );

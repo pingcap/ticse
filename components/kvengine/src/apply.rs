@@ -12,6 +12,7 @@ use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
+use tikv_util::defer;
 
 use crate::{
     context::PrepareType,
@@ -509,6 +510,10 @@ impl EngineCore {
                 cs.sequence
             );
             return Ok(());
+        }
+        defer! {
+            // Untrack pending files after change set applied.
+            self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
         }
         if cs.has_flush() {
             self.apply_flush(&shard, cs);
@@ -1498,7 +1503,11 @@ impl EngineCore {
         }));
 
         if update.get_set_snap_version() > 0 {
-            new_levels.l0_snap_version = SnapVersion::from(update.get_set_snap_version());
+            // l0_snap_version is a watermark and must never move backwards.
+            let new_version = SnapVersion::from(update.get_set_snap_version());
+            if new_version > new_levels.l0_snap_version {
+                new_levels.l0_snap_version = new_version;
+            }
         }
 
         if !update.get_pending_columnar_l0_remove_files().is_empty()

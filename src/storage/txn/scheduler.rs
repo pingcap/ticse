@@ -60,6 +60,7 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper,
     time::{Instant, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
+    txn_debug,
 };
 use tracker::{TrackerToken, get_tls_tracker_token, set_tls_tracker_token};
 use txn_types::TimeStamp;
@@ -486,7 +487,10 @@ impl<L: LockManager> SchedulerInner<L> {
                     .get(tctx.tag)
                     .wakeup_deadline_exceeded
                     .inc();
-                debug!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                txn_debug!(
+                    "acquire_lock_on_wakeup: deadline exceeded";
+                    "cid" => cid, "lock" => ?tctx.lock
+                );
                 return Err((tctx.lock.region_id, e.into()));
             }
             tctx.on_schedule();
@@ -611,12 +615,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        txn_debug!(
+            "Scheduler::run_cmd";
+            "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
+        );
+
         let region_id = cmd.ctx().get_region_id();
         let keyspace_id = cmd.ctx().get_keyspace_id();
         // write flow control
         if cmd.need_flow_control() {
             if let Some(reason) = self.inner.too_busy(keyspace_id, region_id) {
                 SCHED_TOO_BUSY_COUNTER_VEC.get(cmd.tag()).inc();
+                txn_debug!(
+                    "Scheduler::run_cmd flow control rejected";
+                    "cmd" => ?cmd, "region_id" => cmd.ctx().get_region_id()
+                );
                 match reason {
                     TooBusyReason::Global => {
                         SCHED_TOO_BUSY_REASON_COUNTER_VEC.global.inc();
@@ -707,7 +720,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
-        debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        txn_debug!(
+            "received new command";
+            "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker
+        );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
 
@@ -888,7 +904,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         F: Future<Output = ()> + Send + 'static,
     {
         if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
-            debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
+            txn_debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -907,6 +923,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
+        txn_debug!(
+            "Scheduler::execute";
+            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
+        );
         let sched = self.clone();
         let pri = task.cmd.priority();
         let cid = task.cid;
@@ -958,17 +978,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         task.extra_op = extra_op;
 
-                        debug!(
+                        txn_debug!(
                             "process cmd with snapshot";
-                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op,
-                            "trakcer" => ?task.tracker
+                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
                         sched.process(snapshot, task).await;
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                        txn_debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
                         sched.finish_with_err(task.cid, Error::from(err));
                     }
                 }
@@ -999,12 +1018,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         StorageError: From<ER>,
     {
         let err = StorageError::from(err);
-        debug!("write command finished with error"; "cid" => cid, "err" => ?err);
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
         let tctx = self.inner.dequeue_task_context(cid);
-
+        let tracker = tctx.task.as_ref().map(|t| t.tracker);
+        txn_debug!(
+            "write command finished with error";
+            "cid" => cid, "err" => ?err, "tracker" => ?tracker
+        );
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
 
         let pr = ProcessResult::Failed { err };
@@ -1028,7 +1050,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn on_read_finished(&self, cid: u64, pr: ProcessResult, tag: CommandKind) {
         SCHED_STAGE_COUNTER_VEC.get(tag).read_finish.inc();
 
-        debug!("read command finished"; "cid" => cid);
+        txn_debug!(
+            "Scheduler::on_read_finished";
+            "cid" => cid, "tag" => ?tag, "result" => ?pr
+        );
         let tctx = self.inner.dequeue_task_context(cid);
         if let ProcessResult::NextCommand { cmd } = pr {
             SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
@@ -1067,8 +1092,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             SCHED_STAGE_COUNTER_VEC.get(tag).write_finish.inc();
         }
 
-        debug!("write command finished";
-            "cid" => cid, "pipelined" => pipelined, "async_apply_prewrite" => async_apply_prewrite);
+        txn_debug!(
+            "Scheduler::on_write_finished";
+            "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
+            "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
+        );
         drop(lock_guards);
 
         if result.is_ok() && !known_txn_status.is_empty() {
@@ -1165,6 +1193,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
+
+        txn_debug!("wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1314,7 +1344,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        debug!("early return response"; "cid" => cid);
+        txn_debug!("early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1377,7 +1407,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        debug!("process read cmd in worker pool"; "cid" => task.cid);
+        txn_debug!("process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1470,7 +1500,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                debug!("write command failed"; "cid" => cid, "err" => ?err);
+                txn_debug!("write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -1643,76 +1673,96 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let (version, term) = (ctx.get_region_epoch().get_version(), ctx.get_term());
+
         // Mutations on the lock CF should overwrite the memory locks.
         // We only set a deleted flag here, and the lock will be finally removed when it
         // finishes applying. See the comments in `PeerPessimisticLocks` for how this
         // flag is used.
-        let txn_ext2 = txn_ext.clone();
-        let mut pessimistic_locks_guard = txn_ext2
-            .as_ref()
-            .map(|txn_ext| txn_ext.pessimistic_locks.write());
-        let removed_pessimistic_locks = match pessimistic_locks_guard.as_mut() {
-            Some(locks)
-                // If there is a leader or region change, removing the locks is unnecessary.
-                if locks.term == term && locks.version == version && !locks.is_empty() =>
-            {
-                to_be_write
-                    .modifies
-                    .iter()
-                    .filter_map(|write| match write {
-                        Modify::Put(cf, key, ..) | Modify::Delete(cf, key) if *cf == CF_LOCK => {
-                            locks.get_mut(key).map(|(_, deleted)| {
-                                *deleted = true;
-                                key.to_owned()
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            }
-            _ => vec![],
-        };
-        // Keep the read lock guard of the pessimistic lock table until the request is
-        // sent to the raftstore.
         //
-        // If some in-memory pessimistic locks need to be proposed, we will propose
-        // another TransferLeader command. Then, we can guarentee even if the proposed
-        // locks don't include the locks deleted here, the response message of the
-        // transfer leader command must be later than this write command because this
-        // write command has been sent to the raftstore. Then, we don't need to worry
-        // this request will fail due to the voluntary leader transfer.
-        let downgraded_guard = pessimistic_locks_guard.and_then(|guard| {
-            (!removed_pessimistic_locks.is_empty()).then(|| RwLockWriteGuard::downgrade(guard))
-        });
-        let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
-        let on_applied = Box::new(move |res: &mut kv::Result<()>| {
-            drop(backup_ts_checked);
-            if res.is_ok() && !removed_pessimistic_locks.is_empty() {
-                // Removing pessimistic locks when it succeeds to apply. This should be done in
-                // the apply thread, to make sure it happens before other admin commands are
-                // executed.
-                if let Some(mut pessimistic_locks) = txn_ext
-                    .as_ref()
-                    .map(|txn_ext| txn_ext.pessimistic_locks.write())
+        // IMPORTANT: Make sure lock guards do not live across `.await` points. The
+        // async write event stream below is awaited and is spawned into the
+        // sched pool, so the whole future must be `Send`.
+        let mut res = {
+            let txn_ext2 = txn_ext.clone();
+            let mut pessimistic_locks_guard = txn_ext2
+                .as_ref()
+                .map(|txn_ext| txn_ext.pessimistic_locks.write());
+
+            let removed_pessimistic_locks = match pessimistic_locks_guard.as_mut() {
+                Some(locks)
+                    // If there is a leader or region change, removing the locks is unnecessary.
+                    if locks.term == term && locks.version == version && !locks.is_empty() =>
                 {
-                    // If epoch version or term does not match, region or leader change has
-                    // happened, so we needn't remove the key.
-                    if pessimistic_locks.term == term && pessimistic_locks.version == version {
-                        for key in removed_pessimistic_locks {
-                            pessimistic_locks.remove(&key);
+                    to_be_write
+                        .modifies
+                        .iter()
+                        .filter_map(|write| match write {
+                            Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
+                                if *cf == CF_LOCK =>
+                            {
+                                locks.get_mut(key).map(|(_, deleted)| {
+                                    *deleted = true;
+                                    key.to_owned()
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                }
+                _ => vec![],
+            };
+
+            // Keep the read lock guard of the pessimistic lock table until the request is
+            // sent to the raftstore.
+            //
+            // If some in-memory pessimistic locks need to be proposed, we will propose
+            // another TransferLeader command. Then, we can guarantee even if the proposed
+            // locks don't include the locks deleted here, the response message of the
+            // transfer leader command must be later than this write command because this
+            // write command has been sent to the raftstore. Then, we don't need to worry
+            // this request will fail due to the voluntary leader transfer.
+            let has_removed_pessimistic_locks = !removed_pessimistic_locks.is_empty();
+            let downgraded_guard = pessimistic_locks_guard.and_then(|guard| {
+                has_removed_pessimistic_locks.then(|| RwLockWriteGuard::downgrade(guard))
+            });
+
+            let backup_ts_checked: Option<TrackedBackupTs> = to_be_write.backup_ts_checked.take();
+            let on_applied = Box::new(move |res: &mut kv::Result<()>| {
+                drop(backup_ts_checked);
+                if res.is_ok() && has_removed_pessimistic_locks {
+                    // Removing pessimistic locks when it succeeds to apply. This should be done
+                    // in the apply thread, to make sure it happens before other admin commands
+                    // are executed.
+                    if let Some(mut pessimistic_locks) = txn_ext
+                        .as_ref()
+                        .map(|txn_ext| txn_ext.pessimistic_locks.write())
+                    {
+                        // If epoch version or term does not match, region or leader change has
+                        // happened, so we needn't remove the key.
+                        if pessimistic_locks.term == term && pessimistic_locks.version == version {
+                            for key in removed_pessimistic_locks {
+                                pessimistic_locks.remove(&key);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        let mut res = unsafe {
-            with_tls_engine(|e: &mut E| {
-                tikv_util::set_current_region(region_id);
-                e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
-            })
+            let new_res = unsafe {
+                with_tls_engine(|e: &mut E| {
+                    tikv_util::set_current_region(region_id);
+                    e.async_write(
+                        &ctx,
+                        to_be_write,
+                        subscribed,
+                        Some(on_applied),
+                        Some(tracker),
+                    )
+                })
+            };
+            drop(downgraded_guard);
+            new_res
         };
-        drop(downgraded_guard);
 
         while let Some(ev) = res.next().await {
             match ev {
@@ -2084,7 +2134,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
-                        debug!("txn file: get snapshot failed"; "cid" => cid, "cmd" => ?cmd, "err" => ?err);
+                        txn_debug!(
+                            "txn file: get snapshot failed";
+                            "cid" => cid, "cmd" => ?cmd, "err" => ?err
+                        );
                         Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
                     }
                 }

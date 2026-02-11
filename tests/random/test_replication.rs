@@ -163,9 +163,11 @@ fn test_random_replication() {
     worker_conf.pd.endpoints = tc.pd.endpoints();
     worker_conf.security = security_conf.clone();
     worker_conf.dfs = dfs_conf.clone();
+    worker_conf.dfs.max_read_throughput = rfengine_wal_target_size * 2; // 2 WAL/s
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
+    rep_config.enable_resolve_lock = true;
     rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
@@ -181,6 +183,7 @@ fn test_random_replication() {
         max_fetch_concurrency: *[NODES_COUNT / 2, NODES_COUNT, NODES_COUNT * 2]
             .choose(&mut rng)
             .unwrap(),
+        store_fetch_max_throughput: rfengine_wal_target_size / 4, // 1/4 WAL/s
         min_target_time_span: ReadableDuration::secs(min_wal_target_time_span),
         max_target_time_span: ReadableDuration::secs(max_wal_target_time_span),
         ..Default::default()
@@ -312,6 +315,7 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
+        switches.rep_log_level.clone(),
     );
 
     // Start workload.

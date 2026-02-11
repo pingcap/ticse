@@ -48,7 +48,7 @@ async fn test_finish_handle_block() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp", 1)?;
 
     // Add enough data to trigger handle block flushing
     // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
@@ -161,8 +161,14 @@ async fn test_handle_rank() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1;
     options.handle_rank_stride = 1;
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"ranked_lp")?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"ranked_lp",
+        1,
+    )?;
 
     for i in 0..1000 {
         builder.add_pk(i * 5, 100, false)?;
@@ -212,6 +218,7 @@ async fn test_handle_rank_stride_boundary_within_bucket() -> Result<()> {
         1,
         0,
         b"rank_stride_boundary",
+        1,
     )?;
 
     // total_pk must be > (rank_idx+1)*stride so that `hi` is not the sentinel.
@@ -240,8 +247,14 @@ async fn test_docid_accessors() -> Result<()> {
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 32;
-    let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"docid_lp")?;
+    let mut builder: builder::DedicatedFileBuilder<_, IntPk> = builder::DedicatedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        options,
+        1,
+        0,
+        b"docid_lp",
+        1,
+    )?;
 
     for i in 0..6 {
         builder.add_pk(i, 100 - i as u64, i % 2 == 1)?;
@@ -276,7 +289,7 @@ async fn test_handle_block_flush_does_not_split_pk_versions() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 50;
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"lp", 1)?;
 
     builder.add_pk(1, 100, false)?;
     builder.add_pk(2, 100, false)?;
@@ -314,7 +327,7 @@ async fn test_int_handle_newer_version() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp", 1)?;
 
     for i in 0..20 {
         builder.add_pk(100, 50 - i as u64, false)?;
@@ -340,7 +353,7 @@ async fn test_common_handle_newer_version() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, CommonPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp", 1)?;
 
     let handle = "handle_111";
     for i in 0..20 {
@@ -371,6 +384,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         1,
         0,
         b"test_lp_mixed",
+        1,
     )?;
 
     // Add mixed negative and positive integer PKs in ascending order
@@ -432,7 +446,7 @@ async fn test_handle_block_checksum_corruption() -> Result<()> {
     let mut buffer = Vec::new();
     let options = builder::DedicatedFileBuilderOptions::default();
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"test_lp_checksum")?;
+        builder::DedicatedFileBuilder::new(&mut buffer, options, 1, 0, b"test_lp_checksum", 1)?;
 
     // Add some test data
     for i in 0..1000 {
@@ -514,7 +528,7 @@ async fn test_last_int_handle_block_access() -> Result<()> {
     let mut options = builder::DedicatedFileBuilderOptions::default();
     options.handle_block_size = 1024; // set to 1 KB size
     let mut builder: builder::DedicatedFileBuilder<_, IntPk> =
-        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp")?;
+        builder::DedicatedFileBuilder::new(Cursor::new(&mut buffer), options, 1, 0, b"test_lp", 1)?;
 
     // Add enough data to create multiple handle blocks
     // With small block size, this should create several blocks
@@ -579,6 +593,7 @@ async fn test_last_common_handle_block_access() -> Result<()> {
             1,
             0,
             b"test_lp",
+            1,
         )?;
 
     // Add enough data to create multiple handle blocks
@@ -635,6 +650,7 @@ fn test_footer_offsets_non_monotonic_should_error() -> Result<()> {
         1,
         0,
         b"test_lp",
+        1,
     )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
@@ -667,6 +683,7 @@ fn test_footer_offsets_out_of_bounds_should_error() -> Result<()> {
         1,
         0,
         b"test_lp",
+        1,
     )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
@@ -699,6 +716,7 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
         1,
         0,
         b"test_lp",
+        1,
     )?;
     builder.add_pk(1, 10, false)?;
     let _summary = builder.finish(&dummy_tantivy_dir())?;
@@ -914,6 +932,7 @@ fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<(
         1,
         0,
         b"lp_sub_offsets",
+        1,
     )?;
     for pk in 0..num_docs {
         builder.add_pk(pk as i64, 100, false)?;

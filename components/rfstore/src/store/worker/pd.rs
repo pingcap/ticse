@@ -28,6 +28,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
+    pdpb::DfsStatItem,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -42,6 +43,7 @@ use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind
 use resource_control::TransferLeaderLimiter;
 use schema::schema::StorageClass;
 use tikv_util::{
+    GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, error, info,
     store::QueryStats,
@@ -227,6 +229,7 @@ pub struct PeerStat {
     pub read_bytes: u64,
     pub read_keys: u64,
     pub query_stats: QueryStats,
+    pub has_first_region_heartbeat_reported: bool,
     // last_region_report_attributes records the state of the last region heartbeat
     pub last_region_report_read_bytes: u64,
     pub last_region_report_read_keys: u64,
@@ -984,9 +987,18 @@ impl PdRunner {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["raft", ""])
             .set(rf_engine_stats.total_mem_size as i64);
+        let engine_dfs_stat = store_info.rf_engine.take_dfs_stats();
+        let mut rf_dfs_stat = DfsStatItem::default();
+        let scope = rf_dfs_stat.mut_scope();
+        scope.set_component("rfengine".to_owned());
+        scope.set_is_global(true);
+        rf_dfs_stat.set_write_requests(engine_dfs_stat.requests);
+        rf_dfs_stat.set_written_bytes(engine_dfs_stat.uploaded_bytes);
+        stats.mut_dfs().push(rf_dfs_stat);
 
         // TODO(x): set slow score
 
+        debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
         let f = async move {
@@ -994,6 +1006,14 @@ impl PdRunner {
                 Ok(_resp) => {
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
+                    if GLOBAL_SERVER_READINESS
+                        .connected_to_pd
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // Log when the server readiness condition changes.
+                        info!("ServerReadiness: connected to PD");
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
@@ -1468,6 +1488,13 @@ impl Runnable for PdRunner {
                         .region_peers
                         .entry(hb_task.region.get_id())
                         .or_default();
+                    // Initialize written keys/bytes last report fields on first heartbeat.
+                    // This avoids reporting huge deltas on the first report.
+                    if !peer_stat.has_first_region_heartbeat_reported {
+                        peer_stat.has_first_region_heartbeat_reported = true;
+                        peer_stat.last_region_report_written_bytes = hb_task.written_bytes;
+                        peer_stat.last_region_report_written_keys = hb_task.written_keys;
+                    }
                     peer_stat.approximate_size = hb_task.approximate_size;
                     peer_stat.approximate_keys = hb_task.approximate_keys;
                     peer_stat.approximate_kv_size = hb_task.approximate_kv_size;

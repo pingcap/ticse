@@ -184,6 +184,35 @@ macro_rules! impl_display_as_debug {
     };
 }
 
+/// Transaction debug logging macro controlled by `log.txn-info-logging`.
+/// When promotion is enabled, logs at info level for visibility; otherwise it
+/// logs at debug level.
+///
+/// This macro supports both slog-style structured logging and standard format
+/// strings:
+///
+/// slog style: txn_debug!("message"; "key1" => value1, "key2" => ?value2)
+/// standard style: txn_debug!("message: {}, key2: {:?}", value1, value2)
+#[macro_export]
+macro_rules! txn_debug {
+    // slog-style: message; key-value pairs
+    ($msg:expr; $($args:tt)*) => {
+        if $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
+            $crate::info!($msg; $($args)*);
+        } else {
+            $crate::debug!($msg; $($args)*);
+        }
+    };
+    // Standard format string style: message with format args
+    ($($arg:tt)+) => {
+        if $crate::logger::unlikely($crate::logger::txn_info_logging_enabled()) {
+            log::info!($($arg)+);
+        } else {
+            log::debug!($($arg)+);
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
