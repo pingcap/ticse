@@ -377,15 +377,19 @@ impl CloudReader {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
+        let (snapshot_start_key, snapshot_end_key) = (
+            Bytes::copy_from_slice(self.snapshot.get_start_key()),
+            Bytes::copy_from_slice(self.snapshot.get_end_key()),
+        );
         let lower_bound: Bytes = if let Some(start) = start {
-            Bytes::from(start.to_raw()?)
+            std::cmp::max(Bytes::from(start.to_raw()?), snapshot_start_key.clone())
         } else {
-            Bytes::copy_from_slice(self.snapshot.get_start_key())
+            snapshot_start_key
         };
         let upper_bound = if let Some(k) = end {
-            Bytes::from(k.to_raw()?)
+            std::cmp::min(Bytes::from(k.to_raw()?), snapshot_end_key.clone())
         } else {
-            self.snapshot.clone_end_key()
+            snapshot_end_key
         };
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
