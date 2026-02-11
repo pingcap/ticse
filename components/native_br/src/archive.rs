@@ -382,6 +382,7 @@ pub fn archive_cluster_backup(
         if backup_date > end_archive_date {
             break;
         }
+        std::fs::remove_dir_all(&path).unwrap();
         let new = archive_backup_files(
             config.clone(),
             pd_client.clone(),
@@ -393,7 +394,6 @@ pub fn archive_cluster_backup(
             old,
         )?;
         old = Some(new);
-        std::fs::remove_dir_all(&path).unwrap();
         if let Some(skip_no_meta_days) = skip_once.take() {
             backup_date += chrono::Duration::days(skip_no_meta_days + 1);
             warn!(
