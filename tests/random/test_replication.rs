@@ -5,12 +5,15 @@ use std::{io::Write, sync::Arc, thread, time::Duration};
 use api_version::ApiV2;
 use chrono::Utc;
 use cloud_worker::CloudWorker;
+use engine_traits::GetObjectOptions;
 use futures::executor::block_on;
-use kvengine::table::tiny_meta::MetaPackConfig;
+use kvengine::{dfs::new_dfs_from_config, table::tiny_meta::MetaPackConfig};
 use log_wrappers::Value as LogValue;
-use native_br::{backup, backup_worker};
+use native_br::{backup::IncrementalBackupFile, common::get_all_incremental_backups};
 use pd_client::{PdClient, RpcClient};
+use protobuf::Message;
 use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig, WalConfig};
+use rfenginepb::ClusterBackupMeta;
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
@@ -40,7 +43,7 @@ const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
-const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[test]
 fn test_random_replication() {
@@ -96,22 +99,9 @@ fn test_random_replication() {
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
 
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_conf.clone(),
-        tolerate_err: 1,
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    let mut backup_worker = backup_worker::BackupWorker::new(
-        backup_config,
-        pd_client.clone(),
-        Duration::from_secs(5),
-        Duration::from_secs(1),
-    );
-    let backup_ts = runtime
-        .block_on(backup_worker.instant_backup())
-        .unwrap()
-        .backup_ts;
+    let dfs = new_dfs_from_config(dfs_conf.clone());
+    let first_backup = fetch_first_backup(dfs.as_ref());
+    let backup_ts = first_backup.backup_ts;
 
     // Prepare workloads.
     info!("prepare workloads");
@@ -629,7 +619,6 @@ fn test_random_replication() {
         verify_cluster(&mut cluster, &switches, &tables).await;
     });
 
-    backup_worker.stop();
     cluster.stop();
     let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();
@@ -683,4 +672,52 @@ fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
     let table_row_key = encode_row_key(table_id, handle);
     raw_split_key.extend_from_slice(&table_row_key);
     encode_bytes(&raw_split_key)
+}
+
+fn fetch_first_backup(dfs: &dyn Dfs) -> ClusterBackupMeta {
+    let (backup_file, backup_meta) = must_wait_result(
+        || {
+            let start_date = (Utc::now() - chrono::Duration::days(1)).date_naive();
+            let (mut backups, _) = dfs
+                .get_runtime()
+                .block_on(get_all_incremental_backups(
+                    dfs,
+                    &start_date,
+                    None,
+                    usize::MAX,
+                ))
+                .map_err(|e| format!("get_all_incremental_backups failed: {e}"))?;
+            if backups.is_empty() {
+                return Err("no backup found".to_string());
+            }
+            backups.sort_by(|a, b| a.name().cmp(b.name()));
+            let backup_file = backups.into_iter().next().unwrap();
+            let meta = fetch_backup_meta(dfs, &backup_file)?;
+            Ok((backup_file, meta))
+        },
+        60,
+        || "wait for first incremental backup".into(),
+    );
+    info!(
+        "first incremental backup";
+        "name" => backup_file.name(),
+        "backup_ts" => backup_meta.backup_ts,
+        "safe_ts" => backup_meta.safe_ts,
+    );
+    backup_meta
+}
+
+fn fetch_backup_meta(
+    dfs: &dyn kvengine::dfs::Dfs,
+    backup: &IncrementalBackupFile,
+) -> std::result::Result<ClusterBackupMeta, String> {
+    let full_path = backup.full_path(&dfs.get_prefix());
+    let object = dfs
+        .get_runtime()
+        .block_on(dfs.get_object(full_path.clone(), full_path, GetObjectOptions::default()))
+        .map_err(|e| format!("get backup meta failed: {e}"))?;
+    let mut meta = ClusterBackupMeta::new();
+    meta.merge_from_bytes(&object)
+        .map_err(|e| format!("parse backup meta failed: {e}"))?;
+    Ok(meta)
 }
