@@ -63,8 +63,8 @@ use rfstore::{
     RaftRouter,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, RAFT_INIT_LOG_INDEX, RecoverHandler,
-        RegionIdVer, StoreMsg, get_preprocess_cmd, is_region_initialized,
+        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, RAFT_INIT_LOG_INDEX,
+        RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd, is_region_initialized,
         load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
@@ -1571,30 +1571,28 @@ impl MergedEngine {
                     _ => unreachable!(),
                 }
             }
-            let apply_msgs_len_before = if admin_req
-                .as_ref()
-                .is_some_and(|admin| admin.has_commit_merge())
-            {
-                Some(ctx.apply_msgs.len())
-            } else {
-                None
+            let preprocessed_ok = match preprocessor_ref.preprocess_committed_entry(ctx, &entry) {
+                PreprocessResult::Ok => {
+                    if let Some(admin) = admin_req.as_ref() {
+                        Self::sync_region_admin_req_post_preprocess(
+                            tag,
+                            updated_region,
+                            admin,
+                            log_index,
+                            &preprocessor_ref,
+                            &mut self.pending_merge_states,
+                        );
+                    }
+                    true
+                }
+                PreprocessResult::Rejected { reason, report_err } => {
+                    warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
+                    // clear rejected command.
+                    admin_req = None;
+                    entry.set_data(Bytes::new());
+                    false
+                }
             };
-            let err = preprocessor_ref.preprocess_committed_entry(ctx, &entry);
-            if let Some(err) = err {
-                warn!("{} preprocess committed entry failed: {:?}", tag, err);
-                // clear failed command.
-                admin_req = None;
-                entry.set_data(Bytes::new());
-            } else if let Some(admin) = admin_req.as_ref() {
-                Self::sync_region_admin_req_post_preprocess(
-                    tag,
-                    updated_region,
-                    admin,
-                    log_index,
-                    &preprocessor_ref,
-                    &mut self.pending_merge_states,
-                );
-            }
             preprocessor_ref
                 .raft_state
                 .set_last_preprocessed_index(*preprocessor_ref.preprocessed_index);
@@ -1610,19 +1608,13 @@ impl MergedEngine {
             wb_encoded_len +=
                 ctx.raft_wb
                     .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
-            if let Some(admin_req) = admin_req {
-                if admin_req.has_commit_merge() {
-                    let apply_msgs_len_before =
-                        apply_msgs_len_before.unwrap_or_else(|| ctx.apply_msgs.len());
-                    if let Some(source_shard_id) = ctx
-                        .apply_msgs
-                        .prepare_commit_merge_source_shard_id_since(apply_msgs_len_before)
-                    {
-                        ctx.destroyed_regions.insert(source_shard_id, keyspace_id);
-                    } else {
-                        warn!(
-                            "{} sync_region: commit merge at {} has no PrepareCommitMerge, skip destroy",
-                            tag, log_index; "admin_req" => ?admin_req);
+            if preprocessed_ok {
+                if let Some(admin_req) = admin_req {
+                    if admin_req.has_commit_merge() {
+                        let commit_merge = admin_req.get_commit_merge();
+                        let source_region_id = commit_merge.get_source().get_id();
+                        ctx.destroyed_regions.insert(source_region_id, keyspace_id);
+                        self.pending_merge_states.remove(&source_region_id);
                     }
                 }
             }
@@ -1744,7 +1736,6 @@ impl MergedEngine {
                 if matched {
                     debug!("{} sync_region: commit merge at {}", tag, log_index;
                         "source" => source.id, "commit" => commit_merge.commit);
-                    e.remove();
                 } else {
                     debug!("{} sync_region: commit merge not match", tag;
                         "source" => source.id, "commit" => commit_merge.commit, "merge_state" => ?merge_state);

@@ -218,24 +218,6 @@ impl ApplyMsgs {
         }
     }
 
-    /// Returns the `source` shard id of a `PrepareCommitMerge` apply message
-    /// that was appended since `from` (typically `from` is the length
-    /// recorded before preprocessing the current raft entry).
-    ///
-    /// This is useful for external callers (e.g. `merged_engine`) that must not
-    /// depend on rfstore's internal `ApplyMsg` enum but still need to react
-    /// to commit-merge preprocessing results.
-    pub fn prepare_commit_merge_source_shard_id_since(&self, from: usize) -> Option<u64> {
-        self.msgs
-            .get(from..)?
-            .iter()
-            .rev()
-            .find_map(|msg| match msg {
-                ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.shard_id),
-                _ => None,
-            })
-    }
-
     pub fn is_empty(&self) -> bool {
         self.msgs.is_empty()
     }
@@ -3004,36 +2986,5 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
-    }
-
-    #[test]
-    fn test_prepare_commit_merge_source_shard_id_since() {
-        let mut msgs = ApplyMsgs::default();
-
-        let mut old_source = kvenginepb::ChangeSet::default();
-        old_source.set_shard_id(10);
-        msgs.msgs.push(ApplyMsg::PrepareCommitMerge {
-            source: old_source,
-            commit_index: 1,
-        });
-
-        let from = msgs.len();
-        assert_eq!(msgs.prepare_commit_merge_source_shard_id_since(from), None);
-
-        let mut new_source = kvenginepb::ChangeSet::default();
-        new_source.set_shard_id(42);
-        msgs.msgs.push(ApplyMsg::PrepareCommitMerge {
-            source: new_source,
-            commit_index: 2,
-        });
-
-        assert_eq!(
-            msgs.prepare_commit_merge_source_shard_id_since(from),
-            Some(42)
-        );
-        assert_eq!(
-            msgs.prepare_commit_merge_source_shard_id_since(from + 100),
-            None
-        );
     }
 }
