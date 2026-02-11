@@ -62,8 +62,8 @@ raft = { version = "0.7.0", default-features = false, features = [
 raft-proto = { version = "0.7.0", default-features = false }
 raftstore = { path = "../raftstore" }
 rand = "0.8"
-resource_metering = { workspace = true }
 resource_control = { path = "../resource_control", default-features = false }
+resource_metering = { workspace = true }
 rfengine = { path = "../rfengine" }
 schema = { workspace = true }
 serde = "1.0"
