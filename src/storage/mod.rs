@@ -1556,32 +1556,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         let mut probe_lock_ttl = 0;
                         let mut probe_lock_type = None;
                         let mut probe_lock_is_txn_file = false;
-                        match reader.probe_lock_source(&key) {
-                            Ok(probe) => {
-                                source = probe.source;
-                                source_mem_table_checked = probe.mem_table_checked;
-                                source_l0_checked = probe.l0_checked;
-                                source_ln_checked = probe.ln_checked;
-                                source_file_id = probe.source_file_id;
-                                source_has_visible_lock = probe.has_visible_lock;
-                                if let Some(probe_lock) = probe.lock.as_ref() {
-                                    probe_lock_match = probe_lock == &lock;
-                                    probe_lock_start_ts = probe_lock.ts.into_inner();
-                                    probe_lock_ttl = probe_lock.ttl;
-                                    probe_lock_type = Some(probe_lock.lock_type);
-                                    probe_lock_is_txn_file = probe_lock.is_txn_file;
-                                }
-                            }
-                            Err(e) => {
-                                warn!("scan_lock source probe failed";
-                                    "region_id" => ctx.get_region_id(),
-                                    "peer_id" => ctx.get_peer().get_id(),
-                                    "term" => ctx.get_term(),
-                                    "key" => log_wrappers::Value::key(&key_raw),
-                                    "err" => ?e
-                                );
-                            }
-                        }
 
                         let now_physical = TimeStamp::physical_now();
                         let lock_age_ms = now_physical.saturating_sub(lock.ts.physical());
@@ -1589,6 +1563,32 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         let lock_expire_physical = lock.ts.physical().saturating_add(lock.ttl);
                         let lock_expired_before_max_ts = lock_expire_physical < max_ts.physical();
                         if lock_is_stale {
+                            match reader.probe_lock_source(&key) {
+                                Ok(probe) => {
+                                    source = probe.source;
+                                    source_mem_table_checked = probe.mem_table_checked;
+                                    source_l0_checked = probe.l0_checked;
+                                    source_ln_checked = probe.ln_checked;
+                                    source_file_id = probe.source_file_id;
+                                    source_has_visible_lock = probe.has_visible_lock;
+                                    if let Some(probe_lock) = probe.lock.as_ref() {
+                                        probe_lock_match = probe_lock == &lock;
+                                        probe_lock_start_ts = probe_lock.ts.into_inner();
+                                        probe_lock_ttl = probe_lock.ttl;
+                                        probe_lock_type = Some(probe_lock.lock_type);
+                                        probe_lock_is_txn_file = probe_lock.is_txn_file;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("scan_lock source probe failed";
+                                        "region_id" => ctx.get_region_id(),
+                                        "peer_id" => ctx.get_peer().get_id(),
+                                        "term" => ctx.get_term(),
+                                        "key" => log_wrappers::Value::key(&key_raw),
+                                        "err" => ?e
+                                    );
+                                }
+                            }
                             warn!("scan_lock found stale lock";
                                 "region_id" => ctx.get_region_id(),
                                 "peer_id" => ctx.get_peer().get_id(),
@@ -1596,37 +1596,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 "key" => log_wrappers::Value::key(&key_raw),
                                 "lock" => ?lock,
                                 "lock_age_ms" => lock_age_ms,
-                                "stale_threshold_ms" => STALE_LOCK_THRESHOLD_MS,
                                 "expire_physical" => lock_expire_physical,
                                 "max_ts" => max_ts.into_inner(),
                                 "max_ts_physical" => max_ts.physical(),
+                                "expired_before_max_ts" => lock_expired_before_max_ts,
                                 "source" => source,
+                                "source_mem_table_checked" => source_mem_table_checked,
+                                "source_l0_checked" => source_l0_checked,
+                                "source_ln_checked" => source_ln_checked,
                                 "source_file_id" => ?source_file_id,
+                                "source_has_visible_lock" => source_has_visible_lock,
+                                "probe_lock_match" => probe_lock_match,
+                                "probe_lock_type" => ?probe_lock_type,
+                                "probe_lock_start_ts" => probe_lock_start_ts,
+                                "probe_lock_ttl" => probe_lock_ttl,
+                                "probe_lock_is_txn_file" => probe_lock_is_txn_file,
                             );
                         }
-                        debug!("scan_lock candidate lock";
-                            "region_id" => ctx.get_region_id(),
-                            "peer_id" => ctx.get_peer().get_id(),
-                            "term" => ctx.get_term(),
-                            "key" => log_wrappers::Value::key(&key_raw),
-                            "lock" => ?lock,
-                            "lock_age_ms" => lock_age_ms,
-                            "expire_physical" => lock_expire_physical,
-                            "max_ts" => max_ts.into_inner(),
-                            "max_ts_physical" => max_ts.physical(),
-                            "expired_before_max_ts" => lock_expired_before_max_ts,
-                            "source" => source,
-                            "source_mem_table_checked" => source_mem_table_checked,
-                            "source_l0_checked" => source_l0_checked,
-                            "source_ln_checked" => source_ln_checked,
-                            "source_file_id" => ?source_file_id,
-                            "source_has_visible_lock" => source_has_visible_lock,
-                            "probe_lock_match" => probe_lock_match,
-                            "probe_lock_type" => ?probe_lock_type,
-                            "probe_lock_start_ts" => probe_lock_start_ts,
-                            "probe_lock_ttl" => probe_lock_ttl,
-                            "probe_lock_is_txn_file" => probe_lock_is_txn_file,
-                        );
 
                         let lock_info = lock.into_lock_info(key_raw);
                         locks.push(lock_info);
