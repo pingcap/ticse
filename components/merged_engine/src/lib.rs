@@ -1511,8 +1511,7 @@ impl MergedEngine {
             try_force_stop_err!(self);
             let Some(raft_log) = progress.entries.get(&log_index) else {
                 // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3654
-                info!("{} sync_region: no raft log: {}", tag, log_index;
-                    "progress" => ?progress);
+                info!("{} sync_region: no raft log: {}", tag, log_index; "progress" => ?progress);
                 break;
             };
             let mut entry = raft_log.to_entry();
@@ -1536,6 +1535,14 @@ impl MergedEngine {
                     _ => unreachable!(),
                 }
             }
+            let apply_msgs_len_before = if admin_req
+                .as_ref()
+                .is_some_and(|admin| admin.has_commit_merge())
+            {
+                Some(ctx.apply_msgs.len())
+            } else {
+                None
+            };
             let err = preprocessor_ref.preprocess_committed_entry(ctx, &entry);
             if let Some(err) = err {
                 warn!("{} preprocess committed entry failed: {:?}", tag, err);
@@ -1569,9 +1576,18 @@ impl MergedEngine {
                     .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
             if let Some(admin_req) = admin_req {
                 if admin_req.has_commit_merge() {
-                    let last_change_set = ctx.apply_msgs.get_last_change_set();
-                    let source = last_change_set.unwrap();
-                    ctx.destroyed_regions.insert(source.shard_id, keyspace_id);
+                    let apply_msgs_len_before =
+                        apply_msgs_len_before.unwrap_or_else(|| ctx.apply_msgs.len());
+                    if let Some(source_shard_id) = ctx
+                        .apply_msgs
+                        .prepare_commit_merge_source_shard_id_since(apply_msgs_len_before)
+                    {
+                        ctx.destroyed_regions.insert(source_shard_id, keyspace_id);
+                    } else {
+                        warn!(
+                            "{} sync_region: commit merge at {} has no PrepareCommitMerge, skip destroy",
+                            tag, log_index; "admin_req" => ?admin_req);
+                    }
                 }
             }
             let entry_is_empty = entry.get_data().is_empty();
@@ -2183,17 +2199,17 @@ impl ForceStop {
 pub type ForceStop = ();
 
 struct RaftProgress {
-    term: u64,
-    last_index: u64,
     last_preprocess_index: u64,
+    last_index: u64,
+    term: u64,
 }
 
 impl From<&RaftState> for RaftProgress {
     fn from(rs: &RaftState) -> Self {
         RaftProgress {
-            term: rs.get_term(),
-            last_index: rs.get_last_index(),
             last_preprocess_index: rs.get_last_preprocessed_index(),
+            last_index: rs.get_last_index(),
+            term: rs.get_term(),
         }
     }
 }
@@ -2213,10 +2229,10 @@ impl RegionsRaftProgress {
             HashMapEntry::Occupied(mut e) => {
                 let curr = e.get();
                 let is_newer = (
-                    rs.get_term(),
-                    rs.get_last_index(),
                     rs.get_last_preprocessed_index(),
-                ) > (curr.term, curr.last_index, curr.last_preprocess_index);
+                    rs.get_last_index(),
+                    rs.get_term(),
+                ) > (curr.last_preprocess_index, curr.last_index, curr.term);
                 if is_newer {
                     e.insert(RaftProgress::from(rs));
                 }
@@ -2260,4 +2276,32 @@ pub fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
     // keyspace.
     region_local_state.state == PeerState::Tombstone
         || !is_region_initialized(region_local_state.get_region())
+}
+
+#[cfg(test)]
+mod regions_raft_progress_tests {
+    use super::*;
+
+    #[test]
+    fn test_regions_raft_progress_update_prefers_last_preprocessed_index() {
+        let mut progress = RegionsRaftProgress::default();
+
+        let mut a = RaftState::default();
+        let mut a_hs = eraftpb::HardState::default();
+        a_hs.set_term(10);
+        a.set_hard_state(&a_hs);
+        a.set_last_index(100);
+        a.set_last_preprocessed_index(7);
+
+        let mut b = RaftState::default();
+        let mut b_hs = eraftpb::HardState::default();
+        b_hs.set_term(1);
+        b.set_hard_state(&b_hs);
+        b.set_last_index(100);
+        b.set_last_preprocessed_index(11);
+
+        assert!(progress.update(42, &a));
+        assert!(progress.update(42, &b));
+        assert!(!progress.update(42, &a));
+    }
 }
