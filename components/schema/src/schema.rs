@@ -738,7 +738,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
     }
 
     // return None if default is none.
-    let Some(default) = c.default.as_ref() else {
+    let Some(default) = c.origin_default.as_ref() else {
         return Ok(None);
     };
 
