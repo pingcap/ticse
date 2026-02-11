@@ -382,7 +382,9 @@ pub fn archive_cluster_backup(
         if backup_date > end_archive_date {
             break;
         }
-        std::fs::remove_dir_all(&path).unwrap();
+        if path.exists() {
+            std::fs::remove_dir_all(&path).unwrap();
+        }
         let new = archive_backup_files(
             config.clone(),
             pd_client.clone(),
