@@ -1519,8 +1519,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let kvengine_snap = snapshot.get_kvengine_snap().unwrap().clone();
                     let snapshot_start_key = kvengine_snap.get_start_key().to_vec();
                     let snapshot_end_key = kvengine_snap.get_end_key().to_vec();
-                    let mut reader =
-                        mvcc::CloudReader::new(kvengine_snap, !ctx.get_not_fill_cache());
                     debug!("scan_lock debug context";
                         "region_id" => ctx.get_region_id(),
                         "peer_id" => ctx.get_peer().get_id(),
@@ -1531,10 +1529,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         "snapshot_start_key" => log_wrappers::Value::key(&snapshot_start_key),
                         "snapshot_end_key" => log_wrappers::Value::key(&snapshot_end_key)
                     );
-                    let mut reader = mvcc::CloudReader::new(
-                        snapshot.get_kvengine_snap().unwrap().clone(),
-                        !ctx.get_not_fill_cache(),
-                    );
+                    let mut reader =
+                        mvcc::CloudReader::new(kvengine_snap, !ctx.get_not_fill_cache());
                     let result = reader
                         .scan_locks(
                             start_key.as_ref(),
