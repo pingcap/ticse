@@ -412,19 +412,25 @@ pub async fn has_data_in_range<S: Snapshot>(
     statistic: &mut CfStatistics,
 ) -> Result<bool> {
     if let Some(snap) = snapshot.get_kvengine_snap() {
+        let upper_bound = snap.get_end_key();
         let raw_left = left.to_raw().unwrap();
         let mut raw_right = right.to_raw().unwrap();
         let mut iter = snap
             .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
             .await;
         iter.seek(&raw_left).await;
-        if iter.valid() && iter.key() < raw_right.as_slice() {
+        // Extra condition should be added to ensure the key is within the snapshot
+        // range.
+        if iter.valid() && iter.key() < raw_right.as_slice() && raw_right.as_slice() <= upper_bound
+        {
             return Ok(true);
         }
         let mut extra_iter = snap.new_iterator(EXTRA_CF, false, false, Some(u64::MAX), true);
         extra_iter.seek(&raw_left);
         raw_right.put_u64(u64::MAX);
-        return Ok(extra_iter.valid() && extra_iter.key() < raw_right.as_slice());
+        return Ok(extra_iter.valid()
+            && extra_iter.key() < raw_right.as_slice()
+            && raw_right.as_slice() <= upper_bound);
     }
     let mut cursor = CursorBuilder::new(&snapshot, cf)
         .range(None, Some(right.clone()))
