@@ -799,9 +799,7 @@ impl ShardMeta {
             // is triggered but there are no tables to compact. In this case, the compaction
             // is still sent through raft to remove the MANUAL_MAJOR_COMPACTION property.
             // No overlap to check.
-            let Some(sstable_change) = major_compaction.sstable_change.as_ref() else {
-                return None;
-            };
+            let sstable_change = major_compaction.sstable_change.as_ref()?;
 
             // Filter out output files that replace input files (normal overlap).
             // Only check for overlap with OTHER existing files (e.g., newly ingested).

@@ -580,7 +580,7 @@ impl EngineCore {
         let task = async {
             let permit = dfs_load_limiter.acquire_permit().await;
             let memory_guard = if matches!(&prepare_type, FilePrepareType::Local) {
-                match fs.size(id, opts.clone().with_type(fm.file_type)).await {
+                match fs.size(id, opts.with_type(fm.file_type)).await {
                     Ok(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
                     Err(err) => {
                         warn!(
@@ -1411,8 +1411,6 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use bytes::Bytes;
-    #[cfg(feature = "failpoints")]
-    use tempfile::TempDir;
 
     use super::*;
     #[cfg(feature = "failpoints")]
@@ -1441,7 +1439,7 @@ mod tests {
     /// - 2 threads concurrently executing load_tables_by_ids, 2 files per
     ///   thread
     /// - Should take at least 2s due to memory limitation
-    // #[cfg(feature = "failpoints")]
+    #[cfg(feature = "failpoints")]
     #[test]
     fn test_load_tables_by_ids_memory_limiter() {
         fail::cfg("doing_recv_file_data", "sleep(500)").unwrap();
@@ -1536,7 +1534,7 @@ mod tests {
         // least 2s because the memory limiter will serialize the file loading
         // across both threads
         assert!(
-            elapsed >= std::time::Duration::from_secs(2),
+            elapsed >= Duration::from_secs(2),
             "Should take at least 2s due to memory limiting and concurrent execution, elapsed: {:?}",
             elapsed
         );
@@ -1594,7 +1592,7 @@ mod tests {
             // Return a reference to the current runtime
             // This is a simplified implementation for testing
             std::thread_local! {
-                static RUNTIME: std::cell::RefCell<Option<tokio::runtime::Runtime>> = std::cell::RefCell::new(None);
+                static RUNTIME: std::cell::RefCell<Option<tokio::runtime::Runtime>> = const {std::cell::RefCell::new(None)};
             }
 
             RUNTIME.with(|rt| {

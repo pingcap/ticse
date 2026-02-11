@@ -41,8 +41,8 @@ impl Value for TraceId {
 }
 
 thread_local! {
-    static TLS_TRACKER_TOKEN: Cell<TrackerToken> = Cell::new(INVALID_TRACKER_TOKEN);
-    static TLS_TRACE_ID: Cell<TraceId> = Cell::new(TraceId(None));
+    static TLS_TRACKER_TOKEN: Cell<TrackerToken> = const {Cell::new(INVALID_TRACKER_TOKEN)};
+    static TLS_TRACE_ID: Cell<TraceId> = const {Cell::new(TraceId(None))};
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {
