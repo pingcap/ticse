@@ -79,6 +79,7 @@ const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
 const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 50;
 const WORKER_SCALER_QUERY_RETRY_COUNT: usize = 10;
 const WORKER_SCALER_QUERY_RETRY_INTERVAL: u64 = 1;
+const SHARED_POOL_QUERY_FAILURES_UNHEALTHY: usize = 3;
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
@@ -399,6 +400,15 @@ impl SharedWorkerPod {
         removed_tasks
     }
 
+    fn mark_assigned(&mut self, now_timestamp: i64) {
+        self.last_active_at = now_timestamp;
+        self.updated_at = now_timestamp;
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.query_failures < SHARED_POOL_QUERY_FAILURES_UNHEALTHY
+    }
+
     fn mark_not_running(&mut self, now_timestamp: i64) {
         self.is_running = false;
         self.running_tasks = 0;
@@ -704,6 +714,9 @@ impl WorkerScaler {
                 if !shared_pod.is_running {
                     target = ordinal;
                     continue;
+                }
+                if !shared_pod.is_healthy() {
+                    break;
                 }
                 let idle_duration = now_timestamp.saturating_sub(shared_pod.last_active_at);
                 if shared_pod.running_tasks == 0 && idle_duration >= idle_expire {
@@ -1434,7 +1447,7 @@ impl WorkerScaler {
                 let pod_state = entry.value().clone();
                 drop(entry);
                 let pod_state = pod_state.read().await;
-                if pod_state.is_running {
+                if pod_state.is_running && pod_state.is_healthy() {
                     return self.get_shared_worker_addr(pod_name.as_str());
                 }
             }
@@ -1508,6 +1521,13 @@ impl WorkerScaler {
 
         candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
         let (selected_pod, running_tasks, _updated_at) = candidates[0].clone();
+        let now_timestamp = chrono::Utc::now().timestamp();
+        if let Some(entry) = self.shared_pods.get(&selected_pod) {
+            let pod_state = entry.value().clone();
+            drop(entry);
+            let mut pod_state = pod_state.write().await;
+            pod_state.mark_assigned(now_timestamp);
+        }
 
         if running_tasks >= self.config.shared_max_tasks_per_pod {
             let total_running_tasks: usize = candidates.iter().map(|x| x.1).sum();
@@ -1544,7 +1564,7 @@ impl WorkerScaler {
                 let pod_state = entry.value().clone();
                 drop(entry);
                 let pod_state = pod_state.read().await;
-                if !pod_state.is_running {
+                if !pod_state.is_running || !pod_state.is_healthy() {
                     continue;
                 }
                 candidates.push((pod_name, pod_state.running_tasks, pod_state.updated_at));
