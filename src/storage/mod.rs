@@ -1413,7 +1413,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         end_key: Option<Key>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<LockInfo>>> {
-        const STALE_LOCK_THRESHOLD_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+        /// Default threshold for stale lock detection in milliseconds.
+        ///
+        /// This is a best-effort threshold to detect stale locks, and the
+        /// default gc lifetime is 5 days, so we set the threshold to 5
+        /// days to detect stale locks.
+        const STALE_LOCK_THRESHOLD_MS: u64 = 5 * 24 * 60 * 60 * 1000;
 
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::scan_lock entry";
