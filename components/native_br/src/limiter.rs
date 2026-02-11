@@ -1,6 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use kvengine::{get_shard_property, STORAGE_CLASS_KEY};
 use kvenginepb as pb;
@@ -12,6 +18,10 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
     time::Limiter,
+};
+
+use crate::metrics::{
+    NATIVE_BR_RATE_LIMITER_BYTES_TOTAL, NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS,
 };
 
 use crate::{
@@ -33,18 +43,68 @@ pub(crate) const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 /// It does not guarantee server-side bandwidth usage.
 pub struct ByteLimiter {
     limiter: Limiter,
+    max_throughput: u64,
+    source: &'static str,
+    total_consumed: AtomicU64,
+    period_bytes: AtomicU64,
+    period_start_ms: AtomicU64,
 }
 
 impl ByteLimiter {
-    pub fn new(max_throughput_bytes_per_sec: u64) -> Self {
+    pub fn new(max_throughput_bytes_per_sec: u64, source: &'static str) -> Self {
         let limiter = <Limiter>::builder(max_throughput_bytes_per_sec as f64)
             .refill(Duration::from_millis(10))
             .build();
-        Self { limiter }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        Self {
+            limiter,
+            max_throughput: max_throughput_bytes_per_sec,
+            source,
+            total_consumed: AtomicU64::new(0),
+            period_bytes: AtomicU64::new(0),
+            period_start_ms: AtomicU64::new(now_ms),
+        }
     }
 
     pub async fn consume(&self, bytes: u64) {
+        let begin = std::time::Instant::now();
         self.limiter.consume(bytes as usize).await;
+        let wait_secs = begin.elapsed().as_secs_f64();
+        NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS
+            .with_label_values(&[self.source])
+            .observe(wait_secs);
+        NATIVE_BR_RATE_LIMITER_BYTES_TOTAL
+            .with_label_values(&[self.source])
+            .inc_by(bytes);
+
+        let total = self.total_consumed.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.period_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let start_ms = self.period_start_ms.load(Ordering::Relaxed);
+        let elapsed_ms = now_ms.saturating_sub(start_ms);
+        if elapsed_ms >= 10_000 {
+            if self
+                .period_start_ms
+                .compare_exchange(start_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let period_bytes = self.period_bytes.swap(0, Ordering::Relaxed);
+                let throughput = period_bytes as f64 / elapsed_ms as f64 * 1000.0;
+                info!(
+                    "rate limiter [{}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
+                    self.source,
+                    throughput / 1048576.0,
+                    total as f64 / 1048576.0,
+                    self.max_throughput as f64 / 1048576.0,
+                );
+            }
+        }
     }
 
     pub fn unconsume(&self, bytes: u64) {
@@ -104,7 +164,7 @@ impl ThroughputLimiter {
             "create throughput limiter: {} MiB/sec",
             config.max_throughput.as_mb_f64()
         );
-        let bytes = ByteLimiter::new(config.max_throughput.0);
+        let bytes = ByteLimiter::new(config.max_throughput.0, "restore");
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
             config.store_req_timeout.0,

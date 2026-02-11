@@ -1309,7 +1309,7 @@ impl ArchiveWriter {
             s3fs,
             date,
             limiter: (max_throughput.0 > 0)
-                .then(|| Arc::new(ByteLimiter::new(max_throughput.0))),
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "archive"))),
         }
     }
 

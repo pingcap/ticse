@@ -634,7 +634,7 @@ impl CopyPackedRun {
             new_name: Utc::now().format("_meta/%Y%d%m/%H%M%S.meta").to_string(),
             reporter,
             limiter: (max_throughput.0 > 0)
-                .then(|| Arc::new(ByteLimiter::new(max_throughput.0))),
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "copy"))),
             file_sizes,
         }
     }
@@ -770,7 +770,7 @@ impl UnpackRun {
             id_remap: BTreeMap::new(),
             reporter,
             limiter: (max_throughput.0 > 0)
-                .then(|| Arc::new(ByteLimiter::new(max_throughput.0))),
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "unpack"))),
             file_sizes,
         }
     }
