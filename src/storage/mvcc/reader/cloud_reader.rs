@@ -377,27 +377,13 @@ impl CloudReader {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        // The upper bound of the scan should be the minimum of the given end key
-        // and the region end key, to avoid scanning over the region boundary.
-        let (snapshot_start_key, snapshot_end_key) =
-            (self.snapshot.get_start_key(), self.snapshot.get_end_key());
         let lower_bound: Bytes = if let Some(start) = start {
-            let key = Bytes::from(start.to_raw()?);
-            if key < snapshot_start_key {
-                self.snapshot.clone_start_key()
-            } else {
-                key
-            }
+            Bytes::from(start.to_raw()?)
         } else {
             self.snapshot.clone_start_key()
         };
-        let upper_bound = if let Some(k) = end {
-            let key = Bytes::from(k.to_raw()?);
-            if key > snapshot_end_key {
-                self.snapshot.clone_end_key()
-            } else {
-                key
-            }
+        let upper_bound: Bytes = if let Some(end) = end {
+            Bytes::from(end.to_raw()?)
         } else {
             self.snapshot.clone_end_key()
         };
