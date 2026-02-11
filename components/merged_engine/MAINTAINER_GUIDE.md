@@ -162,7 +162,7 @@
   - Logs from the origin are collected into `RegionProgress`.
   - Commit index is inferred from counters across stores.
   - The origin selected for copying engine meta/state prefers higher
-    preprocessing progress (`last_preprocessed_index`), to enusre that
+    preprocessing progress (`last_preprocessed_index`), to ensure that
     shard version will not go backward.
 - A merged raft log is built and written into the local rfengine.
 - The original per-store raft directories are deleted afterward.
