@@ -2016,7 +2016,7 @@ pub mod v1x {
         ForPointInTimeRestore { point_in_time: DateTime<Utc> },
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateRestorePackedBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
