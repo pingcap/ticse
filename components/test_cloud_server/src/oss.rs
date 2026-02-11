@@ -493,7 +493,7 @@ impl ObjectStorageService {
             .ok_or(anyhow!("x-amz-copy-source is missing"))?
             .to_str()
             .unwrap();
-        let target = parts.uri.path().strip_prefix('/').unwrap();
+        let target = parts.uri.path();
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
 
