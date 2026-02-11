@@ -118,7 +118,9 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
         });
     config.max_archive_file_size = args.max_archive_file_size;
     config.start_archive_duration = Duration::from(args.start_archive_duration);
-    config.expiration_date = args.expiration_date.clone();
+    if !args.expiration_date.is_empty() {
+        config.expiration_date = args.expiration_date.clone();
+    }
     config.concurrency = args.concurrency;
     config.store_concurrency = args.store_concurrency;
     config.skip_no_meta_days = args.skip_no_meta_days;
