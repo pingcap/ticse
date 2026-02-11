@@ -20,7 +20,7 @@ use txn_types::Key;
 
 use crate::{
     common::{CommonConfig, CtlContext},
-    http::{build_uri, send_request},
+    http::build_uri,
 };
 
 const DEFAULT_PD_ENDPOINT: &str = "http://127.0.0.1:2379";
@@ -218,7 +218,8 @@ struct EncryptionMetaGenResponse {
 struct EncryptionMetaSyncLatestRequest {
     keyspace_id: u32,
     region_id: u64,
-    file_id: u64,
+    current_file_id: u64,
+    next_file_id: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -280,7 +281,7 @@ fn show_region_encryption(
         }
     };
 
-    let encryption_meta = match fetch_encryption_meta(ctx, &store, region_id) {
+    let encryption_meta = match runtime.block_on(fetch_encryption_meta(ctx, &store, region_id)) {
         Ok(meta) => meta,
         Err(e) => {
             print_error(&e);
@@ -402,7 +403,7 @@ fn get_region_encryption_json(
 
     let store = ctx.pd_client.get_store(leader.get_store_id()).ok()?;
 
-    let encryption_meta = match fetch_encryption_meta(ctx, &store, region_id) {
+    let encryption_meta = match runtime.block_on(fetch_encryption_meta(ctx, &store, region_id)) {
         Ok(meta) => meta,
         Err(e) => {
             eprintln!("Warning: {}", e);
@@ -442,13 +443,30 @@ fn get_region_leader(
         .flatten()
 }
 
-fn fetch_encryption_meta(
+async fn fetch_encryption_meta(
     ctx: &CtlContext,
     store: &Store,
     region_id: u64,
 ) -> Result<Option<EncryptionMeta>, String> {
     let uri = build_uri(ctx, store, &format!("kvengine/meta/{}", region_id));
-    let (status, body) = send_request(ctx, false, uri, "");
+    let req = hyper::Request::get(uri)
+        .body(Body::empty())
+        .map_err(|e| format!("Failed to build request: {}", e))?;
+
+    let resp = ctx.http_client.request(req).await.map_err(|e| {
+        format!(
+            "Failed to fetch encryption meta for region {}: {}",
+            region_id, e
+        )
+    })?;
+
+    let status = resp.status();
+    let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
+        format!(
+            "Failed to read response body for region {}: {}",
+            region_id, e
+        )
+    })?;
 
     if !status.is_success() {
         return Err(format!(
@@ -831,25 +849,25 @@ async fn sync_keyspace_regions(
         if let Some(leader) = leader {
             match ctx.pd_client.get_store_async(leader.get_store_id()).await {
                 Ok(store) => {
-                    let region_current_file_id = match fetch_encryption_meta(ctx, &store, region_id)
-                    {
-                        Ok(meta) => match region_current_id(region_id, meta, keyspace_id) {
-                            Ok(id) => Some(id),
+                    let region_current_file_id =
+                        match fetch_encryption_meta(ctx, &store, region_id).await {
+                            Ok(meta) => match region_current_id(region_id, meta, keyspace_id) {
+                                Ok(id) => Some(id),
+                                Err(e) => {
+                                    eprintln!("{}", e);
+                                    total_errors += 1;
+                                    None
+                                }
+                            },
                             Err(e) => {
-                                eprintln!("{}", e);
+                                eprintln!(
+                                    "Failed to read current encryption meta for region {}: {}",
+                                    region_id, e
+                                );
                                 total_errors += 1;
                                 None
                             }
-                        },
-                        Err(e) => {
-                            eprintln!(
-                                "Failed to read current encryption meta for region {}: {}",
-                                region_id, e
-                            );
-                            total_errors += 1;
-                            None
-                        }
-                    };
+                        };
 
                     if let Some(region_current_file_id) = region_current_file_id {
                         if region_current_file_id == pd_next_file_id {
@@ -868,6 +886,7 @@ async fn sync_keyspace_regions(
                                 &store,
                                 keyspace_id,
                                 region_id,
+                                pd_current_file_id,
                                 pd_next_file_id,
                             )
                             .await;
@@ -1327,12 +1346,14 @@ async fn sync_region_encryption_meta(
     store: &metapb::Store,
     keyspace_id: u32,
     region_id: u64,
-    file_id: u64,
+    current_file_id: u64,
+    next_file_id: u64,
 ) -> Result<EncryptionMetaSyncLatestResponse, String> {
     let req_body = EncryptionMetaSyncLatestRequest {
         keyspace_id,
         region_id,
-        file_id,
+        current_file_id,
+        next_file_id,
     };
     let body_bytes =
         serde_json::to_vec(&req_body).map_err(|e| format!("Serialize failed: {}", e))?;
