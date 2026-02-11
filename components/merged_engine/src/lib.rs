@@ -127,6 +127,25 @@ pub struct MergedEngineContext {
     pub force_stop: ForceStop, // For test purpose.
 }
 
+/// Startup options for `MergedEngine`.
+#[derive(Clone, Copy, Debug)]
+pub struct MergedEngineInitOpts {
+    /// Whether to load kvengine shards on startup.
+    ///
+    /// When disabled, kvengine will start with an empty shard set. This is used
+    /// by replication_worker lazy shard loading: shards will be loaded
+    /// on-demand when regions are registered by TiCDC.
+    pub load_shards_on_startup: bool,
+}
+
+impl Default for MergedEngineInitOpts {
+    fn default() -> Self {
+        Self {
+            load_shards_on_startup: true,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -430,7 +449,11 @@ pub struct MergedEngine {
 }
 
 impl MergedEngine {
-    pub fn new(ctx: MergedEngineContext, backup_meta: Option<ClusterBackupMeta>) -> Result<Self> {
+    pub fn new(
+        ctx: MergedEngineContext,
+        backup_meta: Option<ClusterBackupMeta>,
+        init_opts: MergedEngineInitOpts,
+    ) -> Result<Self> {
         let merged_dir = ctx.local_dir.join("merged");
         let mut merged_cfg = rfengine::RfEngineConfig::default();
         merged_cfg.disable_rlog_offloading();
@@ -550,22 +573,36 @@ impl MergedEngine {
             &mut meta_iter,
             recover_handler.clone(),
         ));
-        box_try!(tikv_util::init_task_local_sync(|| {
-            Self::load_shards_impl(
-                &ctx,
-                &kv,
-                recover_handler.clone(),
-                &manifest.keyspace_states,
-                Some(&tombstone_regions),
-            )
-        }));
+        if init_opts.load_shards_on_startup {
+            box_try!(tikv_util::init_task_local_sync(|| {
+                Self::load_shards_impl(
+                    &ctx,
+                    &kv,
+                    recover_handler.clone(),
+                    &manifest.keyspace_states,
+                    Some(&tombstone_regions),
+                )
+            }));
+        } else {
+            // Populate the rfengine dependency graph and perform the same stale/removed
+            // peer cleanup as the eager shard-loading path, but keep kvengine empty.
+            //
+            // This must run before `destroy_regions_on_startup` because destroy/truncate
+            // correctness depends on `raft.has_dependents` being accurate.
+            let mut recoverer = recover_handler.clone();
+            box_try!(tikv_util::init_task_local_sync(move || -> Result<()> {
+                recoverer.iterate(|_| {})?;
+                Ok(())
+            }));
+        }
         kv.set_loaded();
 
         if let Some(meta_pack) = meta_packer.as_mut() {
             box_try!(meta_pack.start_worker(kv.clone()));
         }
 
-        // Should be invoked after `load_shards_impl` (to setup the dependency).
+        // Should be invoked after dependency setup (`load_shards_impl` or the no-op
+        // recover pass).
         let delay_destroy_regions =
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
@@ -688,6 +725,37 @@ impl MergedEngine {
             keyspace_states,
             None,
         )
+    }
+
+    /// Loads a single region shard into kvengine using the latest shard meta
+    /// persisted in the merged rfengine.
+    ///
+    /// This is used by replication_worker lazy shard loading when TiCDC
+    /// registers a region whose shard is not yet materialized in kvengine.
+    ///
+    /// Returns [`Error::RegionShardMetaNotReady`] if the region meta has not
+    /// been persisted yet (e.g. the region is newly inserted and has not been
+    /// preprocessed by `sync_merged`).
+    pub fn load_region_shard(&self, region_id: u64) -> Result<()> {
+        let store_id = self.merged_store_id();
+        let peer_id = region_id; // merged_engine uses `region_id` as `peer_id`.
+        let Some(meta) =
+            rfstore::store::peer_storage::load_engine_meta(&self.raft, store_id, peer_id)
+        else {
+            return Err(Error::RegionShardMetaNotReady(region_id));
+        };
+        if meta.id != region_id {
+            return Err(Error::Other(box_err!(
+                "load_region_shard: meta id mismatch, expect {}, got {}",
+                region_id,
+                meta.id
+            )));
+        }
+        let mut metas = StdHashMap::with_capacity(1);
+        metas.insert(meta.id, meta);
+        self.kv
+            .load_shards(metas, self.recover_handler.clone(), None)?;
+        Ok(())
     }
 
     pub fn load_keyspace_shard_metas(

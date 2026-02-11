@@ -221,6 +221,46 @@ async fn test_engine() {
 }
 
 #[test]
+fn test_load_shards_propagates_worker_panic() {
+    ::test_util::init_log_for_test();
+    let (engine, _applier_tx) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+
+    #[derive(Clone)]
+    struct PanicRecoverer;
+
+    impl RecoverHandler for PanicRecoverer {
+        fn recover(
+            &self,
+            _engine: &Engine,
+            _shard: &Arc<Shard>,
+            _info: &ShardMeta,
+            _is_parent: bool,
+        ) -> Result<()> {
+            panic!("panic recoverer");
+        }
+    }
+
+    let mut metas = std::collections::HashMap::new();
+    metas.insert(
+        shard.id,
+        ShardMeta {
+            engine_id: engine.get_engine_id(),
+            id: shard.id,
+            ver: shard.ver,
+            data_sequence: 0,
+            ..Default::default()
+        },
+    );
+
+    let res = engine.load_shards(metas, PanicRecoverer, None);
+    assert!(
+        res.is_err(),
+        "load_shards unexpectedly succeeded with a panicking recoverer"
+    );
+}
+
+#[test]
 fn test_destroy_range() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();

@@ -45,6 +45,10 @@
 ## Startup and recovery
 - `ReplicationWorker::new` bootstraps merged_engine and loads its keyspace
   states from the manifest.
+- When `replication_worker.lazy_load_shards` is enabled, it initializes
+  merged_engine with `MergedEngineInitOpts { load_shards_on_startup: false }`
+  so kvengine starts with an empty shard set; shards are loaded on-demand when
+  TiCDC registers regions.
 - For each keyspace with persisted state, it recreates the keyspace service and
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged
@@ -92,11 +96,17 @@
 ### Add keyspace flow (high level)
 - The scheduler receives `POST /cdc/keyspace` and sends `CdcMsg::AddKeyspace`.
 - The worker starts the keyspace service asynchronously on the runtime.
-- It validates that the keyspace TiCDC endpoint is ready before loading shards.
-- It pauses meta pack compaction to prevent prepared shard files from being
-  compacted mid-load.
-- It prepares shard metas twice to cover concurrent raft updates.
-- It loads shards into merged_engine and persists keyspace states.
+- It validates that the keyspace TiCDC endpoint is ready before finishing the
+  add flow.
+- In eager mode (default):
+  - It pauses meta pack compaction to prevent prepared shard files from being
+    compacted mid-load.
+  - It prepares shard metas twice to cover concurrent raft updates.
+  - It loads shards into merged_engine and persists keyspace states.
+- In lazy shard loading mode (`lazy-load-shards = true`):
+  - It persists keyspace states and starts reporting regions without preparing
+    or loading kvengine shards for the full keyspace.
+  - Shards are materialized per-region on CDC register.
 - It starts a periodic region-report loop to rep-pd for that keyspace.
 - It registers the keyspace with the safepoint manager.
 
@@ -107,6 +117,9 @@
   load.
 - This avoids subtle holes where a shard exists in rfengine but not in
   kvengine, which would later break CDC reads and apply.
+- In lazy shard loading mode, this keyspace-wide preparation is intentionally
+  skipped to keep metadata/file prefetch bounded; shard metas are prepared on
+  demand for registered regions.
 
 ### Remove keyspace flow
 - The scheduler receives `DELETE /cdc/keyspace` and sends `CdcMsg::RemoveKeyspace`.
@@ -153,7 +166,10 @@
 - Each initialization is tagged by `InitId` so stale tasks can be ignored.
 
 ### Register flow in detail
-- Validate region existence and epoch using merged_engine shard metadata.
+- Validate region existence and epoch.
+  - Eager mode validates via the loaded kvengine shard metadata.
+  - Lazy mode validates via rfengine region state; if the kvengine shard is
+    missing, the request is queued and resumed after on-demand shard loading.
 - If the delegate exists but the region version does not match, fail fast with
   `EpochNotMatch` to force TiCDC to retry.
 - Decide whether to scan locks and whether to run incremental scan.
@@ -162,6 +178,20 @@
 - Spawn an incremental scan handler if this request is not a duplicate.
 - The incremental scan runs on the async runtime and respects a global
   semaphore to cap concurrency.
+
+### Lazy shard loading (on CDC register)
+- If `lazy-load-shards = true` and the kvengine shard is missing at register:
+  - The worker validates the region via rfengine and ensures the keyspace is
+    active.
+  - The request is recorded as pending and a per-region shard load is
+    scheduled (deduplicated by region).
+  - Shard prepare (remote file prefetch) runs in the background; load+recover
+    runs synchronously on the worker loop.
+  - Load concurrency, timeouts, and pending request counts are bounded by
+    config to keep the system stable under retries and DFS issues.
+- After each `sync_merged`, the worker also performs a cheap delegate liveness
+  check (rfengine tombstone/uninitialized) so merged/destroyed regions are
+  promptly removed even if their merge target shard is not loaded.
 
 ### Resuming blocked registrations
 - When resolved-ts advances past a blocked request's checkpoint_ts, the worker

@@ -36,7 +36,7 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{ForceStop, MergedEngine, MergedEngineContext};
+use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, MergedEngineInitOpts};
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
     RegionInfoAccessor, coprocessor::RegionInfoProvider, store::util::is_region_initialized,
@@ -141,6 +141,14 @@ pub struct ReplicationWorker {
     pending_wals_batch: Option<PendingWalsBatch>,
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
+    shard_load_concurrency_limit: Arc<Semaphore>,
+
+    /// Pending CDC register requests waiting for per-region shard loading.
+    pending_registers: HashMap<u64 /* region_id */, Vec<PendingRegister>>,
+    pending_registers_total: usize,
+
+    /// In-flight per-region shard loads, deduplicated by region.
+    in_flight_shard_loads: HashMap<u64 /* region_id */, InFlightShardLoadState>,
 
     working_dir: PathBuf,
     stop: bool,
@@ -152,6 +160,16 @@ pub struct ReplicationWorker {
 struct PendingWalsBatch {
     batch: FetchedWalsBatch,
     appended: bool,
+}
+
+struct PendingRegister {
+    conn_id: ConnId,
+    request: ChangeDataRequest,
+}
+
+struct InFlightShardLoadState {
+    started_at: Instant,
+    retry_backoff: Duration,
 }
 
 impl Drop for ReplicationWorker {
@@ -193,7 +211,13 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
+        let merged_engine = box_try!(MergedEngine::new(
+            ctx.clone(),
+            None,
+            MergedEngineInitOpts {
+                load_shards_on_startup: !config.lazy_load_shards,
+            },
+        ));
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
@@ -242,6 +266,8 @@ impl ReplicationWorker {
         let interval = config.report_region_interval.0;
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
+        let shard_load_concurrency = std::cmp::max(1, config.load_shard_concurrency_limit);
+        let shard_load_concurrency_limit = Arc::new(Semaphore::new(shard_load_concurrency));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
         let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
@@ -301,6 +327,10 @@ impl ReplicationWorker {
             wal_fetcher: None,
             pending_wals_batch: None,
             incr_scan_concurrency_limit,
+            shard_load_concurrency_limit,
+            pending_registers: Default::default(),
+            pending_registers_total: 0,
+            in_flight_shard_loads: Default::default(),
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -503,6 +533,17 @@ impl ReplicationWorker {
             CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb } => {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
+            }
+            CdcMsg::LoadRegionShard {
+                region_id,
+                prepare_res,
+                permit,
+                compact_guard,
+            } => {
+                tikv_util::set_current_region(region_id);
+                let res =
+                    self.handle_load_region_shard(region_id, prepare_res, permit, compact_guard);
+                self.handle_result(res, "load_region_shard");
             }
             CdcMsg::RemoveKeyspace {
                 keyspace_id,
@@ -753,10 +794,25 @@ impl ReplicationWorker {
     // 6. Spawn register handler.
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
-        let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
+        if let Some(shard) = self.merged_engine.get_kv().get_shard(region_id) {
+            return self.handle_register_with_shard(request, conn_id, shard);
+        }
+
+        if !self.config.lazy_load_shards {
             self.send_region_not_found(conn_id, &request);
             return Ok(());
-        };
+        }
+
+        self.handle_register_lazy_missing_shard(request, conn_id)
+    }
+
+    fn handle_register_with_shard(
+        &mut self,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+        shard: Arc<kvengine::Shard>,
+    ) -> Result<()> {
+        let region_id = request.region_id;
         let request_ver = request.get_region_epoch().get_version();
         if shard.ver != request_ver {
             self.send_epoch_not_match(conn_id, &request);
@@ -832,6 +888,346 @@ impl ReplicationWorker {
             }
         }
         Ok(())
+    }
+
+    fn handle_register_lazy_missing_shard(
+        &mut self,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+    ) -> Result<()> {
+        let region_id = request.region_id;
+        let request_ver = request.get_region_epoch().get_version();
+
+        if !self.conns.contains_key(&conn_id) {
+            // Connection has been closed.
+            return Ok(());
+        }
+
+        let Some((_keyspace_id, region_ver)) = self.validate_region_without_shard(region_id) else {
+            self.send_region_not_found(conn_id, &request);
+            return Ok(());
+        };
+        if region_ver != request_ver {
+            self.send_epoch_not_match(conn_id, &request);
+            return Ok(());
+        }
+
+        let enqueued = self.enqueue_pending_register(region_id, conn_id, request);
+        if !enqueued {
+            return Ok(());
+        }
+        self.ensure_region_shard_load_scheduled(region_id);
+        Ok(())
+    }
+
+    fn validate_region_without_shard(
+        &mut self,
+        region_id: u64,
+    ) -> Option<(u32 /* keyspace_id */, u64 /* region_ver */)> {
+        let raft = self.merged_engine.get_raft();
+        if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
+            return None;
+        }
+        let region_state = rfstore::store::load_last_peer_state(&raft, region_id)?;
+        if merged_engine::peer_is_skippable(&region_state) {
+            return None;
+        }
+
+        let region_ver = region_state.get_region().get_region_epoch().get_version();
+        let keyspace_id = match self.get_keyspace_id(region_id) {
+            Some(keyspace_id) => keyspace_id,
+            None => {
+                let region = region_state.get_region();
+                let (keyspace_id, ..) = trim_keyspace_prefix_for_encoded_range(
+                    region.get_start_key(),
+                    region.get_end_key(),
+                )
+                .ok()?;
+                keyspace_id
+            }
+        };
+        if !self.keyspaces.contains_key(&keyspace_id) {
+            return None;
+        }
+        Some((keyspace_id, region_ver))
+    }
+
+    fn enqueue_pending_register(
+        &mut self,
+        region_id: u64,
+        conn_id: ConnId,
+        request: ChangeDataRequest,
+    ) -> bool {
+        let request_id = request.get_request_id();
+        let pending = self.pending_registers.entry(region_id).or_default();
+        if pending
+            .iter()
+            .any(|p| p.conn_id == conn_id && p.request.get_request_id() == request_id)
+        {
+            info!("handle_register: duplicated pending register, skip"; "conn" => ?conn_id, "request" => request_id, "region" => region_id);
+            return false;
+        }
+
+        if pending.len() >= self.config.pending_registers_per_region_limit {
+            self.send_server_is_busy(
+                conn_id,
+                &request,
+                "too many pending register requests for region".to_string(),
+            );
+            return false;
+        }
+        if self.pending_registers_total >= self.config.pending_registers_total_limit {
+            self.send_server_is_busy(
+                conn_id,
+                &request,
+                "too many pending register requests".to_string(),
+            );
+            return false;
+        }
+
+        pending.push(PendingRegister { conn_id, request });
+        self.pending_registers_total += 1;
+        true
+    }
+
+    fn ensure_region_shard_load_scheduled(&mut self, region_id: u64) {
+        if self.in_flight_shard_loads.contains_key(&region_id) {
+            return;
+        }
+
+        self.in_flight_shard_loads.insert(
+            region_id,
+            InFlightShardLoadState {
+                started_at: Instant::now_coarse(),
+                retry_backoff: Duration::from_millis(100),
+            },
+        );
+        self.schedule_region_shard_load_attempt(region_id, Duration::ZERO);
+    }
+
+    fn schedule_region_shard_load_attempt(&mut self, region_id: u64, delay: Duration) {
+        let Some(load_state) = self.in_flight_shard_loads.get(&region_id) else {
+            return;
+        };
+        let timeout = self.config.shard_load_timeout.0;
+        let elapsed = load_state.started_at.saturating_elapsed();
+        let Some(remaining) = timeout.checked_sub(elapsed) else {
+            return;
+        };
+
+        let runtime = self.runtime.handle().clone();
+        let tx = self.tx.clone();
+        let semaphore = self.shard_load_concurrency_limit.clone();
+        let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
+        let kv = self.merged_engine.get_kv();
+        let raft = self.merged_engine.get_raft();
+        let merged_store_id = self.merged_store_id();
+        tokio::spawn(tikv_util::init_task_local(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+
+            let permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    let _ = tx.send(CdcMsg::LoadRegionShard {
+                        region_id,
+                        prepare_res: Err(Error::Stopped(format!(
+                            "shard load semaphore closed: {:?}",
+                            err
+                        ))),
+                        permit: None,
+                        compact_guard: None,
+                    });
+                    return;
+                }
+            };
+            let compact_guard = meta_pack_compact_keeper.map(|x| x.pause());
+
+            let prepare_task = runtime.spawn_blocking(move || {
+                tikv_util::init_task_local_sync(|| {
+                    let Some(meta) = rfstore::store::peer_storage::load_engine_meta(
+                        &raft,
+                        merged_store_id,
+                        region_id,
+                    ) else {
+                        // Meta is not ready yet (e.g. the region is newly inserted but has not
+                        // been preprocessed by `sync_merged`).
+                        return Ok(());
+                    };
+                    let mut metas = HashMap::default();
+                    metas.insert(meta.id, meta);
+                    kv.prepare_shards(&metas).map_err(|e| {
+                        Error::OtherError(box_err!(
+                            "prepare shard meta failed, region {}: {:?}",
+                            region_id,
+                            e
+                        ))
+                    })?;
+                    Ok(())
+                })
+            });
+
+            let prepare_res = match tokio::time::timeout(remaining, prepare_task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Ok(Err(err)) => Err(Error::OtherError(box_err!(
+                    "prepare shard join error, region {}: {:?}",
+                    region_id,
+                    err
+                ))),
+                Err(_) => Err(Error::ShardLoadTimeout { region_id }),
+            };
+
+            let _ = tx.send(CdcMsg::LoadRegionShard {
+                region_id,
+                prepare_res,
+                permit: Some(permit),
+                compact_guard,
+            });
+        }));
+    }
+
+    fn take_pending_registers(&mut self, region_id: u64) -> Vec<PendingRegister> {
+        let pending = self
+            .pending_registers
+            .remove(&region_id)
+            .unwrap_or_default();
+        self.pending_registers_total = self.pending_registers_total.saturating_sub(pending.len());
+        pending
+    }
+
+    fn finish_in_flight_shard_load(&mut self, region_id: u64, result: &'static str) {
+        let Some(state) = self.in_flight_shard_loads.remove(&region_id) else {
+            return;
+        };
+        REP_SHARD_LOAD_DURATION.observe(state.started_at.saturating_elapsed().as_secs_f64());
+        REP_SHARD_LOAD_TOTAL.with_label_values(&[result]).inc();
+    }
+
+    fn handle_load_region_shard(
+        &mut self,
+        region_id: u64,
+        prepare_res: Result<()>,
+        permit: Option<OwnedSemaphorePermit>,
+        compact_guard: Option<tiny_meta::CompactPauseGuard>,
+    ) -> Result<()> {
+        let res = (|| -> Result<()> {
+            if !self.pending_registers.contains_key(&region_id) {
+                self.in_flight_shard_loads.remove(&region_id);
+                return Ok(());
+            }
+
+            // Re-check region/keyspace validity. The region may have been removed or the
+            // keyspace may have been deleted while the shard load was
+            // in-flight.
+            if self.validate_region_without_shard(region_id).is_none() {
+                let pending = self.take_pending_registers(region_id);
+                for p in pending {
+                    self.send_region_not_found(p.conn_id, &p.request);
+                }
+                self.finish_in_flight_shard_load(region_id, "error");
+                return Ok(());
+            }
+
+            let timeout = self.config.shard_load_timeout.0;
+            let timed_out = self
+                .in_flight_shard_loads
+                .get(&region_id)
+                .is_some_and(|s| s.started_at.saturating_elapsed() >= timeout);
+            if timed_out {
+                let pending = self.take_pending_registers(region_id);
+                for p in pending {
+                    self.send_server_is_busy(
+                        p.conn_id,
+                        &p.request,
+                        "shard load timeout".to_string(),
+                    );
+                }
+                self.finish_in_flight_shard_load(region_id, "timeout");
+                return Ok(());
+            }
+
+            if let Err(err) = prepare_res {
+                let pending = self.take_pending_registers(region_id);
+                let (reason, result) = if matches!(err, Error::ShardLoadTimeout { .. }) {
+                    ("shard load timeout".to_string(), "timeout")
+                } else {
+                    (format!("prepare shard failed: {}", err), "error")
+                };
+                for p in pending {
+                    self.send_server_is_busy(p.conn_id, &p.request, reason.clone());
+                }
+                self.finish_in_flight_shard_load(region_id, result);
+                return Ok(());
+            }
+
+            match self.merged_engine.load_region_shard(region_id) {
+                Ok(()) => {
+                    let shard = match self.merged_engine.get_kv().get_shard(region_id) {
+                        Some(shard) => shard,
+                        None => {
+                            return Err(Error::OtherError(box_err!(
+                                "load_region_shard succeeded but shard is missing: {}",
+                                region_id
+                            )));
+                        }
+                    };
+                    let pending = self.take_pending_registers(region_id);
+                    self.finish_in_flight_shard_load(region_id, "ok");
+                    for PendingRegister { conn_id, request } in pending {
+                        if !self.conns.contains_key(&conn_id) {
+                            continue;
+                        }
+                        if let Err(err) =
+                            self.handle_register_with_shard(request, conn_id, shard.clone())
+                        {
+                            error!("handle_load_region_shard: resume register failed"; "region" => region_id, "conn" => ?conn_id, "err" => ?err);
+                        }
+                    }
+                    Ok(())
+                }
+                Err(merged_engine::Error::RegionShardMetaNotReady(_)) => {
+                    let Some(load_state) = self.in_flight_shard_loads.get_mut(&region_id) else {
+                        return Ok(());
+                    };
+
+                    let timeout = self.config.shard_load_timeout.0;
+                    if load_state.started_at.saturating_elapsed() >= timeout {
+                        let pending = self.take_pending_registers(region_id);
+                        for p in pending {
+                            self.send_server_is_busy(
+                                p.conn_id,
+                                &p.request,
+                                "shard meta not ready".to_string(),
+                            );
+                        }
+                        self.finish_in_flight_shard_load(region_id, "timeout");
+                        return Ok(());
+                    }
+
+                    let delay = load_state.retry_backoff;
+                    load_state.retry_backoff =
+                        std::cmp::min(load_state.retry_backoff * 2, Duration::from_secs(1));
+                    self.schedule_region_shard_load_attempt(region_id, delay);
+                    Ok(())
+                }
+                Err(err) => {
+                    let pending = self.take_pending_registers(region_id);
+                    let reason = format!("load shard failed: {}", err);
+                    for p in pending {
+                        self.send_server_is_busy(p.conn_id, &p.request, reason.clone());
+                    }
+                    self.finish_in_flight_shard_load(region_id, "error");
+                    Ok(())
+                }
+            }
+        })();
+        // Keep the concurrency permit and compaction pause guard alive until the load
+        // attempt finishes (including resuming pending registers).
+        drop(compact_guard);
+        drop(permit);
+        res
     }
 
     fn handler_spawn_register_handler(
@@ -1139,8 +1535,77 @@ impl ReplicationWorker {
         }
     }
 
+    fn remove_pending_registers_for_conn(&mut self, conn_id: ConnId) {
+        if self.pending_registers_total == 0 {
+            return;
+        }
+
+        let mut removed = 0usize;
+        let mut empty_regions = Vec::new();
+        for (&region_id, pending) in self.pending_registers.iter_mut() {
+            let before = pending.len();
+            pending.retain(|p| p.conn_id != conn_id);
+            removed += before.saturating_sub(pending.len());
+            if pending.is_empty() {
+                empty_regions.push(region_id);
+            }
+        }
+
+        for region_id in empty_regions {
+            self.pending_registers.remove(&region_id);
+            self.in_flight_shard_loads.remove(&region_id);
+        }
+        self.pending_registers_total = self.pending_registers_total.saturating_sub(removed);
+    }
+
+    fn remove_pending_registers_for_request(&mut self, conn_id: ConnId, request_id: RequestId) {
+        if self.pending_registers_total == 0 {
+            return;
+        }
+
+        let request_id = request_id.into_inner();
+        let mut removed = 0usize;
+        let mut empty_regions = Vec::new();
+        for (&region_id, pending) in self.pending_registers.iter_mut() {
+            let before = pending.len();
+            pending.retain(|p| !(p.conn_id == conn_id && p.request.get_request_id() == request_id));
+            removed += before.saturating_sub(pending.len());
+            if pending.is_empty() {
+                empty_regions.push(region_id);
+            }
+        }
+
+        for region_id in empty_regions {
+            self.pending_registers.remove(&region_id);
+            self.in_flight_shard_loads.remove(&region_id);
+        }
+        self.pending_registers_total = self.pending_registers_total.saturating_sub(removed);
+    }
+
+    fn remove_pending_register_for_region(
+        &mut self,
+        region_id: u64,
+        conn_id: ConnId,
+        request_id: RequestId,
+    ) {
+        let Some(pending) = self.pending_registers.get_mut(&region_id) else {
+            return;
+        };
+        let before = pending.len();
+        let request_id = request_id.into_inner();
+        pending.retain(|p| !(p.conn_id == conn_id && p.request.get_request_id() == request_id));
+        self.pending_registers_total = self
+            .pending_registers_total
+            .saturating_sub(before.saturating_sub(pending.len()));
+        if pending.is_empty() {
+            self.pending_registers.remove(&region_id);
+            self.in_flight_shard_loads.remove(&region_id);
+        }
+    }
+
     fn handle_deregister_conn(&mut self, conn_id: ConnId) {
         info!("deregister conn"; "conn" => ?conn_id);
+        self.remove_pending_registers_for_conn(conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
@@ -1156,6 +1621,7 @@ impl ReplicationWorker {
 
     fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: RequestId) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id);
+        self.remove_pending_registers_for_request(conn_id, request_id);
         let mut remove_regions = vec![];
         if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
             let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
@@ -1182,6 +1648,7 @@ impl ReplicationWorker {
         err_event: Option<cdcpb::Error>,
     ) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id, "region" => region_id);
+        self.remove_pending_register_for_region(region_id, conn_id, request_id);
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
             delegate.unsubscribe(conn_id, request_id, sink, err_event);
@@ -1394,6 +1861,7 @@ impl ReplicationWorker {
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
+                self.cleanup_stale_delegates_after_sync();
                 Ok(())
             }
             Err(err) => {
@@ -1402,6 +1870,33 @@ impl ReplicationWorker {
                 self.pending_wals_batch = Some(pending);
                 Err(err.into())
             }
+        }
+    }
+
+    fn cleanup_stale_delegates_after_sync(&mut self) {
+        if self.region_delegates.is_empty() {
+            return;
+        }
+
+        let raft = self.merged_engine.get_raft();
+        let merged_store_id = self.merged_store_id();
+        let mut stale_region_ids = Vec::new();
+        for &region_id in self.region_delegates.keys() {
+            if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
+                stale_region_ids.push(region_id);
+                continue;
+            }
+            match rfstore::store::load_last_peer_state(&raft, region_id) {
+                Some(region_state) if !merged_engine::peer_is_skippable(&region_state) => {}
+                _ => stale_region_ids.push(region_id),
+            }
+        }
+
+        for region_id in stale_region_ids {
+            let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
+            let mut error = cdcpb::Error::new();
+            error.mut_region_not_found().set_region_id(region_id);
+            self.remove_stale_delegate(tag, region_id, error);
         }
     }
 
@@ -1840,6 +2335,7 @@ impl ReplicationWorker {
         let runtime = self.runtime.handle().clone();
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
+        let lazy_load_shards = self.config.lazy_load_shards;
         // Pause meta pack compaction during prepare shards. Otherwise, the prepared
         // files may be compacted before load shards into kvengine.
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
@@ -1856,6 +2352,23 @@ impl ReplicationWorker {
             let res = get_cdc_status(&http_client, &cdc_addr, DISPATCH_CDC_TIMEOUT).await;
             if let Err(e) = res {
                 cb(Err(box_err!("cdc_status failed: {:?}", e)));
+                return;
+            }
+
+            if lazy_load_shards {
+                let cb_with_log = move |res: Result<()>| {
+                    let end_time = Instant::now_coarse();
+                    info!("add_keyspace(lazy): {:?}", &res;
+                        "keyspace" => keyspace_id,
+                        "takes" => ?end_time.saturating_duration_since(start_time),
+                    );
+                    cb(res);
+                };
+                scheduler.schedule(CdcMsg::LoadKeyspaceShards {
+                    keyspace_id,
+                    task_service,
+                    cb: Box::new(cb_with_log),
+                });
                 return;
             }
 
@@ -1984,7 +2497,9 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let mut states = HashMap::default();
         states.insert(keyspace_id, Bytes::new());
-        self.merged_engine.load_shards(&states)?;
+        if !self.config.lazy_load_shards {
+            self.merged_engine.load_shards(&states)?;
+        }
 
         let states = task_service.get_states().marshal();
         let rep_pd_cli = task_service.get_pd_client();
@@ -2269,6 +2784,11 @@ impl ReplicationWorker {
         for conn_regions in self.conn_regions.values_mut() {
             conn_regions.remove(&region_id);
         }
+        if let Some(pending) = self.pending_registers.remove(&region_id) {
+            self.pending_registers_total =
+                self.pending_registers_total.saturating_sub(pending.len());
+        }
+        self.in_flight_shard_loads.remove(&region_id);
     }
 
     fn report_metrics(&self) {
@@ -2298,6 +2818,10 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
+
+        REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
+        REP_SHARD_LOAD_IN_FLIGHT.set(self.in_flight_shard_loads.len() as i64);
+        REP_PENDING_REGISTERS.set(self.pending_registers_total as i64);
     }
 }
 

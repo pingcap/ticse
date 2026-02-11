@@ -172,4 +172,33 @@ lazy_static! {
         "Total number of resolved locks after resolving scan locks"
     )
     .unwrap();
+
+    // Lazy shard loading metrics.
+    pub static ref REP_LOADED_SHARDS: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_loaded_shards",
+        "Number of kvengine shards currently loaded in replication worker"
+    )
+    .unwrap();
+    pub static ref REP_SHARD_LOAD_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_shard_load_in_flight",
+        "Number of region shard loads currently in-flight (deduplicated by region)"
+    )
+    .unwrap();
+    pub static ref REP_SHARD_LOAD_DURATION: Histogram = register_histogram!(
+        "tikv_cdc_rep_shard_load_duration_seconds",
+        "Bucketed histogram of per-region shard load duration (prepare + load + recover)",
+        exponential_buckets(0.01, 2.0, 20).unwrap() // 0.01s ~ 2.9h
+    )
+    .unwrap();
+    pub static ref REP_SHARD_LOAD_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_shard_load_total",
+        "Total number of per-region shard load results",
+        &["result"]
+    )
+    .unwrap();
+    pub static ref REP_PENDING_REGISTERS: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_pending_registers",
+        "Number of pending CDC register requests waiting for shard loading"
+    )
+    .unwrap();
 }

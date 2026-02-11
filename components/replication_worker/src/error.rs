@@ -42,6 +42,8 @@ pub enum Error {
     StartTsBeforeSafepoint { start_ts: u64, gc_safe_point: u64 },
     #[error("store unhealthy: {store_id}")]
     StoreUnhealthy { store_id: u64 },
+    #[error("shard load timeout: region {region_id}")]
+    ShardLoadTimeout { region_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
     #[error("stopped: {0}")]

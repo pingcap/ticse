@@ -175,8 +175,16 @@
 - This avoids rewinding commit decisions after restart.
 
 ## Keyspace and shard loading
-- Only shards whose keyspace IDs exist in the manifest are loaded.
-- Snapshots are iterated via the recover handler to build shard metadata.
+- By default, shards whose keyspace IDs exist in the manifest are loaded into
+  kvengine on startup.
+- Startup shard loading can be disabled via `MergedEngineInitOpts` (used by
+  replication_worker lazy shard loading), in which case kvengine starts with an
+  empty shard set.
+  - A no-op recover pass still runs to populate the rfengine dependency graph
+    and to perform the same stale/removed peer cleanup as the eager path.
+  - Tombstone regions are then destroyed as usual, and truncation/destroy still
+    respects `raft.has_dependents`.
+- Shard metas are built by iterating snapshots via the recover handler.
 - Tombstone regions are skipped at load time and destroyed later.
 - Meta packer exposes a compact keeper; replication_worker can pause compaction
   during shard preparation to avoid races with load.
@@ -200,7 +208,11 @@
 - `sync_merged` applies committed entries and persists the manifest.
 - `collect_store_progresses` collects store progresses into a caller-provided
   vector to drive WAL fetching without extra allocations.
-- `load_shards` and `load_keyspace_shard_metas` manage shard metadata.
+- `MergedEngineInitOpts` controls whether shards are eagerly loaded on startup.
+- `load_shards` and `load_keyspace_shard_metas` manage keyspace shard loading
+  and shard meta iteration.
+- `load_region_shard` loads a single region shard into kvengine using the
+  latest shard meta persisted in merged rfengine (used by lazy shard loading).
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
 
 ## Maintenance tips
