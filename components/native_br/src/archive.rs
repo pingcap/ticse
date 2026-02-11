@@ -382,9 +382,7 @@ pub fn archive_cluster_backup(
         if backup_date > end_archive_date {
             break;
         }
-        if path.exists() {
-            std::fs::remove_dir_all(&path).unwrap();
-        }
+        remove_dir_if_exists(&path).unwrap();
         let new = archive_backup_files(
             config.clone(),
             pd_client.clone(),
@@ -406,8 +404,17 @@ pub fn archive_cluster_backup(
         }
         backup_date += chrono::Duration::days(1);
     }
+    let _ = remove_dir_if_exists(&path);
     let shards_count = old.map(|a| a.shards_count).unwrap_or_default();
     Ok(shards_count)
+}
+
+fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn archive_backup_files(
