@@ -1,6 +1,9 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use api_version::ApiV2;
 use clap::{Args, Subcommand, ValueEnum};
@@ -21,8 +24,12 @@ use crate::{
 };
 
 const DEFAULT_PD_ENDPOINT: &str = "http://127.0.0.1:2379";
+// PD API types
+const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
+const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
+const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
-fn resolve_pd(config: &PathBuf, pd: &str) -> String {
+fn resolve_pd(config: &Path, pd: &str) -> String {
     if !pd.is_empty() {
         return pd.to_owned();
     }
@@ -33,12 +40,12 @@ fn resolve_pd(config: &PathBuf, pd: &str) -> String {
     DEFAULT_PD_ENDPOINT.to_owned()
 }
 
-fn build_ctx(config: &PathBuf, pd: &str) -> CtlContext {
+fn build_ctx(config: &Path, pd: &str) -> CtlContext {
     let pd = resolve_pd(config, pd);
     if !pd.is_empty() {
         println!("Connecting to PD: {}", pd);
     }
-    let config = CommonConfig::from_args(config.as_path(), &pd);
+    let config = CommonConfig::from_args(config, &pd);
     config.create_context()
 }
 
@@ -147,11 +154,6 @@ pub struct StatusArgs {
     #[clap(long)]
     keyspace_id: u32,
 }
-
-// PD API types
-const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
-const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
-const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PdEncryptionMetaFileIdState {
