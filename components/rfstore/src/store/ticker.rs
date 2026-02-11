@@ -31,7 +31,7 @@ impl Ticker {
             TickSchedule::new(config.pd_heartbeat_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.maintenance_tick_interval.as_millis() / base_interval),
             TickSchedule::new(config.raft_log_gc_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.peer_check_long_interval.as_millis() / base_interval),
+            TickSchedule::new(config.peer_long_check_interval.as_millis() / base_interval),
         ];
         Self {
             tick: 1,
@@ -44,7 +44,7 @@ impl Ticker {
         let base_interval = config.raft_base_tick_interval.as_millis();
         let schedules = vec![
             TickSchedule::new(config.pd_store_heartbeat_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.update_safe_ts_interval.as_millis() / base_interval),
+            TickSchedule::new(config.update_gc_safe_point_interval.as_millis() / base_interval),
             TickSchedule::new(config.local_file_gc_tick_interval.as_millis() / base_interval),
         ];
         Self {

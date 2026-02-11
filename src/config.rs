@@ -40,6 +40,7 @@ use raftstore::{
 use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
+use rfstore::store::Config as RfStoreConfig;
 use security::SecurityConfig;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -48,7 +49,7 @@ use serde::{
 use serde_json::{Map, Value, to_value};
 use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
-    logger::{get_level_by_string, get_string_by_level, set_log_level},
+    logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
     sys::{SysQuota, register_memory_usage_throttling_level},
     time::duration_to_sec,
     yatp_pool,
@@ -2272,6 +2273,7 @@ impl Default for File {
 #[serde(rename_all = "kebab-case")]
 pub struct LogConfig {
     pub level: LogLevel,
+    pub txn_info_logging: bool,
     #[online_config(skip)]
     pub format: LogFormat,
     #[online_config(skip)]
@@ -2347,6 +2349,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel(slog::Level::Info),
+            txn_info_logging: false,
             format: LogFormat::Text,
             enable_timestamp: true,
             file: File::default(),
@@ -2370,6 +2373,9 @@ impl ConfigManager for LogConfigManager {
         if let Some(v) = changes.get("level") {
             let log_level = LogLevel::try_from(v)?;
             set_log_level(log_level.0);
+        }
+        if let Some(ConfigValue::Bool(enable)) = changes.get("txn_info_logging") {
+            set_txn_info_logging(*enable);
         }
         info!("update log config"; "config" => ?changes);
         Ok(())
@@ -2574,7 +2580,7 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     #[serde(rename = "raftstore")]
-    pub raft_store: RaftstoreConfig,
+    pub raft_store: RfStoreConfig,
 
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
@@ -2658,7 +2664,7 @@ impl Default for TikvConfig {
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
-            raft_store: RaftstoreConfig::default(),
+            raft_store: RfStoreConfig::default(),
             coprocessor: CopConfig::default(),
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
@@ -2803,6 +2809,7 @@ impl TikvConfig {
         self.coprocessor.validate()?;
         self.raft_store.validate(
             self.coprocessor.region_split_size,
+            self.coprocessor.region_split_keys,
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
@@ -3235,6 +3242,114 @@ impl TikvConfig {
         let total = SysQuota::memory_limit_in_bytes();
         // Reserve some space for page cache. The
         ReadableSize((total as f64 * MEMORY_USAGE_LIMIT_RATE) as u64)
+    }
+
+    pub fn compatible_adjust_to_raftstore(rfstore: &RfStoreConfig) -> RaftstoreConfig {
+        let mut cfg = RaftstoreConfig::default();
+        macro_rules! assign {
+            ($($field:ident),*) => {
+                $(cfg.$field = rfstore.$field;)*
+            }
+        }
+        // Direct field mappings
+        assign!(
+            raft_base_tick_interval,
+            raft_heartbeat_ticks,
+            split_region_check_tick_interval,
+            raft_election_timeout_ticks,
+            raft_min_election_timeout_ticks,
+            raft_max_election_timeout_ticks,
+            raft_max_size_per_msg,
+            raft_max_inflight_msgs,
+            raft_entry_max_size,
+            raft_store_max_leader_lease,
+            renew_leader_lease_advance_duration,
+            pd_heartbeat_tick_interval,
+            pd_store_heartbeat_tick_interval,
+            max_peer_down_duration,
+            max_leader_missing_duration,
+            abnormal_leader_missing_duration,
+            peer_stale_state_check_interval,
+            leader_transfer_max_log_lag,
+            raft_log_gc_tick_interval,
+            raft_log_gc_size_limit,
+            region_split_size,
+            snap_generator_pool_size,
+            snap_apply_batch_size,
+            max_snapshot_file_raw_size,
+            region_split_check_diff
+        );
+        // Supplement additional fields for full compatibility
+        assign!(
+            raft_log_compact_sync_interval,
+            raft_log_gc_threshold,
+            raft_log_gc_count_limit,
+            raft_log_reserve_max_ticks,
+            raft_engine_purge_interval,
+            raft_entry_cache_life_time,
+            raft_reject_transfer_leader_duration,
+            region_compact_check_interval,
+            region_compact_check_step,
+            region_compact_min_tombstones,
+            region_compact_tombstones_percent,
+            snap_mgr_gc_tick_interval,
+            snap_gc_timeout,
+            lock_cf_compact_interval,
+            lock_cf_compact_bytes_threshold,
+            notify_capacity,
+            messages_per_tick,
+            region_worker_tick_interval,
+            clean_stale_ranges_tick,
+            consistency_check_interval,
+            report_region_flow_interval,
+            check_leader_lease_interval,
+            right_derive_when_split,
+            merge_max_log_gap,
+            merge_check_tick_interval,
+            use_delete_range,
+            cleanup_import_sst_interval,
+            local_read_batch_size,
+            store_io_pool_size,
+            store_io_notify_capacity,
+            future_poll_size,
+            hibernate_regions,
+            dev_assert,
+            apply_yield_duration,
+            apply_yield_write_size,
+            evict_cache_on_memory_ratio,
+            cmd_batch,
+            cmd_batch_concurrent_ready_max_count,
+            raft_write_size_limit,
+            waterfall_metrics,
+            io_reschedule_concurrent_max_count,
+            io_reschedule_hotpot_duration,
+            raft_msg_flush_interval,
+            region_max_size,
+            clean_stale_peer_delay,
+            inspect_interval,
+            report_min_resolved_ts_interval,
+            reactive_memory_lock_tick_interval,
+            reactive_memory_lock_timeout_tick,
+            report_region_buckets_tick_interval,
+            local_file_gc_tick_interval,
+            local_file_gc_timeout,
+            check_long_uncommitted_interval,
+            long_uncommitted_base_threshold,
+            max_entry_cache_warmup_duration,
+            unreachable_backoff,
+            check_peers_availability_interval,
+            raft_worker_max_batch_size
+        );
+        // BatchSystemConfig submodules
+        cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
+        cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
+        cfg.apply_batch_system.low_priority_pool_size =
+            rfstore.apply_batch_system.low_priority_pool_size;
+        cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
+        cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
+        cfg.store_batch_system.low_priority_pool_size =
+            rfstore.store_batch_system.low_priority_pool_size;
+        cfg
     }
 }
 
@@ -3736,7 +3851,7 @@ mod tests {
     use tikv_kv::RocksEngine as RocksDBEngine;
     use tikv_util::{
         config::VersionTrack,
-        logger::get_log_level,
+        logger::{get_log_level, txn_info_logging_enabled},
         quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
     };
@@ -4215,6 +4330,7 @@ mod tests {
 
         cfg_controller.register(Module::Log, Box::new(LogConfigManager));
 
+        // Test log level changes
         cfg_controller.update_config("log.level", "warn").unwrap();
         assert_eq!(get_log_level().unwrap(), Level::Warning);
         assert_eq!(
@@ -4229,6 +4345,28 @@ mod tests {
             cfg_controller.get_current().log.level,
             LogLevel(Level::Warning)
         );
+
+        // Test txn-info-logging changes
+        // Set to false explicitly
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
+
+        // Enable txn_info_logging
+        cfg_controller
+            .update_config("log.txn-info-logging", "true")
+            .unwrap();
+        assert!(txn_info_logging_enabled());
+        assert!(cfg_controller.get_current().log.txn_info_logging);
+
+        // Disable txn_info_logging again
+        cfg_controller
+            .update_config("log.txn-info-logging", "false")
+            .unwrap();
+        assert!(!txn_info_logging_enabled());
+        assert!(!cfg_controller.get_current().log.txn_info_logging);
     }
 
     #[test]
