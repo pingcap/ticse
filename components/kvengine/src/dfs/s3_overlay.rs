@@ -96,6 +96,14 @@ impl Dfs for OverlaidFs {
         Ok(())
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
+        let res = self.overlay.size(file_id, opts).await;
+        match res {
+            Err(Error::NoSuchKey(..) | Error::NotExists(..)) => self.base.size(file_id, opts).await,
+            any_other => any_other,
+        }
+    }
+
     /// remove removes the file from the DFS.
     /// `file_len` is used to choose proper storage class for cost
     /// efficiency, in bytes.
