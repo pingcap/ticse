@@ -687,9 +687,6 @@ impl<E: Engine> Endpoint<E> {
                 );
             }
         }
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
-        tracker.on_finish_all_items();
-
         let mut resp = match result {
             Ok(resp) => {
                 COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
@@ -703,6 +700,8 @@ impl<E: Engine> Endpoint<E> {
             }
             Err(e) => make_error_response(e).into(),
         };
+        let (exec_details, exec_details_v2) = tracker.get_exec_details();
+        tracker.on_finish_all_items();
         resp.set_exec_details(exec_details);
         if !resp.has_exec_details_v2() {
             resp.set_exec_details_v2(exec_details_v2);
@@ -976,10 +975,9 @@ impl<E: Engine> Endpoint<E> {
                     result
                 };
 
-                let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-
                 match result {
                     Err(e) => {
+                        let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
                         let mut resp = make_error_response(e);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
@@ -995,6 +993,7 @@ impl<E: Engine> Endpoint<E> {
                                 .coprocessor_response_bytes
                                 .saturating_add(resp.data.len() as u64);
                         });
+                        let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         yield resp;
@@ -2153,6 +2152,50 @@ mod tests {
         .unwrap();
         assert_eq!(resp.get_data().len(), 0);
         assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_unary_response_bytes_in_ru_v2() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let prev_tracker = get_tls_tracker_token();
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::default()));
+        set_tls_tracker_token(tracker);
+
+        let handler_builder = Box::new(move |_, _: &_| {
+            let mut response = coppb::Response::default();
+            response.set_data(vec![1, 2, 3, 4]);
+            Ok(UnaryFixture::new(Ok(response)).into_boxed())
+        });
+        let resp = block_on(
+            copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resp.get_exec_details_v2()
+                .get_ru_v2()
+                .get_coprocessor_response_bytes(),
+            4
+        );
+
+        set_tls_tracker_token(prev_tracker);
+        GLOBAL_TRACKERS.remove(tracker);
     }
 
     #[test]
