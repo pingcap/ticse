@@ -9,6 +9,7 @@ use crate::storage::mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitR
 #[derive(Debug)]
 pub(crate) struct LockSourceProbe {
     pub source: &'static str,
+    pub source_file_id: Option<u64>,
     pub mem_table_checked: u8,
     pub l0_checked: u8,
     pub ln_checked: u8,
@@ -56,18 +57,19 @@ impl CloudReader {
 
     fn classify_lock_source(
         path: &kvengine::read::AccessPath,
+        access_details: &kvengine::read::AccessDetails,
         parsed_lock: Option<&Lock>,
-    ) -> &'static str {
+    ) -> (&'static str, Option<u64>) {
         if path.ln > 0 {
-            "sst_ln"
+            ("sst_ln", access_details.ln_file_id)
         } else if path.l0 > 0 {
-            "sst_l0"
+            ("sst_l0", access_details.l0_file_id)
         } else if path.mem_table > 0 {
-            "memtable"
+            ("memtable", None)
         } else if parsed_lock.map(|l| l.is_txn_file).unwrap_or(false) {
-            "txn_file"
+            ("txn_file", None)
         } else {
-            "unknown"
+            ("unknown", None)
         }
     }
 
@@ -80,9 +82,14 @@ impl CloudReader {
         } else {
             None
         };
-        let source = Self::classify_lock_source(&item.path, parsed_lock.as_ref());
+        let access_details = self
+            .snapshot
+            .get_access_details(LOCK_CF, &raw_key, &item.path);
+        let (source, source_file_id) =
+            Self::classify_lock_source(&item.path, &access_details, parsed_lock.as_ref());
         Ok(LockSourceProbe {
             source,
+            source_file_id,
             mem_table_checked: item.path.mem_table,
             l0_checked: item.path.l0,
             ln_checked: item.path.ln,
