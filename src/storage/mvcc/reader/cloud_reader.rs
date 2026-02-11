@@ -6,6 +6,16 @@ use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord};
 
+#[derive(Debug)]
+pub(crate) struct LockSourceProbe {
+    pub source: &'static str,
+    pub mem_table_checked: u8,
+    pub l0_checked: u8,
+    pub ln_checked: u8,
+    pub has_visible_lock: bool,
+    pub lock: Option<Lock>,
+}
+
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
@@ -42,6 +52,43 @@ impl CloudReader {
             });
         }
         None
+    }
+
+    fn classify_lock_source(
+        path: &kvengine::read::AccessPath,
+        parsed_lock: Option<&Lock>,
+    ) -> &'static str {
+        if path.ln > 0 {
+            "sst_ln"
+        } else if path.l0 > 0 {
+            "sst_l0"
+        } else if path.mem_table > 0 {
+            "memtable"
+        } else if parsed_lock.map(|l| l.is_txn_file).unwrap_or(false) {
+            "txn_file"
+        } else {
+            "unknown"
+        }
+    }
+
+    pub(crate) fn probe_lock_source(&self, key: &Key) -> Result<LockSourceProbe> {
+        let raw_key = key.to_raw()?;
+        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
+        let has_visible_lock = !item.is_deleted() && item.value_len() > 0;
+        let parsed_lock = if has_visible_lock {
+            Some(Lock::parse(item.get_value())?)
+        } else {
+            None
+        };
+        let source = Self::classify_lock_source(&item.path, parsed_lock.as_ref());
+        Ok(LockSourceProbe {
+            source,
+            mem_table_checked: item.path.mem_table,
+            l0_checked: item.path.l0,
+            ln_checked: item.path.ln,
+            has_visible_lock,
+            lock: parsed_lock,
+        })
     }
 
     /// Note: This method is also used by resolving locks during restoring

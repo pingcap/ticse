@@ -1514,10 +1514,79 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let begin_instant = Instant::now();
                     let mut statistics = Statistics::default();
                     let buckets = snapshot.ext().get_buckets();
-                    let mut reader = mvcc::CloudReader::new(
-                        snapshot.get_kvengine_snap().unwrap().clone(),
-                        !ctx.get_not_fill_cache(),
+                    let kvengine_snap = snapshot.get_kvengine_snap().unwrap().clone();
+                    let snapshot_start_key = kvengine_snap.get_start_key().to_vec();
+                    let snapshot_end_key = kvengine_snap.get_end_key().to_vec();
+                    let mut reader = mvcc::CloudReader::new(kvengine_snap, !ctx.get_not_fill_cache());
+                    let req_start_key = start_key.as_ref().and_then(|k| match k.to_raw() {
+                        Ok(key) => Some(key),
+                        Err(e) => {
+                            warn!("scan_lock failed to decode request start key";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "err" => ?e
+                            );
+                            None
+                        }
+                    });
+                    let req_end_key = end_key.as_ref().and_then(|k| match k.to_raw() {
+                        Ok(key) => Some(key),
+                        Err(e) => {
+                            warn!("scan_lock failed to decode request end key";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "err" => ?e
+                            );
+                            None
+                        }
+                    });
+                    debug!("scan_lock debug context";
+                        "region_id" => ctx.get_region_id(),
+                        "peer_id" => ctx.get_peer().get_id(),
+                        "term" => ctx.get_term(),
+                        "max_ts" => max_ts.into_inner(),
+                        "max_ts_physical" => max_ts.physical(),
+                        "limit" => limit,
+                        "request_start_key" => ?req_start_key.as_ref().map(|k| log_wrappers::Value::key(k)),
+                        "request_end_key" => ?req_end_key.as_ref().map(|k| log_wrappers::Value::key(k)),
+                        "snapshot_start_key" => log_wrappers::Value::key(&snapshot_start_key),
+                        "snapshot_end_key" => log_wrappers::Value::key(&snapshot_end_key)
                     );
+                    if let (Some(start), Some(end)) = (&req_start_key, &req_end_key) {
+                        if start >= end {
+                            warn!("scan_lock request range is invalid (start >= end)";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "request_start_key" => log_wrappers::Value::key(start),
+                                "request_end_key" => log_wrappers::Value::key(end)
+                            );
+                        }
+                    }
+                    if let Some(start) = &req_start_key {
+                        if start.as_slice() < snapshot_start_key.as_slice() {
+                            warn!("scan_lock request start key is before snapshot start";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "request_start_key" => log_wrappers::Value::key(start),
+                                "snapshot_start_key" => log_wrappers::Value::key(&snapshot_start_key)
+                            );
+                        }
+                    }
+                    if let Some(end) = &req_end_key {
+                        if end.as_slice() > snapshot_end_key.as_slice() {
+                            warn!("scan_lock request end key is after snapshot end";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "request_end_key" => log_wrappers::Value::key(end),
+                                "snapshot_end_key" => log_wrappers::Value::key(&snapshot_end_key)
+                            );
+                        }
+                    }
                     let result = reader
                         .scan_locks(
                             start_key.as_ref(),
@@ -1529,10 +1598,141 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     statistics.add(&reader.statistics);
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
+                    let mut out_of_request_range = 0usize;
+                    let mut out_of_snapshot_range = 0usize;
+                    let mut source_probe_failed = 0usize;
                     for (key, lock) in kv_pairs {
-                        let lock_info =
-                            lock.into_lock_info(key.into_raw().map_err(txn::Error::from)?);
+                        let key_raw = key.to_raw().map_err(txn::Error::from)?;
+                        let key_out_of_request_range = req_start_key
+                            .as_ref()
+                            .map(|start| key_raw.as_slice() < start.as_slice())
+                            .unwrap_or(false)
+                            || req_end_key
+                                .as_ref()
+                                .map(|end| key_raw.as_slice() >= end.as_slice())
+                                .unwrap_or(false);
+                        let key_out_of_snapshot_range = key_raw.as_slice() < snapshot_start_key.as_slice()
+                            || key_raw.as_slice() >= snapshot_end_key.as_slice();
+                        if key_out_of_request_range {
+                            out_of_request_range += 1;
+                        }
+                        if key_out_of_snapshot_range {
+                            out_of_snapshot_range += 1;
+                        }
+
+                        let mut source = "probe_failed";
+                        let mut source_mem_table_checked = 0;
+                        let mut source_l0_checked = 0;
+                        let mut source_ln_checked = 0;
+                        let mut source_has_visible_lock = false;
+                        let mut probe_lock_match = false;
+                        let mut probe_lock_start_ts = 0;
+                        let mut probe_lock_ttl = 0;
+                        let mut probe_lock_type = None;
+                        let mut probe_lock_is_txn_file = false;
+                        match reader.probe_lock_source(&key) {
+                            Ok(probe) => {
+                                source = probe.source;
+                                source_mem_table_checked = probe.mem_table_checked;
+                                source_l0_checked = probe.l0_checked;
+                                source_ln_checked = probe.ln_checked;
+                                source_has_visible_lock = probe.has_visible_lock;
+                                if let Some(probe_lock) = probe.lock.as_ref() {
+                                    probe_lock_match = probe_lock == &lock;
+                                    probe_lock_start_ts = probe_lock.ts.into_inner();
+                                    probe_lock_ttl = probe_lock.ttl;
+                                    probe_lock_type = Some(probe_lock.lock_type);
+                                    probe_lock_is_txn_file = probe_lock.is_txn_file;
+                                }
+                            }
+                            Err(e) => {
+                                source_probe_failed += 1;
+                                warn!("scan_lock source probe failed";
+                                    "region_id" => ctx.get_region_id(),
+                                    "peer_id" => ctx.get_peer().get_id(),
+                                    "term" => ctx.get_term(),
+                                    "key" => log_wrappers::Value::key(&key_raw),
+                                    "err" => ?e
+                                );
+                            }
+                        }
+
+                        let lock_expire_physical = lock.ts.physical().saturating_add(lock.ttl);
+                        let lock_expired_before_max_ts = lock_expire_physical < max_ts.physical();
+                        debug!("scan_lock candidate lock";
+                            "region_id" => ctx.get_region_id(),
+                            "peer_id" => ctx.get_peer().get_id(),
+                            "term" => ctx.get_term(),
+                            "key" => log_wrappers::Value::key(&key_raw),
+                            "lock_type" => ?lock.lock_type,
+                            "start_ts" => lock.ts.into_inner(),
+                            "start_ts_physical" => lock.ts.physical(),
+                            "ttl" => lock.ttl,
+                            "expire_physical" => lock_expire_physical,
+                            "max_ts" => max_ts.into_inner(),
+                            "max_ts_physical" => max_ts.physical(),
+                            "expired_before_max_ts" => lock_expired_before_max_ts,
+                            "is_txn_file" => lock.is_txn_file,
+                            "use_async_commit" => lock.use_async_commit,
+                            "for_update_ts" => lock.for_update_ts.into_inner(),
+                            "min_commit_ts" => lock.min_commit_ts.into_inner(),
+                            "txn_size" => lock.txn_size,
+                            "txn_source" => lock.txn_source,
+                            "rollback_ts_count" => lock.rollback_ts.len(),
+                            "source" => source,
+                            "source_mem_table_checked" => source_mem_table_checked,
+                            "source_l0_checked" => source_l0_checked,
+                            "source_ln_checked" => source_ln_checked,
+                            "source_has_visible_lock" => source_has_visible_lock,
+                            "probe_lock_match" => probe_lock_match,
+                            "probe_lock_type" => ?probe_lock_type,
+                            "probe_lock_start_ts" => probe_lock_start_ts,
+                            "probe_lock_ttl" => probe_lock_ttl,
+                            "probe_lock_is_txn_file" => probe_lock_is_txn_file,
+                            "key_out_of_request_range" => key_out_of_request_range,
+                            "key_out_of_snapshot_range" => key_out_of_snapshot_range
+                        );
+                        if key_out_of_request_range || key_out_of_snapshot_range {
+                            warn!("scan_lock found lock outside expected range";
+                                "region_id" => ctx.get_region_id(),
+                                "peer_id" => ctx.get_peer().get_id(),
+                                "term" => ctx.get_term(),
+                                "key" => log_wrappers::Value::key(&key_raw),
+                                "request_start_key" => ?req_start_key.as_ref().map(|k| log_wrappers::Value::key(k)),
+                                "request_end_key" => ?req_end_key.as_ref().map(|k| log_wrappers::Value::key(k)),
+                                "snapshot_start_key" => log_wrappers::Value::key(&snapshot_start_key),
+                                "snapshot_end_key" => log_wrappers::Value::key(&snapshot_end_key),
+                                "key_out_of_request_range" => key_out_of_request_range,
+                                "key_out_of_snapshot_range" => key_out_of_snapshot_range,
+                                "source" => source,
+                                "start_ts" => lock.ts.into_inner(),
+                                "ttl" => lock.ttl
+                            );
+                        }
+
+                        let lock_info = lock.into_lock_info(key_raw);
                         locks.push(lock_info);
+                    }
+                    if out_of_request_range > 0
+                        || out_of_snapshot_range > 0
+                        || source_probe_failed > 0
+                    {
+                        warn!("scan_lock debug summary has anomalies";
+                            "region_id" => ctx.get_region_id(),
+                            "peer_id" => ctx.get_peer().get_id(),
+                            "term" => ctx.get_term(),
+                            "returned_lock_count" => locks.len(),
+                            "out_of_request_range" => out_of_request_range,
+                            "out_of_snapshot_range" => out_of_snapshot_range,
+                            "source_probe_failed" => source_probe_failed
+                        );
+                    } else {
+                        debug!("scan_lock debug summary";
+                            "region_id" => ctx.get_region_id(),
+                            "peer_id" => ctx.get_peer().get_id(),
+                            "term" => ctx.get_term(),
+                            "returned_lock_count" => locks.len()
+                        );
                     }
 
                     metrics::tls_collect_scan_details(CMD, &statistics);
