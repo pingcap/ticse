@@ -2685,7 +2685,7 @@ impl<'a> DagTest<'a> {
                 .unwrap();
             }
 
-            let snap = RegionSnapshot::from_snapshot(snap_access, None);
+            let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
 
             let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
                 req,
@@ -2795,7 +2795,7 @@ impl<'a> DagTest<'a> {
     }
 
     fn set_memory_limiter_cap(&mut self, cap: u64) {
-        self.mem_limiter.set_cap(cap);
+        self.mem_limiter = MemoryLimiter::new(cap, None);
     }
 }
 

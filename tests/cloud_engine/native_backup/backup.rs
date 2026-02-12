@@ -83,6 +83,7 @@ fn start_cluster_and_backup(
     let backup_ts = client.get_ts().into_inner();
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
+        backup::BackupType::Lightweight,
         backup_name,
         cluster.get_pd_client().as_ref(),
         backup_ts,

@@ -19,12 +19,15 @@ extern crate tikv_alloc;
 #[macro_use]
 pub mod setup;
 mod node;
+pub use node::Node;
 mod raftkv;
 pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
 mod memory;
+#[cfg(feature = "testexport")]
+pub mod mock_kv_engine;
 mod raft_client;
 mod resolve;
 pub mod status_server;

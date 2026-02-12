@@ -19,7 +19,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
-use kvengine::dfs::Dfs;
+use kvengine::dfs::{Dfs, S3Fs};
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -747,6 +747,7 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
+    pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -755,6 +756,7 @@ pub(crate) struct BrContext {
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
     rfengine_cache: Option<RfEngineCache>,
+    pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
 }
 
 impl BrContext {
@@ -1281,9 +1283,11 @@ impl NativeBrManager {
         } else {
             None
         };
+        let s3fs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let mut context = BrContext {
             pd_client,
             dfs,
+            s3fs,
             data_dir,
             runtime,
             restore_tasks: Default::default(),
@@ -1293,6 +1297,7 @@ impl NativeBrManager {
             object_cache,
             limiter,
             rfengine_cache,
+            v1x_tasks: Default::default(),
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1504,43 +1509,151 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 }
 
 pub mod v1x {
-    use std::{collections::HashMap, fmt::Display, marker::PhantomData, str::FromStr, sync::Arc};
+    use std::{
+        collections::HashMap,
+        fmt::{Debug, Display},
+        marker::PhantomData,
+        ops::Add,
+        path::Path,
+        sync::Arc,
+    };
 
+    use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
     use futures::{TryStreamExt, stream::FuturesUnordered};
-    use http::StatusCode;
+    use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
-    use kvengine::dfs::Dfs;
-    use native_br::backup::IncrementalBackupFile;
-    use pd_client::pd_control::KeyspaceMeta;
+    use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+    use native_br::{
+        backup::{IncrementalBackupFile, backup_file_full_path},
+        common::get_all_incremental_backups,
+        packing::{
+            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
+            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
+            UnpackStep, offline_pd::OfflinePd,
+        },
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+    };
+    use pd_client::pd_control::PdControl;
     use protobuf::Message;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
-        Deserialize, Deserializer,
-        de::{IntoDeserializer, value::MapDeserializer},
+        Deserialize, Deserializer, Serialize,
+        de::{
+            IntoDeserializer,
+            value::{MapDeserializer, StrDeserializer},
+        },
     };
-    use tikv_util::{box_try, warn};
+    use serde_json::json;
+    use tikv::storage::mvcc::TimeStamp;
+    use tikv_util::{HandyRwLock, box_try, defer, info, warn};
+    use tokio::task::spawn_blocking;
 
     use crate::{
-        common::{make_json_response, make_response},
+        common::make_json_response,
         error::Error,
-        metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
-        native_br::{BackupItem, NativeBrManager},
+        metrics::{self, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
+        native_br::{BACKUP_NAME_FORMAT, BackupItem, BrContext, NativeBrManager},
     };
 
-    pub(crate) const V1X_BACKUPS_API_PATH: &str = "/api/v1/x/backups";
-    pub type Result<T> = std::result::Result<T, HttpError>;
+    pub(crate) const API_V1X: &str = "/api/v1/x/";
+
+    type HttpResult<T> = std::result::Result<T, HttpError>;
+    type Result<T> = std::result::Result<T, Error>;
+
+    fn ts_to_datetime(ts: impl Into<TimeStamp>) -> DateTime<Utc> {
+        let ts: TimeStamp = ts.into();
+        NaiveDateTime::from_timestamp_millis(ts.physical() as _)
+            .unwrap_or_else(|| panic!("timestamp too huge to be converted to datetime: {}", ts))
+            .and_utc()
+    }
+
+    struct AsyncDropS3Fs(Option<Arc<S3Fs>>);
+
+    impl From<Arc<S3Fs>> for AsyncDropS3Fs {
+        fn from(s3fs: Arc<S3Fs>) -> Self {
+            Self(Some(s3fs))
+        }
+    }
+
+    impl std::ops::Deref for AsyncDropS3Fs {
+        type Target = Arc<S3Fs>;
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for AsyncDropS3Fs {
+        fn drop(&mut self) {
+            let ptr = self.0.take().unwrap();
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn_blocking(move || drop(ptr));
+            }
+            // Or... We are not in a tokio context. It is safe to drop the
+            // runtime.
+        }
+    }
 
     #[derive(Debug)]
     pub struct HttpError(Response<Body>);
 
+    fn internal_code(e: &Error) -> &'static str {
+        match e {
+            Error::CheckError(_) => "CheckErr",
+            Error::NotFound { .. } => "NotFound",
+            Error::RestoreKeyspaceTaskConflict(_) => "RestoreKeyspaceTaskConflict",
+            Error::Existed(_) => "Existed",
+            Error::InvalidStateTrans { .. } => "InvalidStateTrans",
+            Error::ReachConcurrencyLimit { .. } => "ReachConcurrencyLimit",
+            _ => "InternalErr",
+        }
+    }
+
     impl<T: Into<Error>> From<T> for HttpError {
         fn from(err: T) -> Self {
             let crate_err: Error = err.into();
+            let ic = internal_code(&crate_err);
             match crate_err {
-                Error::CheckError(msg) => Self::error_response(StatusCode::BAD_REQUEST, msg),
-                otherwise => {
-                    Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, otherwise.to_string())
+                Error::CheckError(msg) => Self::error_response(ic, StatusCode::BAD_REQUEST, msg),
+                Error::NotFound {
+                    resource,
+                    identity,
+                    notes,
+                } => Self::error_response(
+                    ic,
+                    StatusCode::NOT_FOUND,
+                    json!({
+                        "resource": resource,
+                        "identity": identity,
+                        "notes": notes
+                    }),
+                ),
+                Error::RestoreKeyspaceTaskConflict(task_id) => {
+                    Self::error_response(ic, StatusCode::CONFLICT, json!({"task_id": task_id}))
                 }
+                Error::Existed(msg) => Self::error_response(
+                    ic,
+                    StatusCode::CONFLICT,
+                    format!("resource already existed: {}", msg),
+                ),
+                Error::InvalidStateTrans { resource, from, to } => Self::error_response(
+                    ic,
+                    StatusCode::CONFLICT,
+                    json!({
+                        "resource": resource,
+                        "from": from,
+                        "to": to,
+                    }),
+                ),
+                Error::ReachConcurrencyLimit { limit, .. } => Self::error_response(
+                    ic,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("concurrent running task reaches limit: {}", limit),
+                ),
+                otherwise => Self::error_response(
+                    ic,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    otherwise.to_string(),
+                ),
             }
         }
     }
@@ -1568,26 +1681,18 @@ pub mod v1x {
     }
 
     impl HttpError {
-        fn error_response(status_code: StatusCode, body: impl Into<Body>) -> Self {
+        fn error_response(
+            internal_code: impl ToString,
+            status_code: StatusCode,
+            body: impl Serialize,
+        ) -> Self {
             assert!(!status_code.is_success(), "{}", status_code);
-            Self(make_response(status_code, body))
+            let b = json!({
+                "internal_code": internal_code.to_string(),
+                "error": body,
+            });
+            Self(make_json_response(status_code, &b))
         }
-    }
-
-    /// Deserialize a type implementing `FromStr`.
-    /// Thanks https://users.rust-lang.org/t/serde-fromstr-on-a-field/99457/7
-    ///
-    /// NOTE: This isn't effective enough(requires an extra copy), maybe
-    /// replace it with `serde_with`.
-    fn de_from_str<'de, D, T: FromStr<Err = E>, E: Display>(
-        deserializer: D,
-    ) -> std::result::Result<T, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let buf = String::deserialize(deserializer)?;
-        T::from_str(&buf)
-            .map_err(|err| serde::de::Error::custom(format!("failed to parse a field: {}", err)))
     }
 
     struct FieldHinttedStrDe<'a, E> {
@@ -1629,24 +1734,52 @@ pub mod v1x {
             })
         }
 
+        fn deserialize_option<V>(
+            self,
+            visitor: V,
+        ) -> std::prelude::v1::Result<V::Value, Self::Error>
+        where
+            V: serde::de::Visitor<'de>,
+        {
+            if self.content.is_empty() {
+                visitor.visit_none()
+            } else {
+                visitor.visit_some(StrDeserializer::new(self.content))
+            }
+            .map_err(|err: Self::Error| {
+                <E as serde::de::Error>::custom(format!(
+                    "during handing key {}: {}",
+                    self.hint, err
+                ))
+            })
+        }
+
         serde::forward_to_deserialize_any! {
             bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-            option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+             unit unit_struct newtype_struct seq tuple tuple_struct map struct
             enum identifier ignored_any
         }
     }
 
-    fn v1_compat_id(key: &str) -> Option<u64> {
-        IncrementalBackupFile::try_from_full_path(key).map(|file| file.id())
+    fn v1_compat_info(key: &str) -> Option<(u64, String)> {
+        IncrementalBackupFile::try_from_full_path(key).map(|file| {
+            (
+                file.id(),
+                file.created_at().format(BACKUP_NAME_FORMAT).to_string(),
+            )
+        })
     }
 
     #[derive(Deserialize, Serialize)]
     pub struct ListBackupRequest {
         #[serde(default)]
         from_prefix: String,
-        #[serde(deserialize_with = "de_from_str", default)]
+        #[serde(with = "serde_with::rust::display_fromstr", default)]
         load_details: bool,
-        #[serde(deserialize_with = "de_from_str", default = "default_max_count")]
+        #[serde(
+            with = "serde_with::rust::display_fromstr",
+            default = "default_max_count"
+        )]
         max_count: u64,
     }
 
@@ -1669,6 +1802,7 @@ pub mod v1x {
         pub details: Option<BackupDetails>,
 
         pub v1_compat_id: Option<u64>,
+        pub v1_compat_name: Option<String>,
     }
 
     impl Backup {
@@ -1695,46 +1829,731 @@ pub mod v1x {
         pub safe_ts: u64,
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
-    pub(crate) async fn serve_backup(
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    #[serde(tag = "state")]
+    pub enum TaskState {
+        Pending,
+        Init,
+        Running {
+            info_last_update_time: DateTime<Utc>,
+            step: String,
+            info: serde_json::Value,
+        },
+        Error {
+            error: String,
+        },
+        Done {
+            info: serde_json::Value,
+        },
+    }
+
+    #[derive(Serialize, Deserialize, Debug, Clone)]
+    struct StateTransform<State: Serialize> {
+        to: State,
+        at: DateTime<Utc>,
+    }
+
+    impl TaskState {
+        pub fn is_done(&self) -> bool {
+            matches!(self, TaskState::Done { .. })
+        }
+
+        pub fn state_string(&self) -> String {
+            let mut base = serde_json::to_value(self).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if let Self::Running { step: status, .. } = self {
+                base.push_str("::");
+                base.push_str(status.as_str());
+            }
+            base
+        }
+
+        fn init(&mut self) {
+            if let TaskState::Done { .. } | TaskState::Running { .. } = self {
+                warn!("invalid state transform: Done | Running -> Init");
+                return;
+            }
+            if let TaskState::Error { error } = self {
+                info!("retrying failed task"; "err" => %error);
+            }
+
+            *self = TaskState::Init;
+        }
+
+        fn running(&mut self, to_step: String) {
+            if let TaskState::Done { .. } | TaskState::Error { .. } = self {
+                warn!("invalid state transform: Done | Error -> Running");
+                return;
+            }
+
+            *self = Self::Running {
+                info_last_update_time: Utc::now(),
+                step: to_step,
+                info: serde_json::Value::Null,
+            }
+        }
+
+        fn running_info(&mut self, to_step: String, info: impl Serialize) {
+            if let TaskState::Done { .. } | TaskState::Error { .. } = self {
+                warn!("invalid state transform: Done | Error -> Running");
+                return;
+            }
+
+            *self = Self::Running {
+                info_last_update_time: Utc::now(),
+                step: to_step,
+                info: serde_json::to_value(info).unwrap_or_default(),
+            };
+        }
+
+        fn error(&mut self, err: &Error) {
+            if let TaskState::Error { .. } | TaskState::Done { .. } = self {
+                warn!("invalid state transform: Error | Done -> Error"; "err" => %err);
+                return;
+            }
+
+            *self = Self::Error {
+                error: err.to_string(),
+            };
+        }
+
+        fn done(&mut self, by: serde_json::value::Value) {
+            if let TaskState::Error { .. } | TaskState::Done { .. } = self {
+                warn!("invalid state transform: Error | Done -> Done"; "by" => %by);
+                return;
+            }
+
+            *self = Self::Done { info: by };
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[serde(tag = "type")]
+    pub enum TaskRequest {
+        PackBackup(CreatePackBackupRequest),
+        RestorePacked(CreateRestorePackedBackupRequest),
+        CopyPacked(CreateCopyBackupRequest),
+    }
+
+    impl TaskRequest {
+        fn id(&self) -> u64 {
+            match self {
+                TaskRequest::PackBackup(r) => r.id,
+                TaskRequest::RestorePacked(r) => r.id,
+                TaskRequest::CopyPacked(r) => r.id,
+            }
+        }
+
+        fn task_type(&self) -> &'static str {
+            match self {
+                TaskRequest::PackBackup(_) => "pack_backup",
+                TaskRequest::RestorePacked(_) => "restore_packed",
+                TaskRequest::CopyPacked(_) => "copy_packed",
+            }
+        }
+
+        async fn run(self, br_mgr: Arc<NativeBrManager>) {
+            let m = metrics::NATIVE_BR_V1X_BACKGROUND_TASKS.with_label_values(&[self.task_type()]);
+            m.inc();
+            defer! { m.dec() }
+            match self {
+                TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
+                TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
+                TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
+            }
+        }
+
+        async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
+            let br_cx = &br.context;
+            let s3fs = br.overriden_storage(&req.s3_override);
+
+            let exec = async {
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                }) as Arc<dyn ReportCopyStepTrait>;
+                reporter.report_step(CopyStep::FetchMeta);
+                let s3fs_arc = Arc::clone(&*s3fs);
+                let dfs: Arc<dyn Dfs> = s3fs_arc;
+                let mig_env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
+                let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
+                let res = copy_run.execute().await?;
+                Result::Ok(res)
+            };
+
+            br_cx.finish_task(req.id, exec.await)
+        }
+
+        async fn run_restore_packed(
+            br: Arc<NativeBrManager>,
+            req: CreateRestorePackedBackupRequest,
+        ) {
+            let cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let dfs = br_cx.dfs.clone();
+            let pd_cli = br_cx.pd_client.clone();
+
+            let exec = async {
+                let truncate_ts = req
+                    .point_in_time
+                    .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
+
+                let mig_env = MigratePackEnv::load_exotic(dfs.clone(), &req.exotic_backup).await?;
+                let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
+                let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
+                let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
+
+                if truncate_ts
+                    .is_some_and(|ts| ts.into_inner() < mig_env.get_packed_backup().safe_ts)
+                {
+                    return Err(Error::CheckError(format!(
+                        "you want to restore to {} but it was already reaped by GC (until {})",
+                        ts_to_datetime(truncate_ts.unwrap()),
+                        ts_to_datetime(mig_env.get_packed_backup().safe_ts),
+                    )));
+                }
+
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                });
+                let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
+                let target = run.execute().await?;
+                let mut restore_cfg = cfg.to_restore_config();
+                restore_cfg.restore_packed_backup = true;
+                let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
+                let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
+                let working_path = br_cx.working_path(req.id);
+                let br_cx = br_cx.clone();
+
+                ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
+                br_cx
+                    .backup_worker
+                    .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
+                    .await?;
+                let restored = spawn_blocking(move || {
+                    restore_keyspace::restore_keyspace(
+                        packed_keyspace_id,
+                        target_keyspace.id,
+                        &target,
+                        Some(working_path),
+                        dfs,
+                        restore_cfg,
+                        pd_cli,
+                        &br_cx.runtime,
+                        truncate_ts.map(|v| v.into_inner()),
+                        reporter,
+                        br_cx.object_cache.clone(),
+                        br_cx.limiter.clone(),
+                        br_cx.rfengine_cache.clone(),
+                    )
+                })
+                .await
+                .unwrap()?;
+
+                let user_view = RestoredKeyspaceView {
+                    origin_cluster_id: packed_cluster_id,
+                    origin_keyspace_name: packed_keyspace_name,
+                    target_cluster_id: req.cluster_id,
+                    target_keyspace_name: req.keyspace.clone(),
+                    point_in_time: ts_to_datetime(restored.ts),
+                    restore_bytes: restored.restore_bytes,
+                    tolerated_err: restored.tolerated_err,
+                };
+
+                Result::Ok(user_view)
+            };
+
+            br_cx.finish_task(req.id, exec.await);
+        }
+
+        async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
+            let cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let mut pcfg = PackConfig::default();
+            pcfg.offline = true;
+            pcfg.dfs = cfg.dfs;
+            pcfg.backup_name = req.backup_name;
+            pcfg.keyspace_name = req.keyspace;
+            pcfg.data_dir = Some(Path::new(&cfg.data_dir).to_owned());
+            req.s3_override.apply(&mut pcfg.dfs);
+            let reporter = ApiV1xReporter {
+                cx: Arc::clone(br_cx),
+                id: req.id,
+            };
+
+            br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
+
+            let pcfg2 = pcfg.clone();
+            let res = async {
+                // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
+                // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
+                // client...)
+                let mut ctx =
+                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
+                        .await
+                        .unwrap()?;
+                ctx.set_reporter(Arc::new(reporter));
+                let (path, meta) = ctx
+                    .execute(
+                        pcfg.backup_name
+                            .strip_suffix(".meta")
+                            .unwrap_or(&pcfg.backup_name),
+                    )
+                    .await?;
+                let view = PackedBackupView {
+                    cluster_id: meta.cluster_id,
+                    backup_ts: meta.backup_ts,
+                    safe_ts: meta.safe_ts,
+                    keyspace_name: meta.get_keyspace_name().to_string(),
+                    resolved_ts: meta.resolved_ts,
+                    engine_size: meta.engine_size,
+                    keyspace_size: meta.keyspace_size,
+                    path,
+                };
+                tokio::task::spawn_blocking(move || drop(ctx));
+                Result::Ok(view)
+            }
+            .await;
+
+            br_cx.finish_task(req.id, res);
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct Task {
+        id: u64,
+        request: TaskRequest,
+        #[serde(default = "Utc::now", skip_deserializing)]
+        create_time: DateTime<Utc>,
+        #[serde(flatten)]
+        state: TaskState,
+        state_trans: Vec<StateTransform<String>>,
+    }
+
+    impl Task {
+        pub fn with_mut_state(&mut self, f: impl FnOnce(&mut TaskState)) {
+            let old_state_str = self.state.state_string();
+            f(&mut self.state);
+            let new_state_str = self.state.state_string();
+            if new_state_str != old_state_str {
+                self.state_trans.push(StateTransform {
+                    to: new_state_str,
+                    at: Utc::now(),
+                })
+            }
+        }
+
+        pub fn state(&self) -> &TaskState {
+            &self.state
+        }
+    }
+
+    #[derive(Deserialize, Clone, Serialize, Debug, PartialEq, Eq)]
+    pub struct CreatePackBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        backup_name: String,
+        keyspace: String,
+        #[serde(flatten)]
+        s3_override: S3Override,
+    }
+
+    #[derive(Deserialize)]
+    struct TaskRef {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+    }
+
+    #[derive(Deserialize)]
+    pub struct GetBackupRequest {
+        #[serde(flatten)]
+        s3_override: S3Override,
+        #[serde(flatten)]
+        query: GetBackupQuery,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "query")]
+    pub enum GetBackupQuery {
+        #[serde(rename = "for-pitr")]
+        ForPointInTimeRestore { point_in_time: DateTime<Utc> },
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct CreateRestorePackedBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        cluster_id: u64,
+        exotic_backup: String,
+        keyspace: String,
+        #[serde(default)]
+        point_in_time: Option<DateTime<Utc>>,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct CreateCopyBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        /// Override the target (defaultly current DFS configuration of
+        /// `tikv-api`)
+        #[serde(flatten)]
+        s3_override: S3Override,
+        /// The exotic backup path.
+        /// It should be <bucket>/<meta_object_key>.
+        exotic_backup: String,
+        /// Copy the backup to the specified prefix.
+        copy_to: String,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct PackedBackupView {
+        pub cluster_id: u64,
+        pub backup_ts: u64,
+        pub safe_ts: u64,
+        pub keyspace_name: String,
+        pub resolved_ts: u64,
+        pub engine_size: u64,
+        pub keyspace_size: u64,
+        pub path: String,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct RestoredKeyspaceView {
+        pub origin_cluster_id: u64,
+        pub origin_keyspace_name: String,
+        pub target_cluster_id: u64,
+        pub target_keyspace_name: String,
+
+        pub point_in_time: DateTime<Utc>,
+        pub restore_bytes: u64,
+
+        pub tolerated_err: usize,
+    }
+
+    #[derive(Serialize, Debug, Clone, Deserialize, PartialEq, Eq)]
+    pub struct S3Override {
+        #[serde(
+            default,
+            rename = "use_s3_bucket",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub bucket: Option<String>,
+        #[serde(
+            default,
+            rename = "use_prefix",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub prefix: Option<String>,
+    }
+
+    impl S3Override {
+        fn apply(&self, cfg: &mut DFSConfig) {
+            if let Some(ref bucket) = self.bucket {
+                cfg.s3_bucket = bucket.clone();
+            }
+            if let Some(ref prefix) = self.prefix {
+                cfg.prefix = prefix.clone();
+            }
+        }
+
+        fn enabled(&self) -> bool {
+            self.bucket.is_some() || self.prefix.is_some()
+        }
+    }
+
+    trait ResponseableExt {
+        fn json_with_status(self, status: StatusCode) -> Response<Body>;
+    }
+
+    impl<T: Serialize> ResponseableExt for HttpResult<T> {
+        fn json_with_status(self, status: StatusCode) -> Response<Body> {
+            match self {
+                Ok(v) => make_json_response(status, &v),
+                Err(err_resp) => err_resp.0,
+            }
+        }
+    }
+
+    impl NativeBrManager {
+        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
+            if s3_override.enabled() {
+                let mut cfg = self.config.read().unwrap().dfs.clone();
+                s3_override.apply(&mut cfg);
+                Arc::new(S3Fs::new_from_config(cfg)).into()
+            } else {
+                self.context.s3fs.clone().into()
+            }
+        }
+
+        fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
+            let task_id = request.id();
+            let mut tasks = self.context.v1x_tasks.wl();
+            if let Some(task) = tasks.get(&task_id) {
+                // NOTE: maybe add a digest to each task...
+                // So we can know this is a confliction or just a duplicated request.
+                return Err(Error::Existed(format!(
+                    "task(id={},req={:?})",
+                    task.id, task.request
+                )));
+            }
+
+            let state = TaskState::Pending;
+            let task = Task {
+                id: task_id,
+                request: request.clone(),
+                create_time: Utc::now(),
+                state,
+                state_trans: vec![],
+            };
+            tasks.insert(task_id, task);
+            drop(tasks);
+
+            self.context.runtime.spawn(request.run(self.clone()));
+            self.context.get_task_for_api(task_id)
+        }
+    }
+
+    impl BrContext {
+        fn with_task(&self, id: u64, f: impl FnOnce(&mut Task)) {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.get_mut(&id) else {
+                warn!("Reporting error to a removed task."; "task" => %id);
+                return;
+            };
+
+            f(task)
+        }
+
+        fn get_task_for_api(&self, id: u64) -> Result<Task> {
+            let tasks = self.v1x_tasks.rl();
+            let Some(task) = tasks.get(&id) else {
+                return Err(Error::identitied_not_found("task", id));
+            };
+
+            Ok(task.clone())
+        }
+
+        fn delete_task_for_api(&self, id: u64) -> Result<Task> {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.get(&id) else {
+                return Err(Error::identitied_not_found("task", id));
+            };
+            if !matches!(task.state, TaskState::Done { .. } | TaskState::Error { .. }) {
+                return Err(Error::InvalidStateTrans {
+                    resource: "v1x::task".to_owned(),
+                    from: task.state.state_string(),
+                    to: "Absent".to_owned(),
+                });
+            }
+
+            Ok(tasks.remove(&id).unwrap())
+        }
+
+        fn finish_task(&self, task_id: u64, result: Result<impl Serialize>) {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.get_mut(&task_id) else {
+                return;
+            };
+
+            match result {
+                Ok(val) => {
+                    let json_val = serde_json::to_value(val).unwrap();
+                    task.with_mut_state(|s| s.done(json_val));
+                }
+                Err(err) => task.with_mut_state(|s| s.error(&err)),
+            }
+        }
+    }
+
+    struct ApiV1xReporter {
+        cx: Arc<BrContext>,
+        id: u64,
+    }
+
+    impl ApiV1xReporter {}
+
+    impl ReportPackBackupStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: PackBackupStep) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running(format!("{step:?}")))
+            })
+        }
+    }
+
+    impl ReportRestoreStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: RestoreStep) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running(format!("{step:?}")))
+            })
+        }
+    }
+
+    impl ReportUnpackStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: UnpackStep) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running_info(step.stage_name().to_owned(), step))
+            })
+        }
+    }
+
+    impl ReportCopyStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: native_br::packing::CopyStep) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running_info(step.stage_name().to_owned(), step))
+            })
+        }
+    }
+
+    pub(crate) async fn serve(
         br_ctx: Arc<NativeBrManager>,
         req: Request<Body>,
     ) -> hyper::Result<Response<Body>> {
-        let ctx = RequestContext::new(req, br_ctx);
+        let ctx = HttpRequestContext::new(req, br_ctx);
 
-        Ok(match handle_backup(ctx).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                warn!("handle backup error: {:?}", err);
-                err.0
-            }
-        })
+        let path = ctx.raw_req.uri().path().to_owned();
+        let method = ctx.raw_req.method().clone();
+        let res = do_serve(ctx).await;
+
+        if res.status().is_server_error() {
+            warn!("API V1x encounters internal error."; "resp" => ?res, "path" => path, "method" => %method);
+        }
+        Ok(res)
     }
 
-    async fn handle_backup(ctx: RequestContext) -> Result<Response<Body>> {
-        let res = match ctx.raw_req.method() {
-            &hyper::Method::GET => handle_list_backup(ctx)
-                .await
-                .map(|v| make_json_response(StatusCode::OK, &v)),
-            _ => Err(HttpError::error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "",
-            )),
+    async fn do_serve(mut ctx: HttpRequestContext) -> Response<Body> {
+        let path = ctx
+            .raw_req
+            .uri()
+            .path()
+            .split('/')
+            .map(|s| s.to_owned())
+            .collect::<Vec<_>>();
+        let borrowed_path = path.iter().map(|s| &**s).collect::<Vec<_>>();
+        let method = ctx.raw_req.method().clone();
+
+        let not_found = |ctx: &HttpRequestContext| {
+            (
+                HttpError::error_response(
+                    "PathNotFound",
+                    StatusCode::NOT_FOUND,
+                    json!({"path": ctx.raw_req.uri().path()}),
+                )
+                .0,
+                "path_not_found",
+            )
         };
-        if res.is_err() {
-            NATIVE_BR_COUNTER_VEC
-                .with_label_values(&["list_backup_x_fail"])
-                .inc();
-        }
+        let method_not_allowed = |ctx: &HttpRequestContext| {
+            (
+                HttpError::error_response(
+                    "MethodNotAllowed",
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    json!({"path": ctx.raw_req.uri().path(), "method": method.to_string()}),
+                )
+                .0,
+                "method_not_allowed",
+            )
+        };
+
+        let ob_start_time = tikv_util::time::Instant::now();
+        let (res, tag) = match borrowed_path.as_slice() {
+            [.., "task", "copy_backup", id] => match method {
+                Method::PUT => {
+                    ctx.request_params.insert("id".to_string(), id.to_string());
+                    let res = handle_copy_pack(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "x_create_copy_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "task", "pack_backup", id] => match method {
+                Method::PUT => {
+                    ctx.request_params.insert("id".to_string(), id.to_string());
+                    let res = handle_create_pack(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "x_create_pack_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "task", "restore_packed", id] => {
+                ctx.request_params.insert("id".to_string(), id.to_string());
+                match method {
+                    Method::PUT => {
+                        let res = handle_restore_packed(ctx)
+                            .await
+                            .json_with_status(StatusCode::CREATED);
+                        (res, "x_restore_packed_backup")
+                    }
+                    _ => method_not_allowed(&ctx),
+                }
+            }
+            [.., "task", id] => {
+                ctx.request_params.insert("id".to_string(), id.to_string());
+                match method {
+                    Method::GET => {
+                        let res = handle_get_task(ctx).await.json_with_status(StatusCode::OK);
+                        (res, "x_get_task")
+                    }
+                    Method::DELETE => {
+                        let res = handle_delete_task(ctx)
+                            .await
+                            .json_with_status(StatusCode::OK);
+                        (res, "x_delete_task")
+                    }
+                    _ => method_not_allowed(&ctx),
+                }
+            }
+            [.., "backup"] => match method {
+                Method::GET => {
+                    let res = handle_get_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_query_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "backups"] => match method {
+                Method::GET => {
+                    let res = handle_list_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_list_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            _ => not_found(&ctx),
+        };
+
+        let result = if res.status().is_success() {
+            "success"
+        } else if res.status().is_client_error() {
+            "client_error"
+        } else {
+            "failure"
+        };
+
+        NATIVE_BR_HISTOGRAM_VEC
+            .with_label_values(&[tag])
+            .observe(ob_start_time.saturating_elapsed_secs());
+        NATIVE_BR_V1X_COUNTER_VEC
+            .with_label_values(&[tag.strip_prefix("x_").unwrap_or(tag), result])
+            .inc();
+
         res
     }
-
-    struct RequestContext {
+    struct HttpRequestContext {
         br: Arc<NativeBrManager>,
         raw_req: Request<Body>,
         request_params: HashMap<String, String>,
     }
 
-    impl RequestContext {
+    impl HttpRequestContext {
         fn new(req: Request<Body>, br: Arc<NativeBrManager>) -> Self {
             Self {
                 br,
@@ -1758,12 +2577,111 @@ pub mod v1x {
                 );
             let de = MapDeserializer::<_, Error>::new(it);
 
-            Ok(T::deserialize(de)?)
+            T::deserialize(de)
         }
     }
 
-    async fn handle_list_backup(ctx: RequestContext) -> Result<ListBackupResponse> {
-        let ob_start_time = tikv_util::time::Instant::now();
+    async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let r: TaskRef = ctx.query_params()?;
+        let task = ctx.br.context.get_task_for_api(r.id)?;
+        Ok(task)
+    }
+
+    async fn handle_delete_task(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let r: TaskRef = ctx.query_params()?;
+        let task = ctx.br.context.delete_task_for_api(r.id)?;
+        Ok(task)
+    }
+
+    async fn handle_copy_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateCopyBackupRequest = ctx.query_params()?;
+        ctx.br
+            .spawn_task(TaskRequest::CopyPacked(req.clone()))
+            .map_err(HttpError::from)
+    }
+
+    async fn handle_create_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreatePackBackupRequest = ctx.query_params()?;
+        ctx.br
+            .spawn_task(TaskRequest::PackBackup(req.clone()))
+            .map_err(HttpError::from)
+    }
+
+    async fn handle_restore_packed(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateRestorePackedBackupRequest = ctx.query_params()?;
+        if req.cluster_id != ctx.br.get_cluster_id()? {
+            Err(Error::CheckError(format!(
+                "our cluster is {} but you want to restore {}",
+                ctx.br.get_cluster_id()?,
+                req.cluster_id
+            )))?
+        }
+
+        let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
+        Ok(task)
+    }
+
+    async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
+        let req: GetBackupRequest = ctx.query_params()?;
+        let GetBackupQuery::ForPointInTimeRestore { point_in_time } = req.query;
+
+        // When querying a backup contains "15:01:02:600", we need a backup newer than
+        // "150103.meta".
+        let next_second = point_in_time
+            .add(chrono::Duration::milliseconds(500))
+            .duration_round(chrono::Duration::seconds(1))
+            .unwrap();
+        let s3 = ctx.br.overriden_storage(&req.s3_override);
+        let (backups, _) = get_all_incremental_backups(
+            s3.as_ref(),
+            &next_second.date_naive(),
+            Some(&next_second.time()),
+            1,
+        )
+        .await?;
+
+        if backups.is_empty() {
+            return Err(Error::noted_not_found(
+                "backup",
+                format_args!(
+                    "a suitable backup for point in time restore to {}",
+                    point_in_time
+                ),
+            )
+            .into());
+        }
+
+        let backup = backups.into_iter().next().unwrap();
+        let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
+        let details = fetch_backup_details(s3.as_ref(), &backup_name).await?;
+        let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
+        if details.safe_ts > target_ts.into_inner() {
+            return Err(Error::noted_not_found("backup", format_args!(
+                "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp was GCed(to {})",
+                details.safe_ts
+            )).into());
+        }
+        if details.backup_ts < target_ts.into_inner() {
+            // In case PD local time drifts...
+            // What can we do later in this scenario? Suggest the user use a former
+            // timestamp and try again?
+            return Err(Error::noted_not_found("backup", format_args!(
+                "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp is beyond the backup time({})",
+                details.backup_ts
+            )).into());
+        }
+
+        let actual_backup = Backup {
+            name: backup.name().to_owned(),
+            last_modify_time: backup.created_at().to_rfc3339(),
+            details: Some(details),
+            v1_compat_id: Some(backup.id()),
+            v1_compat_name: Some(backup.created_at().format(BACKUP_NAME_FORMAT).to_string()),
+        };
+        Ok(actual_backup)
+    }
+
+    async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
@@ -1786,28 +2704,22 @@ pub mod v1x {
         let br_ctx = ctx.br.context.as_ref();
         let full_prefix = &full_prefix;
         let load_details = params.load_details;
-        let keyspaces = if load_details {
-            load_keyspaces(&ctx.br).await?
-        } else {
-            Default::default()
-        };
-        let keyspaces = &keyspaces;
         {
             let mut st = FuturesUnordered::new();
             for v in files {
                 st.push(async move {
-                    Result::Ok(Backup {
-                        name: v.key.strip_prefix(full_prefix).unwrap().to_string(),
+                    let v1_compat = v1_compat_info(&v.key);
+                    let name = v.key.strip_prefix(full_prefix).unwrap().to_string();
+                    HttpResult::Ok(Backup {
+                        name: name.clone(),
                         last_modify_time: v.last_modified,
                         details: if load_details {
-                            Some(
-                                fetch_backup_details(br_ctx.dfs.as_ref(), &v.key, keyspaces)
-                                    .await?,
-                            )
+                            Some(fetch_backup_details(br_ctx.dfs.as_ref(), &v.key).await?)
                         } else {
                             None
                         },
-                        v1_compat_id: v1_compat_id(&v.key),
+                        v1_compat_id: v1_compat.as_ref().map(|(a, _)| *a),
+                        v1_compat_name: v1_compat.map(|(_, b)| b),
                     })
                 });
 
@@ -1826,10 +2738,6 @@ pub mod v1x {
 
         backups.sort_by(|bk1, bk2| bk1.name.cmp(&bk2.name));
 
-        NATIVE_BR_HISTOGRAM_VEC
-            .with_label_values(&["list_backup_x"])
-            .observe(ob_start_time.saturating_elapsed_secs());
-
         Ok(ListBackupResponse {
             data: backups,
             cluster_id,
@@ -1837,19 +2745,17 @@ pub mod v1x {
         })
     }
 
-    async fn fetch_backup_details(
-        dfs: &dyn Dfs,
-        key: &str,
-        keyspaces: &HashMap<u32, KeyspaceMeta>,
-    ) -> Result<BackupDetails> {
+    async fn fetch_backup_details(dfs: &dyn Dfs, key: &str) -> Result<BackupDetails> {
         let backup_meta_bytes = dfs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
         let mut backup_meta = ClusterBackupMeta::default();
         box_try!(backup_meta.merge_from_bytes(&backup_meta_bytes));
 
+        let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
+        let keyspaces = offline_pd.get_all_keyspaces()?;
         let mut keyspace_sizes = HashMap::<u32, KeyspaceBackupInfo>::new();
-        for store in backup_meta.get_stores().iter() {
+        for store in backup_meta.stores.iter() {
             for (&keyspace_id, backup_size) in store.get_keyspace_size().iter() {
                 let keyspace_meta = keyspaces.get(&keyspace_id);
                 let sz = keyspace_sizes
@@ -1873,39 +2779,6 @@ pub mod v1x {
             safe_ts: backup_meta.safe_ts,
             keyspaces: keyspace_sizes.into_values().collect(),
         })
-    }
-
-    #[cfg(not(feature = "testexport"))]
-    async fn load_keyspaces(br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
-        let ctl = br_ctx.get_pd_ctl()?;
-        let mut keyspaces = HashMap::default();
-        let mut next_page_token = None;
-        loop {
-            let kss = ctl.list_keyspaces(None, next_page_token).await?;
-            keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
-            if kss.next_page_token.is_empty() {
-                return Ok(keyspaces);
-            }
-            next_page_token = Some(kss.next_page_token);
-        }
-    }
-
-    // for now the test cluster doesn't support PD's http API...
-    // use a mocked keyspace meta to make the test case happy...
-    #[cfg(feature = "testexport")]
-    async fn load_keyspaces(_br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
-        let meta = |id, name: &str| {
-            let mut meta = KeyspaceMeta::default();
-            meta.id = id;
-            meta.name = name.to_owned();
-            meta
-        };
-
-        Ok(vec![meta(0, "DEFAULT")]
-            .into_iter()
-            .chain((1..100).map(|id| meta(id, &format!("ks{id}"))))
-            .map(|meta| (meta.id, meta))
-            .collect::<HashMap<_, _>>())
     }
 }
 
@@ -1977,6 +2850,177 @@ pub mod test_utils {
         }
 
         pub async fn restore_keyspace_to_backup(
+            &self,
+            restore_id: u64,
+            keyspace: String,
+            source_keyspace: Option<String>,
+            backup: &BackupItem,
+        ) -> HttpResult<RestoreProgressResponse> {
+            self.restore_keyspace(restore_id, keyspace, source_keyspace, backup)
+                .await
+        }
+
+        pub async fn pack_backup(
+            &self,
+            id: u64,
+            backup_name: &str,
+            keyspace_name: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            // Backward compatible: call the variant with no S3 override.
+            self.pack_backup_with_override(
+                id,
+                backup_name,
+                keyspace_name,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                },
+            )
+            .await
+        }
+
+        pub async fn pack_backup_with_override(
+            &self,
+            id: u64,
+            backup_name: &str,
+            keyspace_name: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("backup_name", backup_name);
+            ser.append_pair("keyspace", keyspace_name);
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/pack_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn restore_packed_backup(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            keyspace_name: &str,
+            point_in_time: Option<DateTime<Utc>>,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("cluster_id", &self.cluster_id.to_string());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("keyspace", keyspace_name);
+            if let Some(pt) = point_in_time {
+                ser.append_pair("point_in_time", &pt.to_rfc3339());
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/restore_packed/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn copy_packed_backup(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            copy_to: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            // Backward compatible: call the variant with no S3 override.
+            self.copy_packed_backup_with_override(
+                id,
+                exotic_path,
+                copy_to,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                },
+            )
+            .await
+        }
+
+        pub async fn copy_packed_backup_with_override(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            copy_to: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("copy_to", copy_to);
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/copy_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        // Query a suitable backup for point-in-time restore via API v1x.
+        pub async fn get_backup_for_pitr(
+            &self,
+            point_in_time: DateTime<Utc>,
+        ) -> HttpResult<super::v1x::Backup> {
+            self.get_backup_for_pitr_with_override(
+                point_in_time,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                },
+            )
+            .await
+        }
+
+        // Variant that allows overriding the target S3 bucket/prefix.
+        pub async fn get_backup_for_pitr_with_override(
+            &self,
+            point_in_time: DateTime<Utc>,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Backup> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            // match GetBackupQuery::ForPointInTimeRestore { .. }
+            ser.append_pair("query", "for-pitr");
+            ser.append_pair("point_in_time", &point_in_time.to_rfc3339());
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner.get(format!("api/v1/x/backup?{query}")).await
+            ))
+        }
+
+        pub async fn get_task_status(&self, id: u64) -> HttpResult<super::v1x::Task> {
+            Ok(box_try!(
+                self.inner.get(format!("api/v1/x/task/{id}")).await
+            ))
+        }
+
+        pub async fn restore_keyspace(
             &self,
             restore_id: u64,
             keyspace: String,
