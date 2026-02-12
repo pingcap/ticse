@@ -1,6 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{thread, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -10,9 +15,46 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use test_util::*;
+use tikv::config::TikvConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::cases::{i_to_key, i_to_keyspace_key, i_to_val};
+
+fn kvengine_local_dirs(config: &TikvConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
+    dirs.push(Path::new(&config.storage.data_dir).join("db"));
+    dirs.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+    dirs
+}
+
+fn kvengine_txn_dirs(config: &TikvConfig) -> Vec<PathBuf> {
+    kvengine_local_dirs(config)
+        .into_iter()
+        .map(|dir| dir.join("txn"))
+        .collect()
+}
+
+fn list_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => panic!("failed to read directory {:?}: {}", dir, err),
+        };
+        files.extend(
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|path| path.extension().is_some_and(|path_ext| path_ext == ext)),
+        );
+    }
+    files
+}
+
+fn count_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> usize {
+    list_files_with_ext_in_dirs(dirs, ext).len()
+}
 
 // To reproduce https://github.com/tidbcloud/cloud-storage-engine/issues/3281, where file gc
 // mistakenly deletes files that have already been loaded locally but haven't
@@ -99,12 +141,8 @@ fn test_no_mistakenly_delete_files_when_region_split() {
 
     // Verify that SST files are not deleted.
     let config = cluster.get_node_config(node_id);
-    let db_dir = std::path::Path::new(&config.storage.data_dir).join("db");
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-        .count();
+    let local_dirs = kvengine_local_dirs(config);
+    let sst_count = count_files_with_ext_in_dirs(&local_dirs, "sst");
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 }
 
@@ -178,12 +216,8 @@ fn test_no_mistakenly_delete_txn_files() {
     // Check txn directory: <temp_dir>/cluster_<id>/<node_id>/db/txn/ Assert txn
     // files should NOT be empty (should be protected from GC)
     let config = cluster.get_node_config(node_id);
-    let txn_dir = std::path::Path::new(&config.storage.data_dir).join("db/txn");
-    let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
-        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txn"))
-        .collect();
+    let txn_dirs = kvengine_txn_dirs(config);
+    let txn_files = list_files_with_ext_in_dirs(&txn_dirs, "txn");
     assert!(
         !txn_files.is_empty(),
         "test failed: all txn files were deleted by GC!"
@@ -289,12 +323,8 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
 
     // Check txn directory: <temp_dir>/cluster_<id>/<node_id>/db/txn/
     // Assert txn files should NOT be empty (should be protected from GC)
-    let txn_dir = std::path::Path::new(&config.storage.data_dir).join("db/txn");
-    let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
-        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txn"))
-        .collect();
+    let txn_dirs = kvengine_txn_dirs(config);
+    let txn_files = list_files_with_ext_in_dirs(&txn_dirs, "txn");
     assert!(
         !txn_files.is_empty(),
         "test failed: all txn files were deleted by GC!"
@@ -357,12 +387,8 @@ fn test_no_mistakenly_delete_files_when_node_restart() {
     thread::sleep(Duration::from_secs(1));
 
     let config = cluster.get_node_config(node_id);
-    let db_dir = std::path::Path::new(&config.storage.data_dir).join("db");
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-        .count();
+    let local_dirs = kvengine_local_dirs(config);
+    let sst_count = count_files_with_ext_in_dirs(&local_dirs, "sst");
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 }
 
@@ -439,19 +465,13 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     cluster.stop_node(node_id);
 
     let config = cluster.get_node_config(node_id);
-    let data_dir = std::path::Path::new(&config.storage.data_dir);
-    let db_dir = data_dir.join("db");
-    let txn_dir = db_dir.join("txn");
+    let local_dirs = kvengine_local_dirs(config);
+    let txn_dirs: Vec<_> = local_dirs.iter().map(|dir| dir.join("txn")).collect();
 
     // Manually delete all SST files from data_dir to simulate GC deletion
     // Note: Simulating GC deletion during preprocessing is not simple to implement,
     // so we use manual file deletion to achieve similar effects.
-    let sst_files: Vec<_> = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-        .map(|e| e.path())
-        .collect();
+    let sst_files = list_files_with_ext_in_dirs(&local_dirs, "sst");
     for sst_file in sst_files {
         if let Err(e) = std::fs::remove_file(&sst_file) {
             panic!("failed to delete SST file {:?}: {}", sst_file, e);
@@ -459,12 +479,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     }
 
     // Manually delete all Txn files from txn directory to simulate GC deletion
-    let txn_files: Vec<_> = std::fs::read_dir(&txn_dir)
-        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
-        .map(|e| e.path())
-        .collect();
+    let txn_files = list_files_with_ext_in_dirs(&txn_dirs, "txn");
     for txn_file in txn_files {
         if let Err(e) = std::fs::remove_file(&txn_file) {
             panic!("failed to delete Txn file {:?}: {}", txn_file, e);
@@ -484,19 +499,11 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     thread::sleep(Duration::from_secs(1));
 
     // Verify SST files are re-downloaded
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-        .count();
+    let sst_count = count_files_with_ext_in_dirs(&local_dirs, "sst");
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
 
     // Verify Txn files are re-downloaded
-    let txn_count: usize = std::fs::read_dir(&txn_dir)
-        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
-        .count();
+    let txn_count = count_files_with_ext_in_dirs(&txn_dirs, "txn");
     assert_ne!(txn_count, 0, "the number of Txn files should not be 0");
 
     oss.shutdown();
