@@ -267,6 +267,62 @@ fn test_flush_pending_memtables_on_shutdown_drains() {
     );
 }
 
+#[test]
+fn test_flush_pending_memtables_on_shutdown_skip_small() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    let max_mem_table_size = engine.opts.max_mem_table_size;
+
+    let stats_before = build_immutable_memtables(&engine, &applier_tx, max_mem_table_size / 2);
+    assert!(
+        stats_before.mem_table_count > 1,
+        "expected immutable memtables, got {:?}",
+        stats_before
+    );
+    assert!(
+        stats_before.mem_table_size < max_mem_table_size,
+        "expected memtables below threshold, got {:?}",
+        stats_before
+    );
+
+    engine.flush_pending_memtables_on_shutdown(Duration::from_secs(1));
+
+    let stats_after = engine.get_shard_stat(1);
+    assert!(
+        stats_after.mem_table_count > 1,
+        "expected memtables to be skipped, got {:?}",
+        stats_after
+    );
+}
+
+#[test]
+fn test_flush_pending_memtables_on_shutdown_triggers_large() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    let max_mem_table_size = engine.opts.max_mem_table_size;
+
+    let stats_before = build_immutable_memtables(&engine, &applier_tx, max_mem_table_size + 1);
+    assert!(
+        stats_before.mem_table_count > 1,
+        "expected immutable memtables, got {:?}",
+        stats_before
+    );
+    assert!(
+        stats_before.mem_table_size > max_mem_table_size,
+        "expected memtables above threshold, got {:?}",
+        stats_before
+    );
+
+    engine.flush_pending_memtables_on_shutdown(Duration::from_secs(10));
+
+    let stats_after = engine.get_shard_stat(1);
+    assert_eq!(
+        stats_after.mem_table_count, 1,
+        "expected memtables flushed, got {:?}",
+        stats_after
+    );
+}
+
 // This test case construct a LSM tree and trigger a particular compaction to
 // verify deleted entry will not reappear after the compaction.
 // In the LSM true, L3 contains data, L2 contains tombstone, L1 contains data.
@@ -1444,6 +1500,33 @@ fn switch_mem_table(tx: &mpsc::Sender<ApplyTask>) {
     let mut wb = WriteBatch::new(1);
     wb.set_switch_mem_table();
     write_data(wb, tx);
+}
+
+fn build_immutable_memtables(
+    engine: &Engine,
+    applier_tx: &mpsc::Sender<ApplyTask>,
+    target_mem_bytes: u64,
+) -> ShardStats {
+    let shard = engine.get_shard(1).unwrap();
+    let min_blob_size = engine.opts.blob_table_build_options.min_blob_size;
+    let mut stats = engine.get_shard_stat(1);
+    let mut i = 0;
+    while stats.mem_table_size < target_mem_bytes {
+        let key = i_to_key(i, min_blob_size);
+        let val = vec![b'x'; 4 * 1024];
+        let mut wb = WriteBatch::new(1);
+        for cf in 0..3 {
+            let version = if cf == 1 { 0 } else { 1 };
+            wb.put(cf, key.as_bytes(), &val, 0, &[], version);
+        }
+        let seq = write_data(wb, applier_tx);
+        let ver = shard.get_base_version() + seq;
+        engine.switch_mem_table(&shard, ver, false, seq);
+        stats = engine.get_shard_stat(1);
+        i += 1;
+        assert!(i < 1024, "failed to build immutable memtables: {:?}", stats);
+    }
+    stats
 }
 
 fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* write_sequence */ {

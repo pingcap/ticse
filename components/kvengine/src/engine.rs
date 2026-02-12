@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
@@ -335,7 +336,8 @@ impl Engine {
     /// Best-effort flush for graceful shutdown.
     ///
     /// It triggers flush for pending immutable memtables (memtables whose
-    /// version is non-zero) and waits until those memtables are flushed.
+    /// version is non-zero) only when the total size of those memtables exceeds
+    /// `max_mem_table_size`, and waits until those memtables are flushed.
     ///
     /// It does not force a memtable switch, because memtable switching must be
     /// deterministic across raft peers.
@@ -343,11 +345,13 @@ impl Engine {
         let timer = tikv_util::time::Instant::now_coarse();
         let mut last_log = tikv_util::time::Instant::now_coarse();
         let mut last_remaining_shards = 0;
+        let max_mem_table_size = self.opts.max_mem_table_size;
 
         loop {
             let mut remaining_shards = 0;
-            let mut remaining_mem_tables = 0;
             let mut remaining_mem_bytes = 0;
+            let mut skipped_shards = 0;
+            let mut skipped_mem_bytes = 0;
 
             for id_ver in self.get_all_shard_id_vers() {
                 let Some(shard) = self.get_shard(id_ver.id) else {
@@ -357,19 +361,35 @@ impl Engine {
                     continue;
                 }
 
-                let stats = shard.get_stats();
-                if stats.mem_table_count > 1 {
-                    remaining_shards += 1;
-                    remaining_mem_tables += stats.mem_table_count - 1;
-                    remaining_mem_bytes += stats.mem_table_size;
-
-                    if let Err(err) = self.trigger_flush(&shard) {
-                        warn!(
-                            "{} flush_pending_memtables_on_shutdown: trigger_flush failed",
-                            shard.tag();
-                            "err" => ?err,
-                        );
+                let shard_data = shard.get_data();
+                let has_keyspace_id = shard_data.prepend_keyspace_id().is_some();
+                let mut immutable_mem_tables = 0;
+                let mut immutable_mem_bytes = 0;
+                for mem_tbl in shard_data.mem_tbls.as_slice() {
+                    if mem_tbl.get_version() == 0 {
+                        continue;
                     }
+                    immutable_mem_tables += 1;
+                    immutable_mem_bytes += mem_tbl.size();
+                    if has_keyspace_id {
+                        immutable_mem_bytes +=
+                            (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+                    }
+                }
+                if immutable_mem_tables == 0 || immutable_mem_bytes <= max_mem_table_size {
+                    skipped_shards += 1;
+                    skipped_mem_bytes += immutable_mem_bytes;
+                    continue;
+                }
+                remaining_shards += 1;
+                remaining_mem_bytes += immutable_mem_bytes;
+
+                if let Err(err) = self.trigger_flush(&shard) {
+                    warn!(
+                        "{} flush_pending_memtables_on_shutdown: trigger_flush failed",
+                        shard.tag();
+                        "err" => ?err,
+                    );
                 }
             }
 
@@ -377,6 +397,9 @@ impl Engine {
                 info!(
                     "kvengine flush_pending_memtables_on_shutdown finished";
                     "elapsed" => ?timer.saturating_elapsed(),
+                    "max_mem_table_size" => max_mem_table_size,
+                    "skipped_shards" => skipped_shards,
+                    "skipped_mem_bytes" => skipped_mem_bytes,
                 );
                 return;
             }
@@ -387,8 +410,10 @@ impl Engine {
                     "elapsed" => ?timer.saturating_elapsed(),
                     "timeout" => ?timeout,
                     "remaining_shards" => remaining_shards,
-                    "remaining_mem_tables" => remaining_mem_tables,
                     "remaining_mem_bytes" => remaining_mem_bytes,
+                    "max_mem_table_size" => max_mem_table_size,
+                    "skipped_shards" => skipped_shards,
+                    "skipped_mem_bytes" => skipped_mem_bytes,
                 );
                 return;
             }
@@ -402,8 +427,10 @@ impl Engine {
                     "kvengine flush_pending_memtables_on_shutdown progress";
                     "elapsed" => ?timer.saturating_elapsed(),
                     "remaining_shards" => remaining_shards,
-                    "remaining_mem_tables" => remaining_mem_tables,
                     "remaining_mem_bytes" => remaining_mem_bytes,
+                    "max_mem_table_size" => max_mem_table_size,
+                    "skipped_shards" => skipped_shards,
+                    "skipped_mem_bytes" => skipped_mem_bytes,
                 );
             }
 
