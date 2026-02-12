@@ -25,7 +25,8 @@ shared-pool-enabled = true
 shared-pool-name = "ldw-shared"
 shared-min-replicas = 1
 shared-max-replicas = 32
-shared-max-tasks-per-pod = 8
+shared-scale-up-tasks-per-pod = 8
+shared-max-tasks-per-pod = 16
 shared-idle-pod-expire-sec = 600
 ```
 
@@ -41,7 +42,8 @@ shared-idle-pod-expire-sec = 600
 - The `shared-pool-enabled` toggles the shared load-data worker pool for small tasks.
 - The `shared-pool-name` sets the StatefulSet and Service name for the shared pool.
 - The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size.
-- The `shared-max-tasks-per-pod` controls task concurrency per shared pod and is used to scale the pool.
+- The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
+- The `shared-max-tasks-per-pod` is the hard cap for tasks per pod; pods at the cap stop accepting new tasks.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
 
 ## Implementation
@@ -70,7 +72,7 @@ specific shared pod so task state stays consistent across requests.
 
 Scale-up:
 - The worker scaler periodically refreshes shared pod status and aggregates running tasks across the pool.
-- Desired replicas = `ceil(total_running_tasks / shared-max-tasks-per-pod)`, clamped to
+- Desired replicas = `ceil(total_running_tasks / shared-scale-up-tasks-per-pod)`, clamped to
   `[shared-min-replicas, shared-max-replicas]`.
 - When a new small task arrives and all running pods are at capacity, the scaler updates the StatefulSet
   replicas to the desired value and waits for a running pod before assigning the task.

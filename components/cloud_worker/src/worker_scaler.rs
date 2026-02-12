@@ -59,7 +59,8 @@ const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
 const DEFAULT_SHARED_MAX_REPLICAS: usize = 32;
-const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 8;
+const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 8;
+const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 16;
 const DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC: i64 = 60 * 10;
 
 const APP_LABEL: &str = "app";
@@ -127,6 +128,7 @@ pub struct WorkerScalerConfig {
     pub shared_pool_name: String,
     pub shared_min_replicas: usize,
     pub shared_max_replicas: usize,
+    pub shared_scale_up_tasks_per_pod: usize,
     pub shared_max_tasks_per_pod: usize,
     pub shared_idle_pod_expire_sec: i64,
 }
@@ -154,6 +156,7 @@ impl Default for WorkerScalerConfig {
             shared_pool_name: DEFAULT_SHARED_POOL_NAME.to_string(),
             shared_min_replicas: DEFAULT_SHARED_MIN_REPLICAS,
             shared_max_replicas: DEFAULT_SHARED_MAX_REPLICAS,
+            shared_scale_up_tasks_per_pod: DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD,
             shared_max_tasks_per_pod: DEFAULT_SHARED_MAX_TASKS_PER_POD,
             shared_idle_pod_expire_sec: DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC,
         }
@@ -184,9 +187,20 @@ impl WorkerScalerConfig {
             );
             self.shared_max_replicas = self.shared_min_replicas;
         }
+        if self.shared_scale_up_tasks_per_pod == 0 {
+            warn!("shared pool scale-up tasks per pod is 0, fallback to default");
+            self.shared_scale_up_tasks_per_pod = DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD;
+        }
         if self.shared_max_tasks_per_pod == 0 {
             warn!("shared pool max tasks per pod is 0, fallback to default");
             self.shared_max_tasks_per_pod = DEFAULT_SHARED_MAX_TASKS_PER_POD;
+        }
+        if self.shared_scale_up_tasks_per_pod > self.shared_max_tasks_per_pod {
+            warn!(
+                "shared pool scale-up tasks per pod {} is greater than max tasks per pod {}, fallback to max",
+                self.shared_scale_up_tasks_per_pod, self.shared_max_tasks_per_pod
+            );
+            self.shared_scale_up_tasks_per_pod = self.shared_max_tasks_per_pod;
         }
     }
 
@@ -1545,11 +1559,15 @@ impl WorkerScaler {
     }
 
     fn shared_desired_replicas(&self, total_running_tasks: usize) -> usize {
-        let max_tasks = self.config.shared_max_tasks_per_pod.max(1);
+        let scale_up_tasks = self
+            .config
+            .shared_scale_up_tasks_per_pod
+            .max(1)
+            .min(self.config.shared_max_tasks_per_pod.max(1));
         let desired = if total_running_tasks == 0 {
             self.config.shared_min_replicas
         } else {
-            total_running_tasks.div_ceil(max_tasks)
+            total_running_tasks.div_ceil(scale_up_tasks)
         };
         desired
             .max(self.config.shared_min_replicas)
@@ -1586,8 +1604,22 @@ impl WorkerScaler {
             warn!("refresh shared pool pods failed: {}", err);
         }
 
+        let total_running_tasks = self.shared_pool_total_running_tasks().await;
         let mut candidates = self.shared_pool_candidates().await?;
         if candidates.is_empty() {
+            let desired = self.shared_desired_replicas(total_running_tasks + 1);
+            let current_replicas = self
+                .shared_pool_current_replicas()
+                .await
+                .unwrap_or(0);
+            if desired > current_replicas {
+                if let Err(err) = self
+                    .update_shared_replicas(self.config.shared_pool_name.clone(), desired)
+                    .await
+                {
+                    warn!("scale shared pool failed: {}", err);
+                }
+            }
             self.wait_shared_pod_ready(Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
                 .await
                 .map_err(|err| Error::CheckError(err.to_string()))?;
@@ -1613,10 +1645,18 @@ impl WorkerScaler {
             pod_state.mark_assigned(now_timestamp);
         }
 
-        if running_tasks >= self.config.shared_max_tasks_per_pod {
-            let total_running_tasks: usize = candidates.iter().map(|x| x.1).sum();
+        let scale_up_threshold = self
+            .config
+            .shared_scale_up_tasks_per_pod
+            .max(1)
+            .min(self.config.shared_max_tasks_per_pod.max(1));
+        if running_tasks >= scale_up_threshold {
             let desired = self.shared_desired_replicas(total_running_tasks + 1);
-            if desired > candidates.len() {
+            let current_replicas = self
+                .shared_pool_current_replicas()
+                .await
+                .unwrap_or(candidates.len());
+            if desired > current_replicas {
                 if let Err(err) = self
                     .update_shared_replicas(self.config.shared_pool_name.clone(), desired)
                     .await
@@ -1630,6 +1670,31 @@ impl WorkerScaler {
             .insert(task_id.to_string(), selected_pod.clone());
         self.get_shared_worker_addr(&selected_pod)
             .ok_or_else(|| Error::CheckError("shared worker address missing".to_string()))
+    }
+
+    async fn shared_pool_total_running_tasks(&self) -> usize {
+        let pod_states: Vec<Arc<RwLock<SharedWorkerPod>>> = self
+            .shared_pods
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut total = 0;
+        for pod_state in pod_states {
+            let pod_state = pod_state.read().await;
+            if pod_state.is_running {
+                total += pod_state.running_tasks;
+            }
+        }
+        total
+    }
+
+    async fn shared_pool_current_replicas(&self) -> Option<usize> {
+        let shared_name = self.config.shared_pool_name.clone();
+        let sts = self.sts_api.get(&shared_name).await.ok()?;
+        sts.spec
+            .as_ref()
+            .and_then(|spec| spec.replicas)
+            .map(|replicas| replicas.max(0) as usize)
     }
 
     async fn shared_pool_candidates(&self) -> Result<Vec<(String, usize, i64)>> {
@@ -1649,6 +1714,9 @@ impl WorkerScaler {
                 drop(entry);
                 let pod_state = pod_state.read().await;
                 if !pod_state.is_running || !pod_state.is_healthy() {
+                    continue;
+                }
+                if pod_state.running_tasks >= self.config.shared_max_tasks_per_pod {
                     continue;
                 }
                 candidates.push((pod_name, pod_state.running_tasks, pod_state.updated_at));
