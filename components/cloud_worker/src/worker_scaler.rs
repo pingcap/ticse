@@ -828,6 +828,7 @@ impl WorkerScaler {
         }))
         .unwrap();
         let spec = sts.spec.as_mut().unwrap();
+        spec.service_name = sts_name.clone();
         spec.selector = serde_json::from_value(json!({
             "matchLabels": {
                 K8S_LABEL_NAME: self.config.shared_pool_name.clone()
@@ -930,10 +931,25 @@ impl WorkerScaler {
         let svc = Service {
             metadata: ObjectMeta {
                 name: Some(name.clone()),
+                labels: Some(
+                    [
+                        (
+                            K8S_LABEL_NAME.to_string(),
+                            self.config.shared_pool_name.to_string(),
+                        ),
+                        (
+                            K8S_LABEL_SERVICE.to_string(),
+                            self.config.shared_pool_name.to_string(),
+                        ),
+                    ]
+                    .iter()
+                    .cloned()
+                    .collect(),
+                ),
                 ..Default::default()
             },
             spec: Some(ServiceSpec {
-                cluster_ip: None,
+                cluster_ip: Some("None".to_string()),
                 selector: Some(
                     [
                         (
