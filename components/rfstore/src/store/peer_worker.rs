@@ -37,7 +37,14 @@ use tikv_util::{
 };
 
 use super::*;
-use crate::{RaftRouter, store::metrics::IDLE_PEER_COUNT};
+use crate::{
+    RaftRouter,
+    store::metrics::{
+        IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
+        STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
+        STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
+    },
+};
 
 #[derive(Clone)]
 pub(crate) struct PeerStates {
