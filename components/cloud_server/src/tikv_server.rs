@@ -82,7 +82,6 @@ use tikv::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
         config::{Config as ServerConfig, ServerConfigManager},
         lock_manager::LockManager,
-        raftkv::ReplicaReadLockChecker,
     },
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
