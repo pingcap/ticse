@@ -170,7 +170,8 @@ pub struct TikvServer {
     lock_files: Vec<File>,
     concurrency_manager: ConcurrencyManager,
     env: Arc<Environment>,
-    check_leader_worker: Worker,
+    // is Some when config.cdc.enable.
+    check_leader_worker: Option<Worker>,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
@@ -189,7 +190,7 @@ struct Servers {
     node: Node,
     importer: Arc<SstImporter>,
     rsmeter_pubsub_service: resource_metering::PubSubService,
-    cdc_scheduler: tikv_util::worker::Scheduler<cdc::Task>,
+    cdc_scheduler: Option<tikv_util::worker::Scheduler<cdc::Task>>,
     cdc_memory_quota: Arc<MemoryQuota>,
 }
 
@@ -397,8 +398,11 @@ impl TikvServer {
         init_keyspace_manager(pd_client.clone(), &config.pd);
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
-        let check_leader_worker = WorkerBuilder::new("check-leader").thread_count(1).create();
-        init_keyspace_manager(pd_client.clone(), &config.pd);
+        let check_leader_worker = if config.cdc.enable {
+            Some(WorkerBuilder::new("check-leader").thread_count(1).create())
+        } else {
+            None
+        };
 
         info!("created tikv server");
         TikvServer {
@@ -681,15 +685,6 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
-        // Create cdc.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-        let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-        let cdc_scheduler = cdc_worker.scheduler();
-        let txn_extra_scheduler =
-            cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-
-        raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
         // Bound pending tasks to avoid unbounded memory growth when a large number of
         // regions start (e.g. leader elections + PD heartbeats) or PD is
         // slow/unavailable.
@@ -828,24 +823,43 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
-        // Register cdc.
-        let cdc_ob = cdc::CdcObserver::new(
-            cdc_scheduler.clone(),
-            cdc_memory_quota.clone(),
-            self.raw_engines.kv.clone(),
-        );
-        cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-        // Register cdc config manager.
-        cfg_controller.register(
-            tikv::config::Module::Cdc,
-            Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-        );
+        let cdc_scheduler = if self.config.cdc.enable {
+            // Create cdc.
+            let cdc_memory_quota =
+                Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
+            Some(cdc_scheduler)
+        } else {
+            None
+        };
 
         let check_leader_scheduler = if self.config.cdc.enable {
             let check_leader_runner =
                 CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
+            // Safety: this unwrap() is safe as the `check_leader_worker` is build when
+            // cdc.enable.
             Some(
                 self.check_leader_worker
+                    .as_ref()
+                    .unwrap()
                     .start("check-leader", check_leader_runner),
             )
         } else {
@@ -942,6 +956,7 @@ impl TikvServer {
 
         // Start CDC.
         if self.config.cdc.enable {
+            let cdc_scheduler = cdc_scheduler.clone().unwrap();
             #[allow(unused_mut)]
             let mut cdc_endpoint = cdc::Endpoint::new(
                 self.config.server.cluster_id,
@@ -1047,17 +1062,20 @@ impl TikvServer {
         {
             fatal!("failed to register backup service");
         }
-        let cdc_service = cdc::Service::new(
-            servers.cdc_scheduler.clone(),
-            servers.cdc_memory_quota.clone(),
-            Arc::new(self.background_worker.clone()),
-        );
-        if servers
-            .server
-            .register_service(create_change_data(cdc_service))
-            .is_some()
-        {
-            fatal!("failed to register cdc service");
+        // register cdc service only when it's enabled.
+        if let Some(cdc_scheduler) = &servers.cdc_scheduler {
+            let cdc_service = cdc::Service::new(
+                servers.cdc_scheduler.clone(),
+                servers.cdc_memory_quota.clone(),
+                Arc::new(self.background_worker.clone()),
+            );
+            if servers
+                .server
+                .register_service(create_change_data(cdc_service))
+                .is_some()
+            {
+                fatal!("failed to register cdc service");
+            }
         }
 
         let backup_endpoint = backup::Endpoint::new(

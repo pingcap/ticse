@@ -326,6 +326,63 @@ async fn test_read_iterator_all_versions() {
     }
 }
 
+// Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.
+// Build two versions of the same key range and verify:
+// - since_ts = 0 returns both versions (2x keys)
+// - since_ts > older_version returns only the newer version (1x keys)
+#[test]
+fn test_delta_iterator_basic() {
+    let (engine, _) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+
+    // Build write CF with two non-deleted versions for keys [0, 50).
+    let cf = WRITE_CF;
+    let mut cf_builder = ShardCfBuilder::new(cf);
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+
+    // Older version = 100, Newer version = 200.
+    cf_builder.add_table(
+        new_table(&engine, 1001, 0, 50, 100, false, &mut saved_vals),
+        3,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 1002, 0, 50, 200, false, &mut saved_vals),
+        2,
+    );
+
+    // Wire into shard data (other CFs empty).
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    shard.set_data(builder.build());
+
+    // Create snapshot and set a very large managed_ts so parse_item doesn't filter
+    // by read_ts.
+    let snap = SnapAccess::new(&shard);
+
+    let lower = Bytes::from(snap.get_start_key().to_vec());
+    let upper = Bytes::from(snap.get_end_key().to_vec());
+
+    // since_ts = 0 -> expect two versions per key
+    let mut it = snap.new_delta_iterator(false, 0);
+    it.set_range(lower.clone(), upper.clone());
+    let mut cnt = 0;
+    while it.valid() {
+        cnt += 1;
+        it.next();
+    }
+    assert_eq!(cnt, 50 /* keys */ * 2 /* versions */);
+
+    // since_ts = 150 -> expect only version 200
+    let mut it2 = snap.new_delta_iterator(false, 150);
+    it2.set_range(lower.clone(), upper.clone());
+    let mut cnt2 = 0;
+    while it2.valid() {
+        cnt2 += 1;
+        it2.next();
+    }
+    assert_eq!(cnt2, 50);
+}
+
 #[test]
 fn test_new_delta_write_iterator_filters_mixed_tables() {
     ::test_util::init_log_for_test();
