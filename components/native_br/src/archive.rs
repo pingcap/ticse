@@ -280,11 +280,12 @@ impl ArchiveConfig {
 pub struct ArchiveBackup {
     pub date: NaiveDate,
     pub meta_data: Bytes,
-    pub files: HashMap<u64, FileType>,
+    /// Maps file_id -> (file_type, estimated_size).
+    pub files: HashMap<u64, (FileType, u64)>,
 }
 
 impl ArchiveBackup {
-    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, FileType>) -> Self {
+    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, (FileType, u64)>) -> Self {
         Self {
             date,
             meta_data,
@@ -474,7 +475,7 @@ fn write_archive_packages_and_index(
     pd_client: &Arc<dyn PdClient>,
     s3fs: Arc<S3Fs>,
     archive_backup: ArchiveBackup,
-    next_day_files: &HashMap<u64, FileType>,
+    next_day_files: &HashMap<u64, (FileType, u64)>,
 ) -> Result<()> {
     let deleted = get_sorted_deleted_files(&archive_backup.files, next_day_files);
     info!(
@@ -546,13 +547,17 @@ fn write_archive_packages_and_index(
 }
 
 fn get_sorted_deleted_files(
-    old: &HashMap<u64, FileType>,
-    new: &HashMap<u64, FileType>,
+    old: &HashMap<u64, (FileType, u64)>,
+    new: &HashMap<u64, (FileType, u64)>,
 ) -> Vec<TableFile> {
     let mut deleted: Vec<_> = old
         .iter()
-        .filter_map(|(&file_id, &ftype)| {
-            (!new.contains_key(&file_id)).then_some(TableFile { id: file_id, ftype })
+        .filter_map(|(&file_id, &(ftype, size))| {
+            (!new.contains_key(&file_id)).then_some(TableFile {
+                id: file_id,
+                ftype,
+                size,
+            })
         })
         .collect();
     deleted.sort_by_key(|f| f.id);
@@ -569,7 +574,7 @@ pub(crate) fn get_cluster_backup_files(
     skip_keyspace_ids: Option<HashSet<u32>>,
     path: PathBuf,
     security_conf: SecurityConfig,
-) -> Result<HashMap<u64, FileType>> {
+) -> Result<HashMap<u64, (FileType, u64)>> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
             "cluster id not match, pd cluster id {}, meta cluster id {}",
@@ -605,7 +610,7 @@ pub(crate) fn get_cluster_backup_files(
         cluster
             .get_all_shard_files(skip_shards, skip_keyspace_ids)
             .into_iter()
-            .map(|f| (f.id, f.ftype)),
+            .map(|f| (f.id, (f.ftype, f.size))),
     );
     let shards_count = cluster.shards_count();
     drop(cluster);
@@ -1345,11 +1350,16 @@ impl ArchiveWriter {
             let tx = result_tx.clone();
             let limiter = self.limiter.clone();
             self.s3fs.get_runtime().spawn(async move {
+                if let Some(ref limiter) = &limiter {
+                    limiter.consume(f.size).await;
+                }
                 let res = s3fs
                     .read_file(f.id, Options::default().with_type(f.ftype))
                     .await;
-                if let (Ok(ref data), Some(ref limiter)) = (&res, &limiter) {
-                    limiter.consume(data.len() as u64).await;
+                if res.is_err() {
+                    if let Some(ref limiter) = &limiter {
+                        limiter.unconsume(f.size);
+                    }
                 }
                 let _ = tx.send(res.map(|sst_data| (f, sst_data)));
             });
@@ -1792,6 +1802,7 @@ mod tests {
             files.push(TableFile {
                 id: file_id,
                 ftype: get_file_type(file_id),
+                size: 0,
             });
         }
         writer.append_table_files(files).unwrap();
@@ -1932,6 +1943,7 @@ mod tests {
                 files.push(TableFile {
                     id: file_id,
                     ftype: get_file_type(get_file_id(j, i)),
+                    size: 0,
                 });
             }
             writer.append_table_files(files).unwrap();
