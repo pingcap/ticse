@@ -27,10 +27,10 @@ const TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS: &str = "check_blks";
 const TXN_FILE_PROP_ENCRYPTION_VER: &str = "encryption_ver";
 
 // This is the initail txn_file format.
-const TXN_FILE_FORMAT: u16 = 1;
+pub const TXN_FILE_FORMAT: u16 = 1;
 // version 2, this version change add 1 byte "pessimistic_action" for each kv
 // entry after "op" field.
-const TXN_FILE_FORMAT_V2: u16 = 2;
+pub const TXN_FILE_FORMAT_V2: u16 = 2;
 const TXN_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
 
@@ -1552,6 +1552,7 @@ pub struct TxnChunkBuilder {
     check_constraint_blocks: BlockBitmap,
     checksum_type: ChecksumType,
     encryption_key: Option<EncryptionKey>,
+    file_format_version: u16,
 }
 
 impl TxnChunkBuilder {
@@ -1560,13 +1561,28 @@ impl TxnChunkBuilder {
         target_block_size: usize,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
+        Self::with_file_format(chunk_id, target_block_size, encryption_key, TXN_FILE_FORMAT)
+    }
+
+    pub fn with_file_format(
+        chunk_id: u64,
+        target_block_size: usize,
+        encryption_key: Option<EncryptionKey>,
+        file_format_version: u16,
+    ) -> Self {
         Self {
             chunk_id,
             target_block_size,
             checksum_type: ChecksumType::Crc32,
             encryption_key,
+            file_format_version,
             ..Default::default()
         }
+    }
+
+    #[inline]
+    fn store_pessimistic_action(&self) -> bool {
+        self.file_format_version >= TXN_FILE_FORMAT_V2
     }
 
     pub fn add_entry(
@@ -1584,8 +1600,14 @@ impl TxnChunkBuilder {
         let key_idx = self.block.tmp_keys.length() as u16;
         self.hash_idx_builder
             .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
-        let entry_size =
-            U8_SIZE /* op */ + U8_SIZE /* pessimistic_action */ + key.len() + val.len();
+        let entry_size = U8_SIZE /* op */
+            + if self.store_pessimistic_action() {
+                U8_SIZE /* pessimistic_action */
+            } else {
+                0
+            }
+            + key.len()
+            + val.len();
         self.block.tmp_ops.push(op);
         self.block.tmp_pessimistic_actions.push(pessimistic_action);
         self.block.tmp_keys.append(key);
@@ -1648,6 +1670,11 @@ impl TxnChunkBuilder {
         let common_prefix_len = self.block.common_prefix_len;
         let num_entries = self.block.tmp_keys.length();
         let block_offset = self.data_buf.len();
+        let entry_op_len = if self.store_pessimistic_action() {
+            2
+        } else {
+            1
+        };
         self.data_buf.put_u32_le(num_entries as u32);
         self.data_buf.put_u16_le(common_prefix_len as u16);
         let mut entry_offset = 0u32;
@@ -1656,7 +1683,7 @@ impl TxnChunkBuilder {
             self.data_buf.put_u32_le(entry_offset);
             let key = self.block.tmp_keys.get_entry(i);
             let val: &[u8] = self.block.tmp_vals.get_entry(i);
-            entry_offset += (2 + key.len() + 2 + val.len() - common_prefix_len) as u32;
+            entry_offset += (2 + key.len() + entry_op_len + val.len() - common_prefix_len) as u32;
         }
         self.data_buf.put_u32_le(entry_offset);
         for i in 0..num_entries {
@@ -1665,7 +1692,11 @@ impl TxnChunkBuilder {
                 .put_u16_le((key.len() - common_prefix_len) as u16);
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
-            let pessimistic_action = PessimisticAction::from(self.block.tmp_pessimistic_actions[i]);
+            let pessimistic_action = if self.store_pessimistic_action() {
+                PessimisticAction::from(self.block.tmp_pessimistic_actions[i])
+            } else {
+                PessimisticAction::SkipCheck
+            };
             if pessimistic_action != PessimisticAction::SkipCheck {
                 match pessimistic_action {
                     PessimisticAction::DoCheck => {
@@ -1691,7 +1722,9 @@ impl TxnChunkBuilder {
                 }
             }
             self.data_buf.push(op);
-            self.data_buf.push(pessimistic_action as u8);
+            if self.store_pessimistic_action() {
+                self.data_buf.push(pessimistic_action as u8);
+            }
             let val = self.block.tmp_vals.get_entry(i);
             self.data_buf.extend_from_slice(val);
         }
@@ -1779,7 +1812,7 @@ impl TxnChunkBuilder {
             properties_offset,
             reserved: 0,
             checksum_type: self.checksum_type.value(),
-            format_version: TXN_FILE_FORMAT_V2,
+            format_version: self.file_format_version,
             magic: TXN_FILE_MAGIC,
         };
         footer.marshal(data_buf);

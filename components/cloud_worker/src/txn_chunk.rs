@@ -12,7 +12,9 @@ use kvengine::{
     ENCRYPTION_KEY,
     dfs::{self, Dfs},
     get_shard_property,
-    table::{ChecksumType, InnerKey, txn_file::TxnChunkBuilder},
+    table::{
+        ChecksumType, InnerKey, TXN_FILE_FORMAT, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder,
+    },
 };
 use load_data::dispatcher::get_shard_meta;
 use tikv_util::{box_err, warn};
@@ -32,6 +34,18 @@ const TXN_CHUNK_API_V0: u32 = 0;
 // pessimistic_action(1byte), key, value); the extra 1 byte "pessimistic_action"
 // is used for pessimistic txn mutation.
 const TXN_CHUNK_API_V1: u32 = 1;
+
+pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
+    matches!(v, TXN_CHUNK_API_V0 | TXN_CHUNK_API_V1)
+}
+
+fn api_version_to_txn_file_foramt_version(v: u32) -> u16 {
+    match v {
+        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT,
+        TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V2,
+        _ => unreachable!(),
+    }
+}
 
 /// Txn Chunk API
 ///
@@ -62,6 +76,13 @@ pub(crate) async fn handle_txn_chunk(
         Some(keyspace_id) => keyspace_id,
     };
     let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V0);
+    if !is_valid_txn_chunk_api_version(api_version) {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            format!("invalid api_version '{}'", api_version),
+        ));
+    }
+
     let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
         return Ok(make_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -146,10 +167,12 @@ pub(crate) async fn create_txn_chunk(
     if ChecksumType::Crc32.checksum(body_buf) != checksum {
         return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
     }
-    let mut txn_chunk_builder = TxnChunkBuilder::new(
+    let file_format = api_version_to_txn_file_foramt_version(api_version);
+    let mut txn_chunk_builder = TxnChunkBuilder::with_file_format(
         chunk_id,
         target_block_size,
         keyspace_info.encryption_key.clone(),
+        file_format,
     );
     while !body_buf.is_empty() {
         let key_len = body_buf.get_u16_le() as usize;
@@ -263,6 +286,18 @@ mod tests {
         CreateTxnChunkResp, KeyspaceInfo, TARGET_BLOCK_SIZE_DEF, create_txn_chunk,
     };
 
+    fn txn_chunk_format_version(chunk_data: &[u8]) -> u16 {
+        // Footer layout:
+        // u32 index_offset, u32 hash_index_offset, u32 properties_offset, u8 reserved,
+        // u8 checksum_type, u16 format_version, u32 magic.
+        assert!(chunk_data.len() >= 6);
+        u16::from_le_bytes(
+            chunk_data[chunk_data.len() - 6..chunk_data.len() - 4]
+                .try_into()
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn test_create_txn_chunk() {
         let mut req_body = vec![];
@@ -315,6 +350,86 @@ mod tests {
             .block_on(dfs.read_file(chunk_id, opts))
             .unwrap();
         assert!(!chunk_data.is_empty());
+        assert_eq!(txn_chunk_format_version(&chunk_data), 1);
+        let txn_chunk = TxnChunk::new(
+            Arc::new(InMemFile::new(155, chunk_data)),
+            BlockCache::None,
+            None,
+        )
+        .unwrap();
+        let user_meta = UserMeta::new(1, 2).to_array().to_vec();
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
+        let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
+        let mut iter = TxnFileIterator::new(txn_file, false);
+        iter.rewind();
+        let mut i = 0;
+        while iter.valid() {
+            assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
+            assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
+            assert_eq!(iter.get_op(), 1);
+            iter.next();
+            i += 1;
+        }
+        assert_eq!(i, 100);
+    }
+
+    #[test]
+    fn test_create_txn_chunk_v1() {
+        let mut req_body = vec![];
+        let buf = &mut req_body;
+        for i in 0..100 {
+            let key = format!("key{:03}", i);
+            let val = format!("val{:03}", i);
+            buf.put_u16_le(key.len() as u16);
+            buf.extend_from_slice(key.as_bytes());
+            buf.put_u8(1);
+            // pessimistic_action
+            buf.put_u8(0);
+            buf.put_u32_le(val.len() as u32);
+            buf.extend_from_slice(val.as_bytes());
+        }
+        let check_sum = crc32fast::hash(buf);
+        buf.put_u32_le(check_sum);
+        let chunk_id = 155;
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .body(hyper::Body::from(req_body))
+            .unwrap();
+        let keyspace_info = KeyspaceInfo {
+            encryption_key: None,
+        };
+        let (parts, body) = req.into_parts();
+        let body = block_on(hyper::body::to_bytes(body)).unwrap();
+        let mut res = dfs
+            .get_runtime()
+            .block_on(create_txn_chunk(
+                chunk_id,
+                dfs.clone(),
+                parts,
+                body,
+                &keyspace_info,
+                TARGET_BLOCK_SIZE_DEF,
+                super::TXN_CHUNK_API_V1,
+            ))
+            .unwrap();
+        assert!(res.status().is_success());
+        let body = dfs
+            .get_runtime()
+            .block_on(res.body_mut().next())
+            .unwrap()
+            .unwrap();
+        let resp: CreateTxnChunkResp = serde_json::from_slice(body.chunk()).unwrap();
+        assert_eq!(resp.chunk_id, 155);
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+        let chunk_data = dfs
+            .get_runtime()
+            .block_on(dfs.read_file(chunk_id, opts))
+            .unwrap();
+        assert!(!chunk_data.is_empty());
+        assert_eq!(txn_chunk_format_version(&chunk_data), 2);
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,

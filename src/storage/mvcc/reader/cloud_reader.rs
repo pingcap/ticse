@@ -324,6 +324,17 @@ impl CloudReader {
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
+        self.get_newer_with_raw_key(&raw_key, ts).await
+    }
+
+    /// Returns an arbitrary write that is newer than `ts`, or None if no such
+    /// write exists.
+    #[maybe_async::both]
+    pub async fn get_newer_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
         let item = self
             .snapshot
             .get_newer(WRITE_CF, &raw_key, ts.into_inner())
