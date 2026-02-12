@@ -329,10 +329,6 @@ impl RegionProgress {
         self.synced_index >= self.commit_index
     }
 
-    pub fn get_safe_target_ts(&self) -> Option<TimeStamp> {
-        self.is_synced().then_some(self.safe_target_ts)
-    }
-
     pub fn data_persisted_log_index(&self) -> u64 {
         self.persist_progress.persisted_idx()
     }

@@ -227,10 +227,10 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn can_resume_by_safe_target_ts(&self, safe_target_ts: TimeStamp) -> Option<InitId> {
+    pub(crate) fn can_resume_by_resolved_ts(&self, resolved_ts: TimeStamp) -> Option<InitId> {
         match self {
             RequestState::Blocked { request, init_id } => {
-                (request.checkpoint_ts <= safe_target_ts.into_inner()).then_some(*init_id)
+                (request.checkpoint_ts <= resolved_ts.into_inner()).then_some(*init_id)
             }
             _ => None,
         }
@@ -308,7 +308,7 @@ impl RegionRequests {
         &mut self,
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
-        checkpoint_is_seen: bool,
+        checkpoint_resolved: bool,
     ) -> StdResult<(InitId, Option<InitAlive>), String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
@@ -319,7 +319,7 @@ impl RegionRequests {
 
         let (start_key, end_key) = build_request_range(request);
 
-        let state = if checkpoint_is_seen {
+        let state = if checkpoint_resolved {
             RequestState::new_initializing()
         } else {
             RequestState::new_blocked(request.clone())
