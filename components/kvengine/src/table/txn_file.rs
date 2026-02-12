@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
+use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
@@ -23,11 +23,12 @@ const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
 const TXN_FILE_PROP_INSERT_COUNT: &str = "insert";
 // entry with pessimistic lock count.
 const TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT: &str = "pessimistic";
+const TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT: &str = "pessimistic_constraint";
 const TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS: &str = "check_blks";
 const TXN_FILE_PROP_ENCRYPTION_VER: &str = "encryption_ver";
 
 // This is the initail txn_file format.
-pub const TXN_FILE_FORMAT: u16 = 1;
+pub const TXN_FILE_FORMAT_V1: u16 = 1;
 // version 2, this version change add 1 byte "pessimistic_action" for each kv
 // entry after "op" field.
 pub const TXN_FILE_FORMAT_V2: u16 = 2;
@@ -55,15 +56,19 @@ pub enum PessimisticAction {
     DoConstraintCheck = 2,
 }
 
-// TODO: maybe we should impl `TryFrom` instead.
-impl From<u8> for PessimisticAction {
-    fn from(value: u8) -> Self {
+impl TryFrom<u8> for PessimisticAction {
+    type Error = String;
+
+    fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
         use PessimisticAction::*;
         match value {
-            0 => SkipCheck,
-            1 => DoCheck,
-            2 => DoConstraintCheck,
-            _ => unreachable!(),
+            0 => Ok(SkipCheck),
+            1 => Ok(DoCheck),
+            2 => Ok(DoConstraintCheck),
+            _ => Err(format!(
+                "invalid pessimistic actoin value '{}', fallback to default do check",
+                value
+            )),
         }
     }
 }
@@ -389,6 +394,14 @@ impl TxnFile {
             }
         }
     }
+
+    // `TXN_FILE_FORMAT_V1` only support optimistic txn as it does not include the
+    // pessimistic action field.
+    pub fn support_pessimistic_txn(&self) -> bool {
+        self.chunks
+            .iter()
+            .all(|chunk| chunk.footer.format_version >= TXN_FILE_FORMAT_V2)
+    }
 }
 
 impl fmt::Debug for TxnFile {
@@ -678,6 +691,7 @@ pub struct TxnChunkInner {
     inserts: u32,
     check_non_exists: u32,
     pessimistic_locks: u32,
+    pessimistic_constraints: u32,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
 
@@ -771,6 +785,7 @@ impl TxnChunkInner {
         let mut inserts = 0;
         let mut check_non_exists = 0;
         let mut pessimistic_locks = 0;
+        let mut pessimistic_constraints = 0;
         let mut check_constraint_blocks = BlockBitmap::default();
         let mut encryption_ver = 0;
         let mut prop_slice = properties.chunk();
@@ -782,6 +797,8 @@ impl TxnChunkInner {
                 check_non_exists = val.get_u32_le();
             } else if key == TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT.as_bytes() {
                 pessimistic_locks = val.get_u32_le();
+            } else if key == TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT.as_bytes() {
+                pessimistic_constraints = val.get_u32_le();
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = val.get_u32_le();
                 if encryption_key.is_none() {
@@ -804,10 +821,11 @@ impl TxnChunkInner {
             hash_index: TtlCache::default(),
             check_non_exists,
             inserts,
+            pessimistic_locks,
+            pessimistic_constraints,
             encryption_key,
             encryption_ver,
             check_constraint_blocks,
-            pessimistic_locks,
         };
         chunk.load_hash_index()?;
         Ok(chunk)
@@ -830,7 +848,7 @@ impl TxnChunkInner {
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert!(matches!(
             footer.format_version,
-            TXN_FILE_FORMAT | TXN_FILE_FORMAT_V2
+            TXN_FILE_FORMAT_V1 | TXN_FILE_FORMAT_V2
         ));
         Ok(footer)
     }
@@ -856,7 +874,8 @@ impl TxnChunkInner {
     }
 
     fn has_constraint(&self) -> bool {
-        self.inserts + self.check_non_exists + self.pessimistic_locks > 0
+        self.inserts + self.check_non_exists + self.pessimistic_locks + self.pessimistic_constraints
+            > 0
     }
 
     pub fn get_index(&self) -> &TxnChunkIndex {
@@ -1546,6 +1565,7 @@ pub struct TxnChunkBuilder {
     insert_count: u32,
     check_not_exist_count: u32,
     pessimistic_lock_count: u32,
+    pessimistic_check_constraint_count: u32,
     // Bitmap of block_pos which has constraint op.
     // for pessimistic txn, it means the block has entries that need to
     // either check constraint or pessimistic lock.
@@ -1561,7 +1581,12 @@ impl TxnChunkBuilder {
         target_block_size: usize,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        Self::with_file_format(chunk_id, target_block_size, encryption_key, TXN_FILE_FORMAT)
+        Self::with_file_format(
+            chunk_id,
+            target_block_size,
+            encryption_key,
+            TXN_FILE_FORMAT_V1,
+        )
     }
 
     pub fn with_file_format(
@@ -1641,6 +1666,13 @@ impl TxnChunkBuilder {
                 &self.pessimistic_lock_count.to_le_bytes(),
             );
         }
+        if self.pessimistic_check_constraint_count > 0 {
+            Self::add_property(
+                buf,
+                TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT.as_bytes(),
+                &self.pessimistic_check_constraint_count.to_le_bytes(),
+            );
+        }
         Self::add_property(
             buf,
             TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.as_bytes(),
@@ -1693,7 +1725,7 @@ impl TxnChunkBuilder {
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
             let pessimistic_action = if self.store_pessimistic_action() {
-                PessimisticAction::from(self.block.tmp_pessimistic_actions[i])
+                PessimisticAction::try_from(self.block.tmp_pessimistic_actions[i]).unwrap()
             } else {
                 PessimisticAction::SkipCheck
             };
@@ -1703,7 +1735,7 @@ impl TxnChunkBuilder {
                         self.pessimistic_lock_count += 1;
                     }
                     PessimisticAction::DoConstraintCheck => {
-                        self.check_not_exist_count += 1;
+                        self.pessimistic_check_constraint_count += 1;
                     }
                     _ => {}
                 }

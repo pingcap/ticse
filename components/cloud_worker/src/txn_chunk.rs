@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
@@ -13,7 +13,8 @@ use kvengine::{
     dfs::{self, Dfs},
     get_shard_property,
     table::{
-        ChecksumType, InnerKey, TXN_FILE_FORMAT, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder,
+        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
+        txn_file::TxnChunkBuilder,
     },
 };
 use load_data::dispatcher::get_shard_meta;
@@ -41,7 +42,7 @@ pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
 
 fn api_version_to_txn_file_foramt_version(v: u32) -> u16 {
     match v {
-        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT,
+        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT_V1,
         TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V2,
         _ => unreachable!(),
     }
@@ -178,9 +179,13 @@ pub(crate) async fn create_txn_chunk(
         let key_len = body_buf.get_u16_le() as usize;
         let key = &body_buf[..key_len];
         body_buf.advance(key_len);
-        let op = body_buf.get_u8();
+        let op: u8 = body_buf.get_u8();
         let pessimistic_action = if api_version >= TXN_CHUNK_API_V1 {
-            body_buf.get_u8()
+            let action = body_buf.get_u8();
+            if let Err(e) = PessimisticAction::try_from(action) {
+                return Ok(make_response(StatusCode::BAD_REQUEST, e));
+            }
+            action
         } else {
             // for legacy client that does not contains pessimistic action.
             0
@@ -268,7 +273,7 @@ impl TxnChunkHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Deref, sync::Arc};
+    use std::{convert::TryInto, ops::Deref, sync::Arc};
 
     use bytes::{Buf, BufMut};
     use futures::{StreamExt, executor::block_on};

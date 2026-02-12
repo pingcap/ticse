@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
+use std::{cmp::Ordering, convert::TryFrom, iter::Iterator as StdIterator, mem, ops::Deref};
 
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
@@ -464,8 +464,17 @@ impl TxnFileCommand {
         );
 
         if !self.txn_file.has_data_in_bound(snap_access.data_bound()) {
-            error!("process_prewrite: txn file has no data in region"; "start_ts" => self.ts());
+            error!("process_pessimistic_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
+        }
+
+        if !self.txn_file.support_pessimistic_txn() {
+            error!(
+                "process_pessimistic_prewrite: the txn file format version does not support pessimistic txn"
+            );
+            return Err(box_err!(
+                "txn file format outdated, does not support pessimistic txn"
+            ));
         }
 
         let lock_is_existed_and_equal = self.try_merge_txn_file_locks(snap_access)?;
@@ -1212,7 +1221,7 @@ impl TxnFilePessimisticActionChecker {
                 );
                 return Err(ErrorInner::PessimisticLockNotFound {
                     start_ts: self.start_ts,
-                    key: key.to_vec(),
+                    key: self.to_raw_key(key),
                 }
                 .into());
             }
@@ -1221,14 +1230,8 @@ impl TxnFilePessimisticActionChecker {
             info.set_lock_ttl(0);
             return Err(ErrorInner::KeyIsLocked(info).into());
         }
-        if lock.lock_type != LockType::Pessimistic {
-            return Err(ErrorInner::LockTypeNotMatch {
-                start_ts: self.start_ts,
-                key: self.to_raw_key(key),
-                pessimistic: false,
-            }
-            .into());
-        }
+        // if the lock type is not pessimistic, it must means the entry is already
+        // prewritten, we can just skip it.
         Ok(())
     }
 
@@ -1325,7 +1328,7 @@ impl TxnFilePessimisticActionChecker {
         }
         let should_not_exist = op == OP_INSERT;
         // new version should not exist for insert.
-        if should_not_exist {
+        if !should_not_exist {
             // DoConstraintCheck: For keys that do not acquire pessimistic locks
             let (check_ts, conflict_reason) = if action == PessimisticAction::DoConstraintCheck {
                 (
@@ -1416,6 +1419,7 @@ impl TxnFilePessimisticActionChecker {
             // is a lock belonging to a committed transaction which deletes the key.
             self.check_data_constraint(should_not_exist, &write, commit_ts, key)
                 .await?;
+            return Ok(());
         }
 
         Ok(())
@@ -1466,7 +1470,8 @@ impl TxnFilePessimisticActionChecker {
         action: u8,
         key: InnerKey<'_>,
     ) -> MvccResult<()> {
-        let action = PessimisticAction::from(action);
+        // action is verified at generating the file.
+        let action = PessimisticAction::try_from(action).unwrap();
         if let Some(lock) = self.reader.load_lock_with_raw_key(&key)? {
             self.check_lock(key, lock, action)?;
         } else if action == PessimisticAction::DoCheck {
@@ -1475,7 +1480,9 @@ impl TxnFilePessimisticActionChecker {
 
         // whether to skip constrain check.
         // This is the same as `PrewriteMutation::skip_constraint_check`
-        if action != PessimisticAction::DoCheck {
+        // NOTE: retry request is already handled in `process_pessimistic_prewrite`,
+        // we do not need to cosider the `retry request` logic here.
+        if action == PessimisticAction::DoConstraintCheck {
             self.check_for_newer_version(key, op, action).await?;
         }
         Ok(())

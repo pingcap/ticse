@@ -113,7 +113,7 @@ impl TxnFileHelper {
         let checksum = crc32fast::hash(buf.as_slice());
         buf.put_u32_le(checksum);
 
-        let path = format!("txn_chunk?keyspace_id={keyspace_id}&api_version=2");
+        let path = format!("txn_chunk?keyspace_id={keyspace_id}&api_version=1");
         let data = buf.freeze();
         let _enter = self.runtime.enter(); // For hyper.
         let resp = self.cli.request(path, Method::POST, Some(data)).await?;

@@ -337,7 +337,7 @@ impl CloudReader {
     ) -> Result<Option<(TimeStamp, Write)>> {
         let item = self
             .snapshot
-            .get_newer(WRITE_CF, &raw_key, ts.into_inner())
+            .get_newer(WRITE_CF, raw_key, ts.into_inner())
             .await;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
