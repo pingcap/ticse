@@ -480,24 +480,30 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
         // Set a short file TTL to ensure file reads happen.
         cfg.kvengine.file_ttl = 1;
     });
-    // Wait for preprocess load files
-    thread::sleep(Duration::from_secs(1));
 
-    // Verify SST files are re-downloaded
-    let sst_count: usize = std::fs::read_dir(&db_dir)
-        .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-        .count();
-    assert_ne!(sst_count, 0, "the number of SST files should not be 0");
+    // Verify SST files are re-downloaded. Use eventually to handle timing
+    // variations in file download from DFS, especially when running on CI with
+    // high load.
+    eventually(Duration::from_millis(500), Duration::from_secs(5), || {
+        std::fs::read_dir(&db_dir)
+            .unwrap_or_else(|_| panic!("failed to read db directory: {:?}", db_dir))
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
+            .count()
+            > 0
+    });
 
-    // Verify Txn files are re-downloaded
-    let txn_count: usize = std::fs::read_dir(&txn_dir)
-        .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
-        .count();
-    assert_ne!(txn_count, 0, "the number of Txn files should not be 0");
+    // Verify Txn files are re-downloaded. Use eventually to handle timing
+    // variations in file download from DFS, which may take longer than SST
+    // files.
+    eventually(Duration::from_millis(500), Duration::from_secs(5), || {
+        std::fs::read_dir(&txn_dir)
+            .unwrap_or_else(|_| panic!("failed to read txn directory: {:?}", txn_dir))
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "txn"))
+            .count()
+            > 0
+    });
 
     oss.shutdown();
 }
