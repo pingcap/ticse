@@ -1205,7 +1205,11 @@ impl WorkerScaler {
                 .ok()?;
             get_proc_output(proc).await
         };
-        let tasks: Vec<LoadTaskStates> = serde_json::from_str(&resp_body).ok()?;
+        let trimmed = resp_body.trim();
+        if trimmed.is_empty() || trimmed == "null" {
+            return Some(Vec::new());
+        }
+        let tasks: Vec<LoadTaskStates> = serde_json::from_str(trimmed).ok()?;
         Some(tasks)
     }
 
