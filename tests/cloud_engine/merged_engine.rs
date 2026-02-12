@@ -65,6 +65,7 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
+        backup::BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
