@@ -231,6 +231,10 @@ bitflags! {
 
         /// Internal: Used for inferring enum eval type.
         const ENUM_SET_AS_INT = 1 << 21;
+
+        /// Internal: Indicates the column is a virtual generated column.
+        /// NOTE: This flag is only used in schema file for columnar.
+        const VIRTUAL_GENERATED = 1 << 30;
     }
 }
 
