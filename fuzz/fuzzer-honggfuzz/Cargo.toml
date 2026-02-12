@@ -1,0 +1,11 @@
+[package]
+name = "fuzzer-honggfuzz"
+version = "0.0.1"
+publish = false
+edition = "2024"
+
+[dependencies]
+fuzz-targets = { path = "../targets" }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+honggfuzz = "0.5.47"

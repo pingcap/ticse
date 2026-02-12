@@ -1,0 +1,20 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use lazy_static::*;
+use prometheus::*;
+
+lazy_static! {
+    pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_active_keyspace_read_bytes",
+        "Total bytes read by active keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref REQUEST_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_request_wait_duration_seconds",
+        "Bucketed histogram of request wait duration",
+        &["type"],
+        exponential_buckets(0.0001, 2.0, 15).unwrap()  // 100us ~ 3s
+    )
+    .unwrap();
+}

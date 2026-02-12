@@ -1,0 +1,128 @@
+// Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+
+use lazy_static::lazy_static;
+use prometheus::*;
+use prometheus_static_metric::*;
+
+make_static_metric! {
+    pub label_enum PDReconnectEventKind {
+        success,
+        failure,
+        no_need,
+        cancel,
+        try_connect,
+    }
+
+    pub struct PDReconnectEventCounterVec: IntCounter {
+        "type" => PDReconnectEventKind,
+    }
+}
+
+lazy_static! {
+    pub static ref PD_REQUEST_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_pd_request_duration_seconds",
+        "Bucketed histogram of PD requests duration",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref PD_HEARTBEAT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_pd_heartbeat_message_total",
+        "Total number of PD heartbeat messages.",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref PD_BUCKETS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_pd_buckets_message_total",
+        "Total number of PD buckets messages.",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref PD_RECONNECT_COUNTER_VEC: PDReconnectEventCounterVec =
+        register_static_int_counter_vec!(
+            PDReconnectEventCounterVec,
+            "tikv_pd_reconnect_total",
+            "Total number of PD reconnections.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref PD_PENDING_HEARTBEAT_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_pd_pending_heartbeat_total",
+        "Total number of pending region heartbeat"
+    )
+    .unwrap();
+    pub static ref PD_PENDING_BUCKETS_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_pd_pending_buckets_total",
+        "Total number of pending region buckets"
+    )
+    .unwrap();
+    pub static ref PD_VALIDATE_PEER_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_pd_validate_peer_total",
+        "Total number of pd worker validate peer task.",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref STORE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_store_size_bytes",
+        "Size of storage.",
+        &["type", "region_id", "keyspace_id", "storage_class"]
+    )
+    .unwrap();
+    pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_region_read_keys",
+        "Histogram of keys written for regions",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_engine_size_bytes",
+        "Sizes of each column families",
+        &["db", "type"]
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_MEM_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_mem_size_bytes",
+        "Sizes of memory used by engine",
+        &["db", "type"]
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_MEM_QUOTA_GAUGE: Gauge = register_gauge!(
+        "kv_engine_mem_size_quota_bytes",
+        "Quota of memory usage of memtables in KvEngine"
+    )
+    .unwrap();
+    pub static ref STORE_ENGINE_FLOW_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_engine_flow_bytes",
+        "Bytes and keys of read/written",
+        &["db", "type"]
+    )
+    .unwrap();
+    pub static ref REGION_READ_BYTES_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_region_read_bytes",
+        "Histogram of bytes written for regions",
+        exponential_buckets(256.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref REGION_WRITTEN_BYTES_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_region_written_bytes",
+        "Histogram of bytes written for regions",
+        exponential_buckets(256.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref REGION_WRITTEN_KEYS_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_region_written_keys",
+        "Histogram of keys written for regions",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref REQUEST_FORWARDED_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_pd_request_forwarded",
+        "The status to indicate if the request is forwarded",
+        &["host"]
+    )
+    .unwrap();
+    pub static ref PD_PENDING_TSO_REQUEST_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_pd_pending_tso_request_total",
+        "Total number of pending tso requests"
+    )
+    .unwrap();
+}
