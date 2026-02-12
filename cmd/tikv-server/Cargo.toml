@@ -20,8 +20,6 @@ cloud-azure = ["tikv/cloud-azure"]
 
 pprof-fp = ["tikv/pprof-fp"]
 
-jepsen-debug = ["tikv/jepsen-debug"]
-
 # Use legacy EXTRA_CF write-key encoding (`reverse_bits`).
 old_extra_cf_encoding = ["tikv/old_extra_cf_encoding"]
 

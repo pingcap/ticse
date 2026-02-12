@@ -46,9 +46,6 @@ testing = []
 # For debug trace
 debug-trace-txn-tasks = []
 
-# For jepsen testing debug logging
-jepsen-debug = ["tikv_util/jepsen-debug"]
-
 # Use legacy EXTRA_CF write-key encoding (`reverse_bits`).
 # Default builds write the new TiKV-style descending timestamp encoding.
 old_extra_cf_encoding = ["kvengine/old_extra_cf_encoding"]
