@@ -5988,7 +5988,7 @@ async fn convert_row_file_to_columnar_file(
     let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
     columnar_table_ids.sort();
     for table_id in columnar_table_ids {
-        let Some(schema) = schema_file.get_table(table_id).unwrap();
+        let schema = schema_file.get_table(table_id).unwrap();
         // Virtual generated columns are not persisted in row data; building them into
         // columnar files would store all-NULL packs and waste space.
         let schema: Schema = schema
