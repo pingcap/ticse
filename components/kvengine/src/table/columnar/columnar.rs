@@ -485,7 +485,7 @@ impl ColumnMeta {
     pub(crate) fn new(col_info: ColumnInfo, need_min_max: bool) -> Self {
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(&col_info);
-        let nullable = col_info.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() == 0;
+        let nullable = get_nullable(&col_info);
         let min_max = (can_build_min_max(&col_info) && need_min_max)
             .then(|| MinMaxIndex::new(col_id, fixed_size, nullable));
         Self {
@@ -921,6 +921,12 @@ impl ColumnBuffer {
     pub(crate) fn new_from_col_info(col_info: &ColumnInfo) -> Self {
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(col_info);
+        // Virtual generated columns are not persisted in row data. The storage layer
+        // should return NULL placeholders and let TiDB compute the actual
+        // values.
+        //
+        // These columns may still carry the NOT_NULL flag, but we must treat them as
+        // nullable here so we can encode NULLs in the columnar block.
         let nullable = get_nullable(col_info);
         Self::new(col_id, fixed_size, nullable)
     }
@@ -1506,6 +1512,10 @@ impl ColumnBuffer {
     }
 }
 
+pub(crate) fn is_virtual_generated_column(col_info: &ColumnInfo) -> bool {
+    col_info.flag().contains(FieldTypeFlag::VIRTUAL_GENERATED)
+}
+
 pub struct Block {
     pub(crate) handles: ColumnBuffer,
     pub(crate) versions: ColumnBuffer,
@@ -1783,7 +1793,7 @@ pub(crate) fn can_build_min_max(col_info: &ColumnInfo) -> bool {
 }
 
 pub(crate) fn get_nullable(col_info: &ColumnInfo) -> bool {
-    !col_info.flag().contains(FieldTypeFlag::NOT_NULL)
+    is_virtual_generated_column(col_info) || !col_info.flag().contains(FieldTypeFlag::NOT_NULL)
 }
 
 pub(crate) fn get_unsigned(col_info: &ColumnInfo) -> bool {

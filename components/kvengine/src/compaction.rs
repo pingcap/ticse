@@ -64,7 +64,7 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder,
-            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END,
+            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -5598,6 +5598,11 @@ async fn transform_for_columnar(
     // Please ensure table_ids is sorted.
     for &table_id in &table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
+        // Virtual generated columns are not persisted in row data; building them into
+        // columnar files would store all-NULL packs and waste space.
+        let schema: Schema = schema
+            .retain_columns(|col| !is_virtual_generated_column(col))
+            .into();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for tbl in tbls {
             let iter = tbl.new_iterator(false, false);
@@ -5611,14 +5616,18 @@ async fn transform_for_columnar(
             columnar_readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
+        let mut compact_reader = ColumnarCompactReader::new(
+            Box::new(merge_reader),
+            target_lvl,
+            &schema,
+            ctx.req.safe_ts,
+        );
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
             &mut file_builder,
-            schema,
+            &schema,
             target_lvl,
             &mut cnt,
             tx.clone(),
@@ -5982,6 +5991,11 @@ async fn convert_row_file_to_columnar_file(
     columnar_table_ids.sort();
     for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
+        // Virtual generated columns are not persisted in row data; building them into
+        // columnar files would store all-NULL packs and waste space.
+        let schema: Schema = schema
+            .retain_columns(|col| !is_virtual_generated_column(col))
+            .into();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
@@ -6001,13 +6015,13 @@ async fn convert_row_file_to_columnar_file(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
             &mut file_builder,
-            schema,
+            &schema,
             0,
             &mut cnt,
             tx.clone(),
