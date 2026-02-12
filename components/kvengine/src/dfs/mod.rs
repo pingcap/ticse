@@ -5,6 +5,7 @@ mod config;
 mod metrics;
 mod remote_cached;
 mod s3;
+mod s3_overlay;
 
 use std::{
     any::Any,
@@ -32,6 +33,7 @@ use metrics::*;
 use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
+pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{
     sys::thread::ThreadBuildWrapper,
@@ -83,6 +85,19 @@ pub trait Dfs: Any + Sync + Send {
 
     /// prefix returns the prefix used by the DFS.
     fn get_prefix(&self) -> String;
+
+    /// Copy object from `source_key` to `target_key`.
+    ///
+    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    async fn raw_copy_object(
+        &self,
+        _source_key: &str,
+        _target_key: &str,
+        _target_tagging: Option<&Tagging>,
+        _target_storage_class: Option<&str>,
+    ) -> Result<()> {
+        Err(Error::Other("raw_copy_object is unsupported".to_string()))
+    }
 
     /// Lists objects in the DFS.
     ///
