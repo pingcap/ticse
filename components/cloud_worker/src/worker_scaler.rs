@@ -1188,14 +1188,57 @@ impl WorkerScaler {
             let uri = Uri::from_str(load_data_url.as_str()).unwrap();
             let resp_fut = self.http_client.get(uri);
             let timeout_dur = Duration::from_secs(5);
-            let result = tokio::time::timeout(timeout_dur, resp_fut).await.ok()?;
-            let resp = result.ok()?;
-            if !resp.status().is_success() {
-                error!("pod task status error: {}", resp.status());
+            let result = tokio::time::timeout(timeout_dur, resp_fut).await;
+            let resp = match result {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => {
+                    warn!(
+                        "pod task status request failed: {} {} err {:?}",
+                        worker_pod_name, load_data_url, err
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    warn!(
+                        "pod task status request timeout: {} {} timeout {:?}",
+                        worker_pod_name, load_data_url, timeout_dur
+                    );
+                    return None;
+                }
+            };
+            let status = resp.status();
+            let body = match hyper::body::to_bytes(resp.into_body()).await {
+                Ok(body) => body,
+                Err(err) => {
+                    warn!(
+                        "pod task status read body failed: {} {} err {:?}",
+                        worker_pod_name, load_data_url, err
+                    );
+                    return None;
+                }
+            };
+            let body_str = match String::from_utf8(body.to_vec()) {
+                Ok(body_str) => body_str,
+                Err(err) => {
+                    warn!(
+                        "pod task status invalid utf8 body: {} {} err {:?}",
+                        worker_pod_name, load_data_url, err
+                    );
+                    return None;
+                }
+            };
+            if !status.is_success() {
+                let preview: String = body_str.chars().take(200).collect();
+                error!(
+                    "pod task status error: {} {} status {} body {}",
+                    worker_pod_name,
+                    load_data_url,
+                    status.as_u16(),
+                    preview
+                );
                 return None;
             }
-            let body = hyper::body::to_bytes(resp.into_body()).await.ok()?;
-            String::from_utf8(body.to_vec()).ok()?
+            body_str
         } else {
             let ap = AttachParams::default();
             let proc = self
@@ -1203,13 +1246,34 @@ impl WorkerScaler {
                 .exec(worker_pod_name, vec!["curl", load_data_url.as_str()], &ap)
                 .await
                 .ok()?;
-            get_proc_output(proc).await
+            let output = get_proc_output(proc).await;
+            if output.trim().is_empty() {
+                warn!(
+                    "pod task status empty response via exec: {} {}",
+                    worker_pod_name, load_data_url
+                );
+            }
+            output
         };
         let trimmed = resp_body.trim();
         if trimmed.is_empty() || trimmed == "null" {
+            info!(
+                "pod task status empty response: {} {}",
+                worker_pod_name, load_data_url
+            );
             return Some(Vec::new());
         }
-        let tasks: Vec<LoadTaskStates> = serde_json::from_str(trimmed).ok()?;
+        let tasks: Vec<LoadTaskStates> = match serde_json::from_str(trimmed) {
+            Ok(tasks) => tasks,
+            Err(err) => {
+                let preview: String = trimmed.chars().take(200).collect();
+                warn!(
+                    "pod task status invalid json: {} {} err {:?} body {}",
+                    worker_pod_name, load_data_url, err, preview
+                );
+                return None;
+            }
+        };
         Some(tasks)
     }
 
