@@ -16,6 +16,7 @@ use tikv_util::{mpsc, time::Instant};
 use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
 
 use crate::{
+    shard::ShardDataBuilder,
     table::{
         file::{File, InMemFile},
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
@@ -441,6 +442,38 @@ fn test_delta_iterator_basic() {
         it2.next();
     }
     assert_eq!(cnt2, 50);
+}
+
+#[test]
+fn test_iterator_range_clamped_to_snapshot_bounds() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+    let key1 = engine.key_builder.i_to_outer_key(1);
+    let key2 = engine.key_builder.i_to_outer_key(2);
+    let key3 = engine.key_builder.i_to_outer_key(3);
+    let key4 = engine.key_builder.i_to_outer_key(4);
+
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &key1, b"v1", 0, &[], 1);
+    wb.put(WRITE_CF, &key2, b"v2", 0, &[], 1);
+    wb.put(WRITE_CF, &key3, b"v3", 0, &[], 1);
+    write_data(wb, &applier_tx);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(ShardRange::new(&key2, &key4));
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key4.clone()));
+
+    let mut keys = Vec::new();
+    while iter.valid() {
+        keys.push(iter.key().to_vec());
+        iter.next();
+    }
+    assert_eq!(keys, vec![key2, key3]);
 }
 
 #[test]
@@ -1034,6 +1067,71 @@ fn test_l0table_ignore_lock() {
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
     let l0table_ignore_lock = L0Table::new(file, BlockCache::None, true, None).unwrap();
     assert!(l0table_ignore_lock.is_none());
+}
+
+#[test]
+fn test_get_access_details() {
+    ::test_util::init_log_for_test();
+    let (engine, _applier_tx) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+
+    let mut cf_builder = ShardCfBuilder::new(LOCK_CF);
+    let mut saved_vals = Vec::new();
+    let l1_table = new_table(&engine, 1000, 100, 200, 1000, false, &mut saved_vals);
+    let l2_table = new_table(&engine, 2000, 100, 200, 2000, false, &mut saved_vals);
+    let l2_table_id = l2_table.id();
+    cf_builder.add_table(l1_table, 1);
+    cf_builder.add_table(l2_table, 2);
+
+    let l0_file_1 = new_l0table_file(
+        &engine,
+        3000,
+        [0, 100, 0],
+        [0, 200, 0],
+        3000,
+        [false, false, false],
+    );
+    let l0_tbl_1 = L0Table::new(l0_file_1, BlockCache::None, false, None)
+        .unwrap()
+        .unwrap();
+    let l0_file_2 = new_l0table_file(
+        &engine,
+        4000,
+        [0, 100, 0],
+        [0, 200, 0],
+        4000,
+        [false, false, false],
+    );
+    let l0_tbl_2 = L0Table::new(l0_file_2, BlockCache::None, false, None)
+        .unwrap()
+        .unwrap();
+
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[LOCK_CF] = cf_builder.build();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_l0_tbls(vec![l0_tbl_1.clone(), l0_tbl_2.clone()]);
+    builder.set_cfs(cfs);
+    shard.set_data(builder.build());
+
+    let snap = shard.new_snap_access();
+    let key = engine.key_builder.i_to_outer_key(150);
+    let access = AccessPath {
+        mem_table: 0,
+        l0: 2,
+        ln: 2,
+    };
+    let details = snap.get_access_details(LOCK_CF, key.as_slice(), &access);
+    assert_eq!(details.l0_file_id, Some(l0_tbl_2.id()));
+    assert_eq!(details.ln_file_id, Some(l2_table_id));
+
+    let missing = AccessPath {
+        mem_table: 0,
+        l0: 3,
+        ln: 3,
+    };
+    let missing_details = snap.get_access_details(LOCK_CF, key.as_slice(), &missing);
+    assert_eq!(missing_details.l0_file_id, None);
+    assert_eq!(missing_details.ln_file_id, None);
 }
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
