@@ -356,6 +356,7 @@ impl EngineCore {
             } else {
                 FilePrepareType::Local
             };
+
             let tiny_meta = meta_pack_reader
                 .as_ref()
                 .and_then(|reader| reader.get(id))

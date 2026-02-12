@@ -111,6 +111,9 @@
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
 - Pending merge states are tracked across regions to enforce ordering.
+- Commit-merge source shard destruction is scheduled only when preprocessing
+  emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
+  skips the admin request (e.g. epoch mismatch), no destruction is scheduled.
 
 ### Applying entries to kvengine
 - The preprocessor builds a `PreprocessContext` and generates apply messages.
@@ -158,6 +161,9 @@
   - Region state and raft state are loaded from the origin store.
   - Logs from the origin are collected into `RegionProgress`.
   - Commit index is inferred from counters across stores.
+  - The origin selected for copying engine meta/state prefers higher
+    preprocessing progress (`last_preprocessed_index`), to enusre that
+    shard version will not go backward.
 - A merged raft log is built and written into the local rfengine.
 - The original per-store raft directories are deleted afterward.
 

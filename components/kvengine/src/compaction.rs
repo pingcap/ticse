@@ -64,7 +64,7 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder,
-            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END,
+            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -3625,8 +3625,9 @@ fn files_to_columnar_tables(
 async fn load_blob_tables(
     fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
-    opts: dfs::Options,
+    mut opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
+    opts.file_type = FileType::Blob;
     let mut tasks = Vec::with_capacity(blob_table_ids.len());
     for &id in blob_table_ids {
         let afs = fs.clone();
@@ -4954,13 +4955,14 @@ fn persist_blob_table(
     builder: &mut BlobTableBuilder,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
-    opts: dfs::Options,
+    mut opts: dfs::Options,
 ) {
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
     let meta_off = builder.meta_offset() as u32;
     let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
+    opts.file_type = FileType::Blob;
     fs.get_runtime().spawn(async move {
         let _ = tx
             .send(
@@ -5596,6 +5598,11 @@ async fn transform_for_columnar(
     // Please ensure table_ids is sorted.
     for &table_id in &table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
+        // Virtual generated columns are not persisted in row data; building them into
+        // columnar files would store all-NULL packs and waste space.
+        let schema: Schema = schema
+            .retain_columns(|col| !is_virtual_generated_column(col))
+            .into();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for tbl in tbls {
             let iter = tbl.new_iterator(false, false);
@@ -5609,14 +5616,18 @@ async fn transform_for_columnar(
             columnar_readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
+        let mut compact_reader = ColumnarCompactReader::new(
+            Box::new(merge_reader),
+            target_lvl,
+            &schema,
+            ctx.req.safe_ts,
+        );
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
             &mut file_builder,
-            schema,
+            &schema,
             target_lvl,
             &mut cnt,
             tx.clone(),
@@ -5980,6 +5991,11 @@ async fn convert_row_file_to_columnar_file(
     columnar_table_ids.sort();
     for table_id in columnar_table_ids {
         let schema = schema_file.get_table(table_id).unwrap();
+        // Virtual generated columns are not persisted in row data; building them into
+        // columnar files would store all-NULL packs and waste space.
+        let schema: Schema = schema
+            .retain_columns(|col| !is_virtual_generated_column(col))
+            .into();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
@@ -5999,13 +6015,13 @@ async fn convert_row_file_to_columnar_file(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
             &mut file_builder,
-            schema,
+            &schema,
             0,
             &mut cnt,
             tx.clone(),
