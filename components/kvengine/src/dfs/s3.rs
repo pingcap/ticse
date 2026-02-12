@@ -40,11 +40,11 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
+    self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
     KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
-    get_file_type_from_key,
+    fingerprint64, get_file_type_from_key,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -388,12 +388,75 @@ impl S3FsCore {
         }
     }
 
+    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{:02x}/{:016x}.sst", idx, file_id)
+            }
+            FileType::Blob => {
+                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
+            }
+            FileType::Schema => {
+                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("col/{:02x}/{:016x}.col", idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
+            }
+            FileType::FtsPackedFile => {
+                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
+            }
+        }
+    }
+    pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
+            }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
+            }
+            FileType::Schema => {
+                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+            FileType::FtsPackedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+            }
+        }
+    }
+
     pub fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
 
-    fn is_on_aws(&self) -> bool {
-        self.provider == CloudProvider::Aws
+    pub fn get_bucket(&self) -> String {
+        self.bucket.clone()
+    }
+
+    pub fn is_on_aws(&self) -> bool {
+        self.hostname.contains(AWS_DOMAIN_STRING)
     }
 
     fn is_on_aliyun(&self) -> bool {
@@ -1185,19 +1248,51 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
+        let full_source_key = format!("/{}/{}", self.bucket, source_key);
+        self.raw_copy_object(
+            &full_source_key,
+            target_key,
+            target_tagging,
+            target_storage_class,
+        )
+        .await
+    }
+
+    /// Copy object from `source_key` to `target_key`.
+    ///
+    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    ///
+    /// So this can be used to copy objects across buckets. For now copying a
+    /// packed backup uses this.
+    pub async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
+    }
+
+    async fn raw_copy_object_impl(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
 
-        let mut retry_cnt = 0;
         let metrics_file_type = MetricsFileType::from(get_file_type_from_key(target_key));
         let start_time_with_retry = Instant::now_coarse();
-        let full_source_key = format!("/{}/{}", self.bucket, source_key);
+        let mut retry_cnt = 0;
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
-            // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
-            req.add_header("x-amz-copy-source", &full_source_key);
+            req.add_header("x-amz-copy-source", source_key);
             req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
                 req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
@@ -1600,6 +1695,17 @@ impl Dfs for S3Fs {
 
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
         ObjectStorage::put_objects(self, objects)
+    }
+
+    async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> crate::dfs::Result<()> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
     }
 
     fn get_runtime(&self) -> &Runtime {
