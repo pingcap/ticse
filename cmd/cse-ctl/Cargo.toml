@@ -6,6 +6,7 @@ edition = "2021"
 
 [dependencies]
 api_version = { workspace = true }
+async-trait = "0.1"
 atty = "0.2"
 bytes = "1.0"
 check_table = { workspace = true }
@@ -30,6 +31,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"

@@ -16,12 +16,15 @@ use crossbeam::channel::RecvTimeoutError;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use raft_proto::eraftpb::MessageType;
-use raftstore::store::{
-    metrics::{
-        STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
-        STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+use raftstore::{
+    coprocessor::CoprocessorHost,
+    store::{
+        metrics::{
+            STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
+            STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
+        },
+        util,
     },
-    util,
 };
 use rfengine::WriteBatch;
 use tikv_alloc::TraceEvent;
@@ -691,9 +694,10 @@ impl ApplyWorker {
         engine: kvengine::Engine,
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
+        coprocessor_host: Option<CoprocessorHost>,
     ) -> Self {
         let store_id = engine.get_engine_id();
-        let mut ctx = ApplyContext::new(engine, Some(router));
+        let mut ctx = ApplyContext::new(engine, Some(router), coprocessor_host);
         if tikv_util::log::is_debug_enabled() {
             ctx.set_apply_observer(Box::new(ApplyLogger { store_id }));
         }
