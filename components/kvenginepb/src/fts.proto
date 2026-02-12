@@ -149,6 +149,14 @@ message DedFilePropBlock {
   int64 table_id = 3;
   // Index ID that this logical partition belongs to
   int64 index_id = 4;
+  // A monotonic watermark used to order L2 DedicatedFiles for MVCC visibility
+  // checks.
+  //
+  // This value is allocated when a new L2 segment is created (typically from
+  // L0/L1 merge, or from L2 merge compaction) and must be preserved for
+  // rewrites that do not introduce newer MVCC versions (e.g. trim_over_bound /
+  // destroy_range / truncate_ts).
+  uint64 snap_version = 5;
 
   // Total number of primary key versions stored in this file
   uint64 pk_total = 10;

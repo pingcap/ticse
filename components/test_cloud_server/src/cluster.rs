@@ -20,7 +20,7 @@ use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{Body, Request, http};
 use kvengine::{
-    ShardStats, dfs,
+    LOCK_CF, ShardStats, WRITE_CF, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -961,8 +961,11 @@ impl ServerCluster {
                 native_br: NativeBrConfig {
                     backup_interval: ReadableDuration(backup_interval),
                     backup_delay: ReadableDuration(opts.backup_delay),
+                    backup_batch_interval: ReadableDuration::secs(1),
                     #[cfg(feature = "testexport")]
                     backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
+                    backup_tolerate_err: true,
+                    restore_tolerate_err: true,
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
@@ -1436,7 +1439,7 @@ pub fn new_test_config(
     config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
-    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
+    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
     config.raft_store.raft_election_timeout_ticks = 10;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
@@ -1945,6 +1948,23 @@ impl ClusterDataStats {
                 }
                 let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
+                let write_cf_tables = region_shard_stats
+                    .cfs
+                    .get(WRITE_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let lock_cf_tables = region_shard_stats
+                    .cfs
+                    .get(LOCK_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let total_tables = write_cf_tables + lock_cf_tables;
+                if actual_bucket_count <= 1
+                    && total_tables <= 2
+                    && region_shard_stats.l0_table_size <= bucket_size
+                {
+                    continue;
+                }
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err((

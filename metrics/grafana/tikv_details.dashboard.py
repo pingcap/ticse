@@ -300,15 +300,32 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
                     ),
                 ],
             ),
@@ -320,15 +337,32 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*tikv"'],
+                            label_selectors=['job=~".*(tikv|copr).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
                     ),
                 ],
             ),
@@ -474,7 +508,7 @@ def Cluster() -> RowPanel:
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=['job=~".*tikv"'],
+                                label_selectors=['job=~".*(tikv|copr).*"'],
                             ),
                         ),
                         legend_format=r"{{instance}}",
@@ -2823,12 +2857,12 @@ def RaftLog() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="Raft log fetch ",
+                title="Raft log fetch",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_raftstore_entry_fetches",
+                            "rfstore_raft_entry_fetches_total",
                             by_labels=["type"],
                         ),
                         additional_groupby=True,
@@ -2846,14 +2880,14 @@ def RaftLog() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.9999,
-                            "tikv_raftstore_entry_fetches_task_duration_seconds",
+                            "rfstore_raft_entry_fetches_task_duration_seconds",
                         ),
                         legend_format="99.99%",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_avg(
-                            "tikv_raftstore_entry_fetches_task_duration_seconds",
+                            "rfstore_raft_entry_fetches_task_duration_seconds",
                             by_labels=["instance"],
                         ),
                         legend_format="avg-{{instance}}",
@@ -2861,7 +2895,7 @@ def RaftLog() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "tikv_worker_pending_task_total",
-                            label_selectors=['name=~"raftlog-fetch-worker"'],
+                            label_selectors=['name=~"async-read-worker"'],
                         ),
                         legend_format="pending-task",
                         additional_groupby=True,
@@ -5583,7 +5617,8 @@ def RaftEngine() -> RowPanel:
             ),
             graph_panel(
                 title="Write Duration Breakdown " + OPTIONAL_QUANTILE_INPUT,
-                description="99% duration breakdown of write operation",
+                description=OPTIONAL_QUANTILE_INPUT
+                + " duration breakdown of write operation",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -5592,7 +5627,17 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_wal_write_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="wal-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="wal - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.999,
+                            "raft_engine_wal_write_throttle_duration_seconds",
+                            by_labels=["type"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="throttling - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
@@ -5601,16 +5646,7 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_apply_duration_seconds",
                             is_optional_quantile=True,
                         ),
-                        legend_format="apply-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "raft_engine_take_snapshot_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="snapshot-" + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="apply - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                 ],
@@ -5627,29 +5663,30 @@ def RaftEngine() -> RowPanel:
                 hide_count=True,
             ),
             graph_panel(
-                title="Duration of WAL Operation (999%)",
-                description="999% duration breakdown of WAL write operation",
+                title="Duration of WAL Operation - " + OPTIONAL_QUANTILE_INPUT,
+                description=OPTIONAL_QUANTILE_INPUT
+                + " duration breakdown of WAL write operation",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_truncate_duration_seconds"
                         ),
-                        legend_format="truncate",
+                        legend_format="truncate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_rotate_duration_seconds"
                         ),
-                        legend_format="rotate",
+                        legend_format="rotate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
                             0.999, "raft_engine_compact_wal_duration_seconds"
                         ),
-                        legend_format="compact_wal",
+                        legend_format="compact_wal - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                 ],
@@ -5688,6 +5725,15 @@ def RaftEngine() -> RowPanel:
                 + " duration of operations of raft engine",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "raft_engine_take_snapshot_duration_seconds",
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="snapshot - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
@@ -5753,6 +5799,48 @@ def RaftEngine() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            stat_panel(
+                title="Total Uploaded Bytes to DFS",
+                description="Total number of bytes uploaded to DFS",
+                format=UNITS.BYTES_IEC,
+                targets=[
+                    target(
+                        expr=expr_simple("raft_engine_dfs_uploaded_bytes_total"),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+                mappings=[],
+            )
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS Request Rate",
+                description="The count of DFS requests issued by rfengine.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate("raft_engine_dfs_requests_total"),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS Upload Rate",
+                description="The byte rates of uploading WAL to DFS.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate("raft_engine_dfs_uploaded_bytes_total"),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
@@ -5771,51 +5859,96 @@ def CloudWorkerService() -> RowPanel:
         ),
     )
     layout.row(
-        heatmap_panel_graph_panel_histogram_quantile_pairs(
-            heatmap_title="Compaction Request Wait duration",
-            heatmap_description="The time consumed to wait for handling remote compaction requests",
-            graph_title="Compaction Request Wait duration",
-            graph_description="The time consumed to wait for handling remote compaction requests",
-            yaxis_format=UNITS.SECONDS,
-            metric="tikv_worker_limiter_request_wait_duration_seconds",
-            label_selectors=['type="compaction"'],
-        ),
-    )
-    layout.row(
         [
             graph_panel(
-                title="Concurrent Compaction Requests",
-                description="Number of remote compaction requests being processed or waiting",
+                title="Concurrency Limiter Waiting Length",
+                description="Number of remote requests being waiting, limited by concurrency limiter",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_sum(
-                            "tikv_worker_remote_compact_processing_requests_counter",
-                        ),
-                        additional_groupby=True,
-                        legend_format="processing",
-                    ),
-                    target(
-                        expr=expr_sum(
+                        expr=expr_sum_rate(
                             "tikv_worker_limiter_waiting_requests_counter",
-                            label_selectors=['type="compaction"'],
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
                         ),
                         additional_groupby=True,
-                        legend_format="waiting",
                     ),
                 ],
             ),
             graph_panel(
-                title="Compaction Request Failures",
-                description="The number of compaction requests that failed to acquire permit, by failure reason",
+                title="Concurrency Limiter Waiting Duration",
+                description="The waiting duration of handling remote requests limited by concurrency limiter",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_limiter_request_wait_duration_seconds",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            is_optional_quantile=True,
+                            skip_default_instance=True,
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}} - " + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Processing Requests",
+                description="Number of remote compaction or coprocessor requests are under processing",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_compact_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="compact-processing",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_processing_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-processing",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Requests Failures",
+                description="The number of remote requests that failed to acquire permit, by failure reason",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_compact_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=["type"],
+                            skip_default_instance=True,
                         ),
                         additional_groupby=True,
+                        legend_format="compact-failure",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_failed_requests_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["type"],
+                            skip_default_instance=True,
+                        ),
+                        additional_groupby=True,
+                        legend_format="copr-failure",
                     ),
                 ],
             ),
@@ -5901,7 +6034,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
+                            "tikv_worker_remote_analyze_request_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
                             skip_default_instance=True,
@@ -5911,7 +6044,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
+                            "tikv_worker_remote_checksum_request_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
                             skip_default_instance=True,

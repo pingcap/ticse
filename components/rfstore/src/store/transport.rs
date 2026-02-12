@@ -7,7 +7,10 @@ use kvproto::raft_serverpb::RaftMessage;
 
 use crate::{
     RaftRouter, Result,
-    store::{CasualMessage, PeerMsg, RaftCommand, StoreMsg},
+    store::{
+        CasualMessage, PeerMsg, RaftCommand, StoreMsg,
+        worker::{AsyncReadNotifier, FetchedLogs},
+    },
 };
 
 /// Transports messages between different Raft peers.
@@ -78,5 +81,13 @@ impl ProposalRouter for mpsc::SyncSender<RaftCommand> {
 impl StoreRouter for mpsc::Sender<StoreMsg> {
     fn send(&self, msg: StoreMsg) {
         self.send(msg).unwrap()
+    }
+}
+
+impl AsyncReadNotifier for RaftRouter {
+    #[inline]
+    fn notify_logs_fetched(&self, region_id: u64, fetched: FetchedLogs) {
+        // Ignore region not found as it may be removed.
+        self.send(region_id, PeerMsg::RaftlogFetched(fetched));
     }
 }

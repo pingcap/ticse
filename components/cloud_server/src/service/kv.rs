@@ -10,8 +10,8 @@ use futures::{
     stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{
-    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
-    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
+    ClientStreamingSink, DuplexSink, RequestStream, Result as GrpcResult, RpcContext, RpcStatus,
+    RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
 };
 use kvproto::{
     coprocessor::*,
@@ -44,10 +44,11 @@ use tikv::{
         lock_manager::LockManager,
     },
 };
+use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
-    time::{Instant, duration_to_ms, duration_to_sec},
+    time::Instant,
 };
 use txn_types::{self, Key};
 
@@ -56,6 +57,7 @@ use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
+const UNIMPLEMENTED_MSG: &str = "not implemented";
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -135,7 +137,7 @@ macro_rules! handle_request {
                 sink.success(resp).await?;
                 GRPC_MSG_HISTOGRAM_STATIC
                     .$fn_name
-                    .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                    .observe(begin_instant.saturating_elapsed().as_secs_f64());
                 ServerResult::Ok(())
             }
             .map_err(|e| {
@@ -150,6 +152,17 @@ macro_rules! handle_request {
             ctx.spawn(task);
         }
     }
+}
+
+macro_rules! fail_unimplemented {
+    ($ctx:expr, $sink:expr, $name:expr) => {{
+        let status = RpcStatus::new(RpcStatusCode::UNIMPLEMENTED);
+        $ctx.spawn(
+            $sink
+                .fail(status)
+                .unwrap_or_else(|e| error!("kv rpc failed"; "request" => $name, "err" => ?e)),
+        );
+    }};
 }
 
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
@@ -236,16 +249,17 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         MvccGetByStartTsResponse
     );
 
-    fn kv_import(&mut self, _: RpcContext<'_>, _: ImportRequest, _: UnarySink<ImportResponse>) {
-        unimplemented!();
+    fn kv_import(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: ImportRequest,
+        sink: UnarySink<ImportResponse>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(kv_import));
     }
 
     fn kv_gc(&mut self, ctx: RpcContext<'_>, _: GcRequest, sink: UnarySink<GcResponse>) {
-        let e = RpcStatus::new(RpcStatusCode::UNIMPLEMENTED);
-        ctx.spawn(
-            sink.fail(e)
-                .unwrap_or_else(|e| error!("kv rpc failed"; "err" => ?e)),
-        );
+        fail_unimplemented!(ctx, sink, stringify!(kv_gc));
     }
 
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
@@ -257,7 +271,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .coprocessor
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -285,7 +299,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .delegate_coprocessor
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -442,7 +456,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .unsafe_destroy_range
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -478,7 +492,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 Ok(_) => {
                     GRPC_MSG_HISTOGRAM_STATIC
                         .coprocessor_stream
-                        .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
                     let _ = sink.close().await;
                 }
                 Err(e) => {
@@ -632,7 +646,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .split_region
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -810,20 +824,20 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
     fn batch_coprocessor(
         &mut self,
-        _ctx: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _req: BatchRequest,
-        _sink: ServerStreamingSink<BatchResponse>,
+        sink: ServerStreamingSink<BatchResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(batch_coprocessor));
     }
 
     fn check_leader(
         &mut self,
-        _ctx: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _request: CheckLeaderRequest,
-        _sink: UnarySink<CheckLeaderResponse>,
+        sink: UnarySink<CheckLeaderResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(check_leader));
     }
 
     fn get_store_safe_ts(
@@ -867,187 +881,222 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn raw_get(&mut self, _: RpcContext<'_>, _: RawGetRequest, _: UnarySink<RawGetResponse>) {
-        unimplemented!()
+    fn raw_get(&mut self, ctx: RpcContext<'_>, _: RawGetRequest, sink: UnarySink<RawGetResponse>) {
+        fail_unimplemented!(ctx, sink, stringify!(raw_get));
     }
 
     fn raw_batch_get(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawBatchGetRequest,
-        _: UnarySink<RawBatchGetResponse>,
+        sink: UnarySink<RawBatchGetResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_batch_get));
     }
 
-    fn raw_put(&mut self, _: RpcContext<'_>, _: RawPutRequest, _: UnarySink<RawPutResponse>) {
-        unimplemented!()
+    fn raw_put(&mut self, ctx: RpcContext<'_>, _: RawPutRequest, sink: UnarySink<RawPutResponse>) {
+        fail_unimplemented!(ctx, sink, stringify!(raw_put));
     }
 
     fn raw_batch_put(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawBatchPutRequest,
-        _: UnarySink<RawBatchPutResponse>,
+        sink: UnarySink<RawBatchPutResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_batch_put));
     }
 
     fn raw_delete(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawDeleteRequest,
-        _: UnarySink<RawDeleteResponse>,
+        sink: UnarySink<RawDeleteResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_delete));
     }
 
     fn raw_batch_delete(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawBatchDeleteRequest,
-        _: UnarySink<RawBatchDeleteResponse>,
+        sink: UnarySink<RawBatchDeleteResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_batch_delete));
     }
 
-    fn raw_scan(&mut self, _: RpcContext<'_>, _: RawScanRequest, _: UnarySink<RawScanResponse>) {
-        unimplemented!()
+    fn raw_scan(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: RawScanRequest,
+        sink: UnarySink<RawScanResponse>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(raw_scan));
     }
 
     fn raw_delete_range(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawDeleteRangeRequest,
-        _: UnarySink<RawDeleteRangeResponse>,
+        sink: UnarySink<RawDeleteRangeResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_delete_range));
     }
 
     fn raw_batch_scan(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawBatchScanRequest,
-        _: UnarySink<RawBatchScanResponse>,
+        sink: UnarySink<RawBatchScanResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_batch_scan));
     }
 
     fn raw_get_key_ttl(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawGetKeyTtlRequest,
-        _: UnarySink<RawGetKeyTtlResponse>,
+        sink: UnarySink<RawGetKeyTtlResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_get_key_ttl));
     }
 
     fn raw_compare_and_swap(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawCasRequest,
-        _: UnarySink<RawCasResponse>,
+        sink: UnarySink<RawCasResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_compare_and_swap));
     }
 
     fn raw_checksum(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawChecksumRequest,
-        _: UnarySink<RawChecksumResponse>,
+        sink: UnarySink<RawChecksumResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_checksum));
     }
 
     fn register_lock_observer(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RegisterLockObserverRequest,
-        _: UnarySink<RegisterLockObserverResponse>,
+        sink: UnarySink<RegisterLockObserverResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(register_lock_observer));
     }
 
     fn check_lock_observer(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: CheckLockObserverRequest,
-        _: UnarySink<CheckLockObserverResponse>,
+        sink: UnarySink<CheckLockObserverResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(check_lock_observer));
     }
 
     fn remove_lock_observer(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RemoveLockObserverRequest,
-        _: UnarySink<RemoveLockObserverResponse>,
+        sink: UnarySink<RemoveLockObserverResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(remove_lock_observer));
     }
 
     fn physical_scan_lock(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: PhysicalScanLockRequest,
-        _: UnarySink<PhysicalScanLockResponse>,
+        sink: UnarySink<PhysicalScanLockResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(physical_scan_lock));
     }
 
     fn raw_coprocessor(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RawCoprocessorRequest,
-        _: UnarySink<RawCoprocessorResponse>,
+        sink: UnarySink<RawCoprocessorResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(raw_coprocessor));
     }
 
     fn snapshot(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: RequestStream<SnapshotChunk>,
-        _: ClientStreamingSink<Done>,
+        sink: ClientStreamingSink<Done>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(snapshot));
     }
 
     fn dispatch_mpp_task(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: DispatchTaskRequest,
-        _: UnarySink<DispatchTaskResponse>,
+        sink: UnarySink<DispatchTaskResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(dispatch_mpp_task));
     }
 
     fn cancel_mpp_task(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: CancelTaskRequest,
-        _: UnarySink<CancelTaskResponse>,
+        sink: UnarySink<CancelTaskResponse>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(cancel_mpp_task));
     }
 
     fn establish_mpp_connection(
         &mut self,
-        _: RpcContext<'_>,
+        ctx: RpcContext<'_>,
         _: EstablishMppConnectionRequest,
-        _: ServerStreamingSink<MppDataPacket>,
+        sink: ServerStreamingSink<MppDataPacket>,
     ) {
-        unimplemented!()
+        fail_unimplemented!(ctx, sink, stringify!(establish_mpp_connection));
     }
 
-    fn is_alive(&mut self, _: RpcContext<'_>, _: IsAliveRequest, _: UnarySink<IsAliveResponse>) {
-        unimplemented!()
+    fn is_alive(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: IsAliveRequest,
+        sink: UnarySink<IsAliveResponse>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(is_alive));
     }
 
-    fn compact(&mut self, _: RpcContext<'_>, _: CompactRequest, _: UnarySink<CompactResponse>) {
-        unimplemented!()
+    fn compact(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: CompactRequest,
+        sink: UnarySink<CompactResponse>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(compact));
     }
+}
+
+fn unimplemented_region_error() -> kvproto::errorpb::Error {
+    let mut err = kvproto::errorpb::Error::default();
+    err.set_message(UNIMPLEMENTED_MSG.to_owned());
+    err
+}
+
+fn respond_unimplemented_batch(
+    id: u64,
+    tx: &Sender<MeasuredSingleResponse>,
+    label: GrpcTypeKind,
+    cmd: batch_commands_response::response::Cmd,
+) {
+    let begin_instant = Instant::now();
+    let resp = future::ok(batch_commands_response::Response {
+        cmd: Some(cmd),
+        ..Default::default()
+    });
+    response_batch_commands_request(id, resp, tx.clone(), begin_instant, label);
 }
 
 fn response_batch_commands_request<F, T>(
@@ -1348,6 +1397,136 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 GrpcTypeKind::kv_delete_range,
             );
         }
+        Some(batch_commands_request::request::Cmd::Import(_)) => {
+            let mut resp = ImportResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::invalid,
+                batch_commands_response::response::Cmd::Import(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawGet(_)) => {
+            let mut resp = RawGetResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_get,
+                batch_commands_response::response::Cmd::RawGet(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawBatchGet(_)) => {
+            let mut resp = RawBatchGetResponse::default();
+            resp.set_region_error(unimplemented_region_error());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_batch_get,
+                batch_commands_response::response::Cmd::RawBatchGet(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawPut(_)) => {
+            let mut resp = RawPutResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_put,
+                batch_commands_response::response::Cmd::RawPut(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawBatchPut(_)) => {
+            let mut resp = RawBatchPutResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_batch_put,
+                batch_commands_response::response::Cmd::RawBatchPut(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawDelete(_)) => {
+            let mut resp = RawDeleteResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_delete,
+                batch_commands_response::response::Cmd::RawDelete(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawBatchDelete(_)) => {
+            let mut resp = RawBatchDeleteResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_batch_delete,
+                batch_commands_response::response::Cmd::RawBatchDelete(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawScan(_)) => {
+            let mut resp = RawScanResponse::default();
+            resp.set_region_error(unimplemented_region_error());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_scan,
+                batch_commands_response::response::Cmd::RawScan(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawDeleteRange(_)) => {
+            let mut resp = RawDeleteRangeResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_delete_range,
+                batch_commands_response::response::Cmd::RawDeleteRange(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawBatchScan(_)) => {
+            let mut resp = RawBatchScanResponse::default();
+            resp.set_region_error(unimplemented_region_error());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_batch_scan,
+                batch_commands_response::response::Cmd::RawBatchScan(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::RawCoprocessor(_)) => {
+            let mut resp = RawCoprocessorResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::raw_coprocessor,
+                batch_commands_response::response::Cmd::RawCoprocessor(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::PrepareFlashbackToVersion(_)) => {
+            let mut resp = PrepareFlashbackToVersionResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::kv_prepare_flashback_to_version,
+                batch_commands_response::response::Cmd::PrepareFlashbackToVersion(resp),
+            );
+        }
+        Some(batch_commands_request::request::Cmd::FlashbackToVersion(_)) => {
+            let mut resp = FlashbackToVersionResponse::default();
+            resp.set_error(UNIMPLEMENTED_MSG.to_owned());
+            respond_unimplemented_batch(
+                id,
+                tx,
+                GrpcTypeKind::kv_flashback_to_version,
+                batch_commands_response::response::Cmd::FlashbackToVersion(resp),
+            );
+        }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
             let begin_instant = Instant::now();
             let resp = future_acquire_pessimistic_lock(storage, req)
@@ -1400,8 +1579,17 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 GrpcTypeKind::invalid,
             );
         }
-        Some(batch_commands_request::request::Cmd::Import(_)) => panic!("not implemented"),
-        _ => panic!("not implemented"),
+        Some(_) => {
+            let begin_instant = Instant::now();
+            let resp = future::ok(batch_commands_response::Response::default());
+            response_batch_commands_request(
+                id,
+                resp,
+                tx.clone(),
+                begin_instant,
+                GrpcTypeKind::invalid,
+            );
+        }
     }
 }
 
@@ -1440,7 +1628,7 @@ fn future_get<L: LockManager, F: KvFormat>(
 
     async move {
         let v = v.await;
-        let duration_ms = duration_to_ms(start.saturating_elapsed());
+        let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
@@ -1450,10 +1638,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                     let exec_detail_v2 = resp.mut_exec_details_v2();
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
-                    let time_detail = exec_detail_v2.mut_time_detail();
-                    time_detail.set_kv_read_wall_time_ms(duration_ms);
-                    time_detail.set_wait_wall_time_ms(stats.latency_stats.wait_wall_time_ms);
-                    time_detail.set_process_wall_time_ms(stats.latency_stats.process_wall_time_ms);
+                    set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     match val {
                         Some(val) => resp.set_value(val),
                         None => resp.set_not_found(true),
@@ -1465,6 +1650,26 @@ fn future_get<L: LockManager, F: KvFormat>(
         Ok(resp)
     }
     .boxed()
+}
+
+fn set_time_detail(
+    exec_detail_v2: &mut ExecDetailsV2,
+    total_dur: Duration,
+    stats: &StageLatencyStats,
+) {
+    let duration_ns = total_dur.as_nanos() as u64;
+    // deprecated. we will remove the `time_detail` field in future version.
+    {
+        let time_detail = exec_detail_v2.mut_time_detail();
+        time_detail.set_kv_read_wall_time_ms(duration_ns / 1_000_000);
+        time_detail.set_wait_wall_time_ms(stats.wait_wall_time_ns / 1_000_000);
+        time_detail.set_process_wall_time_ms(stats.process_wall_time_ns / 1_000_000);
+    }
+
+    let time_detail_v2 = exec_detail_v2.mut_time_detail_v2();
+    time_detail_v2.set_kv_read_wall_time_ns(duration_ns);
+    time_detail_v2.set_wait_wall_time_ns(stats.wait_wall_time_ns);
+    time_detail_v2.set_process_wall_time_ns(stats.process_wall_time_ns);
 }
 
 fn future_scan<L: LockManager, F: KvFormat>(
@@ -1543,7 +1748,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
 
     async move {
         let v = v.await;
-        let duration_ms = duration_to_ms(start.saturating_elapsed());
+        let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
@@ -1554,10 +1759,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     let exec_detail_v2 = resp.mut_exec_details_v2();
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
-                    let time_detail = exec_detail_v2.mut_time_detail();
-                    time_detail.set_kv_read_wall_time_ms(duration_ms);
-                    time_detail.set_wait_wall_time_ms(stats.latency_stats.wait_wall_time_ms);
-                    time_detail.set_process_wall_time_ms(stats.latency_stats.process_wall_time_ms);
+                    set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     resp.set_pairs(pairs.into());
                 }
                 Err(e) => {
@@ -1610,9 +1812,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
 }
 
 async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
-    Err(Error::Grpc(GrpcError::RpcFailure(RpcStatus::new(
-        RpcStatusCode::UNIMPLEMENTED,
-    ))))
+    let mut resp = GcResponse::default();
+    resp.set_region_error(unimplemented_region_error());
+    Ok(resp)
 }
 
 fn future_delete_range<L: LockManager, F: KvFormat>(

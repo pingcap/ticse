@@ -1,9 +1,8 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, RefCell},
     future::Future,
-    ptr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -45,6 +44,7 @@ const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
 const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
+const TOKIO_REPORTER_TICK_TASKS: u64 = 1000;
 
 pub enum ReadPool {
     FuturePools {
@@ -202,6 +202,7 @@ impl ReadPoolHandle {
                 running_tasks.inc();
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
+                    try_tick_reporter_ticker_every_n_tasks(TOKIO_REPORTER_TICK_TASKS);
                     running_tasks.dec();
                 });
                 runtime.spawn(tracked);
@@ -367,8 +368,6 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     reporter: R,
     engine: E,
 ) -> ReadPool {
-    let num_cores = SysQuota::cpu_cores_quota();
-    let worker_threads = (num_cores * config.thread_count_factor).max(1.0) as usize;
     let unified_read_pool_name = get_unified_read_pool_name();
     let thread_name_prefix = unified_read_pool_name.clone();
     let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
@@ -380,7 +379,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
             let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
             format!("{}-{}", thread_name_prefix, id)
         })
-        .worker_threads(worker_threads)
+        .worker_threads(config.max_thread_count)
         .after_start_wrapper(move || {
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
@@ -390,10 +389,10 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         })
         .before_stop_wrapper(|| unsafe {
             destroy_tls_engine::<E>();
-            destroy_reporter_ticker::<R>();
+            destroy_reporter_ticker();
         })
-        .on_thread_park(move || unsafe {
-            try_tick_reporter_ticker::<R>();
+        .on_thread_park(move || {
+            try_tick_reporter_ticker();
         })
         .enable_all()
         .build()
@@ -402,8 +401,10 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         runtime,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
-        max_tasks: config.max_tasks_per_worker.saturating_mul(worker_threads),
-        pool_size: worker_threads,
+        max_tasks: config
+            .max_tasks_per_worker
+            .saturating_mul(config.max_thread_count),
+        pool_size: config.max_thread_count,
     }
 }
 
@@ -661,6 +662,7 @@ pub enum ReadPoolError {
 }
 
 mod metrics {
+    use lazy_static::lazy_static;
     use prometheus::*;
 
     lazy_static! {
@@ -679,43 +681,69 @@ mod metrics {
     }
 }
 
+trait ReporterTickerHandle {
+    fn try_tick(&mut self);
+}
+
+impl<R: FlowStatsReporter> ReporterTickerHandle for yatp_pool::TickerWrapper<ReporterTicker<R>> {
+    fn try_tick(&mut self) {
+        let _ = yatp_pool::TickerWrapper::try_tick(self);
+    }
+}
+
 thread_local! {
-    static REPORTER_TICKER: UnsafeCell<*mut ()> = const { UnsafeCell::new(std::ptr::null_mut()) };
+    static REPORTER_TICKER: RefCell<Option<Box<dyn ReporterTickerHandle>>> = RefCell::new(None);
+    static TOKIO_TASKS_SINCE_TICK: Cell<u64> = const { Cell::new(0) };
 }
 
 fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
-    REPORTER_TICKER.with(move |t| unsafe {
-        if (*t.get()).is_null() {
-            let ticker = Box::into_raw(Box::new(ticker)) as *mut ();
-            *t.get() = ticker;
+    REPORTER_TICKER.with(move |t| {
+        let mut t = t.borrow_mut();
+        if t.is_none() {
+            *t = Some(Box::new(ticker));
         }
     });
 }
 
-unsafe fn destroy_reporter_ticker<R: FlowStatsReporter>() {
+fn destroy_reporter_ticker() {
     REPORTER_TICKER.with(|t| {
-        let ptr = *t.get();
-        if !ptr.is_null() {
-            drop(Box::from_raw(
-                ptr as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>,
-            ));
-            *t.get() = ptr::null_mut();
+        t.borrow_mut().take();
+    });
+}
+
+fn try_tick_reporter_ticker() {
+    REPORTER_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.try_tick();
         }
     });
 }
 
-unsafe fn try_tick_reporter_ticker<R: FlowStatsReporter>() {
-    REPORTER_TICKER.with(|e| {
-        let ticker = &mut *(*e.get() as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>);
-        ticker.try_tick();
-    })
+fn try_tick_reporter_ticker_every_n_tasks(n: u64) {
+    TOKIO_TASKS_SINCE_TICK.with(|counter| {
+        let next = counter.get() + 1;
+        if next >= n {
+            counter.set(0);
+            try_tick_reporter_ticker();
+        } else {
+            counter.set(next);
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
     use futures::channel::oneshot;
+    use kvproto::{kvrpcpb::KeyRange, metapb::Peer, pdpb::QueryKind};
     use raftstore::store::{ReadStats, WriteStats};
 
     use super::*;
@@ -727,6 +755,87 @@ mod tests {
     impl FlowStatsReporter for DummyReporter {
         fn report_read_stats(&self, _read_stats: ReadStats) {}
         fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
+    #[derive(Clone)]
+    struct CountingReporter {
+        read_reports: Arc<AtomicUsize>,
+        write_reports: Arc<AtomicUsize>,
+    }
+
+    impl FlowStatsReporter for CountingReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {
+            self.read_reports.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {
+            self.write_reports.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_tokio_ticker_ticks_under_load() {
+        const TASK_COUNT: usize = 2000;
+        const WORK_MS: u64 = 1;
+        const TICK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+        const COMPLETE_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: TASK_COUNT + 100,
+            ..Default::default()
+        };
+
+        let read_reports = Arc::new(AtomicUsize::new(0));
+        let reporter = CountingReporter {
+            read_reports: read_reports.clone(),
+            write_reports: Arc::new(AtomicUsize::new(0)),
+        };
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_tokio_pool(&config, reporter, engine);
+        let handle = pool.handle();
+
+        for task_id in 0..TASK_COUNT {
+            let completed = completed.clone();
+            let res = handle.spawn(
+                async move {
+                    let mut read_stats = ReadStats::default();
+                    read_stats.add_query_num(
+                        1,
+                        &Peer::default(),
+                        KeyRange::default(),
+                        QueryKind::Get,
+                    );
+                    crate::storage::metrics::tls_merge_read_stats(read_stats);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(WORK_MS) {
+                        std::hint::spin_loop();
+                    }
+                    completed.fetch_add(1, Ordering::SeqCst);
+                },
+                CommandPri::Normal,
+                task_id as u64,
+            );
+            res.unwrap();
+        }
+
+        let wait_start = Instant::now();
+        while read_reports.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < TICK_WAIT_TIMEOUT {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(read_reports.load(Ordering::SeqCst) > 0);
+        assert!(completed.load(Ordering::SeqCst) <= TASK_COUNT);
+
+        let complete_start = Instant::now();
+        while completed.load(Ordering::SeqCst) < TASK_COUNT
+            && complete_start.elapsed() < COMPLETE_WAIT_TIMEOUT
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
     }
 
     #[test]

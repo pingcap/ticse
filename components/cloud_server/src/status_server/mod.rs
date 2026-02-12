@@ -14,6 +14,7 @@ use std::{
 };
 
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
@@ -75,7 +76,7 @@ use tikv::{
     storage::CloudStore,
 };
 use tikv_util::{
-    Either,
+    Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize},
     future::paired_future_callback,
@@ -84,7 +85,7 @@ use tikv_util::{
     logger::set_log_level,
     metrics::{dump, dump_to},
     store::find_peer,
-    sys::thread::ThreadBuildWrapper,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -621,8 +622,9 @@ impl StatusServer {
         };
         let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
+        let table_prefix_end_key = next_key(&table_prefix_key);
         let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
-        let encoded_table_prefix_end_key = next_key(&encoded_table_prefix_key);
+        let encoded_table_prefix_end_key = encode_bytes(&table_prefix_end_key);
         let ids = ctx
             .region_info_accessor
             .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
@@ -1903,6 +1905,50 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
+    /// Handle meta request: return file metadata in JSON format.
+    async fn handle_meta(
+        id: u64,
+        file_type: FileType,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let (callback, future) = paired_future_callback();
+        let kvengine = ctx.kvengine.clone();
+        spawn_anonymous_thread_with!(move || {
+            let res = match file_type {
+                FileType::TxnChunk => kvengine.get_txn_chunk_manager().local_chunk_size(id),
+                _ => kvengine.local_file_size(id, file_type),
+            };
+            callback(res)
+        });
+        let res = future.await.unwrap();
+        Ok(match res {
+            Ok(size) => make_meta_response(size),
+            // Handle IO NotFound error
+            Err(kvengine::Error::Io { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table NotFound error
+            Err(kvengine::Error::TableError(ref e))
+                if matches!(e, kvengine::table::Error::NotFound) =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table IO error with NotFound message
+            Err(kvengine::Error::TableError(kvengine::table::Error::Io(ref msg)))
+                if msg.contains("NotFound") || msg.contains("No such file") =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            Err(e) => {
+                error!("Error getting file metadata: {:?}", e);
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Error getting file metadata",
+                )
+            }
+        })
+    }
+
     fn get_dfs_read_args(
         req: &Request<Body>,
     ) -> (
@@ -1910,11 +1956,13 @@ impl StatusServer {
         u64,         // start_off
         Option<u64>, // end_off
         bool,        // check_exists_only
+        bool,        // meta
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
         let mut check_exists_only: Option<bool> = None;
+        let mut meta: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1930,12 +1978,14 @@ impl StatusServer {
             check_exists_only = query_pairs
                 .get("check_exists_only")
                 .and_then(|s| s.parse::<bool>().ok());
+            meta = query_pairs.get("meta").and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
             check_exists_only.unwrap_or_default(),
+            meta.unwrap_or(false),
         )
     }
 
@@ -1950,7 +2000,13 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, check_exists_only, meta) =
+            Self::get_dfs_read_args(&req);
+
+        if meta {
+            // Handle meta query: return file metadata as JSON
+            return Self::handle_meta(id, file_type, ctx).await;
+        }
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
             error!("Failed to get tokio runtime handle: {:?}", handle_err);
@@ -1992,12 +2048,7 @@ impl StatusServer {
         }
         let read_res = spawn_res.unwrap();
         if let Err(read_err) = read_res {
-            if check_exists_only
-                && matches!(
-                    &read_err,
-                    kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound
-                )
-            {
+            if check_exists_only && is_not_found_error(&read_err) {
                 return Ok(make_response(StatusCode::NOT_FOUND, ""));
             }
 
@@ -2132,12 +2183,8 @@ impl StatusServer {
             } else {
                 (true, None)
             };
-
-        let object_storage = kvengine::dfs::new_object_storage_from_config(
-            ctx.cfg_controller.get_current().dfs.clone(),
-        );
         let (callback, future) = paired_future_callback();
-        let task = rfengine::BackupTask::new(object_storage, callback, backup_config);
+        let task = rfengine::BackupTask::new(callback, backup_config);
         ctx.rfengine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
@@ -2799,6 +2846,26 @@ impl StatusServer {
         Ok(resp)
     }
 
+    fn handle_ready_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        let verbose = req
+            .uri()
+            .query()
+            .is_some_and(|query| query.contains("verbose"));
+
+        let status_code = if GLOBAL_SERVER_READINESS.is_ready() {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+
+        let body = if verbose {
+            GLOBAL_SERVER_READINESS.to_json()
+        } else {
+            "".to_string()
+        };
+        Ok(make_response(status_code, body))
+    }
+
     fn start_serve<I, C>(&mut self, builder: HyperBuilder<I>)
     where
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
@@ -2864,6 +2931,9 @@ impl StatusServer {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
+                            (Method::GET, "/ready") => {
+                                Self::handle_ready_request(req)
+                            }
                             (Method::GET, "/debug/pprof/heap_list") => {
                                 Ok(make_response(
                                     StatusCode::GONE,
@@ -3104,14 +3174,15 @@ struct X509 {
 // be called where the access should be controlled.
 //
 // For now, the check only verifies the role of the peer certificate.
+// If x509 is unavailable (e.g., rustls), the check is skipped.
 fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
+    let Some(x509) = x509 else {
+        return true;
+    };
     // if `cert_allowed_cn` is empty, skip check and return true
     if !security_config.cert_allowed_cn.is_empty() {
-        if let Some(x509) = x509 {
-            // Check common name in peer cert
-            return security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name);
-        }
-        false
+        // Check common name in peer cert
+        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
     } else {
         true
     }
@@ -3243,6 +3314,33 @@ where
         .status(status_code)
         .body(message.into())
         .unwrap()
+}
+
+/// Create a meta response with file metadata in JSON format.
+///
+/// Returns a JSON response containing file metadata like size.
+fn make_meta_response(file_size: u64) -> Response<Body> {
+    let info = BuiltinDfsFileMeta { size: file_size };
+    let json = serde_json::to_string(&info).unwrap();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json))
+        .unwrap()
+}
+
+fn is_not_found_error(err: &kvengine::Error) -> bool {
+    match err {
+        kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound => true,
+        kvengine::Error::TableError(e) => match e {
+            kvengine::table::Error::NotFound => true,
+            kvengine::table::Error::Io(msg) => {
+                msg.contains("NotFound") || msg.contains("No such file")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn make_errpb_response(
@@ -3536,5 +3634,35 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_collect_columnar_status_table_prefix_range_covers_row_keys() {
+        let keyspace_id = 1u32;
+        let table_id = 120i64;
+
+        let mut raw_table_row_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_table_row_prefix.extend_from_slice(
+            &tidb_query_datatype::codec::table::encode_row_key_prefix(table_id),
+        );
+        let raw_table_row_prefix_next = keys::next_key(&raw_table_row_prefix);
+
+        let encoded_start = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix);
+        let encoded_end = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix_next);
+
+        let mut raw_row_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        raw_row_key.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key(
+            table_id, 42,
+        ));
+        let encoded_row_key = tikv_util::codec::bytes::encode_bytes(&raw_row_key);
+
+        assert!(encoded_start <= encoded_row_key);
+        assert!(encoded_row_key < encoded_end);
+
+        // Regression: using `next_key` on `encode_bytes(prefix)` produces a too-small
+        // end key when `prefix.len() % 8 != 0`, which would exclude almost all row
+        // keys.
+        let encoded_wrong_end = keys::next_key(&encoded_start);
+        assert!(encoded_row_key >= encoded_wrong_end);
     }
 }

@@ -1187,6 +1187,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3c1a368f70d6cf7302d78f8f7093da241fb8e8807c05cc9e51a125895a6d5b"
 
 [[package]]
+name = "batch-system"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.3.6",
+ "derive_more",
+ "lazy_static",
+ "online_config",
+ "serde",
+ "tikv_util",
+]
+
+[[package]]
 name = "bcc"
 version = "0.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1375,6 +1387,8 @@ dependencies = [
  "kvproto",
  "pd_client",
  "rand 0.8.5",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "tikv-client",
@@ -1981,8 +1995,9 @@ dependencies = [
 
 [[package]]
 name = "cmake"
-version = "0.1.49"
-source = "git+https://github.com/rust-lang/cmake-rs#07cbf8fd36168b8a5dc9e107f6e659130dbcdd30"
+version = "0.1.54"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7caa3f9de89ddbe2c607f4101924c5abec803763ae9534e4f4d7d8f84aa81f0"
 dependencies = [
  "cc",
 ]
@@ -2633,13 +2648,15 @@ dependencies = [
 
 [[package]]
 name = "dashmap"
-version = "5.1.0"
+version = "5.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0834a35a3fce649144119e18da2a4d8ed12ef3862f47183fd46f625d072d96c"
+checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
 dependencies = [
  "cfg-if 1.0.0",
- "num_cpus",
- "parking_lot 0.12.0",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core 0.9.10",
 ]
 
 [[package]]
@@ -4845,6 +4862,7 @@ dependencies = [
  "stable_deref_trait",
  "tantivy",
  "tempfile",
+ "tencentcloud",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_common",
@@ -4875,7 +4893,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=438649d89ee7940cacfefef830ad8222e0c5dfac#438649d89ee7940cacfefef830ad8222e0c5dfac"
+source = "git+https://github.com/pingcap/kvproto.git#ce377754b2fde678eceab17605e78a093d7669e1"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5484,6 +5502,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "crc32fast",
+ "fail 0.5.0",
  "file_system",
  "kvengine",
  "kvenginepb",
@@ -5493,7 +5512,9 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft",
  "raft-proto",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
@@ -6387,6 +6408,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "prometheus",
+ "prometheus-static-metric",
  "rand 0.8.5",
  "regex",
  "security",
@@ -7155,6 +7177,7 @@ dependencies = [
 name = "raftstore"
 version = "0.0.1"
 dependencies = [
+ "batch-system",
  "bitflags 1.3.2",
  "byteorder",
  "bytes",
@@ -7532,7 +7555,7 @@ dependencies = [
  "chrono",
  "cloud_server",
  "collections",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "engine_traits",
  "futures 0.3.28",
  "grpcio",
@@ -7554,10 +7577,13 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
+ "raft",
+ "raftstore",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rstest",
  "security",
  "semver 0.10.0",
  "serde",
@@ -7567,6 +7593,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "test_pd_client",
  "test_util",
  "thiserror 1.0.44",
  "tidb_query_datatype",
@@ -7768,6 +7795,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "async-trait",
+ "batch-system",
  "bitflags 1.3.2",
  "byteorder",
  "bytes",
@@ -7795,6 +7823,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "memory_trace_macros",
  "online_config",
  "papaya",
  "pd_client",
@@ -7812,6 +7841,7 @@ dependencies = [
  "security",
  "serde",
  "serde_derive",
+ "serde_with",
  "slog",
  "slog-global",
  "slog-term",
@@ -7825,6 +7855,7 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "tokio",
+ "toml",
  "txn_types",
  "uuid 0.8.2",
  "yatp",
@@ -8384,6 +8415,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tempfile",
+ "tencentcloud",
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
@@ -9033,7 +9065,7 @@ version = "0.1.0"
 dependencies = [
  "api_version",
  "crc32fast",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "encryption",
  "engine_rocks",
  "engine_traits",
@@ -9519,6 +9551,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tencentcloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "cloud",
+ "cloud_encryption",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "http 0.2.9",
+ "hyper",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "thiserror 1.0.44",
+]
+
+[[package]]
 name = "term"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9782,7 +9836,9 @@ dependencies = [
  "api_version",
  "arrow",
  "async-trait",
+ "batch-system",
  "bincode",
+ "builtin_dfs",
  "byteorder",
  "bytes",
  "cdc",
@@ -10117,7 +10173,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "7.5.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
@@ -10135,7 +10191,7 @@ dependencies = [
  "crc32fast",
  "crc64fast",
  "crossbeam",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -10184,6 +10240,7 @@ dependencies = [
  "openssl",
  "overload_protector",
  "panic_hook",
+ "papaya",
  "parking_lot 0.12.0",
  "paste",
  "pd_client",
@@ -10417,6 +10474,7 @@ dependencies = [
  "gag",
  "grpcio",
  "http 0.2.9",
+ "hyper",
  "kvproto",
  "lazy_static",
  "libc 0.2.174",
@@ -11822,7 +11880,7 @@ version = "0.0.1"
 source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
 dependencies = [
  "crossbeam-deque",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",
  "num_cpus",

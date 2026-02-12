@@ -532,3 +532,5 @@ COVERAGE_OUTPUT_DIR ?= coverage
 post-coverage-report:
 	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
+test-cloud-engine-integration-with-nextest:
+	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2

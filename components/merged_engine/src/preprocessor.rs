@@ -107,6 +107,10 @@ impl Preprocessor {
         ShardTag::from_region(None, &self.region)
     }
 
+    pub(crate) fn region(&self) -> &metapb::Region {
+        &self.region
+    }
+
     pub(crate) fn as_ref(&mut self) -> PreprocessRef<'_> {
         PreprocessRef {
             region: &mut self.region,
@@ -126,10 +130,13 @@ impl Preprocessor {
         }
     }
 
-    pub(crate) fn sync_region(&mut self) {
+    pub(crate) fn sync_region(&mut self) -> bool /* changed */ {
         if let Some(new_region) = self.preprocessed_region.take() {
+            let changed = self.region != new_region;
             self.region = new_region;
+            return changed;
         }
+        false
     }
 
     pub(crate) fn mut_shard_meta(&mut self) -> Option<&mut ShardMeta> {
@@ -168,21 +175,27 @@ impl Preprocessor {
         while fetch_low < high_idx {
             let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
             entry_buf.clear();
-            raft.fetch_raft_entries_to(region_id, fetch_low, fetch_high, None, &mut entry_buf)
-                .map_err(|err| -> Error {
-                    let stats = raft.get_peer_stats(region_id);
-                    let truncated_state =
-                        rfstore::store::load_raft_truncated_state(raft, region_id);
-                    error!(
-                        "{} recover_txn_file_locks: fetch raft entries failed", tag;
-                        "low" => fetch_low,
-                        "high" => fetch_high,
-                        "stats" => ?stats,
-                        "truncated_state" => ?truncated_state,
-                        "err" => ?err,
-                    );
-                    box_err!(err)
-                })?;
+            raft.fetch_raft_entries_to(
+                region_id,
+                fetch_low,
+                fetch_high,
+                None,
+                &mut entry_buf,
+                None,
+            )
+            .map_err(|err| -> Error {
+                let stats = raft.get_peer_stats(region_id);
+                let truncated_state = rfstore::store::load_raft_truncated_state(raft, region_id);
+                error!(
+                    "{} recover_txn_file_locks: fetch raft entries failed", tag;
+                    "low" => fetch_low,
+                    "high" => fetch_high,
+                    "stats" => ?stats,
+                    "truncated_state" => ?truncated_state,
+                    "err" => ?err,
+                );
+                box_err!(err)
+            })?;
             for entry in &entry_buf {
                 let Some(cmd) = get_preprocess_cmd(entry) else {
                     continue;

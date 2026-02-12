@@ -13,6 +13,8 @@ mod scheduler;
 mod ticdc_util;
 mod util;
 mod wal;
+mod wal_fetcher;
+mod wal_spool;
 mod worker;
 
 use std::{
@@ -56,12 +58,9 @@ use tikv_client::{
     Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
-use tikv_util::{
-    box_err, box_try,
-    config::{AbsoluteOrPercentSize, ReadableDuration},
-    debug, error, info, warn,
-};
+use tikv_util::{box_err, box_try, config::ReadableDuration, debug, error, info, warn};
 use txn_types::{Lock, LockType, TimeStamp};
+pub use wal::WalConfig;
 pub use worker::ReplicationWorker;
 
 use crate::{
@@ -83,11 +82,6 @@ pub struct ReplicationWorkerConfig {
     pub cdc_sts_name: String,
     pub namespace: String,
 
-    /// Whether to tolerate store errors (no more than 1 store) during update
-    /// WAL.
-    pub tolerate_store_err: bool,
-    pub update_stores_wal_size_limit: AbsoluteOrPercentSize,
-
     /// The maximum concurrency for incremental scan.
     ///
     /// For default value 1024, the maximum memory usage of incremental scan is
@@ -104,14 +98,10 @@ pub struct ReplicationWorkerConfig {
     /// The address keywords of stores to be skipped during replication.
     pub skip_store_addr_keywords: Vec<String>,
 
-    /// The min/max time span of a WAL target since the last one. Ref:
-    /// WalProgressFetcher.
-    pub min_wal_target_time_span: ReadableDuration,
-    pub max_wal_target_time_span: ReadableDuration,
-    /// Whether to fetch WAL target from backup. Used to work around broken
-    /// backups or bugs.
-    pub fetch_wal_target_from_backup: bool,
+    /// Whether to resolve locks in `kv_scan_lock`.
+    pub enable_resolve_lock: bool,
 
+    pub wal: WalConfig,
     pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
 }
@@ -125,16 +115,13 @@ impl Default for ReplicationWorkerConfig {
             pd_sts_name: "".to_string(),
             cdc_sts_name: "".to_string(),
             namespace: "".to_string(),
-            tolerate_store_err: false,
-            update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             incr_scan_concurrency_limit: 1024,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::minutes(10),
             skip_store_addr_keywords: vec![],
-            min_wal_target_time_span: ReadableDuration::minutes(5),
-            max_wal_target_time_span: ReadableDuration::minutes(20),
-            fetch_wal_target_from_backup: true,
+            enable_resolve_lock: false,
+            wal: Default::default(),
             safepoint: Default::default(),
             merged_engine: Default::default(),
         }
@@ -340,6 +327,7 @@ struct ReplicationService {
     memory_quota: MemoryQuota,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
+    enable_resolve_lock: bool,
 }
 
 impl ReplicationService {
@@ -349,6 +337,7 @@ impl ReplicationService {
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
+        enable_resolve_lock: bool,
     ) -> Result<Self> {
         const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
 
@@ -378,6 +367,7 @@ impl ReplicationService {
             memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
             runtime,
             txn_client: Arc::new(txn_client),
+            enable_resolve_lock,
         })
     }
 
@@ -833,6 +823,17 @@ impl Tikv for ReplicationService {
     ) {
         let tag = ShardTag::from_pb_ctx(req.get_context());
         info!("{} kv_scan_lock", tag; "req" => ?req);
+        if !self.enable_resolve_lock {
+            let fut = async move {
+                sink.success(ScanLockResponse::default())
+                    .await
+                    .unwrap_or_else(|e| {
+                        error!("{} kv_scan_lock failed", tag; "error" => ?e);
+                    });
+            };
+            ctx.spawn(fut);
+            return;
+        }
         let task = Self::kv_scan_lock_impl(
             self.runtime.clone(),
             self.kv.clone(),

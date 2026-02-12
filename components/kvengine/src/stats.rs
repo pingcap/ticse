@@ -87,6 +87,8 @@ pub struct ColumnarStatusResp {
     pub ready: u64,
     // Vector index ready region count.
     pub vector_index_ready: u64,
+    // FTS index ready region count (tracked index).
+    pub fts_index_ready: u64,
     // Total region count.
     pub total: u64,
 }
@@ -245,12 +247,13 @@ impl super::Engine {
         &self,
         keyspace_id: u32,
         table_id: i64,
-        index_id: Option<i64>, /* used for vector index, to be removed (use
+        index_id: Option<i64>, /* used for vector index and fts index, to be removed (use
                                 * collect_columnar_index_stats instead) */
         shard_ids: Vec<u64>,
     ) -> ColumnarStatusResp {
         let mut ready = 0;
         let mut vector_index_ready = 0;
+        let mut fts_index_ready = 0;
         let mut total = 0;
         let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut table_lower_key = prefix.clone();
@@ -271,6 +274,9 @@ impl super::Engine {
                         if shard.vector_index_ready(table_id, index_id) {
                             vector_index_ready += 1;
                         }
+                        if shard.fts_index_ready(table_id, index_id) {
+                            fts_index_ready += 1;
+                        }
                     }
                     total += 1;
                 }
@@ -279,6 +285,7 @@ impl super::Engine {
         ColumnarStatusResp {
             ready,
             vector_index_ready,
+            fts_index_ready,
             total,
         }
     }
@@ -778,7 +785,7 @@ impl super::Shard {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
                     max_ts = max_ts_by_cf(max_ts, cf, cf_tbl.max_ts);
                     if cf == WRITE_CF {
-                        cf_tbl.expire_cache(0);
+                        cf_tbl.expire_cache(0, self.opt.file_ttl);
                     }
 
                     if shard_bound.contains_bound(cf_tbl.data_bound()) {
@@ -820,7 +827,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
-                    t.expire_cache(l.level);
+                    t.expire_cache(l.level, self.opt.file_ttl);
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();

@@ -501,8 +501,11 @@ pub struct InPlaceCompactionCtx {
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
     columnar_table_ids: Vec<i64>,
+    #[serde(default)]
     fts_tasks: Vec<FtsInplaceTask>,
+    #[serde(default)]
     fts_packed_build_opts: PackedFileBuilderOptions,
+    #[serde(default)]
     fts_dedicated_build_opts: DedicatedFileBuilderOptions,
     spec: InPlaceCompaction,
 }
@@ -779,6 +782,13 @@ pub struct FtsCompactL2Update {
     l2_file_ids: Vec<u64>,
     /// Build options snapshot (includes L2 merge knobs).
     build_options: FtsBuildOptions,
+    /// Whether to drop MVCC tombstones below `safe_ts`.
+    ///
+    /// This is only safe when the merge input covers all L2 files of the
+    /// logical partition; otherwise a dropped tombstone can resurrect older
+    /// live versions still present in remaining L2 files.
+    #[serde(default)]
+    drop_delete_below_safe_ts: bool,
 }
 
 /// Request payload for removing obsolete L1/L2 files that no longer correspond
@@ -805,6 +815,25 @@ pub enum CompactionType {
     FtsCompactL0(FtsCompactL0Update),
     FtsCompactL2(FtsCompactL2Update),
     FtsCleanup(FtsCleanupUpdate),
+}
+
+/// A safe wrapper to allocate file ids and assign the allocated ids
+/// to the given request.
+macro_rules! try_set_alloc_ids_for_request {
+    ($req:expr, $allocator:expr, $cur_num_files:expr, $num_files_at_most:expr) => {
+        match $allocator
+            .alloc_id_async($num_files_at_most * 2 + 16 + $cur_num_files)
+            .await
+        {
+            Err(e) => {
+                // Failed to allocate ids for new files, return errors directly.
+                return Some(Err(e));
+            }
+            Ok(ids) => {
+                $req.file_ids = ids;
+            }
+        }
+    };
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -885,7 +914,10 @@ impl Engine {
     pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
-            info!("Shard {} is not ready for compaction", tag);
+            info!("Shard {} is not ready for compaction", tag;
+                "active" => shard.is_active(),
+                "initial_flushed" => shard.get_initial_flushed(),
+            );
             return None;
         }
         store_bool(&shard.compacting, true);
@@ -1014,6 +1046,9 @@ impl Engine {
             Some(CompactionPriority::FtsCompactL2 { lp_key, file_ids }) => {
                 self.trigger_fts_l2_compact(&shard, lp_key, file_ids).await
             }
+            Some(CompactionPriority::FtsFullCompactL2 { lp_key, .. }) => {
+                self.trigger_fts_l2_full_compact(&shard, lp_key).await
+            }
             Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
                 self.trigger_fts_add_index(&shard, new_indexes).await
             }
@@ -1033,20 +1068,6 @@ impl Engine {
                 None
             }
         }
-    }
-
-    pub(crate) async fn set_alloc_ids_for_request(
-        &self,
-        req: &mut CompactionRequest,
-        cur_num_files: usize,
-        num_files_at_most: usize,
-    ) {
-        let ids = self
-            .id_allocator
-            .alloc_id_async(num_files_at_most * 2 + 16 + cur_num_files)
-            .await
-            .unwrap();
-        req.file_ids = ids;
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
@@ -1216,8 +1237,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1316,8 +1336,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -1435,8 +1454,7 @@ impl Engine {
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
-                .await
-                .unwrap();
+                .await?;
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
@@ -1529,11 +1547,7 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
-            req.file_ids = self
-                .id_allocator
-                .alloc_id_async(over_bounds.len())
-                .await
-                .unwrap();
+            req.file_ids = self.id_allocator.alloc_id_async(over_bounds.len()).await?;
             let mut columnar_table_ids = meta.columnar_table_ids.clone();
             columnar_table_ids.sort();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
@@ -1790,12 +1804,12 @@ impl Engine {
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
             });
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l0_compaction = L0Compaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: l0_tbls,
@@ -2013,12 +2027,12 @@ impl Engine {
         let mut req = self.new_compact_request_with_shard(shard);
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             upper_level_table_ids.len() + lower_level_table_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
@@ -2107,12 +2121,12 @@ impl Engine {
                 bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
                 sst_config.max_table_size,
             );
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = MajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -2206,8 +2220,7 @@ impl Engine {
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
-            .await;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_l0s, num_l0s);
         info!(
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
@@ -2572,6 +2585,7 @@ impl Engine {
             lp_key,
             l2_file_ids: file_ids.clone(),
             build_options: self.opts.fts_build_options,
+            drop_delete_below_safe_ts: false,
         };
 
         let mut req = self.new_compact_request_with_shard(shard);
@@ -2586,6 +2600,106 @@ impl Engine {
         );
 
         Some(self.comp_client.compact(req).await)
+    }
+
+    pub(crate) async fn trigger_fts_l2_full_compact(
+        &self,
+        shard: &Shard,
+        lp_key: Vec<u8>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+
+        let (file_ids, total_size) = {
+            let shard_data = shard.get_data();
+            let files = shard_data.fts_levels.l2().get(&lp_key)?;
+            if files.is_empty() {
+                return None;
+            }
+
+            // Best-effort guard: avoid compacting stale/untracked indexes.
+            let (table_id, index_id) = (
+                files[0].props().get_table_id(),
+                files[0].props().get_index_id(),
+            );
+            if !shard_data.fts_levels.has_tracked_index(table_id, index_id) {
+                return None;
+            }
+
+            let file_ids = files.iter().map(|f| f.id()).collect::<Vec<u64>>();
+            let total_size = files.iter().map(|f| f.file().size()).sum::<u64>();
+            (file_ids, total_size)
+        };
+
+        if file_ids.is_empty() {
+            return None;
+        }
+
+        let plan = FtsCompactL2Update {
+            lp_key: lp_key.clone(),
+            l2_file_ids: file_ids.clone(),
+            build_options: self.opts.fts_build_options,
+            drop_delete_below_safe_ts: true,
+        };
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::FtsCompactL2(plan.clone());
+
+        info!(
+            "{} trigger FTS L2 full compact", tag;
+            "lp_key" => ?hexhex::hex(&lp_key),
+            "file_ids" => ?file_ids,
+            "total_size" => total_size,
+        );
+
+        let res = self.comp_client.compact(req).await;
+        match res {
+            Ok(cs) => {
+                if !self.verify_fts_l2_full_compact_inputs(shard, &lp_key, &file_ids) {
+                    self.cleanup_discarded_fts_l2_full_compact(shard, &cs).await;
+                    warn!(
+                        "{} discard stale FTS L2 full compact result", tag;
+                        "lp_key" => ?hexhex::hex(&lp_key),
+                        "file_ids" => ?file_ids,
+                    );
+                    return None;
+                }
+                Some(Ok(cs))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn verify_fts_l2_full_compact_inputs(
+        &self,
+        shard: &Shard,
+        lp_key: &[u8],
+        input_ids: &[u64],
+    ) -> bool {
+        let data = shard.get_data();
+        let Some(files) = data.fts_levels.l2().get(lp_key) else {
+            return false;
+        };
+        let mut current_ids = files.iter().map(|f| f.id()).collect::<Vec<u64>>();
+        current_ids.sort_unstable();
+
+        let mut expected = input_ids.to_vec();
+        expected.sort_unstable();
+        current_ids == expected
+    }
+
+    async fn cleanup_discarded_fts_l2_full_compact(&self, shard: &Shard, cs: &pb::ChangeSet) {
+        let update = cs.get_fts_update();
+        if update.get_l2_add_files().is_empty() {
+            return;
+        }
+
+        let dfs_opts = dfs::Options::default()
+            .with_shard(shard.id, shard.ver)
+            .with_type(FileType::FtsDedicatedFile);
+        for f in update.get_l2_add_files() {
+            self.fs.remove(f.get_id(), None, dfs_opts).await;
+        }
     }
 
     pub(crate) async fn trigger_fts_cleanup(
@@ -2757,12 +2871,12 @@ impl Engine {
             .iter()
             .map(|(_, files)| files.len())
             .sum::<usize>();
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -2828,12 +2942,17 @@ impl Engine {
             .min_by_key(|v| v.snap_version())
             .map(|v| v.snap_version())
             .unwrap_or(SnapVersion::zero());
+        let fts_snap_version = data.fts_levels.l0_snap_version;
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
                     if vec_index_version > SnapVersion::zero() && vec_index_version < version {
+                        continue;
+                    }
+                    // Keep the columnar file if has not converted to FTS index.
+                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -2864,8 +2983,7 @@ impl Engine {
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_col_files, num_col_files)
-            .await;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_col_files, num_col_files);
         info!(
             "{} start columnar major compact from col, num_ids: {}, input_size: {}",
             shard.tag(),
@@ -2896,30 +3014,56 @@ impl Engine {
             );
             return None;
         };
+
+        // FTS incremental indexing only consumes columnar L0 files. If we compact away
+        // columnar L0s that are not covered by the current FTS watermark (or
+        // explicitly pending after merge), those changes can become invisible
+        // to both:
+        // - the incremental indexer (which only scans L0); and
+        // - the read fallback path (which uses L0 when the index is not ready).
+        //
+        // Therefore, keep such L0s at level 0 until they are considered tracked by FTS.
+        let should_respect_fts =
+            shard.opt.build_fts_index() && !data.fts_levels.tracked_indexes_ref().is_empty();
+
         let mut req = self.new_compact_request_with_shard(shard);
         let mut total_size = 0;
-        let mut smallest = l0_tbls[0].get_smallest();
-        let mut biggest = l0_tbls[0].get_biggest();
         let mut l0_tbl_ids = Vec::with_capacity(l0_tbls.len());
         let mut snap_version = SnapVersion::zero();
+
         for col in l0_tbls {
-            if smallest > col.get_smallest() {
-                smallest = col.get_smallest();
+            let col_snap_version = col.get_snap_version().unwrap_or_default();
+
+            if should_respect_fts
+                && !data
+                    .fts_levels
+                    .is_columnar_l0_tracked(col.id(), col_snap_version)
+            {
+                continue;
             }
-            if biggest < col.get_biggest() {
-                biggest = col.get_biggest();
-            }
-            let col_snap_version = col.get_snap_version().unwrap();
+
             snap_version = snap_version.max(col_snap_version);
             l0_tbl_ids.push((0, col.get_file().id()));
             total_size += col.get_file().size();
         }
 
+        if l0_tbl_ids.is_empty() {
+            info!(
+                "{} no eligible columnar L0 tables, skip trigger_columnar_l0_compaction",
+                tag
+            );
+            return None;
+        }
+
         let schema_file_id = schema_file.get_file_id();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
-            .await;
+        try_set_alloc_ids_for_request!(
+            &mut req,
+            self.id_allocator,
+            l0_tbl_ids.len(),
+            estimated_num_files
+        );
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let col_compaction = ColumnarCompaction {
@@ -3004,12 +3148,12 @@ impl Engine {
 
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(
+        try_set_alloc_ids_for_request!(
             &mut req,
+            self.id_allocator,
             l1_tbl_ids.len() + l2_tbl_ids.len(),
-            estimated_num_files,
-        )
-        .await;
+            estimated_num_files
+        );
         let schema_file_id = schema_file.get_file_id();
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
@@ -3203,6 +3347,12 @@ pub(crate) enum CompactionPriority {
         lp_key: Vec<u8>,
         file_ids: Vec<u64>,
     },
+    /// Full-L2 compaction of a single logical partition, used to reclaim
+    /// tombstones below `safe_ts`.
+    FtsFullCompactL2 {
+        score: f64,
+        lp_key: Vec<u8>,
+    },
     FtsCleanup {
         l1_file_ids: Vec<u64>,
         l2_file_ids: Vec<u64>,
@@ -3231,6 +3381,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => 2.3,
             CompactionPriority::FtsCompactL0 => 1.9,
             CompactionPriority::FtsCompactL2 { .. } => 1.8,
+            CompactionPriority::FtsFullCompactL2 { score, .. } => *score,
             CompactionPriority::FtsCleanup { .. } => 1.7,
         }
     }
@@ -3256,6 +3407,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => 0,
             CompactionPriority::FtsCompactL0 => 0,
             CompactionPriority::FtsCompactL2 { .. } => 0,
+            CompactionPriority::FtsFullCompactL2 { .. } => 0,
             CompactionPriority::FtsCleanup { .. } => 0,
         }
     }
@@ -3281,6 +3433,7 @@ impl CompactionPriority {
             CompactionPriority::FtsDropIndex { .. } => -1,
             CompactionPriority::FtsCompactL0 => -1,
             CompactionPriority::FtsCompactL2 { .. } => -1,
+            CompactionPriority::FtsFullCompactL2 { .. } => -1,
             CompactionPriority::FtsCleanup { .. } => -1,
         }
     }
@@ -3555,6 +3708,12 @@ impl LocalIdAllocator {
         self.file_ids.pop().unwrap_or_else(|| {
             panic!("compaction runs out of file ids");
         })
+    }
+}
+
+impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
+    async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
+        Ok(self.alloc_id().await)
     }
 }
 
@@ -4854,7 +5013,7 @@ async fn compact_for_cf(
     cf: usize,
     target_lvl: u32,
     sst_config: &TableBuilderOptions,
-    bt_config: &Option<BlobTableBuildOptions>,
+    bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
@@ -4884,7 +5043,8 @@ async fn compact_for_cf(
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
-    let mut blob_table_builder = if let Some(config) = bt_config {
+    let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
+    let mut blob_table_builder = if let Some(config) = effective_bt_config {
         cur_blob_table_id = id_allocator.alloc_id().await;
         Some((
             config,
@@ -5185,7 +5345,7 @@ async fn l0_compact(
             cf,
             1,
             &l0_compaction.sst_config,
-            &l0_compaction.bt_config,
+            l0_compaction.bt_config,
             //&None,
             true,
             &HashMap::new(),
@@ -5240,7 +5400,7 @@ async fn l1_plus_compact(
         l1_plus_compaction.cf as usize,
         l1_plus_compaction.level as u32 + 1,
         &l1_plus_compaction.sst_config,
-        &None,
+        None,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
@@ -5334,7 +5494,7 @@ async fn major_compact(
             cf,
             CF_LEVELS[cf] as u32,
             &major_compaction.sst_config,
-            &major_compaction.bt_config,
+            major_compaction.bt_config,
             false,
             &blob_tables,
             id_allocator,
@@ -6692,12 +6852,14 @@ async fn fts_l0_compact(
         pack_opt: PackedFileBuilderOptions::default(),
         ded_opt: DedicatedFileBuilderOptions::default(),
     };
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merge_outputs = merge_fts_l0_l1(
         packed_files.as_slice(),
         merge_opt,
         ctx.req.safe_ts,
         &existing_l2_lp_keys,
         &tracked_indexes,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge FTS packed files: {}", e) })?;
@@ -6745,9 +6907,6 @@ async fn fts_l2_compact(
         return Ok(ret);
     }
 
-    ret.mut_l2_remove_files()
-        .extend_from_slice(&req.l2_file_ids);
-
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsDedicatedFile);
@@ -6767,17 +6926,23 @@ async fn fts_l2_compact(
         dedicated_files.push(dedicated);
     }
 
-    if dedicated_files.len() < 2 {
+    if !req.drop_delete_below_safe_ts && dedicated_files.len() < 2 {
         return Ok(ret);
     }
 
+    let mut snap_version_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), Vec::new());
     let merged = merge_fts_l2_files(
         dedicated_files.as_slice(),
         ctx.req.safe_ts,
         DedicatedFileBuilderOptions::default(),
+        req.drop_delete_below_safe_ts,
+        &mut snap_version_allocator,
     )
     .await
     .map_err(|e| -> Error { box_err!("Failed to merge dedicated files: {}", e) })?;
+
+    ret.mut_l2_remove_files()
+        .extend_from_slice(&req.l2_file_ids);
 
     let Some(output) = merged else {
         return Ok(ret);
@@ -7377,5 +7542,43 @@ mod tests {
                 "target_level": 0
             }} }} }}"#
         );
+    }
+
+    #[test]
+    fn test_inplace_compaction_ctx_fts_fields_serde_backward_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let inplace_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("InPlaceWithColumnar"))
+            .and_then(|v| v.as_object_mut())
+            .expect("InPlaceWithColumnar JSON object");
+
+        // Simulate an older request payload by dropping newly-added fields.
+        assert!(inplace_obj.contains_key("fts_tasks"));
+        assert!(inplace_obj.contains_key("fts_packed_build_opts"));
+        assert!(inplace_obj.contains_key("fts_dedicated_build_opts"));
+        inplace_obj.remove("fts_tasks");
+        inplace_obj.remove("fts_packed_build_opts");
+        inplace_obj.remove("fts_dedicated_build_opts");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::InPlaceWithColumnar(ctx) => {
+                assert!(ctx.fts_tasks.is_empty());
+                assert_eq!(
+                    ctx.fts_packed_build_opts,
+                    PackedFileBuilderOptions::default()
+                );
+                assert_eq!(
+                    ctx.fts_dedicated_build_opts,
+                    DedicatedFileBuilderOptions::default()
+                );
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
     }
 }

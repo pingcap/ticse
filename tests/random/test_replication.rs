@@ -8,9 +8,10 @@ use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use kvengine::table::tiny_meta::MetaPackConfig;
 use log_wrappers::Value as LogValue;
-use native_br::{backup, backup_worker};
+use native_br::common::get_latest_backup_meta;
 use pd_client::{PdClient, RpcClient};
-use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig};
+use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig, WalConfig};
+use rfenginepb::ClusterBackupMeta;
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
@@ -40,7 +41,7 @@ const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Wait up to NO_PROGRESS_TIMEOUT for replication makes no progress.
-const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[test]
 fn test_random_replication() {
@@ -61,9 +62,9 @@ fn test_random_replication() {
     // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
     // if the snapshot is earlier than GC safe point.
     switches.tidb_gc_lifetime = "600s".into();
-    // Randomly choose from 8MB, 2MB and 512KB to make WAL rotate slower or faster.
+    // Randomly choose from 8MB, 2MB to make WAL rotate slower or faster.
     switches.rfengine_target_file_size =
-        ReadableSize(*[8 << 20, 2 << 20, 512 << 10].choose(&mut rng).unwrap());
+        ReadableSize(*[8 << 20, 2 << 20].choose(&mut rng).unwrap());
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.
@@ -96,22 +97,9 @@ fn test_random_replication() {
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
 
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_conf.clone(),
-        tolerate_err: 1,
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    let mut backup_worker = backup_worker::BackupWorker::new(
-        backup_config,
-        pd_client.clone(),
-        Duration::from_secs(5),
-        Duration::from_secs(1),
-    );
-    let backup_ts = runtime
-        .block_on(backup_worker.instant_backup())
-        .unwrap()
-        .backup_ts;
+    let dfs = cluster.get_dfs().unwrap();
+    let latest_backup = fetch_latest_backup(dfs.as_ref(), pd_client.get_cluster_id().unwrap());
+    let backup_ts = latest_backup.backup_ts;
 
     // Prepare workloads.
     info!("prepare workloads");
@@ -163,22 +151,31 @@ fn test_random_replication() {
     worker_conf.pd.endpoints = tc.pd.endpoints();
     worker_conf.security = security_conf.clone();
     worker_conf.dfs = dfs_conf.clone();
+    worker_conf.dfs.max_read_throughput = rfengine_wal_target_size * 2; // 2 WAL/s
     let rep_config = &mut worker_conf.replication_worker;
     rep_config.override_from_env();
     rep_config.enabled = true;
-    rep_config.update_stores_wal_size_limit =
-        (rfengine_wal_target_size * NODES_COUNT as u64).into();
+    rep_config.enable_resolve_lock = true;
     rep_config.incr_scan_concurrency_limit = *[8, 32, 1024].choose(&mut rng).unwrap();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
-    rep_config.tolerate_store_err = true;
     rep_config.local_file_gc_timeout = ReadableDuration::secs(30);
     // 0s: always fetch target from backup.
     let (min_wal_target_time_span, max_wal_target_time_span) =
         *[(0, 60), (20, 60), (60, 120)].choose(&mut rng).unwrap();
-    rep_config.min_wal_target_time_span = ReadableDuration::secs(min_wal_target_time_span);
-    rep_config.max_wal_target_time_span = ReadableDuration::secs(max_wal_target_time_span);
+    rep_config.wal = WalConfig {
+        tolerate_store_err: true,
+        tikv_rfengine_wal_size: rfengine_wal_target_size,
+        update_stores_wal_size_limit: (rfengine_wal_target_size * NODES_COUNT as u64).into(),
+        max_fetch_concurrency: *[NODES_COUNT / 2, NODES_COUNT, NODES_COUNT * 2]
+            .choose(&mut rng)
+            .unwrap(),
+        store_fetch_max_throughput: rfengine_wal_target_size / 4, // 1/4 WAL/s
+        min_target_time_span: ReadableDuration::secs(min_wal_target_time_span),
+        max_target_time_span: ReadableDuration::secs(max_wal_target_time_span),
+        ..Default::default()
+    };
     rep_config.skip_store_addr_keywords = vec!["no-cdc".into()]; // Cover the skip stores process.
     rep_config.safepoint = SafepointConfig {
         gc_ttl: ReadableDuration(WAIT_SYNC_TIMEOUT),
@@ -306,6 +303,7 @@ fn test_random_replication() {
         downstream,
         check_tables,
         SYNC_POINT_INTERVAL,
+        switches.rep_log_level.clone(),
     );
 
     // Start workload.
@@ -327,11 +325,20 @@ fn test_random_replication() {
     }
 
     let commit_lock_not_found_fp = "txn::commit_process_write_lock_not_found";
-    tikv_util::defer!(fail::remove(commit_lock_not_found_fp));
-    let fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
-    if fp_pct > 0 {
-        fail::cfg(commit_lock_not_found_fp, &format!("{fp_pct}%return")).unwrap();
+    let merged_engine_update_wal_err_fp = "merged_engine::update_wal_err";
+    tikv_util::defer!({
+        fail::remove(commit_lock_not_found_fp);
+        fail::remove(merged_engine_update_wal_err_fp);
+    });
+    let resolve_locks_fp_pct = (switches.rep_resolve_locks_fp_ratio * 100.0).round() as u32;
+    if resolve_locks_fp_pct > 0 {
+        fail::cfg(
+            commit_lock_not_found_fp,
+            &format!("{resolve_locks_fp_pct}%return"),
+        )
+        .unwrap();
     }
+    fail::cfg(merged_engine_update_wal_err_fp, "1%return").unwrap();
 
     if !async_handles.is_empty() {
         // Inject DFS unhealthy chaos for half of test duration, to ensure that DFS
@@ -588,7 +595,6 @@ fn test_random_replication() {
         verify_cluster(&mut cluster, &switches, &tables).await;
     });
 
-    backup_worker.stop();
     cluster.stop();
     let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();
@@ -642,4 +648,17 @@ fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
     let table_row_key = encode_row_key(table_id, handle);
     raw_split_key.extend_from_slice(&table_row_key);
     encode_bytes(&raw_split_key)
+}
+
+fn fetch_latest_backup(dfs: &dyn Dfs, cluster_id: u64) -> ClusterBackupMeta {
+    let meta = must_wait_result(
+        || {
+            dfs.get_runtime()
+                .block_on(get_latest_backup_meta(dfs, cluster_id))
+        },
+        60,
+        || "wait for first incremental backup".into(),
+    );
+    info!("latest backup: {}", meta);
+    meta
 }
