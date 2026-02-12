@@ -785,7 +785,7 @@ impl super::Shard {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
                     max_ts = max_ts_by_cf(max_ts, cf, cf_tbl.max_ts);
                     if cf == WRITE_CF {
-                        cf_tbl.expire_cache(0);
+                        cf_tbl.expire_cache(0, self.opt.file_ttl);
                     }
 
                     if shard_bound.contains_bound(cf_tbl.data_bound()) {
@@ -827,7 +827,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
-                    t.expire_cache(l.level);
+                    t.expire_cache(l.level, self.opt.file_ttl);
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();

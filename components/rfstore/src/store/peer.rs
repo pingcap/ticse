@@ -541,11 +541,18 @@ impl Peer {
         engines: Engines,
         region: &metapb::Region,
         peer: metapb::Peer,
+        read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
         if peer.get_id() == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
-        let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id)?;
+        let ps = PeerStorage::new(
+            engines,
+            region.clone(),
+            peer.get_id(),
+            store_id,
+            read_scheduler,
+        )?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
@@ -1899,7 +1906,10 @@ impl Peer {
         let mut preprocess_ref = PreprocessRef::from_peer(self);
         let mut preprocess_errors = PreprocessErrors::default();
         for entry in &committed_entries {
-            if let Some(err) = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
+            if let PreprocessResult::Rejected {
+                report_err: Some(err),
+                ..
+            } = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
             {
                 preprocess_errors.insert_error(entry.term, entry.index, err);
             }
@@ -1987,46 +1997,87 @@ impl PreprocessErrors {
     }
 }
 
+#[must_use]
+#[derive(Debug)]
+pub enum PreprocessResult {
+    Ok,
+    Rejected {
+        reason: RejectedReason,
+        /// An optional error that should be reported to the original proposal
+        /// callback.
+        ///
+        /// Note: this does NOT necessarily mean applying this entry should
+        /// fail. It is used to preserve existing
+        /// callback/error-reporting semantics for cases that are intentionally
+        /// handled in preprocessing (e.g. some engine-meta validations).
+        report_err: Option<Error>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedReason {
+    Duplicated,
+    EpochNotMatch,
+    PreprocessError,
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
     /// (of kvengine, during restore from snapshot or backup). So it should
     /// be able to properly handle entries before `ShardMeta.seq`.
     ///
-    /// Return whether there is error during preprocessing committed entry which
-    /// should be informed caller by callback.
+    /// Returns the preprocessing result for the committed entry.
+    ///
+    /// The primary use is to let callers distinguish "skipped/rejected" from a
+    /// normal successful preprocessing, without relying on indirect side
+    /// effects like `apply_msgs` length changes.
     pub fn preprocess_committed_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
-    ) -> Option<Error> {
+    ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
-        let mut preprocess_err = None;
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
-            return None;
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            };
         }
         *self.preprocessed_index = entry.index;
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    if let Err(e) = self.preprocess_change_set(ctx, entry, custom_req) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_change_set(ctx, entry, custom_req) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
-                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 }
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
                     warn!("{} preprocess pending admin failed {:?}", self.tag(), err);
-                    return None;
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::EpochNotMatch,
+                        report_err: None,
+                    };
                 }
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
-                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_pending_splits(ctx, entry, &cmd) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 } else if admin.has_prepare_merge() {
                     self.preprocess_prepare_merge(ctx, entry, &cmd);
@@ -2039,7 +2090,7 @@ impl PreprocessRef<'_> {
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
         }
-        preprocess_err
+        PreprocessResult::Ok
     }
 
     pub(crate) fn preprocess_change_set(
@@ -2121,7 +2172,7 @@ impl PreprocessRef<'_> {
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
             }
         }
-        if let Some(kv) = ctx.kv.as_ref() {
+        if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
@@ -2643,9 +2694,17 @@ impl PreprocessRef<'_> {
         }
         let kv = ctx.kv.unwrap();
         let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
+        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
+        (|| {
+            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
+                all_chunks_exist = false;
+            })
+        })();
+        if all_chunks_exist {
             return Ok(());
         }
+
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,

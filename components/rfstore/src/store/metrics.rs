@@ -2,6 +2,21 @@
 
 use lazy_static::lazy_static;
 use prometheus::*;
+use prometheus_static_metric::*;
+
+make_auto_flush_static_metric! {
+    pub label_enum RaftEntryFetchKind {
+        async_fetch,
+        sync_fetch,
+        fallback_fetch,
+        fetch_invalid,
+        fetch_unused,
+    }
+
+    pub struct RaftEntryFetches : LocalIntCounter {
+        "type" => RaftEntryFetchKind,
+    }
+}
 
 lazy_static! {
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
@@ -21,4 +36,27 @@ lazy_static! {
         &["status"]
     )
     .unwrap();
+    pub static ref STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_sync_aux_worker_duration_seconds",
+        "Bucketed histogram of syncing aux workers",
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
+    // Raft entry fetches categorized by kind: async, sync, fallback, invalid, unused
+    pub static ref RAFT_ENTRY_FETCHES_VEC: IntCounterVec = register_int_counter_vec!(
+        "rfstore_raft_entry_fetches_total",
+        "Number of raft entry fetches by type",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
+        auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
+
+    pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "rfstore_raft_entry_fetches_task_duration_seconds",
+            "Bucketed histogram of raft entry fetches task duration.",
+            exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
+        ).unwrap();
 }
