@@ -18,8 +18,8 @@ use kvengine::{IdVer, ShardTag, table::SnapVersion};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
-use resolved_ts::Resolver;
-use tikv_util::{debug, error, info, warn};
+use resolved_ts::{Resolver, TsSource};
+use tikv_util::{debug, error, info, memory::MemoryQuota, warn};
 use txn_types::TimeStamp;
 
 use crate::{Error, error::Result, util::build_request_range};
@@ -389,7 +389,9 @@ impl RegionResolver {
 
     pub fn track_lock(&mut self, start_ts: TimeStamp, key: Vec<u8>) -> Result<()> {
         match self {
-            RegionResolver::Resolver(resolver) => resolver.track_lock(start_ts, key, None),
+            RegionResolver::Resolver(resolver) => {
+                resolver.track_lock(start_ts, key, None)?;
+            }
             RegionResolver::Pending { locks, bytes, .. } => {
                 // TODO: handle OOM.
                 let lock_size = key.len() as u64 + mem::size_of::<TimeStamp>() as u64;
@@ -416,7 +418,9 @@ impl RegionResolver {
 
     pub fn resolve(&mut self, min_ts: TimeStamp) -> Option<TimeStamp> {
         match self {
-            RegionResolver::Resolver(resolver) => Some(resolver.resolve(min_ts)),
+            RegionResolver::Resolver(resolver) => {
+                Some(resolver.resolve(min_ts, TsSource::ReplicationWorker))
+            }
             RegionResolver::Pending { .. } => None,
         }
     }
@@ -435,17 +439,18 @@ impl RegionResolver {
         };
         let locks = mem::take(locks);
 
-        let mut resolver = Resolver::new(region_id);
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let mut resolver = Resolver::new(region_id, memory_quota);
         for (key, ts) in tracked_locks {
             debug!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => ts);
-            resolver.track_lock(ts, key, None);
+            resolver.track_lock(ts, key, None).unwrap();
         }
 
         for lock in locks {
             match lock {
                 PendingLock::Track { key, start_ts } => {
                     debug!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => start_ts);
-                    resolver.track_lock(start_ts, key, None);
+                    resolver.track_lock(start_ts, key, None).unwrap();
                 }
                 PendingLock::Untrack { key } => {
                     debug!("{} to_resolver: untrack lock", region_id; "key" => LogValue::key(&key));

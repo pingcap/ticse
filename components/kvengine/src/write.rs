@@ -52,7 +52,8 @@ impl WriteBatch {
         self.switch_mem_table = false;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
+    #[allow(dead_code)]
     pub(crate) fn new(shard_id: u64) -> Self {
         let mut wb = Self::default();
         wb.shard_id = shard_id;
