@@ -14,9 +14,18 @@
 
 #![feature(box_patterns)]
 #![feature(result_flattening)]
+#![feature(let_chains)]
 
 #[macro_use]
 extern crate tikv_util;
+
+mod advance;
+pub use advance::{LeadershipResolver, resolve_by_raft};
+mod cmd;
+pub use cmd::{ChangeLog, ChangeRow};
+mod endpoint;
+pub use endpoint::{Endpoint, Task};
+mod scanner;
 
 mod resolver;
 pub use resolver::*;
