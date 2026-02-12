@@ -7,4 +7,4 @@
 pub mod apply;
 pub mod metrics;
 
-pub use self::apply::ChangeObserver;
+pub use self::apply::{ChangeObserver, ObserverType};
