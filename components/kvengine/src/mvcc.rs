@@ -55,18 +55,17 @@ impl UserMeta {
 
 /// Encode EXTRA_CF key using the selected write-path encoding.
 ///
-/// - With feature `new_extra_cf_encoding`: TiKV-style descending timestamp
-///   suffix.
-/// - Without it: legacy `reverse_bits` suffix.
-#[cfg(feature = "new_extra_cf_encoding")]
+/// - Default (no feature): TiKV-style descending timestamp suffix.
+/// - With feature `old_extra_cf_encoding`: legacy `reverse_bits` suffix.
+#[cfg(not(feature = "old_extra_cf_encoding"))]
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
     encode_extra_txn_status_key_desc(key, start_ts)
 }
 
 /// Encode EXTRA_CF key using the selected write-path encoding.
 ///
-/// See the `new_extra_cf_encoding` feature for details.
-#[cfg(not(feature = "new_extra_cf_encoding"))]
+/// See the `old_extra_cf_encoding` feature for details.
+#[cfg(feature = "old_extra_cf_encoding")]
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
     encode_extra_txn_status_key_revbits(key, start_ts)
 }
@@ -79,11 +78,6 @@ pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
     buf.extend_from_slice(key);
     buf.put_u64(start_ts.reverse_bits());
     buf.freeze()
-}
-
-/// Backward-compatible alias kept for existing callers.
-pub fn encode_extra_txn_status_key_new(key: &[u8], start_ts: u64) -> Bytes {
-    encode_extra_txn_status_key_desc(key, start_ts)
 }
 
 /// Encode EXTRA_CF key using TiKV-style descending timestamp encoding.

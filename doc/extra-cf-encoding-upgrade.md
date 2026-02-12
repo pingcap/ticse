@@ -6,28 +6,29 @@ This repository supports **two EXTRA_CF key encodings** for transaction status r
 - **New**: `raw_key + BigEndian(!start_ts)` (TiKV-style `encode_u64_desc`)
 
 Reads are **backward-compatible** (they try both encodings). Writes are controlled by the
-Cargo feature `new_extra_cf_encoding`.
+Cargo feature `old_extra_cf_encoding` (legacy writer). The default build writes the new
+encoding.
 
 ## Recommended Upgrade Strategy
 
 Use a two-phase rollout to avoid missing `EXTRA_CF` records during upgrade.
 
 1. **Phase 1 (transitional binary: read-both, write-legacy)**
-   - Build and deploy binaries **without** `new_extra_cf_encoding`.
+   - Build and deploy binaries **with** `old_extra_cf_encoding`.
    - This ensures all nodes can read historical data while continuing to write the legacy format.
 
 2. **Phase 2 (new writer: read-both, write-new)**
-   - After all nodes are upgraded to Phase 1, rebuild and deploy binaries **with**
-     `new_extra_cf_encoding`.
+   - After all nodes are upgraded to Phase 1, rebuild and deploy binaries **without**
+     `old_extra_cf_encoding` (the default).
    - New writes will use the new encoding, while reads remain compatible with old data.
 
 ## Build Examples
 
 - Legacy writer:
-  - `cargo build -p tikv-server`
+  - `cargo build -p tikv-server --features old_extra_cf_encoding`
 
 - New writer:
-  - `cargo build -p tikv-server --features new_extra_cf_encoding`
+  - `cargo build -p tikv-server`
 
 ## Notes
 

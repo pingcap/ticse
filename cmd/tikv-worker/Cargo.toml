@@ -6,8 +6,8 @@ edition = "2018"
 [features]
 default = []
 
-# Switch EXTRA_CF write-key encoding to TiKV-style `encode_u64_desc`.
-new_extra_cf_encoding = ["tikv/new_extra_cf_encoding"]
+# Use legacy EXTRA_CF write-key encoding (`reverse_bits`).
+old_extra_cf_encoding = ["tikv/old_extra_cf_encoding"]
 
 [dependencies]
 chrono = "0.4"
