@@ -70,7 +70,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     command_process_read, command_process_write,
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolError, ReadPoolHandle},
     server::lock_manager::waiter_manager,
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
@@ -98,7 +98,7 @@ use crate::{
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
-            sched_pool::{tls_collect_query, tls_collect_scan_details},
+            sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
             txn_status_cache::TxnStatusCache,
         },
         types::StorageCallback,
@@ -126,6 +126,24 @@ const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
 pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
 
 type SVec<T> = SmallVec<[T; 4]>;
+
+#[derive(Clone)]
+pub enum SchedulerPool {
+    Merged(ReadPoolHandle),
+    Separated(SchedPool),
+}
+
+impl SchedulerPool {
+    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match self {
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+        }
+    }
+}
 
 /// Task is a running command.
 pub(super) struct Task {
@@ -294,7 +312,7 @@ struct SchedulerInner<L: LockManager> {
     sched_pending_write_threshold_per_keyspace: usize,
 
     // worker pool
-    worker_pool: ReadPoolHandle,
+    worker_pool: SchedulerPool,
 
     // background pool, introduced for deadline check tasks
     background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
@@ -546,7 +564,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
-        read_pool_handle: ReadPoolHandle,
+        scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Self {
         let t = Instant::now_coarse();
@@ -589,7 +607,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
-            worker_pool: read_pool_handle,
+            worker_pool: scheduler_pool,
             background_pool: Arc::new(background_pool.into()),
             lock_mgr,
             concurrency_manager,
@@ -910,7 +928,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     // pub for test
-    pub fn get_sched_pool(&self) -> &ReadPoolHandle {
+    pub fn get_sched_pool(&self) -> &SchedulerPool {
         &self.inner.worker_pool
     }
 
@@ -2277,7 +2295,7 @@ mod tests {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
-                new_read_pool_handle(engine.clone()),
+                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
             ),
             engine,
@@ -2312,7 +2330,7 @@ mod tests {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
-                new_read_pool_handle(engine.clone()),
+                SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
             ),
             engine,
@@ -2495,7 +2513,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
             None,
         );
 
@@ -2603,7 +2621,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
             None,
         );
 
@@ -2669,7 +2687,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
             None,
         );
 
@@ -2739,7 +2757,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
             None,
         );
 
@@ -2939,7 +2957,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             feature_gate.clone(),
-            read_pool,
+            SchedulerPool::Merged(read_pool),
             None,
         );
         // Use sync mode if pipelined_pessimistic_lock is false.
