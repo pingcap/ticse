@@ -1311,13 +1311,13 @@ mod tests {
                 let old_data = old_entries_map.get(peer_id).unwrap();
                 assert_eq!(
                     old_data.raft_logs.first_index(),
-                    engine.get_truncated_index(*new_data_ref.key()).unwrap() + 1,
+                    engine.get_truncated_index(*peer_id).unwrap() + 1,
                     "peer: {}",
-                    *new_data_ref.key(),
+                    *peer_id,
                 );
                 assert_eq!(
                     old_data.raft_logs.last_index(),
-                    engine.get_last_index(*new_data_ref.key()).unwrap(),
+                    engine.get_last_index(*peer_id).unwrap(),
                 );
                 for i in new_data.raft_logs.first_index()..=new_data.raft_logs.last_index() {
                     let entry = new_data.raft_logs.get(i).unwrap();
