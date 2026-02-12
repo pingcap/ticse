@@ -495,6 +495,8 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
         // Set a short file TTL to ensure file reads happen.
         cfg.kvengine.file_ttl = 1;
     });
+    // Wait for preprocess load files
+    thread::sleep(Duration::from_secs(1));
 
     // Verify SST files are re-downloaded
     let sst_count = count_files_with_ext_in_dirs(&local_dirs, "sst");
