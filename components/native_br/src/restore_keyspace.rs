@@ -2020,7 +2020,7 @@ impl BackupCluster {
         // Preprocess
         let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
-            preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+            let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
         }
 
         // Apply to rf_engine
