@@ -48,18 +48,6 @@ pub struct ShowSchemaArgs {
     /// PD endpoints, use `,` to separate multiple PDs (only for --from-tikv).
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// Path of file that contains list of trusted SSL CAs (only for
-    /// --from-tikv).
-    #[clap(long, default_value = "")]
-    pub cacert: PathBuf,
-    /// Path of file that contains X509 certificate in PEM format (only for
-    /// --from-tikv).
-    #[clap(long, default_value = "")]
-    pub cert: PathBuf,
-    /// Path of file that contains X509 key in PEM format (only for
-    /// --from-tikv).
-    #[clap(long, default_value = "")]
-    pub key: PathBuf,
     /// Keyspace id to read schema meta from (only for --from-tikv).
     #[clap(long, default_value_t = 0)]
     pub keyspace_id: u32,
@@ -105,15 +93,6 @@ fn get_show_schema_meta_config_from_args(args: &ShowSchemaArgs) -> ShowSchemaMet
     config.security.override_from_env();
     if !args.pd.is_empty() {
         config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
-    }
-    if args.cacert.exists() {
-        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
-    }
-    if args.cert.exists() {
-        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
-    }
-    if args.key.exists() {
-        config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
     config
 }
