@@ -34,7 +34,7 @@ use kvengine::{
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
-use pb::VectorIndex;
+use pb::{PackedBackup, VectorIndex};
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash};
 use protobuf::Message;
 use raft::eraftpb;
@@ -50,16 +50,17 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
     merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
     sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
+use txn_types::TimeStamp;
 
 use crate::{
     archive::{
         ArchiveReader, StoreMeta, get_cluster_backup_file_and_meta,
-        get_incremental_backup_with_name, get_not_found_files,
+        get_incremental_backup_with_name, get_not_found_files, get_packed_backup_meta,
     },
     common::{
         RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
@@ -74,9 +75,10 @@ use crate::{
     limiter::{SnapshotSize, ThroughputLimiter},
     lock::LockResolver,
     metrics::{
-        NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
+        self, NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
         NATIVE_BR_RESTORED_KV_SIZE,
     },
+    packing::RestorePackEnv,
     restore::RestoreConfig,
     rfengine_cache::RfEngineCache,
     step,
@@ -94,6 +96,9 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
 const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
 
+const PACKED_STORE_ID: u64 = 0;
+const PACKED_PEER_ID: u64 = 0;
+
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
 #[derive(Clone, Debug, Default)]
@@ -103,6 +108,7 @@ pub struct RestoredKeyspace {
     pub ts: u64,
     pub restore_bytes: u64,
     pub tolerated_err: usize,
+    pub resolved_ts: TimeStamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -212,6 +218,38 @@ pub fn restore_keyspace_with_cfg(
     )
 }
 
+pub fn load_norm_backup_meta(
+    dfs: Arc<dyn Dfs>,
+    backup_name: &str,
+) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
+    match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
+        Ok((_, backup_meta)) => Ok((backup_meta, None)),
+        Err(dfs::Error::NoSuchKey(err)) => {
+            warn!(
+                "The cluster backup meta {} is not found: {:?}, try the archive reader",
+                backup_name.to_owned(),
+                err
+            );
+            let Some(backup_file) =
+                get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned())
+            else {
+                // The key cannot be parsed as an periodical backup. Skip it.
+                return Err(Error::DfsError(dfs::Error::NoSuchKey(err)));
+            };
+            let backup_date = backup_file.created_at().date_naive();
+            let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
+            let backup_meta = archive_reader
+                .read_meta_file()
+                .map_err(|_| MetaNotFound(backup_file.id()))?;
+            Ok((backup_meta, Some(archive_reader)))
+        }
+        Err(err) => {
+            error!("get cluster backup meta {} failed: {:?}", backup_name, err);
+            Err(Error::DfsError(err))
+        }
+    }
+}
+
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -255,29 +293,24 @@ pub fn restore_keyspace(
         ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let (cluster_backup, archive_reader) =
-        match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
-            Ok((_, backup_meta)) => (backup_meta, None),
-            Err(dfs::Error::NoSuchKey(err)) => {
-                warn!(
-                    "The cluster backup meta {} is not found: {:?}, try the archive reader",
-                    backup_name.to_owned(),
-                    err
-                );
-                let backup_file =
-                    get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
-                let backup_date = backup_file.created_at().date_naive();
-                let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
-                let backup_meta = archive_reader
-                    .read_meta_file()
-                    .map_err(|_| MetaNotFound(backup_file.id()))?;
-                (backup_meta, Some(archive_reader))
-            }
-            Err(err) => {
-                error!("get cluster backup meta {} failed: {:?}", backup_name, err);
-                return Err(Error::DfsError(err));
-            }
+    if config.restore_packed_backup {
+        let packed = get_packed_backup_meta(dfs.as_ref(), backup_name.to_owned())?;
+        if let Some(tts) = truncate_ts {
+            check_packed_backup_meta_ts(&packed, tts)?;
+        }
+        let mut env = RestorePackEnv {
+            dfs: dfs.clone(),
+            pd_client: pd_client.clone(),
+            target_keyspace: target_keyspace_id,
+            reporter: reporter.clone(),
+            restore_config: config.clone(),
+            data_dir: &working_path,
+            truncate_ts,
         };
+        let restored = env.execute(packed)?;
+        return Ok(restored);
+    }
+    let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), backup_name)?;
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {
@@ -290,8 +323,8 @@ pub fn restore_keyspace(
         cluster_backup.is_lightweight,
         log_wrappers::hex_encode_upper(keyspace_start),
         log_wrappers::hex_encode_upper(keyspace_end),
-        log_wrappers::hex_encode_upper(&target_keyspace_start),
-        log_wrappers::hex_encode_upper(&target_keyspace_end),
+        log_wrappers::hex_encode_upper(target_keyspace_start),
+        log_wrappers::hex_encode_upper(target_keyspace_end),
         cluster_backup.backup_ts,
         cluster_backup.safe_ts,
         truncate_ts,
@@ -344,6 +377,7 @@ pub fn restore_keyspace(
         cluster.get_shard_meta_getter(),
     );
     let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
+    let resolved_ts = resolved_locks.resolved_ts;
     cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
     step!(
         "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?}",
@@ -358,6 +392,21 @@ pub fn restore_keyspace(
     let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
+    let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, reporter, limiter)?;
+    res.resolved_ts = resolved_ts.unwrap_or_else(|| TimeStamp::from(truncate_ts));
+    Ok(res)
+}
+
+/// This should be call after all data are loaded into the KVEngine.
+/// Rfengine won't be involved in this function.
+pub fn prepare_and_restore_cluster(
+    cluster: &mut BackupCluster,
+    config: RestoreConfig,
+    runtime: &Runtime,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+) -> Result<RestoredKeyspace> {
+    let keyspace_tag = cluster.tag.clone();
     reporter.report_step(RestoreStep::TruncateTs);
     let truncate_ts_cnt = runtime.block_on(cluster.truncate_ts())?;
     step!(
@@ -367,7 +416,8 @@ pub fn restore_keyspace(
         cluster.truncate_ts
     );
 
-    // Pre-split & scatter target keyspace regions.
+    let (target_keyspace_start, target_keyspace_end) =
+        ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -383,7 +433,7 @@ pub fn restore_keyspace(
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
         let mut target_regions = match runtime.block_on(get_target_regions(
-            pd_client.as_ref() as &dyn PdClient,
+            cluster.pd_client.as_ref(),
             &target_keyspace_start,
             &target_keyspace_end,
         )) {
@@ -439,7 +489,7 @@ pub fn restore_keyspace(
         let ret = restore_snapshots(
             &keyspace_tag,
             runtime,
-            pd_client.clone(),
+            cluster.pd_client.clone(),
             &reporter,
             snapshots,
             &mut success_ranges,
@@ -466,7 +516,7 @@ pub fn restore_keyspace(
 
     reporter.report_step(RestoreStep::RetainSstFiles);
     let files = cluster.get_all_shard_files(None, None);
-    match retain_sst_files(files, dfs.clone()) {
+    match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
                 "Keyspace {} fail to retain restored sst files in s3, {:?}",
@@ -480,11 +530,12 @@ pub fn restore_keyspace(
     }
 
     let restore_ret = RestoredKeyspace {
-        keyspace_id,
-        target_keyspace_id,
-        ts: truncate_ts,
+        keyspace_id: cluster.keyspace_id,
+        target_keyspace_id: cluster.target_keyspace_id,
+        ts: cluster.truncate_ts,
         restore_bytes,
         tolerated_err: cluster.tolerated_err(),
+        resolved_ts: TimeStamp::zero(),
     };
     Ok(restore_ret)
 }
@@ -495,6 +546,17 @@ fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()
             truncate_ts,
             meta.safe_ts,
             meta.backup_ts,
+        ));
+    }
+    Ok(())
+}
+
+fn check_packed_backup_meta_ts(packed: &PackedBackup, truncate_ts: u64) -> Result<()> {
+    if truncate_ts < packed.safe_ts || truncate_ts > packed.backup_ts {
+        return Err(Error::PitrTsError(
+            truncate_ts,
+            packed.safe_ts,
+            packed.backup_ts,
         ));
     }
     Ok(())
@@ -593,6 +655,24 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
+pub struct BackupClusterOptions {
+    pub cluster_meta: ClusterBackupMeta,
+    pub path: PathBuf,
+    pub pd_client: Arc<dyn PdClient>,
+    pub dfs: Arc<dyn Dfs>,
+    pub restore_conf: RestoreConfig,
+    pub object_cache: Option<ObjectCache>,
+    pub rfengine_cache: Option<RfEngineCache>,
+    pub keyspace_id: u32,
+    pub target_keyspace_id: u32,
+    pub truncate_ts: u64,
+    pub archiving: bool,
+    pub archive_reader: Option<ArchiveReader>,
+    pub load_all_tables: bool, // `true` for "check_table" ONLY.
+    pub override_dfs: Option<Arc<dyn Dfs>>,
+    pub offline_packing: bool,
+}
+
 pub struct BackupCluster {
     tag: String,
     path: PathBuf,
@@ -615,7 +695,7 @@ pub struct BackupCluster {
     kv_engine: Option<kvengine::Engine>,
 
     // region_id -> shard.
-    shards: HashMap<u64, BackupShard>,
+    pub(crate) shards: HashMap<u64, BackupShard>,
     // region_id -> raw_meta, used for kv_engine recover.
     raw_metas: HashMap<u64, pb::ChangeSet>,
     // store_id -> Vec<shard_id>.
@@ -645,6 +725,9 @@ pub struct BackupCluster {
     load_all_tables: bool,
 
     id_allocator: Arc<dyn IdAllocator>,
+
+    /// Override the dfs used by kvengine.
+    override_dfs: Option<Arc<dyn Dfs>>,
     // NOTE: New members need to check if need to clear in reset_keyspace.
 }
 
@@ -707,6 +790,44 @@ impl BackupCluster {
         object_cache: Option<ObjectCache>,
         rfengine_cache: Option<RfEngineCache>,
     ) -> Result<BackupCluster> {
+        Self::new_opt(BackupClusterOptions {
+            cluster_meta: cluster_meta.clone(),
+            path,
+            pd_client,
+            dfs,
+            restore_conf,
+            object_cache,
+            rfengine_cache,
+            keyspace_id,
+            target_keyspace_id,
+            truncate_ts,
+            archiving,
+            archive_reader,
+            load_all_tables,
+            override_dfs: None,
+            offline_packing: false,
+        })
+    }
+
+    pub fn new_opt(options: BackupClusterOptions) -> Result<BackupCluster> {
+        let BackupClusterOptions {
+            cluster_meta,
+            path,
+            pd_client,
+            dfs,
+            restore_conf,
+            object_cache,
+            rfengine_cache,
+            keyspace_id,
+            target_keyspace_id,
+            truncate_ts,
+            archiving,
+            archive_reader,
+            load_all_tables,
+            override_dfs,
+            offline_packing,
+        } = options;
+
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
@@ -745,6 +866,7 @@ impl BackupCluster {
             txn_chunk_ids_in_wal: None,
             load_all_tables,
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -838,6 +960,7 @@ impl BackupCluster {
                     object_cache,
                     rfengine_cache,
                     truncate_ts,
+                    offline_packing,
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -893,6 +1016,126 @@ impl BackupCluster {
         Ok(cluster)
     }
 
+    pub fn of_packed(
+        packed_backup: &PackedBackup,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+    ) -> Result<Self> {
+        let (keyspace_start, keyspace_end) =
+            ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
+        let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
+        let security_conf = restore_conf.security.clone();
+        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let mut cluster = Self {
+            tag: tag.clone(),
+            path,
+            pd_client: pd_client.clone(),
+            dfs,
+            security_conf,
+            master_key,
+            keyspace_id: packed_backup.keyspace_id,
+            target_keyspace_id,
+            keyspace_start,
+            keyspace_end,
+            truncate_ts,
+            archive_reader: None,
+            shards: Default::default(),
+            raw_metas: Default::default(),
+            raft_engines: Default::default(),
+            store_configs: Default::default(),
+            kv_engine: Default::default(),
+            store_shards: Default::default(),
+            shards_store_map: Default::default(),
+            sorted_shards: Default::default(),
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
+            meta_applier: None,
+            meta_sender: None,
+            tolerated_err: 0,
+            txn_chunk_ids_in_wal: None,
+            load_all_tables: false,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs: None,
+        };
+
+        let shards = packed_backup
+            .shards
+            .iter()
+            .map(|s| {
+                (
+                    s.shard_id,
+                    BackupShard {
+                        region_id: s.shard_id,
+                        store_id: PACKED_STORE_ID,
+                        peer_id: PACKED_PEER_ID,
+                        need_flush: false,
+                        meta: ShardMeta::new(PACKED_STORE_ID, s),
+                        raw_meta: Some(s.clone()),
+                        raft_state: RaftState::default(),
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let shard_ids = shards
+            .keys()
+            .copied()
+            .sorted_by_key(|v| shards.get(v).unwrap().lower_bound())
+            .collect::<Vec<_>>();
+        cluster.raw_metas = shards
+            .iter()
+            .map(|(k, v)| (*k, v.raw_meta.clone().unwrap()))
+            .collect();
+        cluster.shards = shards.clone();
+        cluster
+            .store_shards
+            .insert(PACKED_STORE_ID, shard_ids.clone());
+        cluster.sorted_shards = shard_ids;
+        cluster.shards_need_truncate.extend(
+            cluster
+                .shards
+                .iter()
+                .filter(|(_, shard)| shard.meta.max_ts >= cluster.truncate_ts)
+                .map(|(&shard_id, _)| shard_id),
+        );
+
+        #[derive(Clone)]
+        struct NoopRecovery;
+        impl kvengine::RecoverHandler for NoopRecovery {
+            fn recover(
+                &self,
+                _: &kvengine::Engine,
+                _: &Arc<kvengine::Shard>,
+                _: &ShardMeta,
+                _: bool,
+            ) -> kvengine::Result<()> {
+                Ok(())
+            }
+        }
+
+        cluster.setup_kv_engine_with(
+            None,
+            &cluster.generate_store_config(PACKED_STORE_ID),
+            NoopRecovery,
+        )?;
+        // NOTE: should we save the txn_chunks_ids_in_wal to the pack metadata?
+        cluster.txn_chunk_ids_in_wal = Some(vec![]);
+        let mut applied_shards = cluster
+            .meta_applier
+            .as_ref()
+            .unwrap()
+            .take_shards()
+            .unwrap();
+        cluster.shards = mem::take(&mut applied_shards);
+
+        cluster.verify_shards()?;
+        Ok(cluster)
+    }
+
     pub fn tag(&self) -> &str {
         &self.tag
     }
@@ -909,6 +1152,7 @@ impl BackupCluster {
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
+        offline_packing: bool,
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
@@ -935,8 +1179,8 @@ impl BackupCluster {
 
         let rf_engine = TikvServer::init_raft_engine(conf, None)?;
 
-        // When archiving, the dfs should have complete wal chunks.
-        let complete_wal_chunks = archiving;
+        // When archiving or offline packing, the dfs should have complete wal chunks.
+        let complete_wal_chunks = archiving || offline_packing;
         let cache_dir = if restore_conf.lower_memory {
             let dir = Path::new(&conf.storage.data_dir).join("cache");
             box_try!(fs::create_dir_all(&dir));
@@ -984,6 +1228,7 @@ impl BackupCluster {
         object_cache: Option<ObjectCache>,
         rfengine_cache: Option<RfEngineCache>,
         truncate_ts: u64,
+        offline_packing: bool,
     ) -> Result<RfEngine> {
         if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
@@ -1014,6 +1259,7 @@ impl BackupCluster {
             archive_store_meta,
             restore_conf,
             object_cache,
+            offline_packing,
         )
     }
 
@@ -1035,10 +1281,20 @@ impl BackupCluster {
     }
 
     fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
-        let conf = self.store_configs.get(&store_id).unwrap();
+        let conf = self.store_configs.get(&store_id).unwrap().clone();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        self.setup_kv_engine_with(Some(store_id), &conf, recoverer)
+    }
 
+    fn setup_kv_engine_with(
+        &mut self,
+        store_id: Option<u64>,
+        conf: &TikvConfig,
+        recoverer: impl kvengine::RecoverHandler + 'static,
+    ) -> Result<()> {
+        let restoring_packed_backup = store_id.is_none();
+        let store_id = store_id.unwrap_or(PACKED_STORE_ID);
         if self.kv_engine.is_none() {
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -1048,10 +1304,15 @@ impl BackupCluster {
             let store_limiter = Arc::new(StoreLimiter::dummy());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::default());
+            let dfs = if let Some(odfs) = self.override_dfs.as_ref() {
+                odfs.clone()
+            } else {
+                self.dfs.clone()
+            };
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
-                self.dfs.clone(),
+                dfs,
                 io_rate_limiter,
                 store_limiter,
                 &mut meta_iter,
@@ -1128,6 +1389,13 @@ impl BackupCluster {
 
             let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
                 None
+            } else if restoring_packed_backup {
+                // We have to load shards needing to be truncated.
+                // As its `max-ts` is in the footer, or we have no way to know whether a file is
+                // needed to be truncated.
+                let shard_need_truncate = self.shards_need_truncate.clone();
+                let table_filter = move |shard_id, _: &_| shard_need_truncate.contains(&shard_id);
+                Some(Arc::new(table_filter))
             } else {
                 // Load the following tables from DFS:
                 // 1. Tables of shards need truncate, to get the `max_ts`.
@@ -2045,6 +2313,13 @@ impl BackupCluster {
                 idx += 1;
             }
 
+            if aligned_shards_id.len() > 1 {
+                warn!("unaligned backup shard and region.";
+                    "region" => ?target_region,
+                    "aligned_shards_id" => ?aligned_shards_id,
+                );
+            }
+
             aligned_regions.push(AlignedRegion {
                 target_region,
                 backup_shards_id: aligned_shards_id,
@@ -2656,7 +2931,7 @@ impl MetaApplier {
     }
 }
 
-struct MetaIterator {
+pub struct MetaIterator {
     store_id: u64,
     shards: Vec<u64>,
     raw_metas: HashMap<u64, pb::ChangeSet>,
@@ -2698,7 +2973,7 @@ async fn get_target_regions(
 
     let mut regions = vec![];
     let mut next_key = encoded_start_key.clone();
-    while next_key < encoded_end_key {
+    while next_key < encoded_end_key && !next_key.is_empty() {
         let region = pd_client.get_region_async(&next_key).await?;
         next_key = region.get_end_key().to_vec();
         regions.push(region.into());
@@ -2843,10 +3118,18 @@ fn restore_snapshots(
                 disk_full_stores.extend(stores_id);
             }
             Err(e) if is_error_retryable(&e) => {
-                info!("{} request_restore_snapshot error: {:?}, retry", tag, e);
+                let range = (
+                    InnerKey::from_outer_key(&start),
+                    InnerKey::from_outer_end_key(&end),
+                );
+                info!("{} request_restore_snapshot error: {:?}, retry", tag, e; "range" => ?range);
             }
             Err(e) => {
-                error!("{} request_restore_snapshot error: {:?}", tag, e);
+                let range = (
+                    InnerKey::from_outer_key(&start),
+                    InnerKey::from_outer_end_key(&end),
+                );
+                error!("{} request_restore_snapshot error: {:?}", tag, e; "range" => ?range);
                 return Err(e);
             }
         }
@@ -2882,6 +3165,7 @@ async fn request_restore_snapshot(
     let mut last_err = None;
     let mut retry_cnt = 0;
     let start_time = Instant::now();
+    defer! { metrics::NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS.observe(start_time.saturating_elapsed_secs()) }
     'retry: while start_time.saturating_elapsed() < timeout {
         retry_cnt += 1;
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
@@ -2891,6 +3175,9 @@ async fn request_restore_snapshot(
                 warn!("{}:{}: {:?}", cs.shard_id, cs.shard_ver, e);
                 last_err = Some(e);
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["restore_snapshot::pd_region_not_found_or_no_leader"])
+                    .inc();
                 continue 'retry;
             }
         };
@@ -2898,6 +3185,9 @@ async fn request_restore_snapshot(
         let region_ver = region.get_region_epoch().get_version();
         let shard_ver = cs.get_shard_ver();
         if region_ver != shard_ver {
+            metrics::NATIVE_BR_RESTORE_ERROR
+                .with_label_values(&["restore_snapshot::pd_epoch_not_match"])
+                .inc();
             return Err(Error::RegionVerNotMatch {
                 expected: shard_ver,
                 actual: region_ver,
@@ -2958,6 +3248,7 @@ async fn request_restore_snapshot(
         match send_request_to_store(req, &store, &client, timeout / 2).await {
             Ok((_, resp)) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
+                metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
                 debug!("{} request_restore_snapshot succeed", tag);
                 NATIVE_BR_RESTORED_DATA_SIZE.inc_by(estimated_restore_size);
                 NATIVE_BR_RESTORED_KV_SIZE.inc_by(resp.restore_bytes);
@@ -2966,8 +3257,12 @@ async fn request_restore_snapshot(
             Err(Error::HttpPbError(status, mut err)) => {
                 warn!("{} request_restore_snapshot failed: {:?}", tag, err);
                 let sleep_dur = if err.has_disk_full() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::store_disk_full"]);
                     return Err(Error::StoreDiskFull(err.take_disk_full().take_store_id()));
                 } else if err.has_epoch_not_match() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::epoch_not_match"]);
                     return Err(Error::RegionVerNotMatch {
                         expected: shard_ver,
                         actual: err
@@ -2977,8 +3272,13 @@ async fn request_restore_snapshot(
                             .map_or(0, |r| r.get_region_epoch().get_version()),
                     });
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::not_leader"]);
                     Duration::from_millis(50)
                 } else {
+                    metrics::NATIVE_BR_RESTORE_ERROR
+                        .with_label_values(&["restore_snapshot::unknown_http"]);
+                    warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
                 if let Some(limiter) = limiter.as_ref()
@@ -2996,6 +3296,8 @@ async fn request_restore_snapshot(
                     tag, e, region, leader
                 );
                 warn!("{}", err_msg);
+                metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
                 if let Some(limiter) = limiter.as_ref()
                     && estimated_restore_size > 0
