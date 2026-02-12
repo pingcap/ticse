@@ -823,34 +823,6 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
-        let cdc_scheduler = if self.config.cdc.enable {
-            // Create cdc.
-            let cdc_memory_quota =
-                Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-            let cdc_scheduler = cdc_worker.scheduler();
-            let txn_extra_scheduler =
-                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
-            // Register cdc.
-            let cdc_ob = cdc::CdcObserver::new(
-                cdc_scheduler.clone(),
-                cdc_memory_quota.clone(),
-                self.raw_engines.kv.clone(),
-            );
-            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register cdc config manager.
-            cfg_controller.register(
-                tikv::config::Module::Cdc,
-                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-            );
-
-            Some(cdc_scheduler)
-        } else {
-            None
-        };
-
         let check_leader_scheduler = if self.config.cdc.enable {
             let check_leader_runner =
                 CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
@@ -955,8 +927,28 @@ impl TikvServer {
         initial_metric(&self.config.metric);
 
         // Start CDC.
-        if self.config.cdc.enable {
-            let cdc_scheduler = cdc_scheduler.clone().unwrap();
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let cdc_scheduler = if self.config.cdc.enable {
+            // Create cdc.
+            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
             #[allow(unused_mut)]
             let mut cdc_endpoint = cdc::Endpoint::new(
                 self.config.server.cluster_id,
@@ -985,7 +977,11 @@ impl TikvServer {
 
             cdc_worker.start_with_timer(cdc_endpoint);
             self.to_stop.push(cdc_worker);
-        }
+
+            Some(cdc_scheduler)
+        } else {
+            None
+        };
 
         self.servers = Some(Servers {
             cdc_scheduler,
@@ -1065,7 +1061,7 @@ impl TikvServer {
         // register cdc service only when it's enabled.
         if let Some(cdc_scheduler) = &servers.cdc_scheduler {
             let cdc_service = cdc::Service::new(
-                servers.cdc_scheduler.clone(),
+                cdc_scheduler.clone(),
                 servers.cdc_memory_quota.clone(),
                 Arc::new(self.background_worker.clone()),
             );
