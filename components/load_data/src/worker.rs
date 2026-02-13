@@ -1419,6 +1419,7 @@ impl BuildingWorker {
         let mut buf = Vec::with_capacity(batch_size);
         let mut pre_range_prefix = vec![];
         let table_prefix_offset = KEYSPACE_PREFIX_LEN - self.task_ctx.inner_key_off.unwrap();
+        let split_by_table = self.config.building_worker_num == 1;
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
@@ -1428,7 +1429,7 @@ impl BuildingWorker {
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() && !buf.is_empty() {
                 return Ok(buf);
             }
-            let range_prefix = range_split_prefix(key, table_prefix_offset);
+            let range_prefix = range_split_prefix(key, table_prefix_offset, split_by_table);
             if !pre_range_prefix.is_empty() && pre_range_prefix.as_slice() != range_prefix {
                 return Ok(buf);
             }
@@ -1571,7 +1572,8 @@ impl BuildingWorker {
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let start = Instant::now();
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
-        let sst_groups = group_ssts_by_range_prefix(&sst_metas);
+        let split_by_table = self.config.building_worker_num == 1;
+        let sst_groups = group_ssts_by_range_prefix(&sst_metas, split_by_table);
         let mut coarse_split_keys = vec![];
         for sst_group in sst_groups {
             coarse_split_keys.extend(gen_split_keys(
@@ -1861,13 +1863,15 @@ impl BuildingWorker {
     }
 }
 
-fn range_split_prefix(key: &[u8], table_prefix_offset: usize) -> &[u8] {
-    // keep SSTs within the same table/index prefix to align with split boundaries.
+fn range_split_prefix(key: &[u8], table_prefix_offset: usize, split_by_table: bool) -> &[u8] {
     let table_prefix_end = table_prefix_offset + TABLE_PREFIX_KEY_LEN;
     if key.len() <= table_prefix_end + RECORD_PREFIX_SEP.len() {
         return key;
     }
-    if &key[table_prefix_end..table_prefix_end + RECORD_PREFIX_SEP.len()] == RECORD_PREFIX_SEP {
+
+    if &key[table_prefix_end..table_prefix_end + RECORD_PREFIX_SEP.len()] == RECORD_PREFIX_SEP
+        || split_by_table
+    {
         &key[table_prefix_offset..table_prefix_end]
     } else {
         let index_prefix_end = table_prefix_end + INDEX_PREFIX_SEP.len() + ID_LEN;
@@ -2045,15 +2049,15 @@ pub fn build_ingest_files(
     cs
 }
 
-pub fn group_ssts_by_range_prefix(sst_metas: &[SstMeta]) -> Vec<&[SstMeta]> {
+pub fn group_ssts_by_range_prefix(sst_metas: &[SstMeta], split_by_table: bool) -> Vec<&[SstMeta]> {
     let mut groups = vec![];
     if sst_metas.is_empty() {
         return groups;
     }
     let mut start = 0;
-    let mut cur_prefix = range_split_prefix(&sst_metas[0].smallest, 0).to_vec();
+    let mut cur_prefix = range_split_prefix(&sst_metas[0].smallest, 0, split_by_table).to_vec();
     for (i, sst_meta) in sst_metas.iter().enumerate() {
-        let prefix = range_split_prefix(&sst_meta.smallest, 0);
+        let prefix = range_split_prefix(&sst_meta.smallest, 0, split_by_table);
         if prefix != cur_prefix.as_slice() {
             groups.push(&sst_metas[start..i]);
             start = i;
@@ -2324,7 +2328,7 @@ mod tests {
             make_row_sst(1, 3, 4),
             make_index_sst(2, 1, b"a"),
         ];
-        let groups = group_ssts_by_range_prefix(&ssts);
+        let groups = group_ssts_by_range_prefix(&ssts, false);
         assert_eq!(groups.len(), 4);
         assert_eq!(groups[0].len(), 2);
         assert_eq!(groups[1].len(), 1);
@@ -2333,19 +2337,50 @@ mod tests {
     }
 
     #[test]
+    fn test_group_ssts_by_range_prefix_single_worker() {
+        let ssts = [
+            make_index_sst(1, 1, b"a"),
+            make_index_sst(1, 2, b"a"),
+            make_row_sst(1, 1, 2),
+            make_row_sst(1, 3, 4),
+            make_index_sst(2, 1, b"a"),
+        ];
+        let groups = group_ssts_by_range_prefix(&ssts, true);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 4);
+        assert_eq!(groups[1].len(), 1);
+    }
+
+    #[test]
     fn test_range_split_prefix() {
         let table_id = 42;
         let record_key = encode_row_key(table_id, 7);
-        let record_prefix = range_split_prefix(&record_key, 0);
+        let record_prefix = range_split_prefix(&record_key, 0, false);
         assert_eq!(record_prefix, &record_key[..TABLE_PREFIX_KEY_LEN]);
 
         let index_key = encode_index_seek_key(table_id, 3, b"");
         let index_prefix_len = TABLE_PREFIX_KEY_LEN + INDEX_PREFIX_SEP.len() + ID_LEN;
-        let index_prefix = range_split_prefix(&index_key, 0);
+        let index_prefix = range_split_prefix(&index_key, 0, false);
         assert_eq!(index_prefix, &index_key[..index_prefix_len]);
 
         let index_key2 = encode_index_seek_key(table_id, 4, b"");
-        let index_prefix2 = range_split_prefix(&index_key2, 0);
+        let index_prefix2 = range_split_prefix(&index_key2, 0, false);
         assert_ne!(index_prefix, index_prefix2);
+    }
+
+    #[test]
+    fn test_sst_split_prefix_single_worker_ignores_index_id() {
+        let table_id = 42;
+        let index_key = encode_index_seek_key(table_id, 3, b"");
+        let index_key2 = encode_index_seek_key(table_id, 4, b"");
+
+        let multi_worker_prefix = range_split_prefix(&index_key, 0, false);
+        let multi_worker_prefix2 = range_split_prefix(&index_key2, 0, false);
+        assert_ne!(multi_worker_prefix, multi_worker_prefix2);
+
+        let single_worker_prefix = range_split_prefix(&index_key, 0, true);
+        let single_worker_prefix2 = range_split_prefix(&index_key2, 0, true);
+        assert_eq!(single_worker_prefix, single_worker_prefix2);
+        assert_eq!(single_worker_prefix, &index_key[..TABLE_PREFIX_KEY_LEN]);
     }
 }
