@@ -28,6 +28,19 @@ shared-max-replicas = 32
 shared-scale-up-tasks-per-pod = 8
 shared-max-tasks-per-pod = 16
 shared-idle-pod-expire-sec = 600
+
+[worker-scaler.shared-sts-config]
+# Optional dedicated sts config for ldw-shared.
+# If not set, worker-scaler reuses sts-configs profile at data_size=0.
+# request-cpu = 1
+# limit-cpu = 1
+# worker-num = 1
+# storage-size-gb = 20
+# request-memory = 4
+# limit-memory = 4
+# node-group = ""
+# node-selector-key = ""
+# node-selector-value = ""
 ```
 
 - The `run` option runs the Worker-Scaler within a `tikv-worker` process.
@@ -45,6 +58,7 @@ shared-idle-pod-expire-sec = 600
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
 - The `shared-max-tasks-per-pod` is the hard cap for tasks per pod; pods at the cap stop accepting new tasks.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
+- The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted, the scaler falls back to `sts-configs` with `min_data_size_gb=0`.
 
 ## Implementation
 

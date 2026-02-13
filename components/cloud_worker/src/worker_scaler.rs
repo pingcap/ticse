@@ -124,6 +124,7 @@ pub struct WorkerScalerConfig {
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
     pub sts_configs: Vec<StsConfig>,
+    pub shared_sts_config: Option<StsConfig>,
     pub shared_pool_enabled: bool,
     pub shared_pool_name: String,
     pub shared_min_replicas: usize,
@@ -151,6 +152,7 @@ impl Default for WorkerScalerConfig {
             idle_task_expire_sec: IDLE_TASK_EXPIRE_SEC,
             worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
             sts_configs: vec![],
+            shared_sts_config: None,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
             shared_pool_enabled: true,
             shared_pool_name: DEFAULT_SHARED_POOL_NAME.to_string(),
@@ -201,6 +203,18 @@ impl WorkerScalerConfig {
                 self.shared_scale_up_tasks_per_pod, self.shared_max_tasks_per_pod
             );
             self.shared_scale_up_tasks_per_pod = self.shared_max_tasks_per_pod;
+        }
+        if let Some(sts_config) = &self.shared_sts_config {
+            if sts_config.request_cpu == 0.0
+                || sts_config.limit_cpu == 0.0
+                || sts_config.worker_num == 0
+            {
+                warn!(
+                    "shared sts config is invalid (request_cpu={}, limit_cpu={}, worker_num={}), fallback to sts-configs profile",
+                    sts_config.request_cpu, sts_config.limit_cpu, sts_config.worker_num
+                );
+                self.shared_sts_config = None;
+            }
         }
     }
 
@@ -382,6 +396,7 @@ impl WorkerPod {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SharedWorkerPod {
     running_tasks: usize,
+    idle_tasks: usize,
     task_ids: HashSet<String>,
     updated_at: i64,
     last_active_at: i64,
@@ -393,9 +408,12 @@ impl SharedWorkerPod {
     fn update_tasks(&mut self, tasks: &[LoadTaskStates], now_timestamp: i64) -> Vec<String> {
         let mut new_task_ids = HashSet::with_capacity(tasks.len());
         let mut running_tasks = 0;
+        let mut idle_tasks = 0;
         for task in tasks {
             new_task_ids.insert(task.task_id.clone());
-            if !task.finished && !task.canceled {
+            if task.finished || task.canceled {
+                idle_tasks += 1;
+            } else {
                 running_tasks += 1;
             }
         }
@@ -404,6 +422,7 @@ impl SharedWorkerPod {
 
         self.task_ids = new_task_ids;
         self.running_tasks = running_tasks;
+        self.idle_tasks = idle_tasks;
         self.updated_at = now_timestamp;
         self.is_running = true;
         self.query_failures = 0;
@@ -426,6 +445,7 @@ impl SharedWorkerPod {
     fn mark_not_running(&mut self, now_timestamp: i64) {
         self.is_running = false;
         self.running_tasks = 0;
+        self.idle_tasks = 0;
         self.updated_at = now_timestamp;
     }
 }
@@ -543,7 +563,7 @@ impl WorkerScaler {
                 }
             }
             Err(kube::Error::Api(e)) if e.code == 404 => {
-                let sts_config = get_sts_config(0, &self.config);
+                let sts_config = get_shared_sts_config(&self.config);
                 self.create_shared_sts(shared_name.clone(), sts_config)
                     .await?;
                 info!("created shared sts {}", shared_name);
@@ -714,6 +734,17 @@ impl WorkerScaler {
 
         if desired >= current_replicas || current_replicas == 0 {
             return Ok(());
+        }
+
+        for (_pod_name, pod_state) in pod_states.iter() {
+            let shared_pod = pod_state.read().await;
+            if shared_pod.is_running && shared_pod.idle_tasks > 0 {
+                info!(
+                    "skip scaling down shared pool because pod still has idle tasks";
+                    "idle_tasks" => shared_pod.idle_tasks,
+                );
+                return Ok(());
+            }
         }
 
         let now_timestamp = chrono::Utc::now().timestamp();
@@ -1608,10 +1639,7 @@ impl WorkerScaler {
         let mut candidates = self.shared_pool_candidates().await?;
         if candidates.is_empty() {
             let desired = self.shared_desired_replicas(total_running_tasks + 1);
-            let current_replicas = self
-                .shared_pool_current_replicas()
-                .await
-                .unwrap_or(0);
+            let current_replicas = self.shared_pool_current_replicas().await.unwrap_or(0);
             if desired > current_replicas {
                 if let Err(err) = self
                     .update_shared_replicas(self.config.shared_pool_name.clone(), desired)
@@ -1840,6 +1868,18 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
+fn gen_default_shared_sts_configs() -> StsConfig {
+    StsConfig {
+        request_cpu: 4.0,
+        request_memory: 15.0,
+        limit_cpu: 4.0,
+        limit_memory: 15.0,
+        storage_size_gb: 64,
+        worker_num: 1,
+        ..Default::default()
+    }
+}
+
 fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
     // In order to let the load data worker pod exclusively occupy the node of the
     // node group, we use one-half of the node's CPU number as the request.
@@ -1913,6 +1953,21 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     sts_config
 }
 
+fn get_shared_sts_config(config: &WorkerScalerConfig) -> StsConfig {
+    let Some(mut sts_config) = config.shared_sts_config.clone() else {
+        return gen_default_shared_sts_configs();
+    };
+
+    sts_config.request_cpu = config.worker_max_cores.min(sts_config.request_cpu);
+    if sts_config.request_memory == 0.0 {
+        sts_config.request_memory = sts_config.request_cpu * 4.0;
+    }
+    if sts_config.limit_memory == 0.0 {
+        sts_config.limit_memory = sts_config.limit_cpu * 4.0;
+    }
+    sts_config
+}
+
 fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
     let index = config
         .sts_configs
@@ -1930,9 +1985,10 @@ mod tests {
     use rand::prelude::*;
 
     use crate::worker_scaler::{
-        StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScalerConfig,
-        find_sts_config, gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod,
+        WorkerScalerConfig, find_sts_config, gen_default_sts_configs, get_shared_sts_config,
+        get_sts_config, new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
+        parse_task_id_by_pvc_name,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -2059,6 +2115,25 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_worker_pod_idle_task_count() {
+        let mut shared_pod = SharedWorkerPod::default();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        let mut running = LoadTaskStates::default();
+        running.task_id = "task-running".to_string();
+        let mut finished = LoadTaskStates::default();
+        finished.task_id = "task-finished".to_string();
+        finished.finished = true;
+        let mut canceled = LoadTaskStates::default();
+        canceled.task_id = "task-canceled".to_string();
+        canceled.canceled = true;
+
+        shared_pod.update_tasks(&[running, finished, canceled], now_ts);
+        assert_eq!(shared_pod.running_tasks, 1);
+        assert_eq!(shared_pod.idle_tasks, 2);
+    }
+
+    #[test]
     fn test_parse_task_id() {
         let task_ids = vec!["1-taskid-1-0", "1-taskid-1--0"];
         for task_id in task_ids {
@@ -2151,5 +2226,29 @@ mod tests {
             let target_sts_config = default_sts_configs.get(&key).unwrap().clone();
             assert_eq!(sts_config, target_sts_config);
         }
+    }
+
+    #[test]
+    fn test_get_shared_sts_config() {
+        let mut config = WorkerScalerConfig::default();
+        config.merge_sts_configs(gen_default_sts_configs());
+
+        let fallback = get_sts_config(0, &config);
+        assert_eq!(get_shared_sts_config(&config), fallback);
+
+        config.shared_sts_config = Some(StsConfig {
+            request_cpu: 8.0,
+            limit_cpu: 10.0,
+            worker_num: 2,
+            storage_size_gb: 8,
+            ..Default::default()
+        });
+
+        let shared = get_shared_sts_config(&config);
+        assert_eq!(shared.request_cpu, config.worker_max_cores);
+        assert_eq!(shared.request_memory, config.worker_max_cores * 4.0);
+        assert_eq!(shared.limit_memory, 40.0);
+        assert_eq!(shared.worker_num, 2);
+        assert_eq!(shared.storage_size_gb, config.worker_min_storage_gb);
     }
 }

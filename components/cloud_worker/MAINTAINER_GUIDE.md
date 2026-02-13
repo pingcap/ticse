@@ -547,6 +547,8 @@ Shared pool specifics:
 - The pool uses a dedicated StatefulSet and headless Service.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity.
+- `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
+  If it is unset, shared pool creation reuses the `sts_configs` profile at `min_data_size_gb=0`.
 
 ### Per-task volume layout
 
