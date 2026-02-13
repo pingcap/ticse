@@ -324,3 +324,71 @@ impl From<&pb::BlobCreate> for FileWithSize {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_byte_limiter_concurrent_consume() {
+        let limiter = Arc::new(ByteLimiter::new(100 * 1024 * 1024, "test")); // 100MB/s
+        let num_tasks = 10;
+        let bytes_per_task = 1024u64;
+
+        let mut handles = vec![];
+        for _ in 0..num_tasks {
+            let limiter = limiter.clone();
+            handles.push(tokio::spawn(async move {
+                limiter.consume(bytes_per_task).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        assert_eq!(
+            limiter.total_consumed.load(Ordering::Relaxed),
+            num_tasks * bytes_per_task,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_limiter_unconsume() {
+        let limiter = ByteLimiter::new(100 * 1024 * 1024, "test");
+        limiter.consume(1000).await;
+        limiter.unconsume(400);
+        // total_consumed still reflects consumed amount (unconsume only returns tokens).
+        assert_eq!(limiter.total_consumed.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn test_file_with_size_from_l0() {
+        let mut l0 = pb::L0Create::default();
+        l0.id = 1;
+        l0.size = 4096;
+        let f = FileWithSize::from(&l0);
+        assert_eq!(f.id, 1);
+        assert_eq!(f.size, 4096);
+    }
+
+    #[test]
+    fn test_file_with_size_from_table() {
+        let mut table = pb::TableCreate::default();
+        table.id = 2;
+        table.meta_offset = 16_000_000; // ~15.26MB data region
+        let f = FileWithSize::from(&table);
+        assert_eq!(f.id, 2);
+        assert_eq!(f.size, (16_000_000.0 * TABLE_SIZE_MULTIPLIER) as u64);
+    }
+
+    #[test]
+    fn test_file_with_size_from_blob() {
+        let mut blob = pb::BlobCreate::default();
+        blob.id = 3;
+        blob.meta_offset = 8_000_000;
+        let f = FileWithSize::from(&blob);
+        assert_eq!(f.id, 3);
+        assert_eq!(f.size, 8_000_000);
+    }
+}
