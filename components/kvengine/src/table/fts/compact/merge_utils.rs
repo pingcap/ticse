@@ -53,7 +53,7 @@ pub async fn compute_merge_mapping<Iter>(
 where
     Iter: OrderedPkIterator,
 {
-    /// Item for PK-level min-heap, ordered by PK asc, version desc.
+    /// Item for PK-level min-heap, ordered by PK asc, version non-increasing.
     struct PkHeapItem {
         pk_encoded: Bytes,
         version: u64,
