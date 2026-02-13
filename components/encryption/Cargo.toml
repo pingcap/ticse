@@ -36,7 +36,7 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 thiserror = "1.0"
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["time", "rt"] }
+tokio = { version = "1.38", features = ["time", "rt"] }
 
 [dev-dependencies]
 matches = "0.1.8"

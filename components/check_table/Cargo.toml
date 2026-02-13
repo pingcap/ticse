@@ -29,5 +29,5 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 slog-term = "2.4"
 tidb_query_datatype = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.12", features = ["full"] }
+tokio = { version = "1.38", features = ["full"] }
 txn_types = { workspace = true }

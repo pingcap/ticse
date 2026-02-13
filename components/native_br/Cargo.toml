@@ -63,7 +63,7 @@ thiserror = "1.0"
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.12", features = ["full"] }
+tokio = { version = "1.38", features = ["full"] }
 txn_types = { workspace = true }
 url = "2"
 uuid = { version = "0.8", features = ["v4"] }

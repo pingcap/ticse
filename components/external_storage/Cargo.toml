@@ -41,7 +41,7 @@ slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debu
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["time", "fs", "process"] }
+tokio = { version = "1.38", features = ["time", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 url = "2.0"
 
@@ -50,4 +50,4 @@ matches = "0.1.8"
 rust-ini = "0.14.0"
 structopt = "0.3"
 tempfile = "3.1"
-tokio = { version = "1.5", features = ["macros"] }
+tokio = { version = "1.38", features = ["macros"] }

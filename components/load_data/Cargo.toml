@@ -43,7 +43,7 @@ thiserror = "1.0"
 tidb_query_datatype = { path = "../tidb_query_datatype" }
 tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
-tokio = { version = "1.12", features = ["full"] }
+tokio = { version = "1.38", features = ["full"] }
 
 [dev-dependencies]
 proptest = "1.4"

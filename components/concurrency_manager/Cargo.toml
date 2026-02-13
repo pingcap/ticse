@@ -20,7 +20,7 @@ slog = { workspace = true }
 slog-global = { workspace = true }
 thiserror = "1.0"
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["macros", "sync", "time"] }
+tokio = { version = "1.38", features = ["macros", "sync", "time"] }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 

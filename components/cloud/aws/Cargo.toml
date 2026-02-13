@@ -44,7 +44,7 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 thiserror = "1.0"
 tikv_util = { workspace = true }
 # better to not use slog-global, but pass in the logger
-tokio = { version = "1.5", features = ["time"] }
+tokio = { version = "1.38", features = ["time"] }
 tokio-util = { version = "0.7" }
 url = "2.0"
 uuid = { version = "0.8", features = ["v4"] }
@@ -53,4 +53,4 @@ uuid = { version = "0.8", features = ["v4"] }
 aws-smithy-runtime = { version = "1.4.0", features = ["test-util", "client"] }
 base64 = "0.13"
 futures = "0.3"
-tokio = { version = "1.5", features = ["macros"] }
+tokio = { version = "1.38", features = ["macros"] }

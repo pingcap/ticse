@@ -58,7 +58,7 @@ tidb_query_common = { workspace = true }
 tikv = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["rt-multi-thread"] }
+tokio = { version = "1.38", features = ["rt-multi-thread"] }
 tokio-stream = "0.1"
 txn_types = { workspace = true }
 yatp = { workspace = true }
@@ -66,4 +66,4 @@ yatp = { workspace = true }
 [dev-dependencies]
 rand = "0.8"
 tempfile = "3.0"
-tokio = { version = "1.5", features = ["time", "macros"] }
+tokio = { version = "1.38", features = ["time", "macros"] }

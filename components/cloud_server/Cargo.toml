@@ -108,7 +108,7 @@ tikv = { path = "../..", default-features = false }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_kv = { path = "../tikv_kv" }
 tikv_util = { path = "../tikv_util", default-features = false }
-tokio = { version = "1.12", features = ["full"] }
+tokio = { version = "1.38", features = ["full"] }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 tokio-util = "0.7"
 toml = "0.5"
