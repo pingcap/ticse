@@ -7,7 +7,6 @@ mod delegate;
 mod error;
 mod kube;
 mod metrics;
-mod pinned_region_observer;
 mod pinned_shards;
 mod provisioned;
 mod safepoint;
@@ -65,7 +64,7 @@ use tikv_util::{
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
-pub use worker::ReplicationWorker;
+pub use worker::{LazyLoadConfig, ReplicationWorker};
 
 use crate::{
     delegate::{InitId, RequestId},
@@ -94,37 +93,6 @@ pub struct ReplicationWorkerConfig {
     /// 1152(MB) = 128 * 1MB (in channel) + 1024 * 1MB (waiting for channel).
     pub incr_scan_concurrency_limit: usize,
 
-    /// Whether to lazily load kvengine shards on CDC register.
-    ///
-    /// When enabled:
-    /// - Adding a keyspace will not load all of its shards into kvengine.
-    /// - merged_engine startup will not load all persisted shards into
-    ///   kvengine.
-    /// - A region shard will be loaded on-demand when TiCDC registers the
-    ///   region.
-    ///
-    /// This reduces steady-state memory usage when only a subset of regions are
-    /// actively replicated.
-    pub lazy_load_shards: bool,
-
-    /// Maximum number of region shard loads in-flight.
-    ///
-    /// A single region load includes the prepare stage (remote file prefetch)
-    /// and the load+recover stage (ingest + raft-log recovery into kvengine).
-    pub load_shard_concurrency_limit: usize,
-
-    /// Timeout for a single region shard load attempt (prepare + load +
-    /// recover).
-    pub shard_load_timeout: ReadableDuration,
-
-    /// Maximum number of pending CDC register requests per region while waiting
-    /// for shard loading.
-    pub pending_registers_per_region_limit: usize,
-
-    /// Maximum number of pending CDC register requests across all regions while
-    /// waiting for shard loading.
-    pub pending_registers_total_limit: usize,
-
     /// The interval to sync changes from WAL.
     pub sync_interval: ReadableDuration,
     pub report_region_interval: ReadableDuration,
@@ -139,6 +107,7 @@ pub struct ReplicationWorkerConfig {
     pub wal: WalConfig,
     pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
+    pub lazy_load: LazyLoadConfig,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -151,11 +120,6 @@ impl Default for ReplicationWorkerConfig {
             cdc_sts_name: "".to_string(),
             namespace: "".to_string(),
             incr_scan_concurrency_limit: 1024,
-            lazy_load_shards: false,
-            load_shard_concurrency_limit: 4,
-            shard_load_timeout: ReadableDuration::minutes(5),
-            pending_registers_per_region_limit: 64,
-            pending_registers_total_limit: 4096,
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::minutes(10),
@@ -164,6 +128,7 @@ impl Default for ReplicationWorkerConfig {
             wal: Default::default(),
             safepoint: Default::default(),
             merged_engine: Default::default(),
+            lazy_load: Default::default(),
         }
     }
 }
