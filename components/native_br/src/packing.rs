@@ -48,11 +48,7 @@ use crate::{
 
 const WORKING_PATH_PREFIX: &str = "pack";
 
-const DEFAULT_SCHEMA_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
-const DEFAULT_ENCRYPTION_DICT_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
-const DEFAULT_TXN_CHUNK_SIZE_BYTES: u64 = 64 * 1024 * 1024; // 64MiB
-const DEFAULT_VECTOR_INDEX_SIZE_BYTES: u64 = 64 * 1024 * 1024; // 64MiB
-const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 16 * 1024 * 1024; // 16MiB
+const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     let mut sizes = HashMap::new();
@@ -84,27 +80,11 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
             }
         }
 
-        if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
-            sizes
-                .entry(snap.get_schema_meta().get_file_id())
-                .or_insert(DEFAULT_SCHEMA_SIZE_BYTES);
-        }
-        for vec_idx in snap.get_vector_indexes() {
-            for vfile in vec_idx.get_files() {
-                sizes
-                    .entry(vfile.id)
-                    .or_insert(DEFAULT_VECTOR_INDEX_SIZE_BYTES);
-            }
-        }
-
-        let properties = kvengine::shard::Properties::new().apply_pb(snap.get_properties());
-        if let Ok(helper) = TxnFileRefPropertyHelper::from_property(properties.get(TXN_FILE_REF)) {
-            for chunk_id in helper.get_all_chunk_ids() {
-                sizes
-                    .entry(chunk_id)
-                    .or_insert(DEFAULT_TXN_CHUNK_SIZE_BYTES);
-            }
-        }
+        // TODO: Schema and TxnChunk files are not rate-limited because their actual size is
+        // unknown here (txn_chunk_max_size is a TiDB-side config, and querying S3
+        // for the size requires a size-by-key API that DFS doesn't support yet).
+        // To fix, either add a DFS::size_by_key() method, or store chunk size in
+        // the backup metadata.
     }
     sizes
 }
@@ -114,13 +94,7 @@ fn estimate_file_size(file_sizes: &HashMap<u64, u64>, file: &FileRef) -> u64 {
         return *size;
     }
 
-    match FileType::from_u8(file.file_type as u8) {
-        Some(FileType::Schema) => DEFAULT_SCHEMA_SIZE_BYTES,
-        Some(FileType::EncryptionDict) => DEFAULT_ENCRYPTION_DICT_SIZE_BYTES,
-        Some(FileType::TxnChunk) => DEFAULT_TXN_CHUNK_SIZE_BYTES,
-        Some(FileType::VectorIndex) => DEFAULT_VECTOR_INDEX_SIZE_BYTES,
-        Some(_) | None => DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
-    }
+    DEFAULT_UNKNOWN_FILE_SIZE_BYTES
 }
 
 pub struct PackContext {

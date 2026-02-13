@@ -37,10 +37,10 @@ const AVG_TABLE_META_SIZE: u64 = 360 * 1024; // 360KB
 /// 16MB / (16MB - 360KB) = 1.022
 pub(crate) const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 
+const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
+
 /// A generic bytes throughput limiter based on a token bucket.
 ///
-/// Note: This only shapes **client-side scheduling** (when to start work).
-/// It does not guarantee server-side bandwidth usage.
 pub struct ByteLimiter {
     limiter: Limiter,
     max_throughput: u64,
@@ -99,9 +99,9 @@ impl ByteLimiter {
                 info!(
                     "rate limiter [{}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
                     self.source,
-                    throughput / 1048576.0,
-                    total as f64 / 1048576.0,
-                    self.max_throughput as f64 / 1048576.0,
+                    throughput / BYTES_PER_MIB,
+                    total as f64 / BYTES_PER_MIB,
+                    self.max_throughput as f64 / BYTES_PER_MIB,
                 );
             }
         }
