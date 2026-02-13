@@ -35,7 +35,10 @@ use tikv_util::{
     time::Instant,
     worker::Scheduler,
 };
-use tracker::{set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS};
+use tracker::{
+    clear_tls_rpc_peer, set_tls_rpc_peer, set_tls_tracker_token, RequestInfo, RequestType, Tracker,
+    GLOBAL_TRACKERS,
+};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -170,7 +173,10 @@ macro_rules! handle_request {
             let begin_instant = Instant::now();
 
             let source = req.mut_context().take_request_source();
+            // Capture RPC peer (host:port) for downstream txn_info logs in storage scheduler.
+            set_tls_rpc_peer(Some(ctx.peer().to_owned()));
             let resp = $future_name(&self.storage, req);
+            clear_tls_rpc_peer();
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -1035,6 +1041,9 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
 ) {
+    // Capture RPC peer (host:port) for downstream txn_info logs in storage
+    // scheduler.
+    set_tls_rpc_peer(Some(peer.to_owned()));
     // To simplify code and make the logic more clear.
     macro_rules! oneof {
         ($p:path) => {
@@ -1154,6 +1163,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
         PessimisticLock, future_acquire_pessimistic_lock(storage), kv_pessimistic_lock;
         PessimisticRollback, future_pessimistic_rollback(storage), kv_pessimistic_rollback;
     }
+    clear_tls_rpc_peer();
 }
 
 fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {

@@ -59,7 +59,8 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    set_tls_trace_ctx, set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS,
+    clear_tls_rpc_peer, set_tls_rpc_peer, set_tls_trace_ctx, set_tls_tracker_token, RequestInfo,
+    RequestType, Tracker, GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -174,7 +175,10 @@ macro_rules! handle_request {
             let begin_instant = Instant::now_coarse();
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
+            // Capture RPC peer (host:port) for downstream txn_info logs in storage scheduler.
+            set_tls_rpc_peer(Some(ctx.peer().to_owned()));
             let resp = $future_name(&self.storage, req);
+            clear_tls_rpc_peer();
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -1284,6 +1288,9 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
 ) {
+    // Capture RPC peer (host:port) for downstream txn_info logs in storage
+    // scheduler.
+    set_tls_rpc_peer(Some(peer.to_owned()));
     match req.cmd {
         None => {
             let begin_instant = Instant::now();
@@ -1762,6 +1769,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
             );
         }
     }
+    clear_tls_rpc_peer();
 }
 
 fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {

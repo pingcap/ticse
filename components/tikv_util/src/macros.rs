@@ -230,12 +230,30 @@ macro_rules! txn_info {
     (trace_ctx: $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
         {
             let __trace_ctx = $trace_ctx;
-            let __control_flags = __trace_ctx.control_flags();
-            if __trace_ctx.immediate_log_enabled() || $crate::logger::txn_info_logging_enabled() {
-                info!($msg; "trace_id" => &__trace_ctx.trace_id, $($args)*);
-            }
-            if __trace_ctx.category_enabled($category) {
-                $crate::txn_log_helper!(record __trace_ctx, $category, $msg; $($args)*)
+            let __need_log = __trace_ctx.immediate_log_enabled() || $crate::logger::txn_info_logging_enabled();
+            let __need_record = __trace_ctx.category_enabled($category);
+            if __need_log || __need_record {
+                // These are best-effort request-scoped fields:
+                // - region_id is derived from CURRENT_REGION task/thread-local set in scheduler/raftstore paths.
+                // - rpc_peer (host:port) is captured at gRPC entry and propagated via tracker TLS.
+                let __region_id = $crate::get_current_region();
+                let __rpc_peer_opt = tracker::get_tls_rpc_peer();
+                let __rpc_peer = __rpc_peer_opt.as_deref().unwrap_or("");
+                if __need_log {
+                    info!($msg;
+                        "trace_id" => &__trace_ctx.trace_id,
+                        "region_id" => __region_id,
+                        "rpc_peer" => __rpc_peer,
+                        $($args)*
+                    );
+                }
+                if __need_record {
+                    $crate::txn_log_helper!(record __trace_ctx, $category, $msg;
+                        "region_id" => __region_id,
+                        "rpc_peer" => __rpc_peer,
+                        $($args)*
+                    )
+                }
             }
         }
     };
@@ -383,6 +401,48 @@ mod tests {
         assert_eq!(collected_event.fields[1].value().to_string(), "v2");
         assert_eq!(collected_event.fields[2].name(), "k3");
         assert_eq!(collected_event.fields[2].value().to_string(), "[1, 2, 3]");
+
+        set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
+    }
+
+    #[test]
+    fn test_txn_info_auto_attaches_region_id_and_rpc_peer() {
+        tracker::set_tls_trace_ctx(TraceContext::from_proto(
+            b"id2",
+            ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS.bits(),
+        ));
+        tracker::set_tls_rpc_peer(Some("1.2.3.4:5678".to_string()));
+        crate::set_current_region(42);
+
+        set_global_flight_recorder(10);
+        txn_info!(Category::WriteDetails, "test txn_info";
+            "k1" => 1u64
+        );
+
+        let mut collected_event = None;
+        {
+            let r = get_global_flight_recorder();
+            r.as_ref().unwrap().for_each_event_by_trace_id(
+                &Some(TraceId::from(b"id2".as_slice())),
+                |e| {
+                    collected_event = Some(e.clone());
+                },
+            );
+        }
+        let collected_event = collected_event.unwrap();
+        assert_eq!(collected_event.category, Category::WriteDetails);
+        assert_eq!(collected_event.name, "test txn_info");
+
+        assert_eq!(collected_event.fields.len(), 3);
+        assert_eq!(collected_event.fields[0].name(), "region_id");
+        assert_eq!(collected_event.fields[0].value().to_string(), "42");
+        assert_eq!(collected_event.fields[1].name(), "rpc_peer");
+        assert_eq!(
+            collected_event.fields[1].value().to_string(),
+            "1.2.3.4:5678"
+        );
+        assert_eq!(collected_event.fields[2].name(), "k1");
+        assert_eq!(collected_event.fields[2].value().to_string(), "1");
 
         set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
     }

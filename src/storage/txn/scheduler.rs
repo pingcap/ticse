@@ -158,6 +158,7 @@ pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
     pub(super) trace_ctx: TraceContext,
+    pub(super) rpc_peer: Option<String>,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
@@ -174,6 +175,7 @@ impl Task {
             cid,
             tracker,
             trace_ctx,
+            rpc_peer: tracker::get_tls_rpc_peer(),
             cmd,
             extra_op: ExtraOp::Noop,
         }
@@ -831,6 +833,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
         set_tls_trace_ctx(task.trace_ctx.clone());
+        tracker::set_tls_rpc_peer(task.rpc_peer.clone());
         txn_debug!(
             trace_event::types::Category::WriteDetails,
             "Scheduler::execute";

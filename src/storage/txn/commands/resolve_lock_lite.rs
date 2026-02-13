@@ -62,8 +62,21 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         let mut released_locks = ReleasedLocks::new();
         for key in self.resolve_keys {
             released_locks.push(if !self.commit_ts.is_zero() {
+                tikv_util::txn_info!(trace_event::types::Category::WriteDetails,
+                    "resolve_lock_lite committing transaction";
+                    "key" => %key,
+                    "start_ts" => self.start_ts,
+                    "commit_ts" => self.commit_ts,
+                    "request_source" => %self.ctx.get_request_source(),
+                );
                 commit(&mut txn, &mut reader, key, self.commit_ts).await?
             } else {
+                tikv_util::txn_info!(trace_event::types::Category::WriteDetails,
+                    "resolve_lock_lite rolling back transaction";
+                    "key" => %key,
+                    "start_ts" => self.start_ts,
+                    "request_source" => %self.ctx.get_request_source(),
+                );
                 cleanup(&mut txn, &mut reader, key, TimeStamp::zero(), false).await?
             });
         }
