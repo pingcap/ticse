@@ -954,10 +954,10 @@ impl PdRunner {
             }
         }
 
-        for cf in 0..kv_engine_stats.cf_total_sizes.len() {
+        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", CF_NAMES[cf]])
-                .set(kv_engine_stats.cf_total_sizes[cf] as i64);
+                .set(level_size.iter().sum::<u64>() as i64);
         }
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(store_info.kv_engine.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
@@ -1201,7 +1201,11 @@ impl PdRunner {
                     info!("try to merge"; "region" => tag, "merge" => ?merge);
                     let request = new_merge_request(merge);
                     let req = new_admin_command(region_id, epoch, peer, request);
-                    router.send_store(StoreMsg::PrepareMerge {region_id, req});
+                    router.send_store(StoreMsg::PrepareMerge {
+                        region_id,
+                        req,
+                        callback: Callback::None,
+                    });
                 } else {
                     PD_HEARTBEAT_COUNTER_VEC.with_label_values(&["noop"]).inc();
                 }

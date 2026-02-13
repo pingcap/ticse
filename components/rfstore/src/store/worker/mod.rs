@@ -1,11 +1,14 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod check_leader;
 mod gc;
+mod metrics;
 mod pd;
 mod read;
 pub mod schema;
 
 pub use self::{
+    check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     gc::{GcRunner, GcTask},
     pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},

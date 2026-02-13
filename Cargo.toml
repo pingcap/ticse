@@ -45,6 +45,7 @@ testing = []
 
 # For debug trace
 debug-trace-txn-tasks = []
+
 [lib]
 name = "tikv"
 
@@ -64,7 +65,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32fast = "1.2"
 crc64fast = "0.1"
-crossbeam = "0.8"
+crossbeam = { workspace = true }
 dashmap = "5"
 encryption_export = { workspace = true }
 engine_rocks = { workspace = true }
@@ -152,11 +153,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
 serde_ignored = "0.1"
 serde_json = { version = "1.0", features = ["preserve_order"] }
-slog = { version = "2.3", features = [
-    "max_level_trace",
-    "release_max_level_debug",
-] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+slog = { workspace = true }
+slog-global = { workspace = true }
 smallvec = "1.4"
 sst_importer = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
@@ -316,11 +314,11 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
-tencentcloud = { path = "components/cloud/tencentcloud" }
 backup = { path = "components/backup", default-features = false }
 batch-system = { path = "components/batch-system" }
 builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
+causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
@@ -330,7 +328,8 @@ cloud_worker = { path = "components/cloud_worker" }
 codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
-crc32c = "0.6.8"
+crc32c = "=0.6.8"
+crossbeam = "0.8"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
 engine_rocks = { path = "components/engine_rocks" }
@@ -374,6 +373,7 @@ rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 sst_importer = { path = "components/sst_importer" }
+tencentcloud = { path = "components/cloud/tencentcloud" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }

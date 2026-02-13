@@ -119,6 +119,14 @@ pub fn compare_region_epoch(
     Ok(())
 }
 
+pub fn is_region_epoch_equal(
+    from_epoch: &metapb::RegionEpoch,
+    current_epoch: &metapb::RegionEpoch,
+) -> bool {
+    from_epoch.get_conf_ver() == current_epoch.get_conf_ver()
+        && from_epoch.get_version() == current_epoch.get_version()
+}
+
 #[inline]
 pub fn check_store_id(req: &RaftCmdRequest, store_id: u64) -> Result<()> {
     let peer = req.get_header().get_peer();
