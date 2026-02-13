@@ -15,7 +15,7 @@ use std::{
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackerToken, get_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
@@ -771,7 +771,7 @@ impl<E: Engine> Endpoint<E> {
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
-        async move { res.await? }
+        TrackedFuture::new(async move { res.await? })
     }
 
     /// Parses and handles a unary request. Returns a future that will never
