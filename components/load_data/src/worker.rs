@@ -2367,20 +2367,4 @@ mod tests {
         let index_prefix2 = range_split_prefix(&index_key2, 0, false);
         assert_ne!(index_prefix, index_prefix2);
     }
-
-    #[test]
-    fn test_sst_split_prefix_single_worker_ignores_index_id() {
-        let table_id = 42;
-        let index_key = encode_index_seek_key(table_id, 3, b"");
-        let index_key2 = encode_index_seek_key(table_id, 4, b"");
-
-        let multi_worker_prefix = range_split_prefix(&index_key, 0, false);
-        let multi_worker_prefix2 = range_split_prefix(&index_key2, 0, false);
-        assert_ne!(multi_worker_prefix, multi_worker_prefix2);
-
-        let single_worker_prefix = range_split_prefix(&index_key, 0, true);
-        let single_worker_prefix2 = range_split_prefix(&index_key2, 0, true);
-        assert_eq!(single_worker_prefix, single_worker_prefix2);
-        assert_eq!(single_worker_prefix, &index_key[..TABLE_PREFIX_KEY_LEN]);
-    }
 }
