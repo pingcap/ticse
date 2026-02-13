@@ -85,16 +85,6 @@ const FILE_LOCK_SLOTS: usize = 1024;
 pub type LoadTableFilterFn =
     Arc<dyn Fn(u64 /* shard_id */, &FileMeta) -> bool + Send + Sync + 'static>;
 
-fn panic_payload_to_string(panic: Box<dyn std::any::Any + Send + 'static>) -> String {
-    if let Some(s) = panic.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
-}
-
 impl Engine {
     pub fn open(
         fs: Arc<dyn dfs::Dfs>,
@@ -295,9 +285,7 @@ impl Engine {
         info!("load_shards: start"; "shards" => metas.len(), "concurrency" => concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
-            token_tx
-                .send(true)
-                .map_err(|e| Error::Other(box_err!("load_shards: init token failed: {:?}", e)))?;
+            token_tx.send(true).unwrap();
         }
         let (result_tx, result_rx) = tikv_util::mpsc::unbounded();
         for meta in metas.values() {
@@ -306,24 +294,15 @@ impl Engine {
             let engine = self.clone();
             let recoverer = recoverer.clone();
             let token_tx = token_tx.clone();
-            let result_tx = result_tx.clone();
-            token_rx.recv().map_err(|e| {
-                Error::Other(box_err!("load_shards: acquire token failed: {:?}", e))
-            })?;
-            let parent_shard = if let Some(parent_meta) = meta.parent.as_ref() {
-                let id_ver = IdVer::new(parent_meta.id, parent_meta.ver);
-                let parent = parents.get(&id_ver).cloned().ok_or_else(|| {
-                    Error::Other(box_err!(
-                        "load_shards: missing loaded parent shard {:?} for {}",
-                        id_ver,
-                        meta.tag()
-                    ))
-                })?;
-                Some(parent)
-            } else {
-                None
-            };
+            token_rx.recv().unwrap();
+            let parent_shard = meta.parent.as_ref().map(|parent_meta| {
+                parents
+                    .get(&IdVer::new(parent_meta.id, parent_meta.ver))
+                    .cloned()
+                    .unwrap()
+            });
             let load_table_filter = load_table_filter.clone();
+            let result_tx = result_tx.clone();
             spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -341,9 +320,9 @@ impl Engine {
                 let res = match res {
                     Ok(res) => res,
                     Err(panic) => Err(Error::Other(box_err!(
-                        "load_shards worker panicked: {}, shard {}",
-                        panic_payload_to_string(panic),
-                        meta.tag()
+                        "{} load_shards task panicked: {}",
+                        meta.tag(),
+                        panic_payload_to_string(panic)
                     ))),
                 };
                 let _ = result_tx.send(res);
@@ -353,18 +332,13 @@ impl Engine {
 
         let mut first_err: Option<Error> = None;
         for _ in 0..metas.len() {
-            match result_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
+            match result_rx.recv().unwrap() {
+                Ok(()) => {}
+                Err(err) => {
+                    error!("load_shard failed"; "err" => ?err);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
-                }
-                Err(err) => {
-                    return Err(Error::Other(box_err!(
-                        "load_shards: result channel closed unexpectedly: {:?}",
-                        err
-                    )));
                 }
             }
         }
@@ -377,22 +351,14 @@ impl Engine {
             .inc_by(parents.len() as u64);
         PREPARE_COUNTER_VEC.load_shards.inc_by(metas.len() as u64);
         if let Some(err) = first_err {
-            error!("load_shards: finished with error";
-                "shards" => metas.len(),
-                "parents" => parents.len(),
-                "takes" => ?total_dur,
-                "load_parents" => ?load_parents_dur,
-                "err" => ?err,
-            );
             return Err(err);
-        } else {
-            info!("load_shards: finished";
-                "shards" => metas.len(),
-                "parents" => parents.len(),
-                "takes" => ?total_dur,
-                "load_parents" => ?load_parents_dur,
-            );
         }
+        info!("load_shards: finished";
+            "shards" => metas.len(),
+            "parents" => parents.len(),
+            "takes" => ?total_dur,
+            "load_parents" => ?load_parents_dur,
+        );
         Ok(())
     }
 
@@ -403,23 +369,20 @@ impl Engine {
     // This method is used for merged_engine to prepare remote files on adding
     // keyspace.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
+        if metas.is_empty() {
+            return Ok(());
+        };
+
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
-        let concurrency = std::cmp::max(1, std::cmp::min(concurrency, metas.len().max(1)));
+        let concurrency = std::cmp::max(1, std::cmp::min(concurrency, metas.len()));
         info!("prepare concurrency {}", concurrency);
-        let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
-        for _ in 0..concurrency {
-            token_tx.send(true).map_err(|e| {
-                Error::Other(box_err!("prepare_shards: init token failed: {:?}", e))
-            })?;
-        }
-        let (result_tx, result_rx) = tikv_util::mpsc::unbounded();
-        let mut task_count = 0;
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
+        let mut msg_count = 0;
 
         let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
             let engine = self.clone();
             let result_tx = result_tx.clone();
-            let token_tx = token_tx.clone();
             let cs = meta.to_change_set();
             let prepare_type = FilePrepareType::from_shard_meta(meta);
             let task = move || -> Result<()> {
@@ -436,10 +399,6 @@ impl Engine {
                 )?;
                 Ok(())
             };
-            token_rx.recv().map_err(|e| {
-                Error::Other(box_err!("prepare_shards: acquire token failed: {:?}", e))
-            })?;
-            task_count += 1;
             spawn_anonymous_thread_with!(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     tikv_util::init_task_local_sync(task)
@@ -447,13 +406,17 @@ impl Engine {
                 let res = match res {
                     Ok(res) => res,
                     Err(panic) => Err(Error::Other(box_err!(
-                        "prepare_shards worker panicked: {}",
+                        "prepare_shards task panicked: {}",
                         panic_payload_to_string(panic)
                     ))),
                 };
                 let _ = result_tx.send(res);
-                let _ = token_tx.send(true);
             });
+            if msg_count < concurrency {
+                msg_count += 1;
+            } else {
+                result_rx.recv().unwrap()?;
+            }
             Ok(())
         };
 
@@ -469,26 +432,8 @@ impl Engine {
 
             prepare_meta(meta)?;
         }
-
-        let mut first_err = None;
-        for _ in 0..task_count {
-            match result_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(err) => {
-                    return Err(Error::Other(box_err!(
-                        "prepare_shards: result channel closed unexpectedly: {:?}",
-                        err
-                    )));
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
+        for _ in 0..msg_count {
+            result_rx.recv().unwrap()?;
         }
         Ok(())
     }
@@ -1618,6 +1563,16 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
         IaCtx::Disabled
+    }
+}
+
+fn panic_payload_to_string(panic: Box<dyn std::any::Any + Send + 'static>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 
