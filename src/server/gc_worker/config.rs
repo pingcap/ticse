@@ -24,7 +24,7 @@ pub struct GcConfig {
     pub compaction_filter_skip_version_check: bool,
 
     // The next-gen implementation only uses the following 2 fields.
-    // However, these fields are deprecated in the kvenigne codebase.
+    // However, these fields are deprecated in the kvengine codebase.
     pub enable_safe_point_v2: bool,
     pub disable_safe_point_fallback_v1: bool,
 }

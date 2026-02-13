@@ -103,7 +103,6 @@ pub struct Config {
     #[online_config(skip)]
     pub snap_gc_timeout: ReadableDuration,
     #[online_config(skip)]
-    #[online_config(skip)]
     pub snap_generator_pool_size: usize,
     #[online_config(skip)]
     pub snap_mgr_gc_tick_interval: ReadableDuration,

@@ -2119,7 +2119,7 @@ pub struct CdcConfig {
     #[online_config(skip)]
     pub enable: bool,
     pub min_ts_interval: ReadableDuration,
-    // TOOD: `hibernate_regions_compatible` is not verified currently, so
+    // TODO: `hibernate_regions_compatible` is not verified currently, so
     // we do not support change its value.
     #[online_config(skip)]
     pub hibernate_regions_compatible: bool,
@@ -2230,7 +2230,7 @@ impl CdcConfig {
             self.incremental_scan_ts_filter_ratio = default_cfg.incremental_scan_ts_filter_ratio;
         }
 
-        // TOOD: remove this force disable once we carefully test the CheckLeader API.
+        // TODO: remove this force disable once we carefully test the CheckLeader API.
         if self.hibernate_regions_compatible {
             warn!("feature 'hibernate_regions_compatible' is not available.");
             self.hibernate_regions_compatible = false;

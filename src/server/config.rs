@@ -501,9 +501,7 @@ impl ConfigManager for ServerConfigManager {
             }
 
             // Dispatch coprocessor config.
-            if let Err(e) = self.copr_config_manager.dispatch(c.clone()) {
-                error!("server configuration manager fails to update coprocessor config"; "err"=> ?e);
-            }
+            self.copr_config_manager.dispatch(c.clone())?;
         }
         info!("server configuration changed"; "change" => ?c);
         Ok(())

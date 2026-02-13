@@ -30,7 +30,7 @@ impl StorageConfigManger {
 impl ConfigManager for StorageConfigManger {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
         if let Some(ConfigValue::Module(mut _block_cache)) = change.remove("block_cache") {
-            // TODO: do not support change block-cache.capacity currnetly.
+            // TODO: do not support change block-cache.capacity currently.
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
         }
