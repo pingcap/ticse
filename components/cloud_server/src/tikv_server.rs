@@ -14,6 +14,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    convert::TryInto,
     env, fmt,
     fs::{self, File},
     net::SocketAddr,
@@ -27,7 +28,7 @@ use std::{
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
@@ -352,8 +353,19 @@ impl TikvServer {
         if latest_ts.is_none() {
             panic!("failed to get timestamp from PD");
         }
-        let concurrency_manager =
-            ConcurrencyManager::new_opt(latest_ts.unwrap(), config.storage.check_backup_ts);
+        let concurrency_manager = ConcurrencyManager::new_with_config(
+            latest_ts.unwrap(),
+            (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
+            config
+                .storage
+                .max_ts
+                .action_on_invalid_update
+                .as_str()
+                .try_into()
+                .unwrap(),
+            Some(pd_client.clone().as_tso_provider()),
+            config.storage.max_ts.max_drift.0,
+        );
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
