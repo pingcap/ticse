@@ -270,7 +270,7 @@ impl TableIterator {
     #[maybe_async::both]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
-        let block = self
+        let block = match self
             .t
             .load_block(
                 &self.idx,
@@ -280,7 +280,13 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
-            .unwrap();
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.err = Some(e);
+                return false;
+            }
+        };
         self.bi.set_block(block);
         true
     }
