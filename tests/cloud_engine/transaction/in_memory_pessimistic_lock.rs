@@ -236,7 +236,7 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
     let region_id = region.id;
 
     // Insert one in-memory pessimistic lock (not persisted in CF_LOCK).
-    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let txn_ext = cluster.get_txn_ext(region_id).unwrap();
     let lock_key = Key::from_raw(&key);
     txn_ext
         .pessimistic_locks
@@ -374,7 +374,7 @@ fn test_delete_lock_proposed_before_proposing_locks() {
     let region_id = region.id;
 
     // Insert one in-memory pessimistic lock (not persisted in CF_LOCK).
-    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let txn_ext = cluster.get_txn_ext(region_id).unwrap();
     txn_ext
         .pessimistic_locks
         .write()
@@ -2224,6 +2224,9 @@ fn test_lock_table_check_epoch() {
 
     let key = i_to_key(1);
     let region_id = client.get_region_id(&key);
+    let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+    let initial_term = txn_ext.pessimistic_locks.read().term;
+    assert!(initial_term > 0, "lock table term should be initialized");
 
     let leader = cluster
         .leader_of_region(region_id)
@@ -2263,11 +2266,54 @@ fn test_lock_table_check_epoch() {
         cluster.wait_leader(region_id, other_peer.clone(), Duration::from_secs(10)),
         "leader transfer to other peer should complete"
     );
+    let term_after_first_transfer = {
+        let start = std::time::Instant::now();
+        loop {
+            let term = cluster
+                .get_txn_ext(region_id)
+                .unwrap()
+                .pessimistic_locks
+                .read()
+                .term;
+            if term > initial_term {
+                break term;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "lock table term should increase after transfer, initial={}, current={}",
+                initial_term,
+                term
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
     cluster.transfer_leader(region_id, leader.clone());
     assert!(
         cluster.wait_leader(region_id, leader, Duration::from_secs(10)),
         "leader transfer back should complete"
     );
+    let term_after_second_transfer = {
+        let start = std::time::Instant::now();
+        loop {
+            let term = cluster
+                .get_txn_ext(region_id)
+                .unwrap()
+                .pessimistic_locks
+                .read()
+                .term;
+            if term > term_after_first_transfer {
+                break term;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "lock table term should keep increasing, previous={}, current={}",
+                term_after_first_transfer,
+                term
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(term_after_second_transfer > term_after_first_transfer);
 
     // assert: version change should cause the request to fail with stale command
     // error

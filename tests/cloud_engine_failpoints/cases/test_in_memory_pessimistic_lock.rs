@@ -521,6 +521,36 @@ fn test_split_with_concurrent_pessimistic_locking() {
     let resp = kv_client.kv_pessimistic_lock(&req2).unwrap();
     assert!(resp.get_region_error().has_epoch_not_match(), "{:?}", resp);
 
+    // 3) After split finished, locking with latest epoch should succeed and the
+    // lock should still be in-memory.
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            target_key.clone().into(),
+            vec![target_key.clone().into()],
+            20.into(),
+            3000,
+            20.into(),
+            None,
+        )
+        .unwrap();
+    assert!(key_errors.is_empty(), "{:?}", key_errors);
+    let region = client.get_region_by_key(&target_key);
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    {
+        let locks = txn_ext.pessimistic_locks.read();
+        let (lock, deleted) = locks.get(&Key::from_raw(&target_key)).unwrap();
+        assert!(!deleted);
+        assert_eq!(lock.start_ts, 20.into());
+        assert_eq!(lock.for_update_ts, 20.into());
+        assert_eq!(lock.primary.as_ref(), target_key.as_slice());
+    }
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
+    client
+        .kv_pessimistic_rollback(vec![target_key.clone()], 20.into(), 20.into())
+        .unwrap();
+
     must_unlocked(&mut client, &target_key);
     cluster.stop();
 }
