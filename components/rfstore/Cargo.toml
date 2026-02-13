@@ -89,3 +89,8 @@ security = { workspace = true }
 tempfile = "3"
 test_pd_client = { workspace = true }
 test_util = { workspace = true }
+
+[lints.rust]
+# The check_leader api is not fully tests and currently not used, so we use a 
+# custom flag to skip to tests.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(NO_NEXT_GEN_COMPATIBLE)'] }
