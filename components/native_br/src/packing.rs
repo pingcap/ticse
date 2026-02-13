@@ -948,9 +948,10 @@ pub mod offline_pd {
             let now = TimeStamp::compose(TimeStamp::physical_now(), 0);
             let mut last_tso = self.last_tso.lock().unwrap();
             if now > *last_tso {
-                *last_tso = (last_tso.into_inner() + count as u64).into();
-            } else {
+                // Fast-forward tso when phsyical tso advanced.
                 *last_tso = (now.into_inner() + count as u64).into();
+            } else {
+                *last_tso = (last_tso.into_inner() + count as u64).into();
             }
             future::ok(*last_tso).boxed()
         }
