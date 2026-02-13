@@ -4,6 +4,7 @@
 mod util;
 mod check_txn_status;
 mod commit;
+mod extra_cf_compat;
 pub mod helper;
 mod ia;
 mod old_value;
