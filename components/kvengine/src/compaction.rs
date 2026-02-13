@@ -2143,6 +2143,10 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
+        // Failpoint: pause after input files are determined but before compaction
+        // execution. This allows ingest to complete before compaction starts,
+        // creating a race condition for testing.
+        fail_point!("major_compaction_after_input_determined");
         Some(self.comp_client.compact(req).await)
     }
 
