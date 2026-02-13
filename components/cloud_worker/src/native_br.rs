@@ -293,12 +293,15 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
             );
+            let max_throughput = get_param::<ReadableSize>(&query_pairs, "max_throughput")
+                .unwrap_or(ReadableSize(0));
             match manager.restore_keyspace(
                 restore_id,
                 source_keyspace,
                 target_keyspace.clone(),
                 backup.clone(),
                 restore_type,
+                max_throughput,
             ) {
                 Ok(true) => {
                     info!(
@@ -774,6 +777,7 @@ impl BrContext {
         restore_source: RestoreSource,
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
+        max_throughput: ReadableSize,
     ) -> Result<RestoredKeyspace> {
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
@@ -807,6 +811,24 @@ impl BrContext {
             ),
         };
 
+        // When the HTTP request specifies max_throughput, create a per-request
+        // limiter. Otherwise fall back to the global limiter from the config file.
+        let limiter = if max_throughput.0 > 0 {
+            let mut rate_cfg = config.native_br.restore_rate_limit.clone();
+            rate_cfg.enable = true;
+            rate_cfg.max_throughput = max_throughput;
+            Some(Arc::new(
+                native_br::limiter::ThroughputLimiter::new(
+                    &rate_cfg,
+                    self.pd_client.clone(),
+                    self.runtime.handle().clone(),
+                )
+                .expect("create per-request rate limiter failed"),
+            ))
+        } else {
+            self.limiter.clone()
+        };
+
         Ok(restore_keyspace_with_cfg(
             config.to_restore_config(),
             keyspace_name,
@@ -819,7 +841,7 @@ impl BrContext {
             truncate_ts,
             progress_reporter,
             self.object_cache.clone(),
-            self.limiter.clone(),
+            limiter,
         )?)
     }
 
@@ -831,6 +853,7 @@ impl BrContext {
         target_keyspace_name: String,
         restore_source: RestoreSource,
         restore_type: RestoreType,
+        max_throughput: ReadableSize,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
 
@@ -853,6 +876,7 @@ impl BrContext {
             restore_source,
             restore_type,
             progress_reporter.clone(),
+            max_throughput,
         ) {
             Ok(ret) => {
                 NATIVE_BR_COUNTER_VEC
@@ -1200,6 +1224,7 @@ impl NativeBrManager {
         target_keyspace_name: String,
         restore_source: RestoreSource,
         restore_type: RestoreType,
+        max_throughput: ReadableSize,
     ) -> Result<bool> {
         if self.get_not_final_task_count() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
@@ -1223,6 +1248,7 @@ impl NativeBrManager {
                     target_keyspace_name,
                     restore_source,
                     restore_type,
+                    max_throughput,
                 )
             });
             Ok(true)
@@ -1845,6 +1871,21 @@ pub mod v1x {
                     cx: br_cx.clone(),
                     id: req.id,
                 });
+                let limiter = if req.max_throughput.0 > 0 {
+                    let mut rate_cfg = cfg.native_br.restore_rate_limit.clone();
+                    rate_cfg.enable = true;
+                    rate_cfg.max_throughput = req.max_throughput;
+                    Some(Arc::new(
+                        native_br::limiter::ThroughputLimiter::new(
+                            &rate_cfg,
+                            pd_cli.clone(),
+                            br_cx.runtime.handle().clone(),
+                        )
+                        .expect("create per-request rate limiter failed"),
+                    ))
+                } else {
+                    br_cx.limiter.clone()
+                };
                 let mut run = UnpackRun::new(
                     mig_env,
                     pd_cli.clone(),
@@ -1879,7 +1920,7 @@ pub mod v1x {
                         truncate_ts.map(|v| v.into_inner()),
                         reporter,
                         object_cache,
-                        br_cx.limiter.clone(),
+                        limiter,
                     )
                 })
                 .await
