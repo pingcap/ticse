@@ -434,6 +434,20 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
                 existing_commit_ts,
             },
         ))))) => {
+            let rpc_peer = tracker::get_tls_rpc_peer();
+            error!("txn assertion failed";
+                "err_code" => %err.error_code(),
+                "kind" => "assertion_failed",
+                "region_id" => tikv_util::get_current_region(),
+                "rpc_peer" => rpc_peer.as_deref().unwrap_or(""),
+                "start_ts" => start_ts.into_inner(),
+                "existing_start_ts" => existing_start_ts.into_inner(),
+                "existing_commit_ts" => existing_commit_ts.into_inner(),
+                "assertion" => ?assertion,
+                // `log_wrappers::Value::key` is redaction-aware.
+                "key" => log_wrappers::Value::key(key),
+                "key_len" => key.len(),
+            );
             let mut assertion_failed = kvrpcpb::AssertionFailed::default();
             assertion_failed.set_start_ts(start_ts.into_inner());
             assertion_failed.set_key(key.to_owned());
@@ -445,12 +459,29 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::PrimaryMismatch(lock_info),
         ))))) => {
+            let rpc_peer = tracker::get_tls_rpc_peer();
+            error!("txn primary mismatch";
+                "err_code" => %err.error_code(),
+                "kind" => "primary_mismatch",
+                "region_id" => tikv_util::get_current_region(),
+                "rpc_peer" => rpc_peer.as_deref().unwrap_or(""),
+                "lock_ts" => lock_info.get_lock_version(),
+                "ttl" => lock_info.get_lock_ttl(),
+                "txn_size" => lock_info.get_txn_size(),
+                // `log_wrappers::Value::key` is redaction-aware.
+                "key" => log_wrappers::Value::key(lock_info.get_key()),
+                "key_len" => lock_info.get_key().len(),
+            );
             let mut primary_mismatch = kvrpcpb::PrimaryMismatch::default();
             primary_mismatch.set_lock_info(lock_info.clone());
             key_error.set_primary_mismatch(primary_mismatch);
         }
         _ => {
-            error!(?*err; "txn aborts");
+            let rpc_peer = tracker::get_tls_rpc_peer();
+            error!(?*err; "txn aborts";
+                "region_id" => tikv_util::get_current_region(),
+                "rpc_peer" => rpc_peer.as_deref().unwrap_or(""),
+            );
             key_error.set_abort(format!("{:?}", err));
         }
     }

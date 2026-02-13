@@ -262,40 +262,67 @@ macro_rules! txn_info {
     };
 }
 
-#[macro_export]
-macro_rules! txn_log_helper {
-    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
-        {
-            let __r = trace_event::flight_recorder::get_global_flight_recorder();
-            if let Some(__r) = __r.as_ref() {
-                let mut __events = Vec::with_capacity($crate::txn_log_helper!(count_fields $($args)*,));
-                $crate::txn_log_helper!(push_events __events; $($args)*,);
-                __r.record(trace_event::types::Event {
-                    category: $category,
-                    name: $msg,
-                    trace_ctx: $trace_ctx,
+	#[macro_export]
+	macro_rules! txn_log_helper {
+	    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+	        {
+	            let __r = trace_event::flight_recorder::get_global_flight_recorder();
+	            if let Some(__r) = __r.as_ref() {
+	                let __events = $crate::txn_log_helper!(events_vec; $($args)*,);
+	                __r.record(trace_event::types::Event {
+	                    category: $category,
+	                    name: $msg,
+	                    trace_ctx: $trace_ctx,
                     time: std::time::SystemTime::now(),
                     fields: __events,
                 });
-            }
-        }
-    };
+	            }
+	        }
+	    };
 
-    // Recursively calculate the number of fields.
-    (count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
-        1 + $crate::txn_log_helper!(count_fields $($rem)*)
-    };
-    (count_fields $(,)?) => { 0 };
+	    // Build Vec<EventField> without "init then push" so it stays compatible with `-D warnings`.
+	    (events_vec; $($args:tt)*) => {
+	        $crate::txn_log_helper!(@events_vec [] $($args)*)
+	    };
+	    (@events_vec [$($out:expr,)*] $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+	        $crate::txn_log_helper!(
+	            @events_vec
+	            [
+	                $($out,)*
+	                trace_event::types::EventField::new($name, &($value)),
+	            ]
+	            $($rem)*
+	        )
+	    };
+	    (@events_vec [$($out:expr,)*] $name:expr => ?$value:expr, $($rem:tt)*) => {
+	        $crate::txn_log_helper!(
+	            @events_vec
+	            [
+	                $($out,)*
+	                trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)),
+	            ]
+	            $($rem)*
+	        )
+	    };
+	    (@events_vec [$($out:expr,)*] $(,)?) => {
+	        vec![$($out,)*]
+	    };
 
-    // Recursively make EventField out from the fields.
-    (push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
-        $events.push(trace_event::types::EventField::new($name, &($value)));
-        $crate::txn_log_helper!(push_events $events; $($rem)*);
-    };
-    (push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
-        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
-        $crate::txn_log_helper!(push_events $events; $($rem)*);
-    };
+	    // Recursively calculate the number of fields.
+	    (count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
+	        1 + $crate::txn_log_helper!(count_fields $($rem)*)
+	    };
+	    (count_fields $(,)?) => { 0 };
+
+	    // Recursively make EventField out from the fields.
+	    (push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+	        $events.push(trace_event::types::EventField::new($name, &($value)));
+	        $crate::txn_log_helper!(push_events $events; $($rem)*);
+	    };
+	    (push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
+	        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
+	        $crate::txn_log_helper!(push_events $events; $($rem)*);
+	    };
     (push_events $events:ident; $(,)?) => {}
 }
 
