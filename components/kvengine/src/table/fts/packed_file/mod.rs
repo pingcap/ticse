@@ -767,7 +767,7 @@ impl PackedFileDataBlockAccessor {
 /// ...    Props Protobuf (PackedFileLpProps)
 ///        > Contains: n_pk, is_int_handle, table_id
 /// ...    (Align to 8 bytes)
-/// [u64]  Versions (For the same PK, they are ordered from largest to smallest)
+/// [u64]  Versions (For the same PK, they are ordered in non-increasing order)
 /// [u8]   Delete Marks
 /// ...    (Align to 4 bytes)
 /// [u32]  Common Handle Offsets (only for Common Handle), n=n_pk+1
@@ -789,7 +789,8 @@ impl PackedFileDataBlockAccessor {
 ///
 /// They will be stored in PackedFileLp in this way:
 /// PK:      [1, 1, 3,   7] (ascending order)
-/// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
+/// Version: [3, 1, 100, 2] (newer version comes first for the same PK,
+/// possibly with equal versions)
 #[derive(Clone)]
 pub enum EPackedFileLp {
     Int(PackedFileLp<IntPk>),

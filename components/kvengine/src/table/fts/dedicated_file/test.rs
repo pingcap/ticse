@@ -21,6 +21,7 @@ use crate::table::{
     fts::{
         FtsCache,
         iter::{CommonPk, IntPk, PkReader},
+        test_util::{CountingFile, doc, new_ded},
     },
 };
 
@@ -280,6 +281,34 @@ async fn test_docid_accessors() -> Result<()> {
         assert_eq!(deleted, 0u8);
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_same_version_duplicate_keeps_first_visible_dedicated() -> Result<()> {
+    let file = new_ded(102)
+        .lp_with_docs(
+            102,
+            0,
+            vec![
+                doc(10, 100, false, "pk10v100_a"),
+                doc(10, 100, false, "pk10v100_b"),
+                doc(10, 99, false, "pk10v99"),
+            ],
+        )
+        .finish_as_file();
+
+    let file = file.as_int().unwrap();
+
+    let doc0 = file.async_at(0, 100).await?;
+    assert!(doc0.is_some());
+    let doc1 = file.async_at(1, 100).await?;
+    assert!(doc1.is_none());
+    let doc2 = file.async_at(2, 100).await?;
+    assert!(doc2.is_none());
+
+    assert!(!file.has_newer_version(&IntPk::encode(10), 100, 100).await?);
+    assert!(file.has_newer_version(&IntPk::encode(10), 99, 100).await?);
     Ok(())
 }
 

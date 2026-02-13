@@ -6,7 +6,7 @@ use bytes::Bytes;
 /// A document id within a single FTS index segment/file.
 ///
 /// This is the 0-based ordinal of a `(pk, version)` entry in the on-disk
-/// ordering (PK ascending, version descending for the same PK). It matches
+/// ordering (PK ascending, version non-increasing for the same PK). It matches
 /// Tantivy's `DocId` used by the corresponding index segment and is only
 /// meaningful within that segment/file.
 pub type DocId = u32;
@@ -108,7 +108,8 @@ pub trait OrderedPkIterator {
 ///
 /// N:       4
 /// PK:      [1, 1, 3,   7] (ascending order)
-/// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
+/// Version: [3, 1, 100, 2] (newer version comes first for the same PK,
+/// potentially with equal versions)
 ///
 /// Internally, we treat it as a globally sorted sequence of (PK, !version)
 /// tuples: (1, !3), (1, !1), (3, !100), (7, !2)

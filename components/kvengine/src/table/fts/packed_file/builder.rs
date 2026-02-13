@@ -74,6 +74,7 @@ struct CurrentLp {
     // State for order checking (encoded form for both IntPk and CommonPk)
     last_pk_encoded: Vec<u8>,
     last_version: u64,
+    last_is_deleted: bool,
 
     // Serialized data for the current LP.
     serialized_buf: Vec<u8>,
@@ -99,6 +100,7 @@ impl CurrentLp {
         self.live_unique_count = 0;
         self.last_pk_encoded.clear();
         self.last_version = 0;
+        self.last_is_deleted = false;
         self.serialized_buf.clear();
     }
 }
@@ -143,7 +145,7 @@ impl WrittenSize for Vec<u8> {
 /// The user is responsible for feeding data in the correct order:
 /// 1. Logical partitions must be added in ascending order of their keys.
 /// 2. Within an LP, primary keys must be added in ascending order.
-/// 3. For a given PK, versions must be added in descending order.
+/// 3. For a given PK, versions must be added in non-increasing order.
 ///
 /// The builder checks for this order and returns an error if it's violated.
 /// It buffers at most one LP's data to minimize memory usage.
@@ -279,8 +281,16 @@ impl<W: Write> PackedFileBuilder<W> {
             if pk_encoded < last_pk_encoded {
                 bail!("PKs must be in ascending order.");
             }
-            if pk_encoded == last_pk_encoded && version >= self.this_lp.last_version {
-                bail!("Versions for the same PK must be in descending order.");
+            if pk_encoded == last_pk_encoded {
+                if version > self.this_lp.last_version {
+                    bail!("Versions for the same PK must be in non-increasing order.");
+                }
+                if version == self.this_lp.last_version && is_delete != self.this_lp.last_is_deleted
+                {
+                    bail!(
+                        "Versions with the same PK and version must have consistent delete marks."
+                    );
+                }
             }
         }
 
@@ -325,6 +335,7 @@ impl<W: Write> PackedFileBuilder<W> {
         self.this_lp.last_pk_encoded.clear();
         self.this_lp.last_pk_encoded.extend_from_slice(pk_encoded);
         self.this_lp.last_version = version;
+        self.this_lp.last_is_deleted = is_delete;
 
         Ok(())
     }
@@ -963,7 +974,52 @@ mod tests {
         // Try to add larger version for same PK
         let result = builder.add_pk_int(1, 101, false);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("descending order"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("non-increasing order")
+        );
+    }
+
+    #[test]
+    fn test_builder_allow_same_version_with_same_delete_mark() {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions::default(),
+        );
+
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
+        builder.add_pk_int(1, 100, false).unwrap();
+        builder.add_pk_int(1, 100, false).unwrap();
+        builder.add_pk_int(1, 99, false).unwrap();
+        builder.finish_lp(&dummy_tantivy_dir()).unwrap();
+
+        let summary = builder.finish(SnapVersion::zero()).unwrap();
+        assert_eq!(summary.props.pk_total, 3);
+        assert_eq!(summary.props.pk_live_unique, 1);
+    }
+
+    #[test]
+    fn test_builder_error_same_version_conflicting_delete_mark() {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions::default(),
+        );
+
+        builder.start_lp(1, 0, true, b"lp1").unwrap();
+        builder.add_pk_int(1, 100, false).unwrap();
+
+        let result = builder.add_pk_int(1, 100, true);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("consistent delete marks")
+        );
     }
 
     #[test]

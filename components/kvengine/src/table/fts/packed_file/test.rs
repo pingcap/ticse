@@ -17,6 +17,7 @@ use crate::table::{
     fts::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
+        test_util::{CountingFile, doc, new_packed},
     },
 };
 
@@ -453,6 +454,38 @@ async fn test_mixed_int_and_common_pk() -> Result<()> {
     let none = packed_file.cached_get_lp(b"nonexistent_lp").await?;
     assert!(none.is_none());
     assert_eq!(packed_file.n_data_blocks()?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_same_version_duplicate_keeps_first_visible_packed() -> Result<()> {
+    let file = new_packed(101, 0)
+        .lp_with_docs(
+            101,
+            1,
+            vec![
+                doc(10, 100, false, "pk10v100_a"),
+                doc(10, 100, false, "pk10v100_b"),
+                doc(10, 99, false, "pk10v99"),
+            ],
+        )
+        .finish_as_file();
+
+    let lp_key = crate::table::fts::compact::lp_key(101, 1);
+    let lp = file.cached_get_lp(&lp_key).await?.unwrap();
+    let lp = lp.as_int_lp()?;
+
+    assert_eq!(lp.props().get_n_pk(), 3);
+
+    let doc0 = lp.async_at(0, 100).await?;
+    assert!(doc0.is_some());
+    let doc1 = lp.async_at(1, 100).await?;
+    assert!(doc1.is_none());
+    let doc2 = lp.async_at(2, 100).await?;
+    assert!(doc2.is_none());
+
+    assert!(!lp.has_newer_version(&IntPk::encode(10), 100, 100).await?);
+    assert!(lp.has_newer_version(&IntPk::encode(10), 99, 100).await?);
     Ok(())
 }
 

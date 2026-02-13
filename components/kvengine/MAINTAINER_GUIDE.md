@@ -856,6 +856,22 @@ Why:
   - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
 - Brute-force is used where index structures are not yet available.
 
+Per-file ordering invariants (Packed and Dedicated):
+
+- Entries are ordered by `(PK asc, version non-increasing)`.
+- Equal `(PK, version)` entries are allowed.
+- Equal `(PK, version)` must have consistent delete marks; conflicting
+  tombstone/live pairs are rejected by builders (fail-fast).
+
+Determinism invariants for merge paths:
+
+- L0/L1 LP merge order is stabilized with explicit tie-breakers when LP keys
+  are equal.
+- `(PK, version)`-equal merge items are stabilized by
+  `(segment_ord, doc_id)` to avoid heap-order dependence.
+- L0 compact planning sorts collected `l1_file_ids` before issuing compaction
+  requests.
+
 ### 20.2 Tracking And Watermarks
 
 - tracked_indexes: set of (table id, index id).

@@ -8,10 +8,16 @@ use kvengine::{
     dfs,
     dfs::FileType,
     table::{
+        SnapVersion,
         columnar::Block,
         fts::{
-            IntPk, VIRTUAL_SCORE_COLUMN_ID,
-            test_util::{SchemaBuilder, new_block},
+            ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, InplaceResult,
+            InplaceSpec, IntPk, OrderedPkIterator, PackedFile, PackedFileBuilderOptions, PkReader,
+            PkType, VIRTUAL_SCORE_COLUMN_ID, columnar_to_fts_l0, lp_key, rewrite_dedicated_file,
+            rewrite_packed_file,
+            test_util::{
+                SchemaBuilder, doc, new_block, new_columnar, new_ded, new_packed, new_schema_file,
+            },
         },
         schema_file::build_schema_file,
     },
@@ -388,4 +394,195 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
 
     cluster.stop();
     oss.shutdown();
+}
+
+#[test]
+fn test_columnar_to_fts_l0_allows_same_pk_same_version_from_overlapping_files() {
+    let table_id = 501;
+    let index_id = 1;
+    let text_col_id = 7;
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(text_col_id, FieldTypeTp::String)
+        .fts_index(FullTextIndexDef {
+            index_id,
+            col_id: text_col_id,
+            parser_type: "STANDARD_V1".to_string(),
+            ..Default::default()
+        })
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    let file_1 = new_columnar(601, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(10, 100, false, |datum| {
+                datum("dup from file one");
+            });
+            row(20, 90, false, |datum| {
+                datum("handle20");
+            });
+        })
+        .finish_as_file();
+    let file_2 = new_columnar(602, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(10, 100, false, |datum| {
+                datum("dup from file two");
+            });
+            row(30, 80, false, |datum| {
+                datum("handle30");
+            });
+        })
+        .finish_as_file();
+
+    let outputs = block_on(columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[file_1, file_2],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    }))
+    .unwrap();
+
+    assert!(!outputs.is_empty(), "expected at least one packed output");
+    let packed = PackedFile::from_buffer(outputs[0].data.as_ref()).unwrap();
+    let lp = block_on(packed.cached_get_lp(&lp_key(table_id, index_id)))
+        .unwrap()
+        .unwrap();
+    let lp = lp.as_int_lp().unwrap();
+
+    let duplicate_doc_ids = block_on(async {
+        let mut iter = lp.pk_iter().unwrap();
+        let mut ids = Vec::new();
+        while let Some((doc_id, pk, version, is_deleted)) = iter.next().await.unwrap() {
+            if IntPk::decode(pk.as_ref()).unwrap() == 10 && version == 100 && is_deleted == 0 {
+                ids.push(doc_id as usize);
+            }
+        }
+        ids
+    });
+    assert_eq!(duplicate_doc_ids.len(), 2);
+
+    let visible_dup = duplicate_doc_ids
+        .into_iter()
+        .filter(|doc_id| block_on(lp.async_at(*doc_id, 100)).unwrap().is_some())
+        .count();
+    assert_eq!(visible_dup, 1);
+}
+
+#[test]
+fn test_inplace_rewrite_accepts_same_pk_same_version_duplicates() {
+    let table_id = 502;
+    let index_id = 1;
+    let docs = vec![
+        doc(10, 100, false, "dup-a"),
+        doc(10, 100, false, "dup-b"),
+        doc(10, 90, false, "older"),
+        doc(20, 101, false, "will-be-pruned"),
+    ];
+
+    let packed_src = new_packed(701, 0)
+        .lp_with_docs(table_id, index_id, docs.clone())
+        .finish_as_file();
+    let dedicated_src = new_ded(702)
+        .lp_with_docs(table_id, index_id, docs)
+        .finish_as_file();
+
+    let spec = InplaceSpec::TruncateTs { truncate_ts: 100 };
+
+    let packed_out = block_on(rewrite_packed_file(
+        &packed_src,
+        &spec,
+        &PackedFileBuilderOptions::default(),
+    ))
+    .unwrap();
+    let packed_data = match packed_out {
+        InplaceResult::Rewritten { data, .. } => data,
+        other => panic!(
+            "expected rewritten packed file, got {:?}",
+            result_name(&other)
+        ),
+    };
+    let packed = PackedFile::from_buffer(packed_data.as_ref()).unwrap();
+    let packed_lp = block_on(packed.cached_get_lp(&lp_key(table_id, index_id)))
+        .unwrap()
+        .unwrap();
+    let packed_lp = packed_lp.as_int_lp().unwrap();
+
+    let packed_dup_doc_ids = block_on(async {
+        let mut iter = packed_lp.pk_iter().unwrap();
+        let mut ids = Vec::new();
+        while let Some((doc_id, pk, version, is_deleted)) = iter.next().await.unwrap() {
+            if IntPk::decode(pk.as_ref()).unwrap() == 10 && version == 100 && is_deleted == 0 {
+                ids.push(doc_id as usize);
+            }
+        }
+        ids
+    });
+    assert_eq!(packed_dup_doc_ids.len(), 2);
+    let packed_visible_dup = packed_dup_doc_ids
+        .into_iter()
+        .filter(|doc_id| {
+            block_on(packed_lp.async_at(*doc_id, 100))
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    assert_eq!(packed_visible_dup, 1);
+    assert!(
+        !block_on(packed_lp.has_newer_version(&IntPk::encode(20), 0, 200)).unwrap(),
+        "pk=20 should be removed by truncate_ts"
+    );
+
+    let dedicated_out = block_on(rewrite_dedicated_file(
+        &dedicated_src,
+        &spec,
+        &DedicatedFileBuilderOptions::default(),
+    ))
+    .unwrap();
+    let dedicated_data = match dedicated_out {
+        InplaceResult::Rewritten { data, .. } => data,
+        other => panic!(
+            "expected rewritten dedicated file, got {:?}",
+            result_name(&other)
+        ),
+    };
+    let dedicated = DedicatedFile::from_buffer(dedicated_data.as_ref()).unwrap();
+    let dedicated = dedicated.as_int().unwrap();
+
+    let (ded_dup_doc_ids, has_pk20) = block_on(async {
+        let mut iter = dedicated.pk_iter().unwrap();
+        let mut ids = Vec::new();
+        let mut has_pk20 = false;
+        while let Some((doc_id, pk, version, is_deleted)) = iter.next().await.unwrap() {
+            let handle = IntPk::decode(pk.as_ref()).unwrap();
+            if handle == 10 && version == 100 && is_deleted == 0 {
+                ids.push(doc_id as usize);
+            }
+            if handle == 20 {
+                has_pk20 = true;
+            }
+        }
+        (ids, has_pk20)
+    });
+    assert_eq!(ded_dup_doc_ids.len(), 2);
+    assert!(!has_pk20, "pk=20 should be removed by truncate_ts");
+
+    let ded_visible_dup = ded_dup_doc_ids
+        .into_iter()
+        .filter(|doc_id| {
+            block_on(dedicated.async_at(*doc_id, 100))
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    assert_eq!(ded_visible_dup, 1);
+}
+
+fn result_name<S>(res: &InplaceResult<S>) -> &'static str {
+    match res {
+        InplaceResult::NoChange => "NoChange",
+        InplaceResult::Rewritten { .. } => "Rewritten",
+        InplaceResult::Removed => "Removed",
+    }
 }

@@ -62,7 +62,10 @@ where
     }
     impl PartialEq for PkHeapItem {
         fn eq(&self, other: &Self) -> bool {
-            self.pk_encoded == other.pk_encoded && self.version == other.version
+            self.pk_encoded == other.pk_encoded
+                && self.version == other.version
+                && self.addr.segment_ord == other.addr.segment_ord
+                && self.addr.doc_id == other.addr.doc_id
         }
     }
     impl Eq for PkHeapItem {}
@@ -73,10 +76,14 @@ where
     }
     impl Ord for PkHeapItem {
         fn cmp(&self, other: &Self) -> Ordering {
-            // Order by PK ascending, version descending
+            // Order by PK ascending, version non-increasing.
+            // For equal (PK, version), use (segment_ord, doc_id) tie-breakers for
+            // deterministic output.
             self.pk_encoded
                 .cmp(&other.pk_encoded)
                 .then_with(|| other.version.cmp(&self.version))
+                .then_with(|| self.addr.segment_ord.cmp(&other.addr.segment_ord))
+                .then_with(|| self.addr.doc_id.cmp(&other.addr.doc_id))
         }
     }
 
@@ -134,6 +141,7 @@ where
             version,
             is_deleted,
             addr,
+            ..
         } = item.0;
 
         if current_pk
@@ -641,6 +649,57 @@ mod tests {
             src_alive_bitsets: vec![None],
         };
         merge_tantivy_indexes(&[index], &mapping).unwrap_err();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compute_merge_mapping_equal_pk_version_stable_by_segment_then_doc_id() -> Result<()> {
+        struct VecIter {
+            docs: Vec<(tantivy::DocId, Bytes, u64, u8)>,
+            idx: usize,
+        }
+
+        impl OrderedPkIterator for VecIter {
+            async fn next(&mut self) -> Result<Option<(tantivy::DocId, Bytes, u64, u8)>> {
+                if self.idx >= self.docs.len() {
+                    return Ok(None);
+                }
+                let item = self.docs[self.idx].clone();
+                self.idx += 1;
+                Ok(Some(item))
+            }
+        }
+
+        let iter0 = VecIter {
+            docs: vec![
+                (7, Bytes::from_static(b"pk"), 100, 0),
+                (8, Bytes::from_static(b"pk"), 99, 0),
+            ],
+            idx: 0,
+        };
+        let iter1 = VecIter {
+            docs: vec![
+                (3, Bytes::from_static(b"pk"), 100, 0),
+                (4, Bytes::from_static(b"pk"), 98, 0),
+            ],
+            idx: 0,
+        };
+
+        let mapping = compute_merge_mapping(
+            vec![iter0, iter1],
+            &[16, 16],
+            0,
+            SafeTsPrunePolicy::DropDeleteBelowSafeTs,
+        )
+        .await?;
+
+        let got: Vec<(u32, u32)> = mapping
+            .doc_mapping
+            .iter()
+            .map(|a| (a.segment_ord, a.doc_id))
+            .collect();
+
+        assert_eq!(got, vec![(0, 7), (1, 3), (0, 8), (1, 4)]);
         Ok(())
     }
 

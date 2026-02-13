@@ -86,6 +86,7 @@ struct CurrentHandleBlock {
     // State for checking order (encoded form for both IntPk and CommonPk)
     last_pk_encoded: Vec<u8>,
     last_version: u64,
+    last_is_deleted: bool,
 
     // Buffer for serializing the current Handle Block.
     serialized_buf: Vec<u8>,
@@ -103,6 +104,7 @@ impl CurrentHandleBlock {
         self.pk_count = 0;
         self.last_pk_encoded.clear();
         self.last_version = 0;
+        self.last_is_deleted = false;
         self.serialized_buf.clear();
     }
 }
@@ -122,7 +124,7 @@ impl WrittenSize for Vec<u8> {
 ///
 /// Users are responsible for providing data in the correct order:
 /// 1. Primary keys (PK) must be added in ascending order.
-/// 2. For a given PK, versions must be added in descending order.
+/// 2. For a given PK, versions must be added in non-increasing order.
 ///
 /// The builder checks this order and returns an error if violated.
 /// It buffers at most one Handle Block's worth of data to minimize memory
@@ -256,8 +258,17 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
                     hex(pk_encoded)
                 );
             }
-            if pk_encoded == last_pk_encoded && version >= self.this_handle_block.last_version {
-                bail!("Versions for the same PK must be added in descending order.");
+            if pk_encoded == last_pk_encoded {
+                if version > self.this_handle_block.last_version {
+                    bail!("Versions for the same PK must be added in non-increasing order.");
+                }
+                if version == self.this_handle_block.last_version
+                    && is_delete != self.this_handle_block.last_is_deleted
+                {
+                    bail!(
+                        "Versions with the same PK and version must have consistent delete marks."
+                    );
+                }
             }
 
             let is_new_pk = pk_encoded != last_pk_encoded;
@@ -315,6 +326,7 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
         block.last_pk_encoded.clear();
         block.last_pk_encoded.extend_from_slice(pk_encoded);
         block.last_version = version;
+        block.last_is_deleted = is_delete;
 
         Ok(())
     }
@@ -926,7 +938,38 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("Versions for the same PK must be added in descending order")
+                .contains("Versions for the same PK must be added in non-increasing order")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_allow_same_version_with_same_delete_mark() -> Result<()> {
+        let mut builder = create_int_builder();
+
+        builder.add_pk(100, 200, false)?;
+        builder.add_pk(100, 200, false)?;
+        builder.add_pk(100, 199, false)?;
+
+        let summary = builder.finish(&dummy_tantivy_dir())?;
+        assert_eq!(summary.props.pk_total, 3);
+        assert_eq!(summary.props.pk_live_unique, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_builder_error_same_version_conflicting_delete_mark() -> Result<()> {
+        let mut builder = create_int_builder();
+
+        builder.add_pk(100, 200, false)?;
+
+        let result = builder.add_pk(100, 200, true);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("consistent delete marks")
         );
         Ok(())
     }

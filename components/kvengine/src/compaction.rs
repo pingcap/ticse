@@ -2526,7 +2526,11 @@ impl Engine {
             build_options: self.opts.fts_build_options,
             tracked_indexes,
             l0_file_ids: levels.l0().iter().map(|file| file.id()).collect(),
-            l1_file_ids: l1_file_ids.into_iter().collect(),
+            l1_file_ids: {
+                let mut ids: Vec<u64> = l1_file_ids.into_iter().collect();
+                ids.sort_unstable();
+                ids
+            },
             l2_lp_keys: levels.l2().keys().cloned().collect(),
         };
 
