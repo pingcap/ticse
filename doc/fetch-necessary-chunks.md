@@ -66,8 +66,14 @@ This is expensive for the common case where:
 It also bakes in assumptions that are only correct for “whole epoch” caching:
 
 - `rotate = end_off == wal_len` where `wal_len = wal_data.lock().len()`
-  (`components/replication_worker/src/wal_fetcher.rs:428`).
+  (`components/replication_worker/src/wal_fetcher.rs:434`).
   This assumes the cached data starts at 0 and represents the full epoch.
+- The DFS path always calls `collect_wal_chunks_with_retry(..., backup_offset = u64::MAX)`,
+  which forces the presence of the `.last` chunk
+  (`components/replication_worker/src/wal_fetcher.rs:332`). This makes DFS fetch
+  unable to make progress on epochs whose `.last` chunk is not yet uploaded,
+  which is especially problematic when the store is unavailable and DFS lags
+  behind.
 
 ## Goals
 
@@ -111,7 +117,12 @@ async fn fetch_from_dfs(
 ```
 
 Update call sites in `fetch_one_store` to pass `start_off` and the already
-computed `end_off` (`components/replication_worker/src/wal_fetcher.rs:876`).
+computed `end_off` (see the DFS call sites in
+`components/replication_worker/src/wal_fetcher.rs:853`).
+This keeps the existing semantics:
+
+- `end_off == 0` when `epoch_id < target.epoch` (finish the epoch and rotate),
+- `end_off == target.offset` when `epoch_id == target.epoch` (bounded apply).
 
 Rationale:
 
@@ -134,6 +145,14 @@ This is represented by `AssembledWalData::LocalChunks(LocalWalChunks)` where
 
 - `Vec<WalChunkMeta>` (absolute offsets)
 - `Vec<WalChunkDataHolder>` (temp local files containing compressed chunk bytes)
+
+Offset model (important for correctness):
+
+- `WalChunkMeta::{start_off,end_off}` are **absolute** offsets within the epoch WAL.
+- `LocalWalChunks::{start_off(), end_off()}` are **absolute** offsets (derived from metas).
+- `LocalWalChunks::len()` (and thus `AssembledWalData::len()` for `LocalChunks`) is
+  **relative length**: `end_off - start_off`. When `cache_start_off > 0`, this is
+  not the epoch end offset and must not be used for rotation/progress decisions.
 
 Properties:
 
@@ -166,7 +185,7 @@ pub fn collect_wal_chunk_metas_with_retry(
 ```
 
 Semantics should mirror `collect_wal_chunk_metas` (documented at
-`components/native_br/src/common.rs:567`):
+`components/native_br/src/common.rs:573`):
 
 - `end_off == 0`: return the currently available contiguous chunk sequence.
 - `end_off == u64::MAX`: require that the `.last` chunk is present.
@@ -180,18 +199,38 @@ This function should:
 - Return `last_end_off` (end offset of the last returned chunk) and whether
   `.last` is present.
 
+Correctness note: rfengine may generate overlapping chunk keys (same `start_off`
+with a larger `end_off`) during DFS worker recovery / rebuild. The “integral
+sequence” selection must preserve the existing behavior of
+`rfengine::get_integral_wal_chunks`, which greedily picks the largest chunk for
+each start offset and stops at the first gap. Relevant code:
+
+- Chunk selection algorithm: `components/rfengine/src/utils.rs` (`get_integral_wal_chunks`).
+- Overlapping chunks can be produced when rebuilding / rewriting WAL chunks:
+  `components/rfengine/src/dfs_worker.rs` (`ObjectStorageWorker::init`,
+  `ObjectStorageWorker::rebuild_wal_chunk`).
+
 ### 4) Select the minimal chunk slice needed for a range
 
 `LocalWalChunksReader` requires that the metas cover a contiguous offset range;
 it cannot handle gaps.
 
 Given an integral chunk meta sequence and a requested apply range
-`[start_off, apply_end)`, select:
+`[start_off, effective_end_off)`, select:
 
 - `start_idx`: first meta where `meta.end_off > start_off`
-- `end_idx`: first meta where `meta.end_off >= apply_end` (inclusive)
+- `end_idx`: first meta where `meta.end_off >= effective_end_off` (inclusive)
 
 Fetch and cache metas in `[start_idx, end_idx]` (contiguous).
+
+Edge conditions:
+
+- This slice selection is only needed when `start_off < effective_end_off` (non-empty
+  apply range). When `start_off == effective_end_off` and we only need to rotate (see
+  §6), it is valid to return an empty reader and rotate without downloading
+  any chunk data.
+- `effective_end_off` may be less than the requested `end_off` when DFS is behind; the
+  caller must treat this as partial progress (no overshoot).
 
 Example:
 
@@ -231,6 +270,11 @@ Rules:
 - Appended chunks must be contiguous (`prev.end_off == next.start_off`).
 - Appending is rejected if `online_chunk` is set.
 
+Implementation note: today `LocalWalChunks` stores metas as `Arc<Vec<WalChunkMeta>>`
+(`components/native_br/src/wal.rs:316`). Appending can keep the public API simple
+by rebuilding the meta vector and replacing the `Arc` (meta count per epoch is
+small: ~8 for 512MB/64MB defaults), while extending `data_holders` in place.
+
 `RealWalFetcherIo::fetch_from_dfs` can then:
 
 - Download only the missing metas whose `start_off >= cache_end_off`.
@@ -244,38 +288,88 @@ the steady-state fast path simple and handles rare edge cases safely.
 
 Inputs:
 
-- `start_off`: current store WAL progress offset.
+- `start_off`: current store WAL progress offset (absolute within the epoch).
 - `end_off`:
-  - `end_off > 0`: fetch up to this offset.
-  - `end_off == 0`: fetch as far as possible toward end-of-epoch; rotate only
-    when the epoch’s `.last` chunk is present and applied.
+  - `end_off > 0`: fetch/apply up to (at most) this offset.
+  - `end_off == 0`: fetch/apply as far as possible toward end-of-epoch; rotate
+    only when the epoch’s `.last` chunk is present and applied.
+
+Definitions:
+
+- `available_end_off`: end offset of the last contiguous chunk currently visible
+  in DFS (`last_end_off` from meta collection).
+- `has_last_chunk`: whether the contiguous sequence includes the `.last` chunk.
+- `epoch_end_off`: equals `available_end_off` when `has_last_chunk` is true;
+  otherwise unknown (epoch is still open / incomplete in DFS).
+- `cache_start_off` / `cache_end_off`: absolute offsets of the cached chunk
+  window when a cache entry exists (from `LocalWalChunks::{start_off(), end_off()}`).
+- `effective_end_off`: end offset returned to the caller and used for apply.
 
 Algorithm (per store + epoch):
 
-1. **Cache hit fast path**:
-   - If cache covers the requested range, return without listing/downloading.
-2. **Collect metas**:
-   - For `end_off > 0`:
-     - Try strict `collect_wal_chunk_metas_with_retry(..., end_off)`.
-     - If strict fails due to missing data, fall back to `end_off=0` to learn
-       the available tail and apply only what exists (no overshoot).
-   - For `end_off == 0`:
-     - Try strict `end_off=u64::MAX` (need `.last`).
-     - If strict fails, fall back to `end_off=0` and apply only what exists.
-3. **Choose minimal meta slice** covering `[start_off, apply_end)`.
-4. **Download + build/extend cache**:
-   - Download only missing chunk files into the per-store cache directory.
-   - Create or append `LocalWalChunks`.
-5. **Compute return tuple**:
-   - `effective_end_off`:
-     - Never greater than the requested `end_off` when `end_off > 0`.
-     - For `end_off == 0`, equals the farthest available end offset.
-   - `rotate`:
-     - `true` iff the cached chunks include the `.last` chunk *and*
-       `effective_end_off` equals the epoch end offset.
+1. **Fast path from cache** (no DFS list/download):
+   - If cache covers `start_off` (`cache_start_off <= start_off <= cache_end_off`):
+     - If `end_off > 0`, return `effective_end_off = min(end_off, cache_end_off)`.
+     - If `end_off == 0`, return `effective_end_off = cache_end_off`.
+     - `rotate` is computed from cached metadata (see step 4). This can be a
+       rotate-only return when `cache_end_off == start_off`.
+   - If a cache entry exists but does **not** cover `start_off` (e.g. progress
+     advanced via store fetch beyond `cache_end_off`), treat it as stale and
+     drop it before proceeding (it cannot be safely extended or read).
 
-When `rotate` is true, remove the cache entry (same lifecycle as today) so the
-epoch’s temp files are dropped after apply.
+2. **Collect metas**:
+   - Call `collect_wal_chunk_metas_with_retry(..., end_off = 0)` to obtain the
+     currently available integral meta sequence and derive
+     `(available_end_off, has_last_chunk)`.
+
+3. **Compute `effective_end_off`**:
+   - If `end_off > 0`: `effective_end_off = min(end_off, available_end_off)`.
+   - If `end_off == 0`: `effective_end_off = available_end_off`.
+   - If `effective_end_off < start_off`, clamp to `start_off` (no progress).
+
+4. **Compute `rotate`**:
+   - `rotate = true` iff:
+     - `has_last_chunk` is true,
+     - `effective_end_off == epoch_end_off`,
+     - and the caller intends to finish the epoch:
+       - either `end_off == 0`, or `end_off == epoch_end_off`.
+   - Otherwise `rotate = false`.
+
+5. **Download + build/extend cache**:
+   - If `effective_end_off == start_off` (no bytes to apply):
+     - Return an empty `AssembledWalData::LocalChunks(LocalWalChunks::new(vec![]))`
+       so `range_reader(start_off, start_off)` is well-defined.
+       - Do not use `assemble_wal_chunks(vec![], ..)` for this case: it returns
+         `AssembledWalData::BytesMut/Bytes`, whose `range_reader` currently only
+         supports `start == 0` (`components/native_br/src/wal.rs:170`).
+     - Do not modify the per-store cache entry (avoid caching “empty windows”).
+     - Apply side behavior: this becomes a no-op `MergedEngine::update_wal` with
+       an empty reader, but it still allows a rotate-only step when
+        `rotate = true` (`components/replication_worker/src/worker.rs:1477`).
+   - Otherwise:
+      - Choose minimal meta slice covering `[start_off, effective_end_off)` (see §4).
+      - Cache full chunks for that slice: cache starts at the first meta’s
+        `start_off` and ends at the last meta’s `end_off` (which may be greater
+        than `effective_end_off`), so extra bytes are retained for later fetches.
+      - Download only missing chunk files into the per-store cache directory.
+      - Create or extend the cached `LocalWalChunks` (append only; never prepend).
+      - If contiguity with the new metas fails (e.g. overlaps/rewrites changed
+        boundaries), rebuild the cache from scratch for the required window.
+
+6. **Evict on rotate**:
+   - If `rotate` is true, remove the per-store epoch cache entry (same lifecycle
+     as today) so the epoch’s temp files are dropped after apply.
+
+Return: `(wal_data, effective_end_off, rotate)`.
+
+Threading / locking notes (for production readiness):
+
+- Keep the current `spawn_blocking` boundary in `RealWalFetcherIo::fetch_from_dfs`
+  (`components/replication_worker/src/wal_fetcher.rs:417`). The DFS path
+  includes blocking filesystem work and `native_br` helpers that internally
+  `block_on` the DFS runtime.
+- Do not hold the per-store `wal_cache` mutex while performing DFS list/download
+  IO. Only lock to read/update the cache entry.
 
 ### 7) Rotation correctness: avoid `len()`-based assumptions
 
@@ -285,7 +379,7 @@ to the epoch end offset. Rotation must be derived from chunk metadata:
 - Use `LocalWalChunks::has_last_chunk()` and `LocalWalChunks::end_off()`
   (absolute offsets) rather than `AssembledWalData::len()`.
 
-This replaces the current logic at `components/replication_worker/src/wal_fetcher.rs:428`.
+This replaces the current logic at `components/replication_worker/src/wal_fetcher.rs:434`.
 
 ### 8) Apply safety: never apply bytes beyond target
 
@@ -293,7 +387,7 @@ Even if the cached last chunk ends beyond the requested `end_off`, the worker
 must only apply `[start_off, end_off)`:
 
 - The worker already does this by calling `range_reader(start_off, end_off)`
-  (`components/replication_worker/src/worker.rs:1467`).
+  (`components/replication_worker/src/worker.rs:1470`).
 - DFS fetch must ensure it returns `effective_end_off <= requested_end_off` when
   `requested_end_off > 0`.
 
@@ -301,25 +395,55 @@ must only apply `[start_off, end_off)`:
 
 ### When the requested end is not yet available in DFS
 
-To avoid turning transient “DFS not caught up yet” into a
-`WalChunkIntegrityError` (which is currently considered force-advance eligible),
-prefer making progress when possible:
+The common “DFS not caught up yet” case should not be treated as an integrity
+failure:
 
-- If the available contiguous chunk end offset is `> start_off`, return a
-  smaller `effective_end_off` (partial progress) instead of failing.
-- If no progress is possible (available end `<= start_off`), return
-  `WalChunkIntegrityError` so higher layers can apply existing tolerance rules.
+- For `end_off > 0`, return partial progress:
+  `effective_end_off = min(requested_end_off, available_end_off)`.
+- For `end_off == 0`, return the farthest available offset:
+  `effective_end_off = available_end_off`.
+- If no progress is possible (`available_end_off <= start_off`), return
+  `effective_end_off = start_off` (no-op apply). `rotate` is still computed
+  from metas and may be true in the rotate-only case (`start_off == epoch_end_off`
+  with `.last` present).
 
-This mirrors store fetch’s partial content behavior and avoids unnecessary force
-advance in the common “still uploading” case.
+Do **not** surface this situation as `WalChunkIntegrityError`, because
+replication_worker treats `WalChunkIntegrityError` as force-advance eligible
+(`components/replication_worker/src/error.rs:74`). Misclassifying transient DFS
+lag as integrity failure can cause incorrect skipping when `wal.tolerate_store_err`
+is enabled.
+
+### DFS listing / download failures
+
+- Propagate DFS errors (list/get) to the caller; WalFetcher will retry in the
+  next round as it already does for store fetch failures.
+- Ensure the cache is only updated after all required downloads succeed. On
+  error, drop any newly created `TempLocalObject`s so temporary files are
+  cleaned up via `Drop` (`components/native_br/src/common.rs:1416`).
+
+## Trade-offs and risks
+
+- **DFS listing cost**: each DFS miss requires `list_objects` for the epoch.
+  This is mitigated by cache-hit fast paths and by the small expected chunk
+  count per epoch.
+- **Overlapping chunk rewrites**: rfengine DFS worker recovery can generate
+  overlapping chunk keys. We rely on `get_integral_wal_chunks` for correct meta
+  selection and fall back to “rebuild cache from metas” when append contiguity
+  fails.
+- **CPU cost unchanged**: the proposal reduces network IO and local file writes,
+  but reading still requires decompressing WAL chunks before replay.
 
 ## Observability (recommended)
 
 Add lightweight instrumentation for DFS fetch:
 
 - Cache hits (served without DFS listing/downloading).
+- No-progress results (`effective_end_off == start_off`), which indicate DFS is
+  currently not ahead of the store progress (common when falling back to DFS on
+  an open epoch).
 - Number of chunks downloaded per fetch.
 - Bytes downloaded from DFS (distinct from bytes applied).
+- Cache rebuilds due to meta/contiguity mismatch.
 
 These are not required for correctness but make performance gains measurable.
 
@@ -330,6 +454,8 @@ These are not required for correctness but make performance gains measurable.
    - start at a chunk boundary
    - end at a chunk boundary
    - multi-chunk spans
+   - overlapping metas (same `start_off`, larger `end_off`) still yield a
+     contiguous slice after `get_integral_wal_chunks`
 
 2. **Unit tests** for `LocalWalChunks::append_chunks`:
    - contiguous append (reader correctness)
@@ -342,6 +468,11 @@ These are not required for correctness but make performance gains measurable.
    - Fetch again within cached range (no download).
    - Fetch beyond cached end (download only new chunks).
    - Fetch with `end_off == 0` and `.last` present (rotate=true, cache cleared).
+   - Fetch when DFS is not ahead of `start_off` (no progress): returns
+     `effective_end_off == start_off`, downloads no chunk files, and does not
+     clear cache.
+   - Fetch rotate-only (`start_off == epoch_end_off` and `.last` present):
+     returns `rotate=true` with an empty apply range.
 
 ## Rollout considerations
 
@@ -350,4 +481,3 @@ These are not required for correctness but make performance gains measurable.
 - Worker spool/cache directories remain the same; best-effort stale cleanup
   (`components/replication_worker/src/wal_spool.rs`) continues to work.
 - Store fetch behavior is unchanged.
-
