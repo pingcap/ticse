@@ -234,9 +234,11 @@ fn test_flush_pending_memtables_on_shutdown_drains() {
     let min_blob_size = engine.opts.blob_table_build_options.min_blob_size;
 
     // Create enough switched memtables so that there is an immutable memtable
-    // backlog when shutdown flush begins.
+    // backlog above the shutdown flush threshold.
+    let max_mem_table_size = engine.opts.max_mem_table_size;
     let mut i = 0;
-    while engine.get_shard_stat(1).mem_table_count <= 1 && i < 2000 {
+    let mut stats = engine.get_shard_stat(1);
+    while (stats.mem_table_count <= 1 || stats.mem_table_size <= max_mem_table_size) && i < 2000 {
         let key = i_to_key(i, min_blob_size);
         let big_val = vec![b'x'; 8 * 1024];
         let mut wb = WriteBatch::new(1);
@@ -247,13 +249,19 @@ fn test_flush_pending_memtables_on_shutdown_drains() {
         // Force switch so we keep accumulating immutable memtables.
         wb.set_switch_mem_table();
         write_data(wb, &applier_tx);
+        stats = engine.get_shard_stat(1);
         i += 1;
     }
 
-    let stats_before = engine.get_shard_stat(1);
+    let stats_before = stats;
     assert!(
         stats_before.mem_table_count > 1,
         "expected pending immutable memtables, got {:?}",
+        stats_before
+    );
+    assert!(
+        stats_before.mem_table_size > max_mem_table_size,
+        "expected memtables above threshold, got {:?}",
         stats_before
     );
 
