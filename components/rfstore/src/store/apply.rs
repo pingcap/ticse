@@ -1398,6 +1398,8 @@ impl Applier {
             return;
         }
 
+        fail_point!("on_handle_apply_1003", self.peer.id == 1003, |_| {});
+
         if self.paused_apply_queue.must_not_paused() {
             self.process_apply_msg(ctx, apply);
         } else if let Some(split_apply) = self.paused_apply_queue.push(apply) {

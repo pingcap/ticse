@@ -211,6 +211,8 @@ pub enum StoreMsg {
     },
     CheckMerge(u64),
     Stop,
+    #[cfg(any(test, feature = "testexport"))]
+    PdStoreHeartbeatTick,
 }
 
 impl fmt::Debug for StoreMsg {
