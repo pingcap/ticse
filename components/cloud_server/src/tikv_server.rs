@@ -798,6 +798,10 @@ impl TikvServer {
             Some(self.region_info_accessor.clone()),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
+
+        ReplicaReadLockChecker::new(self.concurrency_manager.clone())
+            .register(self.coprocessor_host.as_mut().unwrap());
+
         cfg_controller.register(
             tikv::config::Module::Storage,
             Box::new(StorageConfigManger::new(

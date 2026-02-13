@@ -255,9 +255,18 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
+    // Deprecated.
     #[online_config(skip)]
     /// Maximum size of every local read task batch.
     pub local_read_batch_size: u64,
+    // Deprecated.
+    #[online_config(hidden)]
+    pub cmd_batch: bool,
+    // Deprecated. This config is not used anymore.
+    /// Capacity of the internal channel for raftstore batch processing.
+    /// Larger values allow more concurrent requests but increase memory usage.
+    #[online_config(skip)]
+    pub channel_capacity: usize,
 
     // =====================================================================
     // Valid configurations
@@ -429,15 +438,6 @@ pub struct Config {
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
     pub io_worker_min_write_duration: ReadableDuration,
-
-    // Deprecated.
-    #[online_config(hidden)]
-    pub cmd_batch: bool,
-    // Deprecated. This config is not used anymore.
-    /// Capacity of the internal channel for raftstore batch processing.
-    /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(skip)]
-    pub channel_capacity: usize,
 
     /// Enable inner key offset optimization for next-gen engine.
     /// Used for advanced key encoding and fast lookups.
