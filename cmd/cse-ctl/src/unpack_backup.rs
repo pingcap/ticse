@@ -5,8 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use clap::Args;
 use kvengine::dfs::Dfs;
 use native_br::packing::{MigratePackEnv, NoopReporter, UnpackRun};
-use tikv_util::info;
-use tikv_util::config::ReadableSize;
+use tikv_util::{config::ReadableSize, info};
 
 use crate::common::CommonConfig;
 
@@ -38,7 +37,8 @@ pub struct UnpackBackupArgs {
     #[clap(long, default_value = "")]
     pub key: PathBuf,
 
-    /// Max throughput for unpack copy process, e.g. 500MiB. 0 to disable the limit.
+    /// Max throughput for unpack copy process, e.g. 500MiB. 0 to disable the
+    /// limit.
     #[clap(long, default_value = "0")]
     pub max_throughput: ReadableSize,
 }

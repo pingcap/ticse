@@ -2050,8 +2050,13 @@ fn test_restore_packed_backup(
         .unwrap();
     let packed_path = runtime
         .block_on(
-            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter), ReadableSize(0))
-                .execute(),
+            UnpackRun::new(
+                env,
+                cluster.get_pure_pd_client(),
+                Arc::new(NoopReporter),
+                ReadableSize(0),
+            )
+            .execute(),
         )
         .unwrap();
 

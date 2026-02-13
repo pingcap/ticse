@@ -20,12 +20,9 @@ use tikv_util::{
     time::Limiter,
 };
 
-use crate::metrics::{
-    NATIVE_BR_RATE_LIMITER_BYTES_TOTAL, NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS,
-};
-
 use crate::{
     error::Result,
+    metrics::{NATIVE_BR_RATE_LIMITER_BYTES_TOTAL, NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS},
     tikv::{FileWithId, StoresFiles},
 };
 
@@ -40,7 +37,6 @@ pub(crate) const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
 
 /// A generic bytes throughput limiter based on a token bucket.
-///
 pub struct ByteLimiter {
     limiter: Limiter,
     max_throughput: u64,
@@ -88,22 +84,21 @@ impl ByteLimiter {
             .as_millis() as u64;
         let start_ms = self.period_start_ms.load(Ordering::Relaxed);
         let elapsed_ms = now_ms.saturating_sub(start_ms);
-        if elapsed_ms >= 10_000 {
-            if self
+        if elapsed_ms >= 10_000
+            && self
                 .period_start_ms
                 .compare_exchange(start_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
-            {
-                let period_bytes = self.period_bytes.swap(0, Ordering::Relaxed);
-                let throughput = period_bytes as f64 / elapsed_ms as f64 * 1000.0;
-                info!(
-                    "rate limiter [{}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
-                    self.source,
-                    throughput / BYTES_PER_MIB,
-                    total as f64 / BYTES_PER_MIB,
-                    self.max_throughput as f64 / BYTES_PER_MIB,
-                );
-            }
+        {
+            let period_bytes = self.period_bytes.swap(0, Ordering::Relaxed);
+            let throughput = period_bytes as f64 / elapsed_ms as f64 * 1000.0;
+            info!(
+                "rate limiter [{}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
+                self.source,
+                throughput / BYTES_PER_MIB,
+                total as f64 / BYTES_PER_MIB,
+                self.max_throughput as f64 / BYTES_PER_MIB,
+            );
         }
     }
 
@@ -206,21 +201,9 @@ impl ThroughputLimiter {
         }
 
         let mut files: Vec<FileWithSize> = vec![];
-        files.extend(
-            snap.get_l0_creates()
-                .iter()
-                .map(|l0| FileWithSize::from(l0)),
-        );
-        files.extend(
-            snap.get_table_creates()
-                .iter()
-                .map(|tb| FileWithSize::from(tb)),
-        );
-        files.extend(
-            snap.get_blob_creates()
-                .iter()
-                .map(|blob| FileWithSize::from(blob)),
-        );
+        files.extend(snap.get_l0_creates().iter().map(FileWithSize::from));
+        files.extend(snap.get_table_creates().iter().map(FileWithSize::from));
+        files.extend(snap.get_blob_creates().iter().map(FileWithSize::from));
 
         let estimated_size = files.iter().map(|f| f.size).sum::<u64>();
         SnapshotSize {
@@ -327,8 +310,9 @@ impl From<&pb::BlobCreate> for FileWithSize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::Arc;
+
+    use super::*;
 
     #[tokio::test]
     async fn test_byte_limiter_concurrent_consume() {
@@ -358,7 +342,8 @@ mod tests {
         let limiter = ByteLimiter::new(100 * 1024 * 1024, "test");
         limiter.consume(1000).await;
         limiter.unconsume(400);
-        // total_consumed still reflects consumed amount (unconsume only returns tokens).
+        // total_consumed still reflects consumed amount (unconsume only returns
+        // tokens).
         assert_eq!(limiter.total_consumed.load(Ordering::Relaxed), 1000);
     }
 

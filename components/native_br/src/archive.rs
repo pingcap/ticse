@@ -1775,7 +1775,14 @@ mod tests {
         assert!(!meta_data.is_empty());
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
-        let mut writer = ArchiveWriter::new(1024, 16, s3fs.clone(), format_date.clone(), meta_data, ReadableSize(0));
+        let mut writer = ArchiveWriter::new(
+            1024,
+            16,
+            s3fs.clone(),
+            format_date.clone(),
+            meta_data,
+            ReadableSize(0),
+        );
 
         let get_snap_epoch = |i: u64| (i + 10) as u32;
         let get_wal_epoch = |i: u64| (i + 11) as u32;
@@ -1920,8 +1927,14 @@ mod tests {
             let meta_data = Bytes::from(cluster_meta.write_to_bytes().unwrap());
             let backup_date = get_date(j);
             let format_date = archive_format_date(&backup_date);
-            let mut writer =
-                ArchiveWriter::new(512, 16, s3fs.clone(), format_date.clone(), meta_data, ReadableSize(0));
+            let mut writer = ArchiveWriter::new(
+                512,
+                16,
+                s3fs.clone(),
+                format_date.clone(),
+                meta_data,
+                ReadableSize(0),
+            );
 
             for i in 0..num_stores {
                 let store_id = i;

@@ -59,11 +59,10 @@ lazy_static! {
             exponential_buckets(0.001, 2.0, 20).unwrap()
         )
         .unwrap();
-    pub static ref NATIVE_BR_RATE_LIMITER_BYTES_TOTAL: IntCounterVec =
-        register_int_counter_vec!(
-            "native_br_rate_limiter_bytes_total",
-            "Total bytes consumed through rate limiter",
-            &["source"],
-        )
-        .unwrap();
+    pub static ref NATIVE_BR_RATE_LIMITER_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "native_br_rate_limiter_bytes_total",
+        "Total bytes consumed through rate limiter",
+        &["source"],
+    )
+    .unwrap();
 }

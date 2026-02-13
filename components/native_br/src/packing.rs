@@ -48,7 +48,7 @@ use crate::{
 
 const WORKING_PATH_PREFIX: &str = "pack";
 
-const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1 * 1024 * 1024; // 1MiB
+const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
 
 fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     let mut sizes = HashMap::new();
@@ -80,10 +80,11 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
             }
         }
 
-        // TODO: Schema and TxnChunk files are not rate-limited because their actual size is
-        // unknown here (txn_chunk_max_size is a TiDB-side config, and querying S3
-        // for the size requires a size-by-key API that DFS doesn't support yet).
-        // To fix, either add a DFS::size_by_key() method, or store chunk size in
+        // TODO: Schema and TxnChunk files are not rate-limited because their
+        // actual size is unknown here (txn_chunk_max_size is a
+        // TiDB-side config, and querying S3 for the size requires a
+        // size-by-key API that DFS doesn't support yet). To fix, either
+        // add a DFS::size_by_key() method, or store chunk size in
         // the backup metadata.
     }
     sizes
