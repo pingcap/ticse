@@ -150,6 +150,7 @@ fn test_extra_cf_get_extra_backward_compatible() {
     let key_desc = kvengine::encode_extra_txn_status_key_desc(&raw_key, start_ts);
     let key_revbits = kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts);
     let primary_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+    assert_eq!(primary_key.as_ref(), key_revbits.as_ref());
     let non_primary_key = if primary_key.as_ref() == key_desc.as_ref() {
         key_revbits.to_vec()
     } else {

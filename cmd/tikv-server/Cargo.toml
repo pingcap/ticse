@@ -20,9 +20,6 @@ cloud-azure = ["tikv/cloud-azure"]
 
 pprof-fp = ["tikv/pprof-fp"]
 
-# Use legacy EXTRA_CF write-key encoding (`reverse_bits`).
-old_extra_cf_encoding = ["tikv/old_extra_cf_encoding"]
-
 [dependencies]
 clap = "2.32"
 cloud_server = { path = "../../components/cloud_server", default-features = false }

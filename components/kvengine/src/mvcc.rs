@@ -53,19 +53,10 @@ impl UserMeta {
     }
 }
 
-/// Encode EXTRA_CF key using the selected write-path encoding.
+/// Encode EXTRA_CF key using the default write-path encoding.
 ///
-/// - Default (no feature): TiKV-style descending timestamp suffix.
-/// - With feature `old_extra_cf_encoding`: legacy `reverse_bits` suffix.
-#[cfg(not(feature = "old_extra_cf_encoding"))]
-pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
-    encode_extra_txn_status_key_desc(key, start_ts)
-}
-
-/// Encode EXTRA_CF key using the selected write-path encoding.
-///
-/// See the `old_extra_cf_encoding` feature for details.
-#[cfg(feature = "old_extra_cf_encoding")]
+/// Default writer stays on the legacy `reverse_bits` format for safe
+/// mixed-version rollout. Keep read path backward-compatible with both formats.
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
     encode_extra_txn_status_key_revbits(key, start_ts)
 }
@@ -83,6 +74,10 @@ pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
 /// Encode EXTRA_CF key using TiKV-style descending timestamp encoding.
 ///
 /// The suffix is `<BigEndian>::(!start_ts)` (see `encode_u64_desc`).
+///
+/// NOTE: This function must be used in write path only after every TiKV server
+/// in the cluster has been upgraded to a version that can decode both legacy
+/// and new EXTRA_CF encodings.
 pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
     // Attention: make the encoding format of txn key consistent with the
     // implementation in TiKV, the format should be `[raw_key +

@@ -46,10 +46,6 @@ testing = []
 # For debug trace
 debug-trace-txn-tasks = []
 
-# Use legacy EXTRA_CF write-key encoding (`reverse_bits`).
-# Default builds write the new TiKV-style descending timestamp encoding.
-old_extra_cf_encoding = ["kvengine/old_extra_cf_encoding"]
-
 [lib]
 name = "tikv"
 
