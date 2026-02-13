@@ -33,7 +33,9 @@ use tikv_util::{
 
 use crate::{
     Error, RaftRouter, Result,
-    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, StoreMsg},
+    store::{
+        ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_PITR_DISABLED_KEYSPACES, StoreMsg,
+    },
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
@@ -342,32 +344,73 @@ pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
 
-pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+pub(crate) fn encode_split_flag_data(
+    encryption_keys: Vec<(u32, Vec<u8>)>,
+    pitr_disabled_keyspaces: Vec<u32>,
+) -> Vec<u8> {
     let mut buf = vec![];
-    buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS);
-    buf.put_u32(encryption_keys.len() as u32);
-    for (keyspace_id, key) in encryption_keys {
-        buf.put_u32(keyspace_id);
-        buf.put_u32(key.len() as u32);
-        buf.extend_from_slice(&key);
+    let mut flags = 0u64;
+    if !encryption_keys.is_empty() {
+        flags |= SPLIT_FLAG_ENCRYPTION_KEYS;
     }
+    if !pitr_disabled_keyspaces.is_empty() {
+        flags |= SPLIT_FLAG_PITR_DISABLED_KEYSPACES;
+    }
+    buf.put_u64(flags);
+
+    if !encryption_keys.is_empty() {
+        buf.put_u32(encryption_keys.len() as u32);
+        for (keyspace_id, key) in encryption_keys {
+            buf.put_u32(keyspace_id);
+            buf.put_u32(key.len() as u32);
+            buf.extend_from_slice(&key);
+        }
+    }
+
+    if !pitr_disabled_keyspaces.is_empty() {
+        buf.put_u32(pitr_disabled_keyspaces.len() as u32);
+        for keyspace_id in pitr_disabled_keyspaces {
+            buf.put_u32(keyspace_id);
+        }
+    }
+
     buf
 }
 
-pub(crate) fn decode_split_flag_encryption_keys(mut flag_data: &[u8]) -> HashMap<u32, Vec<u8>> {
-    let mut keyspace_encryption_keys = HashMap::new();
+#[derive(Default)]
+pub(crate) struct SplitFlagData {
+    pub(crate) keyspace_encryption_keys: HashMap<u32, Vec<u8>>,
+    pub(crate) pitr_disabled_keyspaces: Vec<u32>,
+}
+
+pub(crate) fn decode_split_flag(mut flag_data: &[u8]) -> SplitFlagData {
     let flag = flag_data.get_u64();
-    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS);
-    let mut num_keys = flag_data.get_u32();
-    while num_keys > 0 {
-        let keyspace_id = flag_data.get_u32();
-        let key_len = flag_data.get_u32();
-        let key = &flag_data[..key_len as usize];
-        keyspace_encryption_keys.insert(keyspace_id, key.to_vec());
-        flag_data = &flag_data[key_len as usize..];
-        num_keys -= 1;
+    let mut decoded = SplitFlagData::default();
+
+    if flag & SPLIT_FLAG_ENCRYPTION_KEYS != 0 {
+        let mut num_keys = flag_data.get_u32();
+        while num_keys > 0 {
+            let keyspace_id = flag_data.get_u32();
+            let key_len = flag_data.get_u32() as usize;
+            let key = &flag_data[..key_len];
+            decoded
+                .keyspace_encryption_keys
+                .insert(keyspace_id, key.to_vec());
+            flag_data = &flag_data[key_len..];
+            num_keys -= 1;
+        }
     }
-    keyspace_encryption_keys
+
+    if flag & SPLIT_FLAG_PITR_DISABLED_KEYSPACES == 0 {
+        return decoded;
+    }
+
+    let mut num_keyspaces = flag_data.get_u32();
+    while num_keyspaces > 0 {
+        decoded.pitr_disabled_keyspaces.push(flag_data.get_u32());
+        num_keyspaces -= 1;
+    }
+    decoded
 }
 
 pub struct PdIdAllocator {
@@ -561,6 +604,8 @@ impl<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -601,5 +646,39 @@ mod tests {
             }
         }
         assert_eq!(prefix, cpu_ref.thread_prefix());
+    }
+
+    #[test]
+    fn test_split_flag_data_backward_compatible() {
+        let encryption_keys = vec![(1, b"key1".to_vec()), (2, b"key2".to_vec())];
+
+        let encoded = encode_split_flag_data(encryption_keys.clone(), vec![]);
+        let decoded = decode_split_flag(&encoded);
+        assert_eq!(
+            decoded.keyspace_encryption_keys.len(),
+            encryption_keys.len()
+        );
+        for (k, v) in encryption_keys {
+            assert_eq!(decoded.keyspace_encryption_keys.get(&k).unwrap(), &v);
+        }
+        assert!(decoded.pitr_disabled_keyspaces.is_empty());
+
+        let pitr_disabled = vec![10, 20, 10];
+        let encoded = encode_split_flag_data(vec![], pitr_disabled.clone());
+        let decoded = decode_split_flag(&encoded);
+        assert_eq!(decoded.pitr_disabled_keyspaces, pitr_disabled);
+        assert!(decoded.keyspace_encryption_keys.is_empty());
+
+        let encryption_keys = vec![(3, b"abc".to_vec())];
+        let pitr_disabled = vec![3, 4, 5];
+        let encoded = encode_split_flag_data(encryption_keys.clone(), pitr_disabled.clone());
+
+        let decoded = decode_split_flag(&encoded);
+        assert_eq!(decoded.keyspace_encryption_keys.get(&3).unwrap(), b"abc");
+        let decoded_pitr = decoded.pitr_disabled_keyspaces;
+        assert_eq!(
+            decoded_pitr.into_iter().collect::<HashSet<_>>(),
+            pitr_disabled.into_iter().collect::<HashSet<_>>()
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag};
+use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, PITR_DISABLED_KEY, ShardMeta, ShardTag};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
@@ -31,6 +31,7 @@ pub(crate) struct Preprocessor {
     want_rollback_merge_peers: collections::HashSet<u64>,
     learner_skip_idx: u64,
     encryption_key: Option<EncryptionKey>,
+    pitr_disabled: bool,
 }
 
 impl Preprocessor {
@@ -51,6 +52,7 @@ impl Preprocessor {
         let encryption_key = shard_meta
             .get_property(ENCRYPTION_KEY)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let pitr_disabled = shard_meta.get_property(PITR_DISABLED_KEY).is_some();
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();
@@ -100,6 +102,7 @@ impl Preprocessor {
             want_rollback_merge_peers: collections::HashSet::default(),
             learner_skip_idx: raft_index,
             encryption_key,
+            pitr_disabled,
         })
     }
 
@@ -127,6 +130,7 @@ impl Preprocessor {
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
             encryption_key: &mut self.encryption_key,
+            pitr_disabled: &mut self.pitr_disabled,
         }
     }
 

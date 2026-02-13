@@ -36,10 +36,15 @@ use crate::{
     find_latest_snapshot, get_integral_wal_chunks, get_lz4_decompressed_size,
     last_wal_chunk_file_key,
     manifest::Manifest,
-    metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
+    metrics::{
+        self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE, RFENGINE_WAL_REDACTED_BYTES,
+        RFENGINE_WAL_REDACTED_PEER_BATCHES, RFENGINE_WAL_REDACTION_COMPRESSED_BATCH_SKIPS,
+        RFENGINE_WAL_REDACTION_FALLBACKS,
+    },
     parse_delayed_to_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_key,
     wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_SNAPSHOT_LEN,
+    write_batch::PEER_BATCH_FLAG_PITR_DISABLED,
+    writer::{BATCH_HEADER_SIZE, EPOCH_SNAPSHOT_LEN, Version, WalHeader},
 };
 
 #[derive(Default)]
@@ -180,6 +185,7 @@ pub(crate) struct ObjectStorageWorker {
     compact_worker_tx: Sender<CompactTask>,
     service_worker_epoch: Arc<AtomicU32>,
     buf: Vec<u8>,
+    wal_version: Option<Version>,
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
     epoch_rotate_len: usize,
@@ -204,6 +210,7 @@ impl ObjectStorageWorker {
     fn reset(&mut self, epoch_id: u32) {
         self.epoch_id = epoch_id;
         self.buf.clear();
+        self.wal_version = None;
         self.async_wal_file = None;
         self.start_off = 0;
         self.sync_off = 0;
@@ -232,6 +239,7 @@ impl ObjectStorageWorker {
             compact_worker_tx,
             service_worker_epoch,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
+            wal_version: None,
             async_wal_file: None,
             epoch_rotate_len,
             start_off: 0,
@@ -561,6 +569,14 @@ impl ObjectStorageWorker {
             self.epoch_id,
             self.epoch_rotate_len,
         ))?;
+        if self.wal_version.is_none() {
+            let mut header_buf = [0; WalHeader::len()];
+            if fd.read_exact_at(&mut header_buf, 0).is_ok() {
+                if let Ok(header) = WalHeader::decode(&header_buf) {
+                    self.wal_version = Some(header.version);
+                }
+            }
+        }
         if self.start_off > 0 {
             fd.seek(SeekFrom::Start(self.start_off))?;
         }
@@ -683,6 +699,14 @@ impl ObjectStorageWorker {
                 let filename =
                     wal_file_name(self.config.dir.as_path(), epoch_id, self.epoch_rotate_len);
                 let fd = fs::File::open(filename)?;
+                if self.wal_version.is_none() {
+                    let mut header_buf = [0; WalHeader::len()];
+                    if fd.read_exact_at(&mut header_buf, 0).is_ok() {
+                        if let Ok(header) = WalHeader::decode(&header_buf) {
+                            self.wal_version = Some(header.version);
+                        }
+                    }
+                }
                 self.async_wal_file = Some(fd);
                 self.async_wal_file.as_mut().unwrap()
             }
@@ -841,6 +865,8 @@ impl ObjectStorageWorker {
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
         debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
 
+        self.maybe_redact_wal_chunk_data();
+
         let chunk_header = ChunkHeader::new(self.compression_type());
         let buf_len = self.buf.len();
         let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
@@ -943,6 +969,247 @@ impl ObjectStorageWorker {
     fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
     }
+
+    fn maybe_redact_wal_chunk_data(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+
+        if self.wal_version.is_none() && self.start_off == 0 {
+            if self.buf.len() < WalHeader::len() {
+                return;
+            }
+            let header_buf = &self.buf[..WalHeader::len()];
+            match WalHeader::decode(header_buf) {
+                Ok(header) => {
+                    self.wal_version = Some(header.version);
+                }
+                Err(err) => {
+                    warn!(
+                        "{} wal redaction fallback: invalid WAL header",
+                        self.get_engine_id();
+                        "epoch" => self.epoch_id,
+                        "start_off" => self.start_off,
+                        "sync_off" => self.sync_off,
+                        "err" => ?err,
+                    );
+                    RFENGINE_WAL_REDACTION_FALLBACKS.inc();
+                    return;
+                }
+            }
+        }
+
+        if self.wal_version != Some(Version::V3) {
+            return;
+        }
+
+        let redaction_start = if self.start_off == 0 {
+            WalHeader::len()
+        } else {
+            0
+        };
+        if redaction_start >= self.buf.len() {
+            return;
+        }
+
+        if let Err(err) = redact_wal_chunk_batch_data(&mut self.buf[redaction_start..]) {
+            warn!(
+                "{} wal redaction fallback: keep original WAL bytes",
+                self.get_engine_id();
+                "epoch" => self.epoch_id,
+                "start_off" => self.start_off,
+                "sync_off" => self.sync_off,
+                "err" => ?err,
+            );
+            RFENGINE_WAL_REDACTION_FALLBACKS.inc();
+        }
+    }
+}
+
+fn redact_wal_chunk_batch_data(data: &mut [u8]) -> Result<()> {
+    if data.len() < BATCH_HEADER_SIZE {
+        return Ok(());
+    }
+
+    let mut cursor = 0;
+    while cursor + BATCH_HEADER_SIZE <= data.len() {
+        let mut header_slice = &data[cursor..cursor + BATCH_HEADER_SIZE];
+        let epoch_id = header_slice.get_u32_le();
+        let _checksum = header_slice.get_u32_le();
+        let payload_len = header_slice.get_u32_le() as usize;
+
+        if epoch_id == 0 && payload_len == 0 {
+            break;
+        }
+
+        if payload_len == 0 {
+            return Err(Error::Corruption {
+                msg: "empty batch payload in redaction".to_string(),
+                epoch_id,
+                offset: cursor as u64,
+                data: data[cursor..cursor + BATCH_HEADER_SIZE].to_vec(),
+            });
+        }
+
+        let aligned_len = crate::writer::DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload_len);
+        if cursor + aligned_len > data.len()
+            || cursor + BATCH_HEADER_SIZE + payload_len > data.len()
+        {
+            return Err(Error::Corruption {
+                msg: format!(
+                    "batch out of bound in redaction: cursor {cursor} aligned {aligned_len} payload {payload_len} data {}",
+                    data.len()
+                ),
+                epoch_id,
+                offset: cursor as u64,
+                data: data[cursor..].to_vec(),
+            });
+        }
+
+        let payload_start = cursor + BATCH_HEADER_SIZE;
+        let payload_end = payload_start + payload_len;
+        let payload = &mut data[payload_start..payload_end];
+        redact_wal_payload(payload, epoch_id, cursor as u64)?;
+
+        let checksum = crc32c::crc32c(payload);
+        let mut header_write = &mut data[cursor..cursor + BATCH_HEADER_SIZE];
+        header_write.put_u32_le(epoch_id);
+        header_write.put_u32_le(checksum);
+        header_write.put_u32_le(payload_len as u32);
+
+        cursor += aligned_len;
+    }
+
+    Ok(())
+}
+
+fn redact_wal_payload(payload: &mut [u8], epoch_id: u32, batch_offset: u64) -> Result<()> {
+    if payload.len() < 4 {
+        return Err(Error::Corruption {
+            msg: "batch payload too short".to_string(),
+            epoch_id,
+            offset: batch_offset,
+            data: payload.to_vec(),
+        });
+    }
+
+    let mut compression_field = &payload[..4];
+    let compression = compression_field.get_u32_le();
+    let stats = if compression == 0 {
+        inspect_peer_batch_flags(&payload[4..], epoch_id, batch_offset)?
+    } else {
+        let decompressed = decompress_lz4(&payload[4..]).map_err(|e| {
+            Error::Io(IoError::new(
+                e,
+                "redact_wal_payload_decompress_lz4".to_string(),
+            ))
+        })?;
+        inspect_peer_batch_flags(&decompressed, epoch_id, batch_offset)?
+    };
+
+    if stats.disabled_batches == 0 {
+        return Ok(());
+    }
+
+    if stats.total_batches != stats.disabled_batches {
+        if compression != 0 {
+            RFENGINE_WAL_REDACTION_COMPRESSED_BATCH_SKIPS.inc();
+        }
+        return Ok(());
+    }
+
+    payload.fill(0);
+    RFENGINE_WAL_REDACTED_PEER_BATCHES.inc_by(stats.disabled_batches);
+    RFENGINE_WAL_REDACTED_BYTES.inc_by(payload.len() as u64);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PeerBatchFlagStats {
+    total_batches: u64,
+    disabled_batches: u64,
+}
+
+fn inspect_peer_batch_flags(
+    mut peer_batches: &[u8],
+    epoch_id: u32,
+    batch_offset: u64,
+) -> Result<PeerBatchFlagStats> {
+    let mut stats = PeerBatchFlagStats::default();
+    while !peer_batches.is_empty() {
+        if peer_batches.len() < 4 {
+            return Err(Error::Corruption {
+                msg: "peer batch length missing".to_string(),
+                epoch_id,
+                offset: batch_offset,
+                data: peer_batches.to_vec(),
+            });
+        }
+
+        let mut len_buf = peer_batches;
+        let peer_batch_len = len_buf.get_u32_le() as usize;
+        // Allow zero terminator/padding so re-redaction remains idempotent.
+        if peer_batch_len == 0 {
+            break;
+        }
+        if peer_batch_len > peer_batches.len() {
+            return Err(Error::Corruption {
+                msg: format!(
+                    "invalid peer batch len {peer_batch_len}, remaining {}",
+                    peer_batches.len()
+                ),
+                epoch_id,
+                offset: batch_offset,
+                data: peer_batches.to_vec(),
+            });
+        }
+
+        let flags = read_peer_batch_flags(&peer_batches[..peer_batch_len], epoch_id, batch_offset)?;
+        stats.total_batches += 1;
+        if flags & PEER_BATCH_FLAG_PITR_DISABLED != 0 {
+            stats.disabled_batches += 1;
+        }
+        peer_batches = &peer_batches[peer_batch_len..];
+    }
+    Ok(stats)
+}
+
+fn read_peer_batch_flags(peer_batch: &[u8], epoch_id: u32, batch_offset: u64) -> Result<u32> {
+    if peer_batch.len() < 4 {
+        return Err(Error::Corruption {
+            msg: "peer batch too short".to_string(),
+            epoch_id,
+            offset: batch_offset,
+            data: peer_batch.to_vec(),
+        });
+    }
+
+    let mut u32_field = [0u8; 4];
+    u32_field.copy_from_slice(&peer_batch[..4]);
+    let peer_batch_len = u32::from_le_bytes(u32_field) as usize;
+    if peer_batch_len != peer_batch.len() {
+        return Err(Error::Corruption {
+            msg: format!(
+                "peer batch len mismatch: header {peer_batch_len} actual {}",
+                peer_batch.len()
+            ),
+            epoch_id,
+            offset: batch_offset,
+            data: peer_batch.to_vec(),
+        });
+    }
+
+    let flags_start = 4 + 4 + 8 + 8;
+    if peer_batch.len() < flags_start + 4 {
+        return Err(Error::Corruption {
+            msg: "peer batch header too short".to_string(),
+            epoch_id,
+            offset: batch_offset,
+            data: peer_batch.to_vec(),
+        });
+    }
+    u32_field.copy_from_slice(&peer_batch[flags_start..flags_start + 4]);
+    Ok(u32::from_le_bytes(u32_field))
 }
 
 // More data will be appended to epoch_wal after call this, so return BytesMut.
@@ -1189,6 +1456,10 @@ mod tests {
     use rand::prelude::*;
 
     use super::*;
+    use crate::{
+        write_batch::PeerBatch,
+        writer::{BATCH_HEADER_SIZE, DmaBuffer, Version, WalHeader},
+    };
 
     #[test]
     fn test_chunk_header() {
@@ -1308,6 +1579,208 @@ mod tests {
             assert_eq!(worker.overwritten_epoch(), overwritten_epoch);
             assert_eq!(worker.near_overwritten_epoch(), near_overwritten_epoch);
         }
+    }
+
+    #[test]
+    fn test_redact_pitr_disabled_peer_batch() {
+        let mut peer = PeerBatch::new(1, 2, 10);
+        peer.pitr_disabled = true;
+        peer.truncated_idx = 99;
+        peer.set_state(b"k1", b"value-1");
+        peer.set_state(b"k2", b"value-2");
+
+        let mut peer_bytes = vec![];
+        peer.encode_to(&mut peer_bytes, Version::V3);
+
+        let mut payload = vec![];
+        payload.put_u32_le(0); // compression disabled
+        payload.extend_from_slice(&peer_bytes);
+
+        let mut wal = vec![0; DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload.len())];
+        {
+            let mut header = &mut wal[..BATCH_HEADER_SIZE];
+            header.put_u32_le(1); // epoch_id
+            header.put_u32_le(crc32c::crc32c(&payload));
+            header.put_u32_le(payload.len() as u32);
+        }
+        wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+
+        let old_wal = wal.clone();
+        redact_wal_chunk_batch_data(&mut wal).unwrap();
+
+        let redacted_payload = &wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()];
+        assert_ne!(
+            redacted_payload,
+            &old_wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()]
+        );
+        assert!(redacted_payload.iter().all(|b| *b == 0));
+
+        let mut header = &wal[..BATCH_HEADER_SIZE];
+        let _epoch_id = header.get_u32_le();
+        let checksum = header.get_u32_le();
+        let length = header.get_u32_le() as usize;
+        assert_eq!(length, payload.len());
+        assert_eq!(checksum, crc32c::crc32c(redacted_payload));
+    }
+
+    #[test]
+    fn test_redact_pitr_disabled_compressed_batch() {
+        let mut peer = PeerBatch::new(1, 2, 10);
+        peer.pitr_disabled = true;
+        peer.set_state(b"k1", b"value-1");
+
+        let mut peer_bytes = vec![];
+        peer.encode_to(&mut peer_bytes, Version::V3);
+
+        let mut payload = vec![];
+        payload.put_u32_le(1); // compression enabled
+        compress_lz4(&peer_bytes, &mut payload).unwrap();
+
+        let mut wal = vec![0; DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload.len())];
+        {
+            let mut header = &mut wal[..BATCH_HEADER_SIZE];
+            header.put_u32_le(1);
+            header.put_u32_le(crc32c::crc32c(&payload));
+            header.put_u32_le(payload.len() as u32);
+        }
+        wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+
+        redact_wal_chunk_batch_data(&mut wal).unwrap();
+
+        let redacted_payload = &wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()];
+        assert!(redacted_payload.iter().all(|b| *b == 0));
+
+        let mut header = &wal[..BATCH_HEADER_SIZE];
+        let _epoch_id = header.get_u32_le();
+        let checksum = header.get_u32_le();
+        let length = header.get_u32_le() as usize;
+        assert_eq!(length, payload.len());
+        assert_eq!(checksum, crc32c::crc32c(redacted_payload));
+    }
+
+    #[test]
+    fn test_redact_mixed_compressed_batch_skip() {
+        let mut enabled_peer = PeerBatch::new(1, 2, 10);
+        enabled_peer.pitr_disabled = false;
+        enabled_peer.set_state(b"ek", b"ev");
+
+        let mut disabled_peer = PeerBatch::new(3, 4, 11);
+        disabled_peer.pitr_disabled = true;
+        disabled_peer.set_state(b"dk", b"dv");
+
+        let mut peer_bytes = vec![];
+        enabled_peer.encode_to(&mut peer_bytes, Version::V3);
+        disabled_peer.encode_to(&mut peer_bytes, Version::V3);
+
+        let mut payload = vec![];
+        payload.put_u32_le(1); // compression enabled
+        compress_lz4(&peer_bytes, &mut payload).unwrap();
+
+        let mut wal = vec![0; DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload.len())];
+        {
+            let mut header = &mut wal[..BATCH_HEADER_SIZE];
+            header.put_u32_le(1);
+            header.put_u32_le(crc32c::crc32c(&payload));
+            header.put_u32_le(payload.len() as u32);
+        }
+        wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+
+        let old_wal = wal.clone();
+        redact_wal_chunk_batch_data(&mut wal).unwrap();
+        assert_eq!(wal, old_wal);
+    }
+
+    #[test]
+    fn test_redact_skip_when_flag_not_set() {
+        let mut peer = PeerBatch::new(1, 2, 10);
+        peer.pitr_disabled = false;
+        peer.set_state(b"k1", b"value-1");
+
+        let mut peer_bytes = vec![];
+        peer.encode_to(&mut peer_bytes, Version::V3);
+
+        let mut payload = vec![];
+        payload.put_u32_le(0);
+        payload.extend_from_slice(&peer_bytes);
+
+        let mut wal = vec![0; DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload.len())];
+        {
+            let mut header = &mut wal[..BATCH_HEADER_SIZE];
+            header.put_u32_le(1);
+            header.put_u32_le(crc32c::crc32c(&payload));
+            header.put_u32_le(payload.len() as u32);
+        }
+        wal[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+
+        let old_wal = wal.clone();
+        redact_wal_chunk_batch_data(&mut wal).unwrap();
+        assert_eq!(wal, old_wal);
+    }
+
+    #[test]
+    fn test_redact_preserve_wal_header() {
+        let mut peer = PeerBatch::new(11, 22, 33);
+        peer.pitr_disabled = true;
+        peer.set_state(b"k", b"v");
+
+        let mut peer_bytes = vec![];
+        peer.encode_to(&mut peer_bytes, Version::V3);
+
+        let mut payload = vec![];
+        payload.put_u32_le(0);
+        payload.extend_from_slice(&peer_bytes);
+
+        let mut wal_data = vec![];
+        let wal_header = WalHeader::new(Version::V3, 7);
+        wal_data.resize(WalHeader::len(), 0);
+        wal_header.encode_to(&mut wal_data[..WalHeader::len()]);
+
+        let mut batch = vec![0; DmaBuffer::aligned_len(BATCH_HEADER_SIZE + payload.len())];
+        {
+            let mut header = &mut batch[..BATCH_HEADER_SIZE];
+            header.put_u32_le(7);
+            header.put_u32_le(crc32c::crc32c(&payload));
+            header.put_u32_le(payload.len() as u32);
+        }
+        batch[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
+        wal_data.extend_from_slice(&batch);
+
+        let (_task_tx, task_rx) = tikv_util::mpsc::unbounded();
+        let (compact_tx, _compact_rx) = tikv_util::mpsc::unbounded();
+
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                1024 * 1024,
+                CompressionType::NoCompression,
+                CompressionType::NoCompression,
+                1024 * 1024,
+                4096,
+                1 << 20,
+            ),
+            new_dfs_from_config(DFSConfig::default()),
+            7,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            task_rx,
+            compact_tx,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(DfsStatistic::default()),
+        );
+
+        worker.start_off = 0;
+        worker.sync_off = wal_data.len() as u64;
+        worker.buf = wal_data.clone();
+        worker.maybe_redact_wal_chunk_data();
+
+        assert_eq!(
+            &worker.buf[..WalHeader::len()],
+            &wal_data[..WalHeader::len()]
+        );
+        let decoded = WalHeader::decode(&worker.buf[..WalHeader::len()]).unwrap();
+        assert_eq!(decoded.version, Version::V3);
+        assert_eq!(decoded.epoch_id, 7);
     }
 
     fn generate_random_bytes(size: usize) -> Vec<u8> {

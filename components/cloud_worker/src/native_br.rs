@@ -293,6 +293,65 @@ pub(crate) async fn handle_restore_keyspace(
                     return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
                 }
             };
+            if let RestoreType::Pitr = restore_type {
+                match manager
+                    .context
+                    .pd_client
+                    .load_keyspace(source_keyspace.clone())
+                {
+                    Ok(keyspace_meta) => {
+                        match manager
+                            .context
+                            .pd_client
+                            .get_keyspace_meta_config(keyspace_meta.get_id())
+                        {
+                            Ok(cfg) if !cfg.pitr.enabled => {
+                                NATIVE_BR_COUNTER_VEC
+                                    .with_label_values(&["restore_keyspace_pitr_disabled"])
+                                    .inc();
+                                warn!(
+                                    "{} reject PiTR restore due to keyspace config",
+                                    keyspace_tag;
+                                    "restore_id" => restore_id,
+                                    "source_keyspace" => &source_keyspace,
+                                    "target_keyspace" => &target_keyspace,
+                                    "keyspace_id" => keyspace_meta.get_id(),
+                                );
+                                return Ok(make_response(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("PiTR is disabled for keyspace {}", source_keyspace),
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(err) if pd_client::grpc_error_is_unimplemented(&err) => {
+                                warn!(
+                                    "{} get_keyspace_meta_config is unimplemented, fallback to enabled",
+                                    keyspace_tag;
+                                    "restore_id" => restore_id,
+                                    "source_keyspace" => &source_keyspace,
+                                    "target_keyspace" => &target_keyspace,
+                                    "keyspace_id" => keyspace_meta.get_id(),
+                                );
+                            }
+                            Err(err) => {
+                                return Ok(make_response(
+                                    StatusCode::BAD_REQUEST,
+                                    format!(
+                                        "Failed to fetch keyspace {} PiTR config: {:?}",
+                                        source_keyspace, err
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("Failed to load keyspace {}: {:?}", source_keyspace, err),
+                        ));
+                    }
+                }
+            }
             let backup = get_backup_from_query(&manager, &query_pairs, restore_type).await;
             if backup.is_err() {
                 return Ok(make_response(
@@ -3093,8 +3152,9 @@ mod tests {
     use std::str::FromStr;
 
     use kvengine::dfs::test_util::new_test_s3fs;
-    use pd_client::PdClient;
-    use security::GetSecurityManager;
+    use kvproto::keyspacepb::KeyspaceMeta;
+    use pd_client::{KeyspaceMetaConfig, PdClient, pd_control::KeyspaceConfigPitr};
+    use security::{GetSecurityManager, SecurityManager};
     use tikv_util::config::ReadableDuration;
 
     use super::*;
@@ -3276,6 +3336,13 @@ mod tests {
     }
 
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
+        new_test_br_manager_with_pitr(restore_task_ttl, true)
+    }
+
+    fn new_test_br_manager_with_pitr(
+        restore_task_ttl: &str,
+        pitr_enabled: bool,
+    ) -> (NativeBrManager, tempfile::TempDir) {
         let thread_pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -3292,7 +3359,7 @@ mod tests {
         (
             NativeBrManager::new(
                 thread_pool,
-                Arc::new(MockPdClient {}),
+                Arc::new(MockPdClient { pitr_enabled }),
                 dfs,
                 temp_dir.path().to_path_buf(),
                 Config {
@@ -3307,9 +3374,74 @@ mod tests {
         )
     }
 
-    struct MockPdClient {}
+    struct MockPdClient {
+        pitr_enabled: bool,
+    }
 
-    impl PdClient for MockPdClient {}
+    impl PdClient for MockPdClient {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(1)
+        }
 
-    impl GetSecurityManager for MockPdClient {}
+        fn load_keyspace(&self, keyspace_name: String) -> pd_client::Result<KeyspaceMeta> {
+            let mut keyspace = KeyspaceMeta::default();
+            keyspace.set_id(42);
+            keyspace.set_name(keyspace_name);
+            Ok(keyspace)
+        }
+
+        fn get_keyspace_meta_config(
+            &self,
+            _keyspace_id: u32,
+        ) -> pd_client::Result<KeyspaceMetaConfig> {
+            Ok(KeyspaceMetaConfig {
+                pitr: KeyspaceConfigPitr {
+                    enabled: self.pitr_enabled,
+                },
+                ..Default::default()
+            })
+        }
+    }
+
+    impl GetSecurityManager for MockPdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            Arc::new(SecurityManager::default())
+        }
+    }
+
+    #[test]
+    fn test_reject_pitr_when_keyspace_disabled() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (manager, _temp_dir) = new_test_br_manager_with_pitr("2s", false);
+        let manager = Arc::new(manager);
+        let req = hyper::Request::builder()
+            .method(Method::PUT)
+            .uri(
+                "/api/v1/restore_keyspace/1?cluster_id=1&keyspace=test_ks&point_in_time=2024-01-01%2000:00:00.000",
+            )
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = runtime
+            .block_on(handle_restore_keyspace(manager.clone(), req.into_parts().0))
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let body = runtime
+            .block_on(hyper::body::to_bytes(resp.into_body()))
+            .unwrap();
+        let body_text = std::str::from_utf8(&body).unwrap();
+        assert!(body_text.contains("PiTR is disabled"));
+    }
+
+    #[test]
+    fn test_restore_params_pitr_disabled_error_message() {
+        let err = Error::CheckError("PiTR is disabled for keyspace ks1".to_string());
+        let display = format!("{err}");
+        assert!(display.contains("PiTR is disabled"));
+    }
 }

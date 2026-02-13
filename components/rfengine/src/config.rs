@@ -45,6 +45,13 @@ pub struct Config {
     /// Default: false
     pub lightweight_backup: bool,
 
+    /// Whether to use WAL V3 format for newly written WAL files.
+    ///
+    /// This is disabled by default to keep one-version downgrade compatible.
+    ///
+    /// Default: false
+    pub enable_wal_v3: bool,
+
     /// Target file size for wal chunk files.
     ///
     /// Default: "64MB"
@@ -144,6 +151,7 @@ impl Default for Config {
             wal_secondary_dir: "".to_owned(),
             wal_double_write_unhealthy_size: ReadableSize::mb(256),
             lightweight_backup: false,
+            enable_wal_v3: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             cli_mode: false,
             disable_compaction: false,

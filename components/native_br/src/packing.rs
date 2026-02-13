@@ -183,7 +183,9 @@ impl PackContext {
         };
 
         if !config.offline {
-            let enc = pd_client.get_keyspace_encryption(keyspace_meta.id)?;
+            let enc = pd_client
+                .get_keyspace_meta_config(keyspace_meta.id)?
+                .encryption;
             if enc.enabled {
                 return Err(Error::Incompatible(format!(
                     "Keyspace {} was encrypted hence cannot be packed for now.",

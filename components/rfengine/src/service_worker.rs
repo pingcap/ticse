@@ -74,7 +74,7 @@ pub(crate) enum ServiceTask {
         cache_wb_for_compact: bool,
     },
     Write {
-        wb: Arc<Vec<PeerBatch>>,
+        wb: (Arc<Vec<PeerBatch>>, Arc<Vec<PeerBatch>>),
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
@@ -251,10 +251,11 @@ impl ServiceWorker {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    fn handle_write(&mut self, wb: Arc<Vec<PeerBatch>>) {
+    fn handle_write(&mut self, wb: (Arc<Vec<PeerBatch>>, Arc<Vec<PeerBatch>>)) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
+            let (epoch_id, file_off, rotated) =
+                wal_writer.write_split_batches(&wb.0, &wb.1).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -265,17 +266,22 @@ impl ServiceWorker {
                 wal_writer.file().sync_data().unwrap();
                 self.bytes_since_last_sync = 0;
             }
-            if self.is_lightweight_enabled() {
+            if self.is_lightweight_enabled() && (!wb.0.is_empty() || !wb.1.is_empty()) {
                 // Send write task to object storage worker.
                 let task = crate::dfs_worker::ObjectStorageTask::Sync { epoch_id, file_off };
                 self.dfs_worker_handle.as_ref().unwrap().try_send(task);
             }
         }
 
-        let _ = self
-            .compact_worker_handle
-            .task_sender
-            .send(CompactTask::Write { wb });
+        for batch in [&wb.0, &wb.1] {
+            if batch.is_empty() {
+                continue;
+            }
+            let _ = self
+                .compact_worker_handle
+                .task_sender
+                .send(CompactTask::Write { wb: batch.clone() });
+        }
     }
 
     /// `partial_content`:

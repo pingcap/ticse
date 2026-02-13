@@ -167,7 +167,7 @@ mod tests {
     use security::{GetSecurityManager, SecurityManager};
 
     use super::*;
-    use crate::Result;
+    use crate::{KeyspaceMetaConfig, Result, pd_control::KeyspaceConfigPitr};
 
     // Used to ensure test isolation.
     lazy_static! {
@@ -223,6 +223,13 @@ mod tests {
     }
 
     impl PdClient for MockPdClient {
+        fn get_keyspace_meta_config(&self, _keyspace_id: u32) -> Result<KeyspaceMetaConfig> {
+            Ok(KeyspaceMetaConfig {
+                pitr: KeyspaceConfigPitr { enabled: true },
+                ..Default::default()
+            })
+        }
+
         fn get_all_keyspaces(
             &self,
             start_id: Option<u32>,

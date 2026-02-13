@@ -194,9 +194,17 @@ Key points:
 Write batches store per-peer entries and states to minimize cross-peer lock
 contention and preserve per-peer invariants during apply.
 
-A `PeerBatch` encodes:
+WAL V3 special handling for PiTR-disabled peers:
 
-- peer_id, region_id, truncated_idx
+- If a logical write batch contains both PiTR-enabled and PiTR-disabled peers,
+  `RfEngine::persist` splits it into two consecutive WAL records (enabled
+  first, disabled second).
+- This keeps redaction policy simple and prevents disabled redaction from
+  affecting enabled peer data in the same logical write.
+
+A `PeerBatch` (WAL V3) encodes:
+
+- peer_batch_len, keyspace_id, peer_id, region_id, flags, truncated_idx
 - first/last raft log index in the batch
 - state key/value pairs (as BTreeMap entries)
 - a compact index array of log end offsets
@@ -575,6 +583,15 @@ WAL chunk
 
 The helper `get_integral_wal_chunks` implements this greedy selection.
 
+### WAL redaction invariants
+
+- Redaction must preserve WAL progress (`epoch`, `offset`) exactly.
+- Redaction never changes a batch `payload_len` or WAL alignment.
+- For a WAL record where all peer batches are marked PiTR-disabled, DFS
+  redaction zeros the entire payload bytes and rewrites checksum.
+- If a compressed record is mixed (both enabled/disabled peers), redaction
+  keeps original bytes to avoid data loss for enabled peers.
+
 ### DFS worker state machine
 
 The DFS worker is modeled as a small state machine:
@@ -796,6 +813,17 @@ Operational guidance:
 - Place `wal_sync_dir` on fast local SSD.
 - Place `wal_secondary_dir` on a different disk if possible.
 
+### `enable_wal_v3`
+
+- Controls WAL `PeerBatch` wire format for newly created WAL files.
+- Default is `false` (WAL V2) to keep one-version downgrade compatibility.
+- Set to `true` only when the full rollout has guaranteed downgrade policy.
+
+Operational note:
+
+- When appending to an existing WAL file (`file_off > 0`), writer follows the
+  WAL header version of that file to keep on-disk format consistent.
+
 ### `cli_mode`, `disable_compaction`, and `max_batch_size`
 
 - `cli_mode` skips durable sync on the sync writer to speed CLI tools.
@@ -949,8 +977,11 @@ If you modify rlog encoding, you must:
 
 ```
 PeerBatch
+  peer_batch_len (u32)   # total encoded bytes including this field
+  keyspace_id (u32)
   peer_id (u64)
   region_id (u64)
+  flags (u32)
   truncated_idx (u64)
   first_index (u64)
   end_index (u64)        # end = last_index + 1
@@ -966,6 +997,7 @@ PeerBatch
 
 Notes:
 
+- V2 format does not include `peer_batch_len`, `keyspace_id`, or `flags`.
 - `end_index - first_index` determines log count.
 - `log_end_offset` array enables fast slicing during decode.
 

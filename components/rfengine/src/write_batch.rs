@@ -11,6 +11,8 @@ use raft_proto::eraftpb;
 
 use crate::{PeerMeta, log_batch::RaftLogOp};
 
+pub(crate) const PEER_BATCH_FLAG_PITR_DISABLED: u32 = 0x1;
+
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]
 pub struct WriteBatch {
@@ -90,6 +92,18 @@ impl WriteBatch {
         let peer_batch = self.get_peer_mut(peer_id, region_id, keyspace_id);
         peer_batch.keyspace_id = keyspace_id;
         peer_batch.set_state_bytes(key, val);
+    }
+
+    pub fn set_pitr_disabled(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace_id: u32,
+        pitr_disabled: bool,
+    ) {
+        let peer_batch = self.get_peer_mut(peer_id, region_id, keyspace_id);
+        peer_batch.keyspace_id = keyspace_id;
+        peer_batch.pitr_disabled = pitr_disabled;
     }
 
     pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<&[u8]> {
@@ -175,7 +189,22 @@ impl WriteBatch {
     }
 }
 
-const PEER_BATCH_HEADER_LEN: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
+const PEER_BATCH_HEADER_LEN_V2: usize = 8 /* peer_id */
+    + 8 /* region_id */
+    + 8 /* truncated_idx */
+    + 8 /* start_index */
+    + 8 /* end_index */
+    + 4 /* states_len */;
+
+const PEER_BATCH_HEADER_LEN_V3: usize = 4 /* peer_batch_len */
+    + 4 /* keyspace_id */
+    + 8 /* peer_id */
+    + 8 /* region_id */
+    + 4 /* flags */
+    + 8 /* truncated_idx */
+    + 8 /* start_index */
+    + 8 /* end_index */
+    + 4 /* states_len */;
 
 #[derive(Clone)]
 /// `RegionBatch` is a batch of modifications in one region.
@@ -264,18 +293,41 @@ impl PeerBatch {
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
-        PEER_BATCH_HEADER_LEN
-        + self.states_encoded_len
-        + self.raft_logs.len() * 4 /* log_end_offset */
-        + self.raft_logs_encoded_len
+        PEER_BATCH_HEADER_LEN_V3
+            + self.states_encoded_len
+            + self.raft_logs.len() * 4 /* log_end_offset */
+            + self.raft_logs_encoded_len
     }
 
-    ///  +-----------+-------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
-    ///  |peer_id(8B)|region_id(8B)|truncated_idx(8B)|first_index(8B)|last_index(8B)|states_len(4B)|state_key_len(2B)|state_key(n)|state_value_len(4B)|state_value(n)| ... |log_end_offset(4B)| ... |raft_log_op(n)| ... |
-    ///  +-----------+-------------+-----------------+---------------+--------------+--------------+-----------------+------------+-------------------+--------------+-----+------------------+-----+--------------+-----+
-    pub(crate) fn encode_to(&self, buf: &mut impl BufMut) {
+    pub(crate) fn encoded_len_v2(&self) -> usize {
+        PEER_BATCH_HEADER_LEN_V2
+            + self.states_encoded_len
+            + self.raft_logs.len() * 4 /* log_end_offset */
+            + self.raft_logs_encoded_len
+    }
+
+    pub(crate) fn encoded_len_with_version(&self, version: crate::writer::Version) -> usize {
+        match version {
+            crate::writer::Version::V2 => self.encoded_len_v2(),
+            crate::writer::Version::V3 => self.encoded_len(),
+        }
+    }
+
+    pub(crate) fn encode_to(&self, buf: &mut impl BufMut, version: crate::writer::Version) {
+        let v3 = matches!(version, crate::writer::Version::V3);
+        if v3 {
+            buf.put_u32_le(self.encoded_len() as u32);
+            buf.put_u32_le(self.keyspace_id);
+        }
         buf.put_u64_le(self.peer_id);
         buf.put_u64_le(self.region_id);
+        if v3 {
+            let mut flags = 0;
+            if self.pitr_disabled {
+                flags |= PEER_BATCH_FLAG_PITR_DISABLED;
+            }
+            buf.put_u32_le(flags);
+        }
         buf.put_u64_le(self.truncated_idx);
         let first = self.raft_logs.front().map_or(0, |x| x.index);
         let end = self.raft_logs.back().map_or(0, |x| x.index + 1);
@@ -298,10 +350,26 @@ impl PeerBatch {
         }
     }
 
-    pub(crate) fn decode(mut buf: &[u8]) -> Self {
+    pub(crate) fn decode(mut buf: &[u8], version: crate::writer::Version) -> Self {
         let mut batch = PeerBatch::new(0, 0, 0);
+        if matches!(version, crate::writer::Version::V3) {
+            if buf.len() < 4 {
+                return Self::new(0, 0, 0);
+            }
+            let mut len_buf = buf;
+            let batch_len = len_buf.get_u32_le() as usize;
+            if batch_len < PEER_BATCH_HEADER_LEN_V3 || batch_len > buf.len() {
+                return Self::new(0, 0, 0);
+            }
+            buf = &buf[4..batch_len];
+            batch.keyspace_id = buf.get_u32_le();
+        }
         batch.peer_id = buf.get_u64_le();
         batch.region_id = buf.get_u64_le();
+        if matches!(version, crate::writer::Version::V3) {
+            let flags = buf.get_u32_le();
+            batch.pitr_disabled = flags & PEER_BATCH_FLAG_PITR_DISABLED != 0;
+        }
         batch.truncated_idx = buf.get_u64_le();
         let first = buf.get_u64_le();
         let end = buf.get_u64_le();
@@ -366,9 +434,9 @@ mod tests {
         assert_eq!(region_batch.raft_logs, &logs[5..]);
 
         let mut buf = vec![];
-        region_batch.encode_to(&mut buf);
+        region_batch.encode_to(&mut buf, crate::writer::Version::V3);
         assert_eq!(buf.len(), region_batch.encoded_len());
-        let decoded = PeerBatch::decode(&buf);
+        let decoded = PeerBatch::decode(&buf, crate::writer::Version::V3);
         assert_eq!(decoded.region_id, region_batch.region_id);
         assert_eq!(decoded.states, region_batch.states);
         assert_eq!(decoded.raft_logs, region_batch.raft_logs);
@@ -389,7 +457,74 @@ mod tests {
         assert_eq!(region_batch.states.len(), 3);
         let mut buf = vec![];
         let encoded_len = region_batch.encoded_len();
-        region_batch.encode_to(&mut buf);
+        region_batch.encode_to(&mut buf, crate::writer::Version::V3);
         assert_eq!(buf.len(), encoded_len);
+    }
+
+    #[test]
+    fn test_decode_v2_encoded_len() {
+        let mut region_batch = PeerBatch::new(1, 2, 1);
+        for i in 1..=3 {
+            let log = RaftLogOp::new(&new_raft_entry(EntryType::EntryNormal, 1, i, b"v2", 0));
+            region_batch.append_raft_log(log);
+        }
+        region_batch.set_state(b"k1", b"v1");
+
+        let mut buf = vec![];
+        buf.put_u64_le(region_batch.peer_id);
+        buf.put_u64_le(region_batch.region_id);
+        buf.put_u64_le(region_batch.truncated_idx);
+        buf.put_u64_le(region_batch.raft_logs.front().map_or(0, |x| x.index));
+        buf.put_u64_le(region_batch.raft_logs.back().map_or(0, |x| x.index + 1));
+        buf.put_u32_le(region_batch.states.len() as u32);
+        for (key, val) in &region_batch.states {
+            buf.put_u16_le(key.len() as u16);
+            buf.put_slice(key.chunk());
+            buf.put_u32_le(val.len() as u32);
+            buf.put_slice(val.chunk());
+        }
+        let mut end_off = 0;
+        for op in &region_batch.raft_logs {
+            end_off += op.encoded_len() as u32;
+            buf.put_u32_le(end_off);
+        }
+        for op in &region_batch.raft_logs {
+            op.encode_to(&mut buf);
+        }
+
+        let decoded = PeerBatch::decode(&buf, crate::writer::Version::V2);
+        assert_eq!(decoded.encoded_len_v2(), buf.len());
+        assert_eq!(decoded.peer_id, region_batch.peer_id);
+        assert_eq!(decoded.region_id, region_batch.region_id);
+        assert_eq!(decoded.states, region_batch.states);
+        assert_eq!(decoded.raft_logs, region_batch.raft_logs);
+    }
+
+    #[test]
+    fn test_decode_v3_invalid_len() {
+        let decoded = PeerBatch::decode(&[0, 0, 0, 0], crate::writer::Version::V3);
+        assert_eq!(decoded.peer_id, 0);
+        assert_eq!(decoded.region_id, 0);
+
+        let mut buf = vec![];
+        buf.put_u32_le(4096);
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        let decoded = PeerBatch::decode(&buf, crate::writer::Version::V3);
+        assert_eq!(decoded.peer_id, 0);
+        assert_eq!(decoded.region_id, 0);
+    }
+
+    #[test]
+    fn test_encode_v3_keyspace_before_peer() {
+        let region_batch =
+            PeerBatch::new(0x1122_3344_5566_7788, 0x8877_6655_4433_2211, 0x1020_3040);
+        let mut buf = vec![];
+        region_batch.encode_to(&mut buf, crate::writer::Version::V3);
+
+        let mut encoded = &buf[..];
+        assert_eq!(encoded.get_u32_le() as usize, buf.len());
+        assert_eq!(encoded.get_u32_le(), region_batch.keyspace_id);
+        assert_eq!(encoded.get_u64_le(), region_batch.peer_id);
+        assert_eq!(encoded.get_u64_le(), region_batch.region_id);
     }
 }

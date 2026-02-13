@@ -2,6 +2,8 @@
 
 use std::{
     collections::VecDeque,
+    fs,
+    os::unix::fs::FileExt,
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
@@ -118,39 +120,66 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id, self.epoch_rotate_len)?;
-        it.iterate_batch_with_corruption_truncation(
-            self.wal_dir(),
-            self.epoch_rotate_len,
-            |data, _| {
-                sync_batch_idx += 1;
-                let mut wb = if self.is_async_wal_enabled()
-                    && sync_batch_idx > async_batch_cnt
-                    && send_write
-                {
+        let sync_res = it.iterate_batch_with_version(|data, _, version| {
+            sync_batch_idx += 1;
+            let mut wb =
+                if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt && send_write {
                     Some(WriteBatch::new())
                 } else {
                     None
                 };
-                iterate_peer_batch(data, |peer_batch| {
-                    let guard = self.peers.peers.guard();
-                    let peer_ref = self.get_or_init_peer_data(
-                        peer_batch.peer_id,
-                        peer_batch.meta.region_id,
-                        peer_batch.keyspace_id,
-                        &guard,
-                    );
-                    let mut peer_data = peer_ref.write().unwrap();
-                    let _ = peer_data.apply(&peer_batch);
-                    if let Some(wb) = &mut wb {
-                        wb.peers.insert(peer_batch.peer_id, peer_batch);
-                    }
-                });
-                if let Some(wb) = wb {
-                    let wb_vec = Arc::new(wb.into_vector());
-                    self.try_send_task(ServiceTask::Write { wb: wb_vec });
+            iterate_peer_batch_with_version(data, version, |peer_batch| {
+                let guard = self.peers.peers.guard();
+                let peer_ref = self.get_or_init_peer_data(
+                    peer_batch.peer_id,
+                    peer_batch.meta.region_id,
+                    peer_batch.keyspace_id,
+                    &guard,
+                );
+                let mut peer_data = peer_ref.write().unwrap();
+                let _ = peer_data.apply(&peer_batch);
+                if let Some(wb) = &mut wb {
+                    wb.peers.insert(peer_batch.peer_id, peer_batch);
                 }
-            },
-        )?;
+            });
+            if let Some(wb) = wb {
+                let (enabled, disabled) =
+                    RfEngine::split_enabled_disabled_peer_batches(wb.into_vector());
+                self.try_send_task(ServiceTask::Write {
+                    wb: (Arc::new(enabled), Arc::new(disabled)),
+                });
+            }
+        });
+        match sync_res {
+            Ok(_) => {}
+            Err(Error::Corruption {
+                msg, offset, data, ..
+            }) => {
+                if !is_last_wal(self.wal_dir(), epoch_id, self.epoch_rotate_len) {
+                    return Err(Error::Corruption {
+                        msg,
+                        offset,
+                        epoch_id,
+                        data,
+                    });
+                }
+
+                warn!(
+                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                    epoch_id, offset, msg, offset,
+                );
+                // If the write batch data corrupted and it's in the last wal file,
+                // we reset the aligned wal header to EOF.
+                let file = fs::File::options().write(true).open(wal_file_name(
+                    self.wal_dir(),
+                    epoch_id,
+                    self.epoch_rotate_len,
+                ))?;
+                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
+                file.sync_all()?;
+            }
+            Err(e) => return Err(e),
+        }
 
         info!(
             "load wal done, it.offset {}, async_offset {}",
@@ -170,13 +199,13 @@ impl RfEngineCore {
         full_restore: bool,
     ) -> Result<()> {
         let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
-        it.iterate_batch(|data, offset| {
+        it.iterate_batch_with_version(|data, offset, version| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
                 return;
             }
             let mut wb = WriteBatch::new();
-            iterate_peer_batch(data, |peer_batch| {
+            iterate_peer_batch_with_version(data, version, |peer_batch| {
                 wb.peers.insert(peer_batch.peer_id, peer_batch);
             });
             if full_restore {

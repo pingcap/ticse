@@ -12,7 +12,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use dashmap::DashMap;
 use futures::{
     channel::mpsc,
@@ -41,12 +40,15 @@ use txn_types::TimeStamp;
 use yatp::{ThreadPool, task::future::TaskCell};
 
 use super::{
-    BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, REQUEST_TIMEOUT, RegionInfo,
-    RegionStat, Result, UnixSecs,
+    BucketStat, Config, Error, FeatureGate, KeyspaceMetaConfig, PdClient, PdFuture,
+    REQUEST_TIMEOUT, RegionInfo, RegionStat, Result, UnixSecs,
     metrics::*,
     util::{Client, PdConnector, call_option_inner, check_resp_header, sync_request},
 };
-use crate::{BucketMeta, LEADER_CHANGE_RETRY};
+use crate::{
+    BucketMeta, LEADER_CHANGE_RETRY,
+    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, KEYSPACE_CONFIG_PITR_KEY, KeyspaceConfigPitr},
+};
 
 pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
@@ -1514,7 +1516,7 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+    fn get_keyspace_meta_config(&self, keyspace_id: u32) -> Result<KeyspaceMetaConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_all_keyspace"])
             .start_coarse_timer();
@@ -1527,15 +1529,28 @@ impl PdClient for RpcClient {
             keyspace_client.get_all_keyspaces_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
+
+        let mut cfg = KeyspaceMetaConfig {
+            pitr: KeyspaceConfigPitr { enabled: true },
+            ..Default::default()
+        };
+
         if let Some(keyspace_meta) = resp.get_keyspaces().first() {
-            if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
-                info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
-                return Ok(cfg);
+            if let Some(encryption_cfg) = keyspace_meta
+                .get_config()
+                .get(KEYSPACE_CONFIG_ENCRYPTION_KEY)
+            {
+                cfg.encryption = serde_json::from_str(encryption_cfg).unwrap_or_default();
+            }
+            if keyspace_meta.get_id() == keyspace_id
+                && let Some(pitr_cfg) = keyspace_meta.get_config().get(KEYSPACE_CONFIG_PITR_KEY)
+            {
+                cfg.pitr = serde_json::from_str(pitr_cfg).unwrap_or_default();
             }
         }
-        Ok(KeyspaceEncryptionConfig::default())
+
+        info!("got keyspace {} config {:?}", keyspace_id, cfg);
+        Ok(cfg)
     }
 
     fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {

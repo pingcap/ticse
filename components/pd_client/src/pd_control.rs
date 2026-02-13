@@ -532,13 +532,28 @@ impl CreateKeyspaceParams {
         );
         self
     }
+
+    pub fn with_pitr(&mut self, enabled: bool) -> &mut Self {
+        self.config.insert(
+            KEYSPACE_CONFIG_PITR_KEY.to_string(),
+            serde_json::to_string(&KeyspaceConfigPitr { enabled }).unwrap(),
+        );
+        self
+    }
 }
 
 pub const KEYSPACE_CONFIG_ENCRYPTION_KEY: &str = "encryption";
+pub const KEYSPACE_CONFIG_PITR_KEY: &str = "pitr";
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct KeyspaceConfigEncryption {
+    pub enabled: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, Clone, Copy)]
+#[serde(default)]
+pub struct KeyspaceConfigPitr {
     pub enabled: bool,
 }
 

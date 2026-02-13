@@ -12,7 +12,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ENCRYPTION_KEY, ShardMeta};
+use kvengine::{ENCRYPTION_KEY, PITR_DISABLED_KEY, ShardMeta};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -916,6 +916,12 @@ impl PeerStorage {
                 fetch_results.remove(&low);
             }
         }
+    }
+
+    pub(crate) fn get_pitr_disabled(&self) -> bool {
+        self.shard_meta
+            .as_ref()
+            .is_some_and(|meta| meta.get_property(PITR_DISABLED_KEY).is_some())
     }
 }
 

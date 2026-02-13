@@ -39,8 +39,8 @@ use kvproto::{
     },
 };
 use pd_client::{
-    BucketMeta, BucketStat, Error, FeatureGate, Key, PdClient, PdFuture, RegionInfo, RegionStat,
-    Result,
+    BucketMeta, BucketStat, Error, FeatureGate, Key, KeyspaceMetaConfig, PdClient, PdFuture,
+    RegionInfo, RegionStat, Result, pd_control::KeyspaceConfigPitr,
 };
 use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
@@ -1024,6 +1024,7 @@ pub struct TestPdClient {
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
+    keyspace_pitr: RwLock<HashMap<u32, KeyspaceConfigPitr>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1049,6 +1050,7 @@ impl TestPdClient {
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
+            keyspace_pitr: Default::default(),
         }
     }
 
@@ -2140,9 +2142,19 @@ impl PdClient for TestPdClient {
         Ok(())
     }
 
-    fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
-        let guard = self.keyspace_encryption.read().unwrap();
-        Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
+    fn get_keyspace_meta_config(&self, keyspace_id: u32) -> Result<KeyspaceMetaConfig> {
+        let encryption = {
+            let guard = self.keyspace_encryption.read().unwrap();
+            guard.get(&keyspace_id).cloned().unwrap_or_default()
+        };
+        let pitr = {
+            let guard = self.keyspace_pitr.read().unwrap();
+            guard
+                .get(&keyspace_id)
+                .cloned()
+                .unwrap_or(KeyspaceConfigPitr { enabled: true })
+        };
+        Ok(KeyspaceMetaConfig { encryption, pitr })
     }
 
     fn get_all_keyspaces(

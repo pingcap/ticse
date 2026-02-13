@@ -175,12 +175,14 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 #[repr(u64)]
 pub(crate) enum Version {
     V2 = 2,
+    V3 = 3,
 }
 
 impl Version {
     fn from(version: u64) -> Result<Version> {
         match version {
             2 => Ok(Version::V2),
+            3 => Ok(Version::V3),
             _ => Err(Error::Corruption {
                 msg: format!("WAL version mismatch: version {:x}", version),
                 epoch_id: 0,
@@ -208,7 +210,7 @@ impl WalHeader {
         DmaBuffer::DMA_ALIGN
     }
 
-    fn encode_to(&self, mut buf: &mut [u8]) {
+    pub(crate) fn encode_to(&self, mut buf: &mut [u8]) {
         assert!(buf.len() >= Self::len());
         buf.put_u64_le(WAL_MAGIC_NUMBER);
         buf.put_u64_le(self.version as u64);
@@ -310,10 +312,14 @@ impl WalWriter {
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
     ) -> Self {
-        let version = Version::V2;
+        let version = if cfg.enable_wal_v3 {
+            Version::V3
+        } else {
+            Version::V2
+        };
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
         buf.ensure_space(BATCH_HEADER_SIZE);
-        // Safety: ensured enough space and `flush` will init the header.
+        // Safety: ensured enough space and `append_batch` will init the header.
         unsafe {
             buf.advance_mut(BATCH_HEADER_SIZE);
         }
@@ -379,7 +385,10 @@ impl WalWriter {
             self.write_header()?;
         } else {
             match check_wal_header(self.dir.as_path(), epoch_id, self.epoch_rotate_len) {
-                Ok(_) => {}
+                Ok(header) => {
+                    // Keep encoding format consistent with the existing WAL file.
+                    self.version = header.version;
+                }
                 Err(Error::Eof) => {
                     self.file_off = 0;
                     self.write_header()?;
@@ -395,30 +404,30 @@ impl WalWriter {
     }
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
-        let data_len = peer_batch.encoded_len();
+        let data_len = peer_batch.encoded_len_with_version(self.version);
         ENGINE_REGION_WRITE_BATCH_SIZE_HISTOGRAM.observe(data_len as f64);
         self.batch_buf.ensure_space(data_len);
-        // Safety: `data_len` is the length of data encoded by `encode_to` and
-        // `ensure_space` ensures enough space.
+        // Safety: `data_len` is the length of data encoded by `PeerBatch::encode_to`
+        // and `ensure_space` ensures enough space.
         unsafe {
-            peer_batch.encode_to(&mut self.batch_buf.chunk_mut());
+            peer_batch.encode_to(&mut self.batch_buf.chunk_mut(), self.version);
             self.batch_buf.advance_mut(data_len);
         }
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(u32, u64, bool)> {
-        self.compress_batch();
-        let batch = self.buf.as_mut();
-        let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
-        let checksum = crc32c::crc32c(batch_payload);
-        batch_header.put_u32_le(self.epoch_id);
-        batch_header.put_u32_le(checksum);
-        batch_header.put_u32_le(batch_payload.len() as u32);
+    pub(crate) fn flush(&mut self, header_offsets: &[usize]) -> Result<(u32, u64, bool)> {
+        debug_assert!(!header_offsets.is_empty());
+        if header_offsets.is_empty() {
+            return Ok((self.epoch_id, self.file_off, false));
+        }
+
+        // Turn the trailing reserved header into EOF.
+        let eof_header_off = self.buf.len().saturating_sub(BATCH_HEADER_SIZE);
+        self.buf.as_mut()[eof_header_off..eof_header_off + BATCH_HEADER_SIZE].fill(0);
         self.buf.pad_to_align();
-        let aligned_len = self.buf.len();
-        // An empty batch header is added after each new batch to differentiate the old
-        // record.
-        write_eof(&mut self.buf);
+        // Keep the next write offset at the EOF header position so the next
+        // record can overwrite it.
+        let aligned_len = eof_header_off;
 
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
@@ -435,8 +444,10 @@ impl WalWriter {
                 RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
             }
             self.rotate()?;
-            // Writer epoch increased, also need update epoch_id in buf
-            self.buf.as_mut().put_u32_le(self.epoch_id);
+            let epoch_id = self.epoch_id.to_le_bytes();
+            for &header_off in header_offsets {
+                self.buf.as_mut()[header_off..header_off + 4].copy_from_slice(&epoch_id);
+            }
             rotated = true;
         }
         if let Some(duration) = self.need_throttle() {
@@ -468,29 +479,75 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &[PeerBatch]) -> Result<(u32, u64, bool)> {
+    pub(crate) fn append_batch(&mut self, wb: &[PeerBatch]) -> usize {
+        let header_off = self.buf.len().saturating_sub(BATCH_HEADER_SIZE);
         for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
-        if self.batch_buf.len() > self.max_batch_size {
-            // The batch is unexpectedly too large, we reject the write, find the culprit
-            // region and later panic can blacklist it.
-            tikv_util::set_current_region(self.find_largest_region(wb));
+        self.compress_batch();
+        let payload_end = self.buf.len();
+        let payload_start = header_off + BATCH_HEADER_SIZE;
+        let payload_len = payload_end - payload_start;
+        let checksum = crc32c::crc32c(&self.buf.as_ref()[payload_start..payload_end]);
+        let mut batch_header = &mut self.buf.as_mut()[header_off..header_off + BATCH_HEADER_SIZE];
+        batch_header.put_u32_le(self.epoch_id);
+        batch_header.put_u32_le(checksum);
+        batch_header.put_u32_le(payload_len as u32);
+        self.buf.pad_to_align();
+        // Reserve header bytes for the next record.
+        self.buf.ensure_space(BATCH_HEADER_SIZE);
+        unsafe {
+            self.buf.advance_mut(BATCH_HEADER_SIZE);
+        }
+        header_off
+    }
+
+    pub(crate) fn write_split_batches(
+        &mut self,
+        enabled: &[PeerBatch],
+        disabled: &[PeerBatch],
+    ) -> Result<(u32, u64, bool)> {
+        let mut header_offsets = Vec::with_capacity(2);
+        let before_append_len = self.buf.len();
+        if let Some(header_off) = self.append_non_empty_batch(enabled) {
+            if let Err(err) = self.check_appended_batch_size(before_append_len) {
+                // Keep write path atomic for split batches.
+                self.buf.truncate(BATCH_HEADER_SIZE);
+                self.batch_buf.truncate(0);
+                return Err(err);
+            }
+            header_offsets.push(header_off);
+        }
+        let before_append_len = self.buf.len();
+        if let Some(header_off) = self.append_non_empty_batch(disabled) {
+            if let Err(err) = self.check_appended_batch_size(before_append_len) {
+                // Keep write path atomic for split batches.
+                self.buf.truncate(BATCH_HEADER_SIZE);
+                self.batch_buf.truncate(0);
+                return Err(err);
+            }
+            header_offsets.push(header_off);
+        }
+        self.flush(&header_offsets)
+    }
+
+    fn append_non_empty_batch(&mut self, wb: &[PeerBatch]) -> Option<usize> {
+        if wb.is_empty() {
+            return None;
+        }
+        Some(self.append_batch(wb))
+    }
+
+    fn check_appended_batch_size(&self, before_append_len: usize) -> Result<()> {
+        let write_batch_size = self.buf.len().saturating_sub(before_append_len);
+        if write_batch_size > self.max_batch_size {
             error!(
                 "write batch size {} exceed max batch size {}",
-                self.batch_buf.len(),
-                self.max_batch_size
+                write_batch_size, self.max_batch_size
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush()
-    }
-
-    fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
-        wb.iter()
-            .max_by_key(|batch| batch.encoded_len())
-            .map(|batch| batch.region_id)
-            .unwrap_or_default()
+        Ok(())
     }
 
     fn compress_batch(&mut self) {
@@ -593,10 +650,18 @@ pub(crate) enum WalWriterExt {
 }
 
 impl WalWriterExt {
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_split_batches(
+        &mut self,
+        enabled: Arc<Vec<PeerBatch>>,
+        disabled: Arc<Vec<PeerBatch>>,
+    ) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice()),
-            WalWriterExt::DoubleWriter(double_writer) => double_writer.write_batch(wb),
+            WalWriterExt::SingleWriter(writer) => {
+                writer.write_split_batches(enabled.as_slice(), disabled.as_slice())
+            }
+            WalWriterExt::DoubleWriter(double_writer) => {
+                double_writer.write_split_batches(enabled, disabled)
+            }
         }
     }
 
@@ -739,14 +804,21 @@ impl DoubleWriter {
         Ok(())
     }
 
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_split_batches(
+        &mut self,
+        enabled: Arc<Vec<PeerBatch>>,
+        disabled: Arc<Vec<PeerBatch>>,
+    ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
-        self.total_size
-            .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
+        self.total_size.fetch_add(
+            write_batch_size(&enabled) + write_batch_size(&disabled),
+            Ordering::SeqCst,
+        );
         for sender in &self.senders {
             sender
-                .send(DoubleWriterMessage::Write {
-                    wb: wb.clone(),
+                .send(DoubleWriterMessage::WriteSplit {
+                    enabled: enabled.clone(),
+                    disabled: disabled.clone(),
                     res_tx: tx.clone(),
                 })
                 .unwrap();
@@ -796,8 +868,9 @@ pub(crate) struct DoubleWriterWorker {
 }
 
 pub(crate) enum DoubleWriterMessage {
-    Write {
-        wb: Arc<Vec<PeerBatch>>,
+    WriteSplit {
+        enabled: Arc<Vec<PeerBatch>>,
+        disabled: Arc<Vec<PeerBatch>>,
         res_tx: Sender<Result<(u32, u64, bool)>>,
     },
     OpenFile {
@@ -832,14 +905,18 @@ impl DoubleWriterWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(msg) = self.rx.recv() {
             match msg {
-                DoubleWriterMessage::Write { wb, res_tx } => {
+                DoubleWriterMessage::WriteSplit {
+                    enabled,
+                    disabled,
+                    res_tx,
+                } => {
                     if !self.healthy {
                         continue;
                     }
+                    let batch_size = write_batch_size(&enabled) + write_batch_size(&disabled);
                     let fall_behind_size =
                         self.total_size.load(Ordering::Relaxed) - self.handled_size;
                     if fall_behind_size > self.unhealthy_size {
-                        // If the writer fall behind too much, we stop writing.
                         self.healthy = false;
                         let dir_str = self.writer.dir.to_string_lossy();
                         tikv_util::error!(
@@ -849,8 +926,11 @@ impl DoubleWriterWorker {
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
                         continue;
                     }
-                    self.handled_size += write_batch_size(&wb);
-                    let _ = res_tx.send(self.writer.write_batch(&wb));
+                    self.handled_size += batch_size;
+                    let _ = res_tx.send(
+                        self.writer
+                            .write_split_batches(enabled.as_slice(), disabled.as_slice()),
+                    );
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,
@@ -874,13 +954,19 @@ fn write_batch_size(wb: &[PeerBatch]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::FileExt, sync::atomic::Ordering::SeqCst};
+    use std::{
+        os::unix::fs::FileExt,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering::SeqCst},
+        },
+    };
 
     use bytes::Buf;
     use rand::Rng;
     use tikv_util::{config::ReadableSize, info};
 
-    use super::DmaBuffer;
+    use super::{DmaBuffer, WalWriter, WriterType};
     use crate::{
         BATCH_HEADER_SIZE, Error, RfEngine, WalHeader, WriteBatch,
         compact_worker::wal_file_name,
@@ -890,7 +976,7 @@ mod tests {
             get_epoch_file_off, init_logger, make_state_kv, prepare_rfengine,
             prepare_rfengine_with_idx,
         },
-        writer::Version::V2,
+        writer::Version::{V2, V3},
     };
 
     #[test]
@@ -921,6 +1007,144 @@ mod tests {
         let mut buf = [0_u8; WalHeader::len()];
         wal_header.encode_to(buf.as_mut_slice());
         assert_eq!(WalHeader::decode(buf.as_slice()).unwrap(), wal_header);
+    }
+
+    #[test]
+    fn test_wal_writer_version_default_and_opt_in() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+
+        let cfg = Config::new(512 * 1024);
+        let writer = WalWriter::new(
+            tmp_dir.path(),
+            &cfg,
+            compacted_epoch.clone(),
+            WriterType::Sync,
+        );
+        assert_eq!(writer.version, V2);
+
+        let mut cfg_v3 = Config::new(512 * 1024);
+        cfg_v3.enable_wal_v3 = true;
+        let writer_v3 = WalWriter::new(tmp_dir.path(), &cfg_v3, compacted_epoch, WriterType::Sync);
+        assert_eq!(writer_v3.version, V3);
+    }
+
+    #[test]
+    fn test_open_file_follows_existing_wal_header_version() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+
+        let mut cfg_v3 = Config::new(512 * 1024);
+        cfg_v3.enable_wal_v3 = true;
+        let mut writer_v3 = WalWriter::new(
+            tmp_dir.path(),
+            &cfg_v3,
+            compacted_epoch.clone(),
+            WriterType::CliMode,
+        );
+        writer_v3.open_file(1, 0).unwrap();
+
+        let cfg_v2 = Config::new(512 * 1024);
+        let mut writer_v2 = WalWriter::new(
+            tmp_dir.path(),
+            &cfg_v2,
+            compacted_epoch,
+            WriterType::CliMode,
+        );
+        writer_v2.open_file(1, WalHeader::len() as u64).unwrap();
+        assert_eq!(writer_v2.version, V3);
+    }
+
+    #[test]
+    fn test_write_batch_mixed_peer_batches_keep_single_record() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        let mut cfg = Config::new(512 * 1024);
+        cfg.enable_wal_v3 = true;
+        cfg.batch_compression_threshold = ReadableSize(0);
+
+        let mut writer = WalWriter::new(tmp_dir.path(), &cfg, compacted_epoch, WriterType::CliMode);
+        writer.open_file(1, 0).unwrap();
+
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 11, 1, b"k1", b"v1");
+        wb.set_pitr_disabled(1, 11, 1, false);
+        wb.set_state(2, 22, 2, b"k2", b"v2");
+        wb.set_pitr_disabled(2, 22, 2, true);
+
+        let wb_vec = wb.into_vector();
+        let header_off = writer.append_batch(&wb_vec);
+        writer.flush(&[header_off]).unwrap();
+
+        let mut wal_iter = WalIterator::new(tmp_dir.path(), 1, cfg.epoch_rotate_len).unwrap();
+        let mut records = Vec::new();
+        wal_iter.iterate_write_batch(|wb| records.push(wb)).unwrap();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].peers.len(), 2);
+        assert!(records[0].peers.values().any(|p| !p.pitr_disabled));
+        assert!(records[0].peers.values().any(|p| p.pitr_disabled));
+    }
+
+    #[test]
+    fn test_write_split_batches_keep_offset_and_appendability() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        let mut cfg = Config::new(512 * 1024);
+        cfg.enable_wal_v3 = true;
+        cfg.batch_compression_threshold = ReadableSize(0);
+
+        let seq_path = tmp_dir.path().join("seq");
+        let split_path = tmp_dir.path().join("split");
+        std::fs::create_dir_all(&seq_path).unwrap();
+        std::fs::create_dir_all(&split_path).unwrap();
+
+        let mut seq_writer = WalWriter::new(
+            &seq_path,
+            &cfg,
+            compacted_epoch.clone(),
+            WriterType::CliMode,
+        );
+        let mut split_writer =
+            WalWriter::new(&split_path, &cfg, compacted_epoch, WriterType::CliMode);
+        seq_writer.open_file(1, 0).unwrap();
+        split_writer.open_file(1, 0).unwrap();
+
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 11, 1, b"k1", b"v1");
+        wb.set_pitr_disabled(1, 11, 1, false);
+        wb.set_state(2, 22, 2, b"k2", b"v2");
+        wb.set_pitr_disabled(2, 22, 2, true);
+        let (enabled, disabled): (Vec<_>, Vec<_>) =
+            wb.into_vector().into_iter().partition(|b| !b.pitr_disabled);
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(disabled.len(), 1);
+
+        let enabled_header_off = seq_writer.append_batch(&enabled);
+        seq_writer.flush(&[enabled_header_off]).unwrap();
+        let disabled_header_off = seq_writer.append_batch(&disabled);
+        let (_, seq_off, _) = seq_writer.flush(&[disabled_header_off]).unwrap();
+
+        let (_, split_off, _) = split_writer
+            .write_split_batches(&enabled, &disabled)
+            .unwrap();
+        assert_eq!(split_off, seq_off);
+
+        let mut next_wb = WriteBatch::new();
+        next_wb.set_state(3, 33, 3, b"k3", b"v3");
+        next_wb.set_pitr_disabled(3, 33, 3, false);
+        let next_wb = next_wb.into_vector();
+        let next_header_off = split_writer.append_batch(&next_wb);
+        split_writer.flush(&[next_header_off]).unwrap();
+
+        let mut wal_iter = WalIterator::new(&split_path, 1, cfg.epoch_rotate_len).unwrap();
+        let mut records = Vec::new();
+        wal_iter.iterate_write_batch(|wb| records.push(wb)).unwrap();
+
+        assert_eq!(records.len(), 3);
+        assert!(records[0].peers.values().all(|p| !p.pitr_disabled));
+        assert!(records[1].peers.values().all(|p| p.pitr_disabled));
+        assert!(records[2].peers.values().all(|p| !p.pitr_disabled));
     }
 
     #[test]

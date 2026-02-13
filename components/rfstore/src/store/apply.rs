@@ -18,9 +18,10 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PendingFileType,
-    PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta,
-    WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property, mvcc,
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PITR_DISABLED_KEY,
+    PendingFileType, PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
+    TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property,
+    mvcc,
     table::{InnerKey, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
@@ -2472,13 +2473,17 @@ pub(crate) fn build_split_pb(
     term: u64,
     header: &RaftRequestHeader,
     parent_encryption_key: Option<Bytes>,
+    parent_pitr_disabled: bool,
     properties_helper: &PropertiesHelper,
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
     let mut keyspace_encryption_keys = HashMap::new();
+    let mut pitr_disabled_keyspaces = vec![];
     let flag_data = header.get_flag_data();
     if !flag_data.is_empty() {
-        keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
+        let decoded = decode_split_flag(flag_data);
+        keyspace_encryption_keys = decoded.keyspace_encryption_keys;
+        pitr_disabled_keyspaces = decoded.pitr_disabled_keyspaces;
     }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);
@@ -2506,6 +2511,14 @@ pub(crate) fn build_split_pb(
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());
                 props.mut_values().push(encryption_key);
             }
+        }
+        let keyspace_pitr_disabled = is_whole_keyspace_range(&raw_start, &raw_end)
+            && pitr_disabled_keyspaces
+                .contains(&ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default());
+        // Inherit parent PiTR-disabled state across split.
+        if parent_pitr_disabled || keyspace_pitr_disabled {
+            props.mut_keys().push(PITR_DISABLED_KEY.to_string());
+            props.mut_values().push(vec![1]);
         }
         properties_helper.split_to_properties(&raw_start, &raw_end, &mut props);
 
@@ -3420,5 +3433,36 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    #[test]
+    fn test_split_pb_inherits_parent_pitr_disabled_property() {
+        fn new_region(id: u64, start: &[u8], end: &[u8]) -> metapb::Region {
+            let mut region = metapb::Region::default();
+            region.set_id(id);
+            region.set_start_key(txn_types::Key::from_raw(start).into_encoded());
+            region.set_end_key(txn_types::Key::from_raw(end).into_encoded());
+            region
+        }
+
+        let regions = vec![new_region(1, b"a", b"m"), new_region(2, b"m", b"z")];
+        let split = build_split_pb(
+            1,
+            &regions,
+            10,
+            &RaftRequestHeader::default(),
+            None,
+            true,
+            &PropertiesHelper::new_from_shard_meta(&kvengine::ShardMeta::default()),
+        );
+
+        assert_eq!(split.get_new_shards().len(), 2);
+        for props in split.get_new_shards() {
+            assert!(
+                get_shard_property(PITR_DISABLED_KEY, props).is_some(),
+                "split shard {} should inherit parent _pitr_disabled",
+                props.get_shard_id()
+            );
+        }
     }
 }

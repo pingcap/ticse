@@ -25,8 +25,8 @@ use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
-    ShardMeta, ShardRange, ShardStats, ShardTag,
+    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PITR_DISABLED_KEY,
+    PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
     ia::util::IaConfig,
     limiter::StoreLimiter,
@@ -3351,6 +3351,7 @@ struct PeerPreprocessor {
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
     encryption_key: Option<EncryptionKey>,
+    pitr_disabled: bool,
 }
 
 impl PeerPreprocessor {
@@ -3397,6 +3398,7 @@ impl PeerPreprocessor {
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
             encryption_key: None,
+            pitr_disabled: shard.meta.get_property(PITR_DISABLED_KEY).is_some(),
         }
     }
 
@@ -3416,6 +3418,7 @@ impl PeerPreprocessor {
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
             encryption_key: &mut self.encryption_key,
+            pitr_disabled: &mut self.pitr_disabled,
         }
     }
 }

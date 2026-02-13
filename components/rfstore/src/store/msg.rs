@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
 use health_controller::{InspectFactor, LatencyInspector};
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::{FilePrepareType, PITR_DISABLED_KEY, table::schema_file::SchemaFile};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -355,6 +355,7 @@ pub struct MsgRegistration {
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) pitr_disabled: bool,
 }
 
 impl MsgRegistration {
@@ -365,6 +366,11 @@ impl MsgRegistration {
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
             encryption_key: peer.encryption_key.clone(),
+            pitr_disabled: peer
+                .get_store()
+                .shard_meta
+                .as_ref()
+                .is_some_and(|meta| meta.get_property(PITR_DISABLED_KEY).is_some()),
         }
     }
 }

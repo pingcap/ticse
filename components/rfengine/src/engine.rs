@@ -366,10 +366,12 @@ impl RfEngineCore {
     /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
-        let wb = Arc::new(wb.into_vector());
+        let wb = Self::split_enabled_disabled_peer_batches(wb.into_vector());
+        let wb = (Arc::new(wb.0), Arc::new(wb.1));
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
-        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
+        let (epoch_id, file_off, rotated) =
+            writer.write_split_batches(wb.0.clone(), wb.1.clone())?;
         if rotated {
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate {
@@ -383,6 +385,21 @@ impl RfEngineCore {
             return Ok(4096);
         }
         Ok(file_off.saturating_sub(old_file_off) as usize)
+    }
+
+    pub(crate) fn split_enabled_disabled_peer_batches(
+        wb: Vec<PeerBatch>,
+    ) -> (Vec<PeerBatch>, Vec<PeerBatch>) {
+        let mut enabled = Vec::with_capacity(wb.len());
+        let mut disabled = Vec::with_capacity(wb.len());
+        for peer_batch in wb {
+            if peer_batch.pitr_disabled {
+                disabled.push(peer_batch);
+            } else {
+                enabled.push(peer_batch);
+            }
+        }
+        (enabled, disabled)
     }
 
     pub fn stop_worker(&self, force: bool) {
@@ -918,6 +935,7 @@ pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
     pub(crate) keyspace_id: u32,
+    pub(crate) pitr_disabled: bool,
     pub(crate) has_region_meta: bool,
     pub(crate) states: BTreeMap<Bytes, Bytes>,
     pub(crate) states_encoded_len: usize,
@@ -930,6 +948,7 @@ impl PeerMeta {
         Self {
             region_id,
             keyspace_id,
+            pitr_disabled: false,
             ..Default::default()
         }
     }
@@ -1003,6 +1022,7 @@ impl PeerMeta {
         if let Some(keyspace_id) = other.get_keyspace_id() {
             self.keyspace_id = keyspace_id;
         }
+        self.pitr_disabled = other.pitr_disabled;
         for (key, val) in &other.states {
             if keep_empty || !val.is_empty() {
                 self.set_state_bytes(key.clone(), val.clone());
@@ -1228,6 +1248,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        iterator::WalIterator,
         log_batch::{RAFT_LOG_BLOCK_CAP, RaftLogOp},
         test_util::{
             init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry, try_wait,
@@ -1345,6 +1366,29 @@ mod tests {
             }
             engine.stop_worker(true);
         }
+    }
+
+    #[test]
+    fn test_persist_split_enabled_and_disabled_peer_batches() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.enable_wal_v3 = true;
+        cfg.batch_compression_threshold = ReadableSize(0);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 11, 1, b"k1", b"v1");
+        wb.set_pitr_disabled(1, 11, 1, false);
+        wb.set_state(2, 22, 2, b"k2", b"v2");
+        wb.set_pitr_disabled(2, 22, 2, true);
+        engine.persist(wb).unwrap();
+
+        let mut iter = WalIterator::new(engine.wal_dir(), 1, cfg.epoch_rotate_len).unwrap();
+        let mut wbs = Vec::new();
+        iter.iterate_write_batch(|wb| wbs.push(wb)).unwrap();
+        assert_eq!(wbs.len(), 2);
+        assert!(wbs[0].peers.values().all(|p| !p.pitr_disabled));
+        assert!(wbs[1].peers.values().all(|p| p.pitr_disabled));
     }
 
     #[test]

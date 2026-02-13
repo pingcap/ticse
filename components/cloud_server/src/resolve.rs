@@ -177,7 +177,7 @@ mod tests {
 
     use collections::HashMap;
     use kvproto::metapb;
-    use pd_client::{PdClient, Result};
+    use pd_client::{KeyspaceMetaConfig, PdClient, Result, pd_control::KeyspaceConfigPitr};
     use rfstore::router::RaftStoreBlackHole;
     use security::GetSecurityManager;
 
@@ -193,6 +193,13 @@ mod tests {
     impl GetSecurityManager for MockPdClient {}
 
     impl PdClient for MockPdClient {
+        fn get_keyspace_meta_config(&self, _keyspace_id: u32) -> Result<KeyspaceMetaConfig> {
+            Ok(KeyspaceMetaConfig {
+                pitr: KeyspaceConfigPitr { enabled: true },
+                ..Default::default()
+            })
+        }
+
         fn get_store(&self, _: u64) -> Result<metapb::Store> {
             if self.store.get_state() == metapb::StoreState::Tombstone {
                 // Simulate the behavior of `get_store` in pd client.

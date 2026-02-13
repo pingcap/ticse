@@ -12,7 +12,7 @@ use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvproto::raft_serverpb::StoreIdent;
-use pd_client::PdClient;
+use pd_client::{KeyspaceMetaConfig, PdClient, Result as PdResult, pd_control::KeyspaceConfigPitr};
 use protobuf::Message;
 use rfengine::{RfEngine, STORE_IDENT_KEY, load_store_ident, region_state_key};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -41,7 +41,14 @@ const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
 
 struct MockPdClient {}
 
-impl PdClient for MockPdClient {}
+impl PdClient for MockPdClient {
+    fn get_keyspace_meta_config(&self, _keyspace_id: u32) -> PdResult<KeyspaceMetaConfig> {
+        Ok(KeyspaceMetaConfig {
+            pitr: KeyspaceConfigPitr { enabled: true },
+            ..Default::default()
+        })
+    }
+}
 
 impl GetSecurityManager for MockPdClient {}
 

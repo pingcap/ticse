@@ -51,9 +51,16 @@ pub use self::{
         new_bucket_write_stats, simple_merge_bucket_write_stats,
     },
 };
+use crate::pd_control::KeyspaceConfigPitr;
 
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct KeyspaceMetaConfig {
+    pub encryption: KeyspaceEncryptionConfig,
+    pub pitr: KeyspaceConfigPitr,
+}
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
@@ -753,7 +760,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+    fn get_keyspace_meta_config(&self, _keyspace_id: u32) -> Result<KeyspaceMetaConfig> {
         unimplemented!();
     }
 

@@ -17,8 +17,8 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY,
-    ShardMeta, get_shard_property,
+    ENCRYPTION_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, PITR_DISABLED_KEY,
+    STORAGE_CLASS_KEY, ShardMeta, get_shard_property,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -78,6 +78,7 @@ use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
+pub(crate) const SPLIT_FLAG_PITR_DISABLED_KEYSPACES: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 
@@ -576,6 +577,7 @@ pub(crate) struct Peer {
     pub last_fetch_leader_committed_idx_time: Option<Instant>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) pitr_disabled: bool,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
@@ -645,6 +647,10 @@ impl Peer {
         let region_tag = format!("[{}:{}:]", store_id, region.clone().get_id());
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
+        let pitr_disabled = ps
+            .shard_meta
+            .as_ref()
+            .is_some_and(|meta| meta.get_property(PITR_DISABLED_KEY).is_some());
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
@@ -698,6 +704,7 @@ impl Peer {
             last_leader_committed_idx: None,
             last_fetch_leader_committed_idx_time: None,
             encryption_key,
+            pitr_disabled,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
             read_progress: Arc::new(RegionReadProgress::new(
@@ -1868,6 +1875,12 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        ctx.raft_wb.set_pitr_disabled(
+            self.peer_id(),
+            self.region_id,
+            self.keyspace_id,
+            self.pitr_disabled,
+        );
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1876,6 +1889,7 @@ impl Peer {
             self.last_applying_idx = snap_res.snap_last_index;
             self.mut_store().preprocessed_region = None;
             self.encryption_key = self.get_store().get_encryption_key();
+            self.pitr_disabled = self.get_store().get_pitr_disabled();
             // The peer may change from learner to voter after snapshot persisted.
             let peer = self
                 .region()
@@ -2393,6 +2407,8 @@ impl PreprocessRef<'_> {
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
             *self.encryption_key = encryption_key;
+            *self.pitr_disabled =
+                get_shard_property(PITR_DISABLED_KEY, snap.get_properties()).is_some();
         }
 
         // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
@@ -2479,6 +2495,7 @@ impl PreprocessRef<'_> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(PITR_DISABLED_KEY).is_some(),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -2576,6 +2593,7 @@ impl PreprocessRef<'_> {
                 .get_property(ENCRYPTION_KEY)
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
             *self.encryption_key = encryption_key;
+            *self.pitr_disabled = new_meta.get_property(PITR_DISABLED_KEY).is_some();
         }
     }
 
@@ -4517,6 +4535,7 @@ pub struct PreprocessRef<'a> {
     pub learner_skip_idx: &'a mut u64,
 
     pub encryption_key: &'a mut Option<EncryptionKey>,
+    pub pitr_disabled: &'a mut bool,
 }
 
 impl<'a> PreprocessRef<'a> {
@@ -4533,6 +4552,7 @@ impl<'a> PreprocessRef<'a> {
             preprocessed_index,
             learner_skip_idx,
             encryption_key,
+            pitr_disabled,
         ) = (
             &mut peer.peer,
             &mut peer.last_committed_split_idx,
@@ -4542,6 +4562,7 @@ impl<'a> PreprocessRef<'a> {
             &mut peer.preprocessed_index,
             &mut peer.learner_skip_idx,
             &mut peer.encryption_key,
+            &mut peer.pitr_disabled,
         );
 
         let store = peer.raft_group.mut_store();
@@ -4567,6 +4588,7 @@ impl<'a> PreprocessRef<'a> {
             want_rollback_merge_peers,
             learner_skip_idx,
             encryption_key,
+            pitr_disabled,
         }
     }
 

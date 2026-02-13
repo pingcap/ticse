@@ -385,8 +385,8 @@ impl CompactWorker {
     fn load_wal(&self, epoch_id: u32) -> Result<WriteBatch> {
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
-        it.iterate_batch(|data, _| {
-            iterate_peer_batch(data, |region_batch| {
+        it.iterate_batch_with_version(|data, _, version| {
+            iterate_peer_batch_with_version(data, version, |region_batch| {
                 batch.merge_peer(region_batch);
             });
         })?;

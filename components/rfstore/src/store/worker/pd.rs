@@ -76,8 +76,8 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        raw_end_key, raw_start_key,
+        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_data, raw_end_key,
+        raw_start_key,
     },
 };
 
@@ -933,6 +933,7 @@ impl PdRunner {
             return;
         }
         let mut encryption_keys = vec![];
+        let mut pitr_disabled_keyspaces = vec![];
         for i in 0..=split_keys.len() {
             let raw_start = if i == 0 {
                 raw_start_key(&region)
@@ -950,24 +951,24 @@ impl PdRunner {
             };
             if is_whole_keyspace_range(&raw_start, &raw_end) {
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-                match pd_client.get_keyspace_encryption(keyspace_id) {
+                match pd_client.get_keyspace_meta_config(keyspace_id) {
                     Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
                         warn!(
-                            "get_keyspace_encryption is unimplemented, skip encryption";
+                            "get_keyspace_meta_config is unimplemented, skip encryption and keep pitr enabled";
                             "region" => tag,
                             "err" => ?e,
                         );
                     }
                     Err(e) => {
                         warn!(
-                            "get keyspace encryption config failed";
+                            "get keyspace encryption and pitr config failed";
                             "region" => tag,
                             "err" => ?e,
                         );
                         return;
                     }
                     Ok(cfg) => {
-                        if cfg.enabled {
+                        if cfg.encryption.enabled {
                             if !master_key.is_valid() {
                                 error!(
                                     "keyspace encryption is enabled, but master key is invalid";
@@ -983,6 +984,9 @@ impl PdRunner {
                                 "encryption_key" => ?encryption_key,
                             );
                             encryption_keys.push((keyspace_id, encryption_key));
+                        }
+                        if !cfg.pitr.enabled {
+                            pitr_disabled_keyspaces.push(keyspace_id);
                         }
                     }
                 }
@@ -1008,9 +1012,12 @@ impl PdRunner {
                     let region_id = region.get_id();
                     let epoch = region.take_region_epoch();
                     let mut req = new_admin_command(region_id, epoch, peer, admin_req);
-                    if !encryption_keys.is_empty() {
+                    if !encryption_keys.is_empty() || !pitr_disabled_keyspaces.is_empty() {
                         let header = req.mut_header();
-                        header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
+                        header.set_flag_data(encode_split_flag_data(
+                            encryption_keys,
+                            pitr_disabled_keyspaces,
+                        ));
                     }
                     router.send_command(req, callback);
                 }

@@ -153,6 +153,22 @@ lazy_static! {
         "raft_engine_dfs_requests_total",
         "Total number of requests to DFS",
     ).unwrap();
+    pub static ref RFENGINE_WAL_REDACTED_PEER_BATCHES: IntCounter = register_int_counter!(
+        "raft_engine_wal_redacted_peer_batches_total",
+        "Total number of WAL peer batches redacted during DFS upload",
+    ).unwrap();
+    pub static ref RFENGINE_WAL_REDACTED_BYTES: IntCounter = register_int_counter!(
+        "raft_engine_wal_redacted_bytes_total",
+        "Total number of WAL bytes redacted during DFS upload",
+    ).unwrap();
+    pub static ref RFENGINE_WAL_REDACTION_FALLBACKS: IntCounter = register_int_counter!(
+        "raft_engine_wal_redaction_fallbacks_total",
+        "Total number of WAL redaction fallback events",
+    ).unwrap();
+    pub static ref RFENGINE_WAL_REDACTION_COMPRESSED_BATCH_SKIPS: IntCounter = register_int_counter!(
+        "raft_engine_wal_redaction_compressed_batch_skips_total",
+        "Total number of compressed WAL batches skipped by redaction",
+    ).unwrap();
 }
 
 #[cfg(feature = "testexport")]
