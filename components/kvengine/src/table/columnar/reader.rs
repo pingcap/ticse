@@ -3023,4 +3023,82 @@ pub mod tests {
             other => panic!("unexpected error: {:?}", other),
         }
     }
+
+    #[test]
+    fn test_build_columnar_skips_virtual_generated_columns() {
+        init_log_for_test();
+        let table_id = 1;
+        let file_id = 1;
+
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+
+        // Simulate TiDB virtual generated column behavior: it may be NOT NULL, while
+        // the storage layer returns NULL placeholders and lets TiDB compute the real
+        // values later.
+        let mut col_3 = new_column_info(3);
+        col_3.set_tp(FieldTypeTp::LongLong as i32);
+        col_3.set_flag((FieldTypeFlag::NOT_NULL | FieldTypeFlag::VIRTUAL_GENERATED).bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2, col_3],
+            vec![],
+            // max_col_id
+            3,
+            vec![],
+            vec![],
+        );
+        let full_schema = Schema::new(schema_buf_builder.build());
+        let storage_schema: Schema = full_schema
+            .retain_columns(|col| !crate::table::columnar::is_virtual_generated_column(col))
+            .into();
+
+        let mut block = Block::new(&storage_schema);
+        for i in 0..10_i64 {
+            block.handles.push_value(&i.to_le_bytes());
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&i.to_le_bytes());
+            block.columns[1].push_value(format!("v{i}").as_bytes());
+        }
+
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        let mut opts = ColumnarTableBuildOptions::default();
+        opts.pack_max_row_count = 8;
+        opts.pack_max_size = 256;
+        let mut table_builder =
+            ColumnarTableBuilder::new(storage_schema.clone(), opts, None, file_id, 0);
+        let mut offset = 0;
+        while offset < block.length() {
+            offset = table_builder.append_block(&block, offset);
+        }
+        file_builder.add_table(table_builder);
+        let (file_data, _) = file_builder.build();
+        let file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, file_data.into()));
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+
+        // The virtual column (col_id=3) should not be materialized in the columnar
+        // file.
+        let table_meta = columnar_file.get_table(table_id);
+        assert!(!table_meta.columns.contains_key(&3));
+
+        // But it should still be readable as NULL placeholder via the missing-column
+        // path.
+        let mut reader = ColumnarTableReader::new(&columnar_file, full_schema.clone(), None, None);
+        block_on(reader.seek(&0_i64.to_le_bytes())).unwrap();
+        let mut out = Block::new(&full_schema);
+        let read = block_on(reader.read(&mut out, 20)).unwrap();
+        assert_eq!(read, 10);
+        let virtual_col = out.get_column(3);
+        assert!(virtual_col.is_nullable());
+        for i in 0..read {
+            assert!(virtual_col.get_value(i).is_none());
+        }
+    }
 }

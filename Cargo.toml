@@ -20,7 +20,12 @@ snmalloc = ["tikv_alloc/snmalloc"]
 portable = ["engine_rocks/portable"]
 sse = ["engine_rocks/sse"]
 mem-profiling = ["tikv_alloc/mem-profiling"]
-failpoints = ["fail/failpoints", "raftstore/failpoints", "tikv_util/failpoints", "engine_rocks/failpoints"]
+failpoints = [
+    "fail/failpoints",
+    "raftstore/failpoints",
+    "tikv_util/failpoints",
+    "engine_rocks/failpoints",
+]
 cloud-aws = ["encryption_export/cloud-aws", "sst_importer/cloud-aws"]
 cloud-gcp = ["encryption_export/cloud-gcp", "sst_importer/cloud-gcp"]
 cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
@@ -59,7 +64,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32fast = "1.2"
 crc64fast = "0.1"
-crossbeam = "0.8"
+crossbeam = { workspace = true }
 dashmap = "5"
 encryption_export = { workspace = true }
 engine_rocks = { workspace = true }
@@ -72,7 +77,10 @@ flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
 futures = { version = "0.3", features = ["thread-pool", "compat"] }
 futures-executor = "0.3.1"
 futures-timer = "3.0"
-futures-util = { version = "0.3.1", default-features = false, features = ["io", "async-await"] }
+futures-util = { version = "0.3.1", default-features = false, features = [
+    "io",
+    "async-await",
+] }
 fxhash = "0.2.1"
 getset = "0.1"
 grpcio = { workspace = true }
@@ -92,7 +100,10 @@ kvproto = { workspace = true }
 lazy_static = "1.3"
 libc = "0.2"
 libloading = "0.7"
-log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
+log = { version = "0.4", features = [
+    "max_level_trace",
+    "release_max_level_debug",
+] }
 log_wrappers = { workspace = true }
 match-template = "0.0.1"
 maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
@@ -113,12 +124,17 @@ paste = "1.0"
 pd_client = { workspace = true }
 pin-project = "1.0"
 pnet_datalink = "0.23"
-pprof = { version = "0.14", default-features = false, features = ["flamegraph", "protobuf-codec"] }
+pprof = { version = "0.14", default-features = false, features = [
+    "flamegraph",
+    "protobuf-codec",
+] }
 prometheus = { version = "0.13", features = ["nightly", "push"] }
 prometheus-static-metric = "0.5"
 protobuf = { version = "2.8", features = ["bytes"] }
 quick_cache = "0.6.9"
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+raft = { version = "0.7.0", default-features = false, features = [
+    "protobuf-codec",
+] }
 raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = "0.7.3"
 recovery = { workspace = true }
@@ -136,8 +152,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
 serde_ignored = "0.1"
 serde_json = { version = "1.0", features = ["preserve_order"] }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+slog = { workspace = true }
+slog-global = { workspace = true }
 smallvec = "1.4"
 sst_importer = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
@@ -215,6 +231,7 @@ members = [
     "cmd/tikv-worker",
     "components/api_version",
     "components/backup",
+    "components/batch-system",
     "components/builtin_dfs",
     "components/case_macros",
     "components/cdc",
@@ -296,10 +313,11 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
-tencentcloud = { path = "components/cloud/tencentcloud" }
 backup = { path = "components/backup", default-features = false }
+batch-system = { path = "components/batch-system" }
 builtin_dfs = { path = "components/builtin_dfs" }
 case_macros = { path = "components/case_macros" }
+causal_ts = { path = "components/causal_ts" }
 check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
@@ -309,7 +327,8 @@ cloud_worker = { path = "components/cloud_worker" }
 codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
-crc32c = "0.6.8"
+crc32c = "=0.6.8"
+crossbeam = "0.8"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
 engine_rocks = { path = "components/engine_rocks" }
@@ -335,7 +354,9 @@ overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client" }
 profiler = { path = "components/profiler" }
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+raft = { version = "0.7.0", default-features = false, features = [
+    "protobuf-codec",
+] }
 raftstore = { path = "components/raftstore", default-features = false }
 recovery = { path = "components/recovery" }
 replication_worker = { path = "components/replication_worker" }
@@ -351,6 +372,7 @@ rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 sst_importer = { path = "components/sst_importer" }
+tencentcloud = { path = "components/cloud/tencentcloud" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
@@ -373,9 +395,18 @@ tipb_helper = { path = "components/tipb_helper" }
 tracker = { path = "components/tracker" }
 txn_types = { path = "components/txn_types" }
 # External libs
-grpcio = { version = "0.10.4", default-features = false, features = ["openssl-vendored", "protobuf-codec", "nightly"] }
-grpcio-health = { version = "0.10.4", default-features = false, features = ["protobuf-codec"] }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
+grpcio = { version = "0.10.4", default-features = false, features = [
+    "openssl-vendored",
+    "protobuf-codec",
+    "nightly",
+] }
+grpcio-health = { version = "0.10.4", default-features = false, features = [
+    "protobuf-codec",
+] }
+slog = { version = "2.3", features = [
+    "max_level_trace",
+    "release_max_level_debug",
+] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { version = "0.4.0", git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }

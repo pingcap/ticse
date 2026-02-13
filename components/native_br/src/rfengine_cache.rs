@@ -207,6 +207,7 @@ impl RfEngineCache {
                 None,
                 &core.config,
                 object_cache.clone(),
+                false,
             )?;
             core.engines.insert(store_id, rfengine);
         }

@@ -40,6 +40,7 @@ use raftstore::{
 use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
+use rfstore::store::Config as RfStoreConfig;
 use security::SecurityConfig;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -2115,13 +2116,27 @@ impl Default for BackupStreamConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CdcConfig {
+    #[online_config(skip)]
+    pub enable: bool,
     pub min_ts_interval: ReadableDuration,
+    // TOOD: `hibernate_regions_compatible` is not verified currently, so
+    // we do not support change its value.
+    #[online_config(skip)]
     pub hibernate_regions_compatible: bool,
     // TODO(hi-rustin): Consider resizing the thread pool based on `incremental_scan_threads`.
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
+    // The number of scan tasks that is allowed to run concurrently.
     pub incremental_scan_concurrency: usize,
+    // The number of scan tasks that is allowed to be created. In other words,
+    // there will be at most `incremental_scan_concurrency_limit - incremental_scan_concurrency`
+    // number of scan tasks that is waitting to run.
+    pub incremental_scan_concurrency_limit: usize,
+    /// Limit scan speed based on disk I/O traffic.
     pub incremental_scan_speed_limit: ReadableSize,
+    /// Limit scan speed based on memory accesing traffic.
+    #[doc(hidden)]
+    pub incremental_fetch_speed_limit: ReadableSize,
     /// `TsFilter` can increase speed and decrease resource usage when
     /// incremental content is much less than total content. However in
     /// other cases, `TsFilter` can make performance worse because it needs
@@ -2140,34 +2155,33 @@ pub struct CdcConfig {
 
     pub sink_memory_quota: ReadableSize,
     pub old_value_cache_memory_quota: ReadableSize,
-
-    // Deprecated! preserved for compatibility check.
-    #[online_config(skip)]
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    pub old_value_cache_size: usize,
 }
 
 impl Default for CdcConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            min_ts_interval: ReadableDuration::millis(200),
-            hibernate_regions_compatible: true,
+            enable: false,
+            min_ts_interval: ReadableDuration::secs(1),
+            // TODO: currently, we use resolve_by_raft by default,
+            // we may switch to check_leader if it's performance is better.
+            hibernate_regions_compatible: false,
             // 4 threads for incremental scan.
             incremental_scan_threads: 4,
             // At most 6 concurrent running tasks.
             incremental_scan_concurrency: 6,
+            // At most 10000 tasks can exist simultaneously.
+            incremental_scan_concurrency_limit: 10000,
             // TiCDC requires a SSD, the typical write speed of SSD
             // is more than 500MB/s, so 128MB/s is enough.
             incremental_scan_speed_limit: ReadableSize::mb(128),
+            incremental_fetch_speed_limit: ReadableSize::mb(512),
             incremental_scan_ts_filter_ratio: 0.2,
             tso_worker_threads: 1,
             // 512MB memory for CDC sink.
             sink_memory_quota: ReadableSize::mb(512),
             // 512MB memory for old value cache.
             old_value_cache_memory_quota: ReadableSize::mb(512),
-            // Deprecated! preserved for compatibility check.
-            old_value_cache_size: 0,
         }
     }
 }
@@ -2197,6 +2211,14 @@ impl CdcConfig {
             );
             self.incremental_scan_concurrency = self.incremental_scan_threads
         }
+        if self.incremental_scan_concurrency_limit < self.incremental_scan_concurrency {
+            warn!(
+                "cdc.incremental-scan-concurrency-limit must be larger than cdc.incremental-scan-concurrency,
+                change it to {}",
+                self.incremental_scan_concurrency
+            );
+            self.incremental_scan_concurrency_limit = self.incremental_scan_concurrency
+        }
         if self.incremental_scan_ts_filter_ratio < 0.0
             || self.incremental_scan_ts_filter_ratio > 1.0
         {
@@ -2207,6 +2229,13 @@ impl CdcConfig {
             );
             self.incremental_scan_ts_filter_ratio = default_cfg.incremental_scan_ts_filter_ratio;
         }
+
+        // TOOD: remove this force disable once we carefully test the CheckLeader API.
+        if self.hibernate_regions_compatible {
+            warn!("feature 'hibernate_regions_compatible' is not available.");
+            self.hibernate_regions_compatible = false;
+        }
+
         Ok(())
     }
 }
@@ -2220,6 +2249,8 @@ pub struct ResolvedTsConfig {
     pub advance_ts_interval: ReadableDuration,
     #[online_config(skip)]
     pub scan_lock_pool_size: usize,
+    pub memory_quota: ReadableSize,
+    pub incremental_scan_concurrency: usize,
 }
 
 impl ResolvedTsConfig {
@@ -2240,6 +2271,8 @@ impl Default for ResolvedTsConfig {
             enable: true,
             advance_ts_interval: ReadableDuration::secs(1),
             scan_lock_pool_size: 2,
+            memory_quota: ReadableSize::mb(256),
+            incremental_scan_concurrency: 6,
         }
     }
 }
@@ -2579,7 +2612,7 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     #[serde(rename = "raftstore")]
-    pub raft_store: RaftstoreConfig,
+    pub raft_store: RfStoreConfig,
 
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
@@ -2663,7 +2696,7 @@ impl Default for TikvConfig {
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
-            raft_store: RaftstoreConfig::default(),
+            raft_store: RfStoreConfig::default(),
             coprocessor: CopConfig::default(),
             pd: PdConfig::default(),
             rocksdb: DbConfig::default(),
@@ -2788,13 +2821,6 @@ impl TikvConfig {
             .into());
         }
 
-        if self.raft_store.hibernate_regions && !self.cdc.hibernate_regions_compatible {
-            warn!(
-                "raftstore.hibernate-regions was enabled but cdc.hibernate-regions-compatible \
-                was disabled, hibernate regions may be broken up if you want to deploy a cdc cluster"
-            );
-        }
-
         if self.backup_stream.temp_path.is_empty() {
             self.backup_stream.temp_path =
                 config::canonicalize_sub_path(&self.storage.data_dir, "log-backup-temp")?;
@@ -2808,6 +2834,7 @@ impl TikvConfig {
         self.coprocessor.validate()?;
         self.raft_store.validate(
             self.coprocessor.region_split_size,
+            self.coprocessor.region_split_keys,
             self.coprocessor.enable_region_bucket,
             self.coprocessor.region_bucket_size,
         )?;
@@ -3240,6 +3267,114 @@ impl TikvConfig {
         let total = SysQuota::memory_limit_in_bytes();
         // Reserve some space for page cache. The
         ReadableSize((total as f64 * MEMORY_USAGE_LIMIT_RATE) as u64)
+    }
+
+    pub fn compatible_adjust_to_raftstore(rfstore: &RfStoreConfig) -> RaftstoreConfig {
+        let mut cfg = RaftstoreConfig::default();
+        macro_rules! assign {
+            ($($field:ident),*) => {
+                $(cfg.$field = rfstore.$field;)*
+            }
+        }
+        // Direct field mappings
+        assign!(
+            raft_base_tick_interval,
+            raft_heartbeat_ticks,
+            split_region_check_tick_interval,
+            raft_election_timeout_ticks,
+            raft_min_election_timeout_ticks,
+            raft_max_election_timeout_ticks,
+            raft_max_size_per_msg,
+            raft_max_inflight_msgs,
+            raft_entry_max_size,
+            raft_store_max_leader_lease,
+            renew_leader_lease_advance_duration,
+            pd_heartbeat_tick_interval,
+            pd_store_heartbeat_tick_interval,
+            max_peer_down_duration,
+            max_leader_missing_duration,
+            abnormal_leader_missing_duration,
+            peer_stale_state_check_interval,
+            leader_transfer_max_log_lag,
+            raft_log_gc_tick_interval,
+            raft_log_gc_size_limit,
+            region_split_size,
+            snap_generator_pool_size,
+            snap_apply_batch_size,
+            max_snapshot_file_raw_size,
+            region_split_check_diff
+        );
+        // Supplement additional fields for full compatibility
+        assign!(
+            raft_log_compact_sync_interval,
+            raft_log_gc_threshold,
+            raft_log_gc_count_limit,
+            raft_log_reserve_max_ticks,
+            raft_engine_purge_interval,
+            raft_entry_cache_life_time,
+            raft_reject_transfer_leader_duration,
+            region_compact_check_interval,
+            region_compact_check_step,
+            region_compact_min_tombstones,
+            region_compact_tombstones_percent,
+            snap_mgr_gc_tick_interval,
+            snap_gc_timeout,
+            lock_cf_compact_interval,
+            lock_cf_compact_bytes_threshold,
+            notify_capacity,
+            messages_per_tick,
+            region_worker_tick_interval,
+            clean_stale_ranges_tick,
+            consistency_check_interval,
+            report_region_flow_interval,
+            check_leader_lease_interval,
+            right_derive_when_split,
+            merge_max_log_gap,
+            merge_check_tick_interval,
+            use_delete_range,
+            cleanup_import_sst_interval,
+            local_read_batch_size,
+            store_io_pool_size,
+            store_io_notify_capacity,
+            future_poll_size,
+            hibernate_regions,
+            dev_assert,
+            apply_yield_duration,
+            apply_yield_write_size,
+            evict_cache_on_memory_ratio,
+            cmd_batch,
+            cmd_batch_concurrent_ready_max_count,
+            raft_write_size_limit,
+            waterfall_metrics,
+            io_reschedule_concurrent_max_count,
+            io_reschedule_hotpot_duration,
+            raft_msg_flush_interval,
+            region_max_size,
+            clean_stale_peer_delay,
+            inspect_interval,
+            report_min_resolved_ts_interval,
+            reactive_memory_lock_tick_interval,
+            reactive_memory_lock_timeout_tick,
+            report_region_buckets_tick_interval,
+            local_file_gc_tick_interval,
+            local_file_gc_timeout,
+            check_long_uncommitted_interval,
+            long_uncommitted_base_threshold,
+            max_entry_cache_warmup_duration,
+            unreachable_backoff,
+            check_peers_availability_interval,
+            raft_worker_max_batch_size
+        );
+        // BatchSystemConfig submodules
+        cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
+        cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
+        cfg.apply_batch_system.low_priority_pool_size =
+            rfstore.apply_batch_system.low_priority_pool_size;
+        cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
+        cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
+        cfg.store_batch_system.low_priority_pool_size =
+            rfstore.store_batch_system.low_priority_pool_size;
+        cfg
     }
 }
 
