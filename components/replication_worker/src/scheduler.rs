@@ -547,7 +547,8 @@ mod tests {
                         CdcMsg::GetKeyspaces { cb } => {
                             cb(Vec::new());
                         }
-                        CdcMsg::LoadKeyspaceShardMetas { cb, .. } => {
+                        CdcMsg::LoadKeyspaceShardMetas { cb, .. }
+                        | CdcMsg::LoadKeyspacePinnedShardMetas { cb, .. } => {
                             cb(Ok(std::collections::HashMap::new()));
                         }
                         _ => {}

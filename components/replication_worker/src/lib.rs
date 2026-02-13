@@ -255,6 +255,11 @@ pub enum CdcMsg {
         keyspace_id: u32,
         cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
     },
+    LoadKeyspacePinnedShardMetas {
+        keyspace_id: u32,
+        pinned_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
+    },
     LoadRegionShard {
         region_id: u64,
         prepare_res: Result<()>,

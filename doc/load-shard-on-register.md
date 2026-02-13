@@ -165,7 +165,7 @@ In lazy mode:
 Wiring note (how lazy mode reaches merged_engine):
 
 - Today `MergedEngine::new` unconditionally calls `load_shards_impl(...)`. To keep the config gate owned by replication_worker while still controlling startup behavior, add an explicit init option:
-  - e.g. `MergedEngine::new(ctx, backup_meta, MergedEngineInitOpts { load_shards_on_startup: bool })`, where `load_shards_on_startup = !replication_worker.lazy_load_shards`.
+  - e.g. `MergedEngine::new(ctx, backup_meta, MergedEngineInitOpts { startup_shard_load_mode: if replication_worker.lazy_load_shards { StartupShardLoadMode::Lazy { pinned_provider: Some(...) } } else { StartupShardLoadMode::EagerAll } })`.
   - This keeps the default behavior unchanged and makes the “skip startup load” decision explicit at the call site (`ReplicationWorker::new`).
 
 Minimal implementation approach:

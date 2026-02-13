@@ -9,13 +9,15 @@
 
 In this codebase, a **shard** is the kvengine representation of a **region** (region ID == shard ID).
 
-When `replication_worker.lazy_load_shards = true`, kvengine starts with an empty shard set and
-materializes a region shard only when TiCDC registers the region:
+When `replication_worker.lazy_load_shards = true`, kvengine starts with a minimal pinned shard set
+(TiDB meta shards) and materializes other region shards on-demand when TiCDC registers the region:
 
 - `components/replication_worker/src/worker.rs`: `ReplicationWorker::new` passes
-  `MergedEngineInitOpts { load_shards_on_startup: !lazy_load_shards }` to `MergedEngine::new`.
+  `MergedEngineInitOpts { startup_shard_load_mode: StartupShardLoadMode::Lazy { pinned_provider: Some(...) } }`
+  to `MergedEngine::new` when `lazy_load_shards` is enabled.
 - `components/replication_worker/src/worker.rs`: `ReplicationWorker::handle_add_keyspace` skips the
-  eager “prepare metas + load all shards” path when `lazy_load_shards` is enabled.
+  eager “prepare metas + load all shards” path when `lazy_load_shards` is enabled, but still loads
+  pinned shards for the keyspace before returning success.
 - `components/replication_worker/src/worker.rs`: lazy shard loading is driven by CDC register:
   `handle_register` → `handle_register_lazy_missing_shard` → `ensure_region_shard_load_scheduled`.
 
@@ -35,10 +37,9 @@ metadata, etc.). These keys are under the TiDB “meta” prefix:
   `components/schema/src/sync.rs` builds keys as:
   `ApiV2::get_keyspace_prefix_by_id(keyspace_id) + [b'm'] + ...`
 
-With `lazy_load_shards` enabled, the meta-region shard(s) may not be loaded yet (because they are
-not loaded on startup / keyspace add, and `kv_get` / `kv_scan` do not trigger shard loading).
-This makes `kv_get` / `kv_scan` unusable for TiDB meta reads until some other operation happens to
-load those shards.
+With `lazy_load_shards` enabled, `kv_get` / `kv_scan` still require the target shard to be loaded,
+but they do not themselves trigger shard loading. This means TiDB meta reads require proactive meta
+shard loading independent of CDC `Register`.
 
 ## Goals
 
@@ -129,7 +130,7 @@ High-level flow (lazy mode):
 startup / add-keyspace
   -> compute meta regions (keyspace_prefix + 'm' .. 'n')
   -> pin meta region IDs
-  -> load_region_shard(meta regions)   [prepare + ingest+recover]
+  -> load pinned shards into kvengine  [prepare + ingest+recover]
 
 TiCDC schema/meta read
   -> kv_get / kv_scan (meta keys)
@@ -140,10 +141,13 @@ High-level behavior:
 
 - When `lazy_load_shards == false`: unchanged (all shards already loaded).
 - When `lazy_load_shards == true`:
-  - For every enabled keyspace, compute meta region IDs as described above.
-  - Ensure those region shards are loaded via the existing per-region shard load pipeline:
-    - prepare stage: `kv.prepare_shards(...)` (DFS prefetch)
-    - load stage: `merged_engine.load_region_shard(region_id)` (ingest + recover)
+  - For every enabled keyspace, compute pinned shard ranges (currently the TiDB meta prefix range
+    `[m, n)` under the keyspace prefix).
+  - At startup and add-keyspace, load pinned shards using the same bulk shard-load path as eager
+    mode, but filtered by the pinned ranges (`StartupShardLoadMode::Lazy { pinned_provider: Some(...) }`
+    and `MergedEngine::load_pinned_shards`).
+  - For topology changes (split/merge), keep using the region-change observer to maintain pinned
+    membership and schedule per-region loads as needed.
 
 Implementation approach (reuse existing machinery):
 
@@ -167,14 +171,14 @@ Pinned meta shards must remain correct across topology changes (split/merge) in 
 
 Trigger points:
 
-1. **Startup (lazy mode only)**: after keyspaces are reconstructed from the manifest, compute and
-   pin meta regions for each keyspace and schedule loads.
-   - Location: `ReplicationWorker::new` (`components/replication_worker/src/worker.rs`) after
-     `keyspaces` is populated.
-2. **Keyspace add (lazy mode only)**: after the keyspace is inserted and persisted, compute/pin the
-   meta regions and schedule loads.
-   - Location: `handle_load_keyspace_shards` (`components/replication_worker/src/worker.rs`) in the
-     `lazy_load_shards` path.
+1. **Startup (lazy mode only)**: initialize merged_engine with a pinned-range provider so pinned
+   shards are loaded during merged_engine startup (before replication_worker begins serving gRPC).
+   - Location: `ReplicationWorker::new` passes `StartupShardLoadMode::Lazy { pinned_provider: Some(...) }`
+     (`components/replication_worker/src/worker.rs`).
+2. **Keyspace add (lazy mode only)**: load pinned shards as part of add-keyspace so the keyspace is
+   only considered added after pinned shard loading completes.
+   - Location: `handle_add_keyspace` prepares pinned metas, and `handle_load_keyspace_shards`
+     calls `MergedEngine::load_pinned_shards` (`components/replication_worker/src/worker.rs`).
 3. **Topology changes (split/merge) in the meta key range**: register a `RegionChangeObserver` on
    `MergedEngine`'s `CoprocessorHost` and update pinned regions incrementally on region
    `Create`/`Update`/`Destroy`.
@@ -200,19 +204,20 @@ Recompute logic should be idempotent:
 
 ### 5) Failure handling and retries
 
-Meta shard loading uses the same failure modes as lazy register-driven loads:
+Pinned meta shard loading has two modes:
 
-- Region meta not ready yet:
-  `MergedEngine::load_region_shard` can return `Error::RegionShardMetaNotReady`.
-  The existing backoff loop in `handle_load_region_shard` should be reused.
-- DFS / IO failures during prepare/load:
-  retry is appropriate; failures should be surfaced via logs/metrics.
-
-Because pinned loads may occur without any CDC register requests to “naturally” retrigger them, the
-design must ensure retries still happen. Recommended approach:
-
-- Keep the region pinned after a failed attempt.
-- Periodically re-schedule loads for pinned-but-unloaded meta regions (see “Periodic ensure” above).
+- **Startup / add-keyspace (fail-fast)**:
+  pinned shards are loaded via the bulk shard-load path filtered by pinned ranges
+  (`StartupShardLoadMode::Lazy { pinned_provider: Some(...) }` / `MergedEngine::load_pinned_shards`).
+  It is acceptable for pinned ranges to have no persisted shard meta yet (e.g. empty/new keyspaces),
+  in which case the pinned load is a no-op. Startup / add-keyspace should fail only if shard loading
+  itself fails.
+- **Runtime topology changes (retryable)**:
+  meta splits/merges are handled incrementally by the region-change observer, which pins/unpins
+  regions and schedules per-region loads via the existing lazy load pipeline.
+  This path may hit transient errors (e.g. `RegionShardMetaNotReady` or DFS failures); keep the
+  region pinned and periodically re-schedule loads for pinned-but-unloaded regions (see “Periodic
+  ensure” above).
 
 ## Observability
 

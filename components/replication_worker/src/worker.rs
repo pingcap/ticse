@@ -20,7 +20,7 @@ use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
 use kvengine::{
-    Engine, IdVer, LOCK_CF, MetaIterator, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
+    Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
     dfs::Dfs,
     table::{InnerKey, SnapVersion, tiny_meta},
 };
@@ -36,7 +36,10 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, MergedEngineInitOpts};
+use merged_engine::{
+    ForceStop, MergedEngine, MergedEngineContext, MergedEngineInitOpts, PinnedShardRangesProvider,
+    StartupShardLoadMode, util::ranges_intersect,
+};
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
     RegionInfoAccessor,
@@ -69,10 +72,7 @@ use crate::{
     error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
-    pinned_shards::{
-        PinnedRegionObserver, ranges_intersect, tidb_meta_key_range_encoded,
-        tidb_meta_key_range_raw,
-    },
+    pinned_shards::{PinnedRegionObserver, tidb_meta_key_range_encoded, tidb_meta_key_range_raw},
     provisioned::KeyspaceProvisionedService,
     safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
     scheduler::get_cdc_status,
@@ -110,6 +110,21 @@ macro_rules! try_force_stop_err {
     ($self:ident) => {{
         try_force_stop!($self, Err(Error::ForceStopped));
     }};
+}
+
+#[derive(Clone, Debug)]
+enum PrepareScope {
+    All,
+    Pinned(Vec<(Vec<u8>, Vec<u8>)>),
+}
+
+impl PrepareScope {
+    fn label(&self) -> &'static str {
+        match self {
+            PrepareScope::All => "all",
+            PrepareScope::Pinned(_) => "pinned",
+        }
+    }
 }
 
 pub struct ReplicationWorker {
@@ -214,11 +229,20 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
+        let startup_shard_load_mode = if config.lazy_load.lazy_load_shards {
+            let provider: PinnedShardRangesProvider =
+                Arc::new(|keyspace_id| vec![tidb_meta_key_range_raw(keyspace_id)]);
+            StartupShardLoadMode::Lazy {
+                pinned_provider: Some(provider),
+            }
+        } else {
+            StartupShardLoadMode::EagerAll
+        };
         let mut merged_engine = box_try!(MergedEngine::new(
             ctx.clone(),
             None,
             MergedEngineInitOpts {
-                load_shards_on_startup: !config.lazy_load.lazy_load_shards,
+                startup_shard_load_mode,
             },
         ));
         let init_target_ts = merged_engine.get_synced_target_ts();
@@ -386,13 +410,6 @@ impl ReplicationWorker {
         health_service.set_serving_status("", ServingStatus::Serving);
         worker.grpc_server = Some(grpc_server);
         worker.health_service = Some(health_service);
-
-        if worker.config.lazy_load.lazy_load_shards {
-            let _enter = worker.runtime.enter();
-            if let Err(err) = worker.refresh_pinned_regions("startup") {
-                error!("refresh_pinned_regions(startup) failed"; "err" => ?err);
-            }
-        }
         Ok(worker)
     }
 
@@ -554,6 +571,14 @@ impl ReplicationWorker {
             }
             CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb } => {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
+                cb(res);
+            }
+            CdcMsg::LoadKeyspacePinnedShardMetas {
+                keyspace_id,
+                pinned_ranges,
+                cb,
+            } => {
+                let res = self.handle_load_keyspace_pinned_shard_metas(keyspace_id, pinned_ranges);
                 cb(res);
             }
             CdcMsg::LoadRegionShard {
@@ -1979,22 +2004,15 @@ impl ReplicationWorker {
                 return;
             }
 
-            if lazy_load_shards {
-                let cb_with_log = move |res: Result<()>| {
-                    let end_time = Instant::now_coarse();
-                    info!("add_keyspace(lazy): {:?}", &res;
-                        "keyspace" => keyspace_id,
-                        "takes" => ?end_time.saturating_duration_since(start_time),
-                    );
-                    cb(res);
-                };
-                scheduler.schedule(CdcMsg::LoadKeyspaceShards {
-                    keyspace_id,
-                    task_service,
-                    cb: Box::new(cb_with_log),
-                });
-                return;
-            }
+            let prepare_scope = if lazy_load_shards {
+                // Prepare pinned shards before loading. This mirrors the eager
+                // keyspace-add flow, but only prepares a bounded shard subset.
+                //
+                // Currently, only TiDB meta shards are pinned.
+                PrepareScope::Pinned(vec![tidb_meta_key_range_raw(keyspace_id)])
+            } else {
+                PrepareScope::All
+            };
 
             // Prepare shards.
             // Note that the rfengine will update at the same time. So during load shards,
@@ -2005,30 +2023,46 @@ impl ReplicationWorker {
             {
                 let scheduler = scheduler.clone();
                 let kv = kv.clone();
+                let prepare_scope_for_task = prepare_scope.clone();
                 let prepare_res = runtime
                     .spawn_blocking(move || {
                         let mut metas = HashMap::default();
-                        Self::prepare_keyspace_shard_metas(
+                        Self::prepare_keyspace_shard_metas_with_scope(
                             keyspace_id,
+                            &prepare_scope_for_task,
                             &scheduler,
                             &kv,
                             &mut metas,
                         )?;
                         // Prepare again in case some shards are changed during last prepare.
-                        Self::prepare_keyspace_shard_metas(keyspace_id, &scheduler, &kv, &mut metas)
+                        Self::prepare_keyspace_shard_metas_with_scope(
+                            keyspace_id,
+                            &prepare_scope_for_task,
+                            &scheduler,
+                            &kv,
+                            &mut metas,
+                        )
                     })
                     .await;
                 match prepare_res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
+                        cb(Err(box_err!(
+                            "prepare keyspace {} metas failed: {:?}",
+                            prepare_scope.label(),
+                            e
+                        )));
                         return;
                     }
                     Err(e) => {
                         if e.is_panic() {
-                            panic!("prepare_keyspace_shard_metas panicked");
+                            panic!("prepare_keyspace_shard_metas_with_scope panicked");
                         }
-                        cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
+                        cb(Err(box_err!(
+                            "prepare keyspace {} metas failed: {:?}",
+                            prepare_scope.label(),
+                            e
+                        )));
                         return;
                     }
                 }
@@ -2042,6 +2076,7 @@ impl ReplicationWorker {
                 let end_time = Instant::now_coarse();
                 info!("add_keyspace: {:?}", &res;
                     "keyspace" => keyspace_id,
+                    "lazy_load_shards" => lazy_load_shards,
                     "takes" => ?end_time.saturating_duration_since(start_time),
                     "start_svc" => ?prepare_time.saturating_duration_since(start_time),
                     "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
@@ -2062,12 +2097,7 @@ impl ReplicationWorker {
         scheduler: &ReplicationScheduler,
         metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
     ) -> Result<()> {
-        let (cb, fut) = tikv_util::mpsc::paired_callback();
-        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
-        let new_metas = fut
-            .recv()
-            .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
-            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })?;
+        let new_metas = Self::load_keyspace_shard_metas_via_scheduler(keyspace_id, scheduler)?;
 
         for (region_id, meta) in new_metas {
             match metas.entry(region_id) {
@@ -2087,6 +2117,54 @@ impl ReplicationWorker {
         }
 
         Ok(())
+    }
+
+    fn load_keyspace_shard_metas_via_scheduler(
+        keyspace_id: u32,
+        scheduler: &ReplicationScheduler,
+    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+        let (cb, fut) = tikv_util::mpsc::paired_callback();
+        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
+        fut.recv()
+            .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
+            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })
+    }
+
+    fn load_keyspace_pinned_shard_metas_via_scheduler(
+        keyspace_id: u32,
+        pinned_ranges: &[(Vec<u8>, Vec<u8>)],
+        scheduler: &ReplicationScheduler,
+    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+        let (cb, fut) = tikv_util::mpsc::paired_callback();
+        scheduler.schedule(CdcMsg::LoadKeyspacePinnedShardMetas {
+            keyspace_id,
+            pinned_ranges: pinned_ranges.to_vec(),
+            cb,
+        });
+        fut.recv()
+            .map_err(|_| -> Error { box_err!("load keyspace pinned metas canceled") })?
+            .map_err(|e| -> Error { box_err!("load keyspace pinned metas failed: {:?}", e) })
+    }
+
+    fn prepare_keyspace_shard_metas_with_scope(
+        keyspace_id: u32,
+        scope: &PrepareScope,
+        scheduler: &ReplicationScheduler,
+        kv: &Engine,
+        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+    ) -> Result<()> {
+        match scope {
+            PrepareScope::All => {
+                Self::prepare_keyspace_shard_metas(keyspace_id, scheduler, kv, metas)
+            }
+            PrepareScope::Pinned(ranges) => Self::prepare_keyspace_pinned_shard_metas(
+                keyspace_id,
+                ranges.as_slice(),
+                scheduler,
+                kv,
+                metas,
+            ),
+        }
     }
 
     fn prepare_keyspace_shard_metas(
@@ -2114,6 +2192,70 @@ impl ReplicationWorker {
         Ok(())
     }
 
+    fn prepare_keyspace_pinned_shard_metas(
+        keyspace_id: u32,
+        pinned_ranges: &[(Vec<u8>, Vec<u8>)],
+        scheduler: &ReplicationScheduler,
+        kv: &Engine,
+        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+    ) -> Result<()> {
+        let start_time = Instant::now_coarse();
+
+        let pinned_metas = Self::load_keyspace_pinned_shard_metas_via_scheduler(
+            keyspace_id,
+            pinned_ranges,
+            scheduler,
+        )?;
+        let load_time = Instant::now_coarse();
+        if pinned_metas.is_empty() {
+            metas.clear();
+            let end_time = Instant::now_coarse();
+            info!("prepare_keyspace_pinned_shard_metas";
+                "keyspace" => keyspace_id,
+                "count" => 0,
+                "load" => ?load_time.saturating_duration_since(start_time),
+                "prepare" => ?end_time.saturating_duration_since(load_time),
+            );
+            return Ok(());
+        }
+
+        // Drop metas that are no longer pinned, then upsert to avoid re-preparing
+        // unchanged pinned shards in the second pass.
+        metas.retain(|region_id, _| pinned_metas.contains_key(region_id));
+        for (region_id, meta) in pinned_metas {
+            match metas.entry(region_id) {
+                Entry::Vacant(e) => {
+                    e.insert(meta);
+                }
+                Entry::Occupied(mut e) => {
+                    let exist_meta = e.get_mut();
+                    if exist_meta.seq < meta.seq {
+                        *exist_meta = meta;
+                    } else {
+                        debug_assert_eq!(exist_meta.seq, meta.seq);
+                        e.remove();
+                    }
+                }
+            }
+        }
+
+        let prepare_time = Instant::now_coarse();
+        if !metas.is_empty() {
+            kv.prepare_shards(metas).map_err(|e| -> Error {
+                box_err!("prepare keyspace pinned metas failed: {:?}", e)
+            })?;
+        }
+
+        let end_time = Instant::now_coarse();
+        info!("prepare_keyspace_pinned_shard_metas";
+            "keyspace" => keyspace_id,
+            "count" => metas.len(),
+            "load" => ?load_time.saturating_duration_since(start_time),
+            "prepare" => ?end_time.saturating_duration_since(prepare_time),
+        );
+        Ok(())
+    }
+
     fn handle_load_keyspace_shards(
         &mut self,
         keyspace_id: u32,
@@ -2121,7 +2263,9 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let mut states = HashMap::default();
         states.insert(keyspace_id, Bytes::new());
-        if !self.config.lazy_load.lazy_load_shards {
+        if self.config.lazy_load.lazy_load_shards {
+            self.merged_engine.load_pinned_shards(&states)?;
+        } else {
             self.merged_engine.load_shards(&states)?;
         }
 
@@ -2154,12 +2298,6 @@ impl ReplicationWorker {
         self.keyspaces.insert(keyspace_id, ks);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
-
-        if self.config.lazy_load.lazy_load_shards {
-            if let Err(err) = self.refresh_pinned_regions("add_keyspace") {
-                error!("refresh_pinned_regions(add_keyspace) failed"; "keyspace" => keyspace_id, "err" => ?err);
-            }
-        }
         Ok(())
     }
 
@@ -2169,6 +2307,16 @@ impl ReplicationWorker {
     ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         self.merged_engine
             .load_keyspace_shard_metas(keyspace_id)
+            .map_err(Into::into)
+    }
+
+    fn handle_load_keyspace_pinned_shard_metas(
+        &mut self,
+        keyspace_id: u32,
+        pinned_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+        self.merged_engine
+            .load_keyspace_pinned_shard_metas(keyspace_id, pinned_ranges.as_slice())
             .map_err(Into::into)
     }
 
