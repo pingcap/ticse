@@ -16,7 +16,7 @@ use http::{Method, Request, Uri};
 use hyper::Body;
 use k8s_openapi::{
     api::{
-        apps::v1::StatefulSet,
+        apps::v1::{StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy},
         core::v1::{
             EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
         },
@@ -59,8 +59,8 @@ const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
 const DEFAULT_SHARED_MAX_REPLICAS: usize = 32;
-const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 8;
-const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 16;
+const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 16;
+const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 24;
 const DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC: i64 = 60 * 10;
 
 const APP_LABEL: &str = "app";
@@ -880,6 +880,11 @@ impl WorkerScaler {
             }
         }))
         .unwrap();
+        spec.persistent_volume_claim_retention_policy =
+            Some(StatefulSetPersistentVolumeClaimRetentionPolicy {
+                when_deleted: None,
+                when_scaled: Some("Delete".to_string()),
+            });
         spec.replicas = Some(self.config.shared_min_replicas as i32);
         let pod_template = &mut spec.template;
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
@@ -1986,9 +1991,9 @@ mod tests {
 
     use crate::worker_scaler::{
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod,
-        WorkerScalerConfig, find_sts_config, gen_default_sts_configs, get_shared_sts_config,
-        get_sts_config, new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
-        parse_task_id_by_pvc_name,
+        WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
+        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -2233,7 +2238,7 @@ mod tests {
         let mut config = WorkerScalerConfig::default();
         config.merge_sts_configs(gen_default_sts_configs());
 
-        let fallback = get_sts_config(0, &config);
+        let fallback = gen_default_shared_sts_configs();
         assert_eq!(get_shared_sts_config(&config), fallback);
 
         config.shared_sts_config = Some(StsConfig {
@@ -2249,6 +2254,6 @@ mod tests {
         assert_eq!(shared.request_memory, config.worker_max_cores * 4.0);
         assert_eq!(shared.limit_memory, 40.0);
         assert_eq!(shared.worker_num, 2);
-        assert_eq!(shared.storage_size_gb, config.worker_min_storage_gb);
+        assert_eq!(shared.storage_size_gb, 8);
     }
 }

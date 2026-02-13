@@ -25,8 +25,8 @@ shared-pool-enabled = true
 shared-pool-name = "ldw-shared"
 shared-min-replicas = 1
 shared-max-replicas = 32
-shared-scale-up-tasks-per-pod = 8
-shared-max-tasks-per-pod = 16
+shared-scale-up-tasks-per-pod = 16
+shared-max-tasks-per-pod = 24
 shared-idle-pod-expire-sec = 600
 
 [worker-scaler.shared-sts-config]
@@ -96,5 +96,6 @@ Scale-down:
   highest ordinal downward.
 - A pod is eligible for scale-down when it is not running, or it has zero running tasks and has been idle
   for at least `shared-idle-pod-expire-sec`.
+- Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
 - The pool is never scaled below `shared-min-replicas`. This is enforced at startup and on every scale
   decision to guarantee at least one shared pod is available.
