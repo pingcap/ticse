@@ -4,6 +4,7 @@ mod common;
 mod error;
 mod load_data;
 pub mod local_gc;
+mod memory_profile;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
@@ -63,7 +64,7 @@ use tikv_util::{
     memory::MemoryLimiter,
     quota_limiter::QuotaLimiter,
     sys::{
-        SysQuota, record_global_memory_usage,
+        SysQuota,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
@@ -75,6 +76,7 @@ use crate::{
     common::{Running, RunningController},
     load_data::LoadDataManager,
     local_gc::{LocalGcConfig, LocalGcRunner},
+    memory_profile::MemoryProfileAutoDumpConfig,
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
@@ -465,12 +467,7 @@ fn start_server_impl(
         info!("remote cop server started");
     }
 
-    thread_pool.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            record_global_memory_usage();
-        }
-    });
+    memory_profile::spawn_memory_usage_observer(ctx.clone());
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
@@ -896,6 +893,7 @@ pub struct Config {
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -941,6 +939,7 @@ impl Default for Config {
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
+            memory_profile_auto_dump: Default::default(),
         }
     }
 }
@@ -988,6 +987,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         Ok(())
     }
 

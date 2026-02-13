@@ -338,22 +338,10 @@ impl StatusServer {
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
         let use_jeprof = query_pairs.get("jeprof").map(|x| x.as_ref()) == Some("true");
-        if use_jeprof {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "jeprof=true is not supported on CSE",
-            ));
-        }
-
-        let result = {
-            let file = match dump_one_heap_profile() {
-                Ok(file) => file,
-                Err(e) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
-            };
-            let path = file.path();
-            read_file(path.to_string_lossy().as_ref())
-            // Note: file, which is a NamedTempFile, is supposed to be unlinked
-            // when it is dropped here.
+        let result = if use_jeprof {
+            Self::dump_heap_prof_to_svg_bytes()
+        } else {
+            Self::dump_heap_prof_to_bytes()
         };
 
         match result {
@@ -375,6 +363,46 @@ impl StatusServer {
                 Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e))
             }
         }
+    }
+
+    /// Trigger one heap profile and return the binary profile bytes.
+    pub fn dump_heap_prof_to_bytes() -> Result<Vec<u8>, String> {
+        let file = dump_one_heap_profile()?;
+        let path = file.path().to_str().unwrap();
+        read_file(path)
+        // Note: file, which is a NamedTempFile, is supposed to be unlinked
+        // when it is dropped here.
+    }
+
+    /// Trigger one heap profile and return the symbolized svg bytes.
+    pub fn dump_heap_prof_to_svg_bytes() -> Result<Vec<u8>, String> {
+        let file = dump_one_heap_profile()?;
+        let path = file.path().to_str().unwrap();
+        jeprof_heap_profile(path)
+        // Note: file, which is a NamedTempFile, is supposed to be unlinked
+        // when it is dropped here.
+    }
+
+    /// Trigger one heap profile and return raw bytes plus optional symbolized
+    /// heap dump bytes.
+    ///
+    /// Symbolization failure does not fail the whole dump flow. Raw heap
+    /// profile bytes are still returned.
+    pub fn dump_heap_prof_to_bytes_with_optional_symbolized()
+    -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+        let file = dump_one_heap_profile()?;
+        let path = file.path().to_str().unwrap();
+        let raw = read_file(path)?;
+        let symbolized = match jeprof_heap_profile_raw(path) {
+            Ok(symbolized) => Some(symbolized),
+            Err(e) => {
+                warn!("symbolize heap profile with jeprof failed, fallback to raw profile only"; "err" => e);
+                None
+            }
+        };
+        Ok((raw, symbolized))
+        // Note: file, which is a NamedTempFile, is supposed to be unlinked
+        // when it is dropped here.
     }
 
     async fn get_config(

@@ -124,7 +124,8 @@ Main steps (rough order):
 15. Start HTTP server and optional gRPC remote coprocessor server.
 16. Start schema manager if enabled.
 17. Optionally register remote compactor with all stores.
-18. Spawn a background task to record global memory usage.
+18. Spawn a background task to record global memory usage and optionally
+    auto-dump heap profiles to DFS when memory usage crosses threshold.
 19. Optionally start Prometheus push loop.
 
 Design rationale:
@@ -155,6 +156,17 @@ Key categories and why they exist:
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_profile_auto_dump.usage_threshold` controls when heap profile
+    auto-dump is triggered (default 60%).
+  - `memory_profile_auto_dump.upload_symbolized_heap_dump` controls whether to
+    upload a symbolized heap dump together with raw heap profile (default
+    true, best-effort).
+  - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
+    re-armed after one trigger (default 50%).
+  - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high
+    usage before trigger (default 10s).
+  - `memory_profile_auto_dump.min_dump_interval` enforces cooldown between
+    two dumps (default 10m).
   - `worker_limiter` throttles concurrency globally and per keyspace.
 - **Subsystem toggles**
   - `schema_manager.enabled`, `replication_worker.enabled`,
@@ -995,6 +1007,13 @@ The worker has several loops:
 
 - Memory usage loop
   - Records global memory usage into metrics.
+  - Triggers one heap profile dump per high-water period and uploads it to
+    `diagnostics/memory-profile/tikv-worker/` under DFS prefix.
+  - Uploads raw `.heap` profile always, and uploads symbolized `.heap.raw`
+    profile when enabled and symbolization succeeds.
+  - Uses hysteresis (`usage_threshold` and `rearm_usage_threshold`) and
+    cooldown (`min_dump_interval`) to avoid repeated dumps due to usage
+    fluctuation.
 
 - Prometheus push loop (optional)
   - Pushes select metrics to a pushgateway endpoint.
