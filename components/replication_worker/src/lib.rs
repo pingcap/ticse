@@ -7,6 +7,8 @@ mod delegate;
 mod error;
 mod kube;
 mod metrics;
+mod pinned_region_observer;
+mod pinned_shards;
 mod provisioned;
 mod safepoint;
 mod scheduler;
@@ -263,6 +265,13 @@ pub trait KeyspaceService: Send {
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionChangeKind {
+    Create,
+    Update,
+    Destroy,
+}
+
 pub enum CdcMsg {
     AddKeyspace {
         keyspace_id: u32,
@@ -331,6 +340,13 @@ pub enum CdcMsg {
         region_id: u64,
         region_version: u64,
         admin: AdminRequest,
+    },
+    RegionChanged {
+        region_id: u64,
+        keyspace_id: u32,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        kind: RegionChangeKind,
     },
     Deregister(Deregister),
     RemoveTask {

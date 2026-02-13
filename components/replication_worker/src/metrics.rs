@@ -201,4 +201,18 @@ lazy_static! {
         "Number of pending CDC register requests waiting for shard loading"
     )
     .unwrap();
+
+    // Pinned shard metrics (lazy shard loading mode).
+    pub static ref REP_PINNED_REGIONS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_pinned_regions",
+        "Number of region shards pinned for loading (per keyspace)",
+        &["keyspace"]
+    )
+    .unwrap();
+    pub static ref REP_PINNED_LOADED_REGIONS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_pinned_loaded_regions",
+        "Number of pinned region shards currently loaded in kvengine (per keyspace)",
+        &["keyspace"]
+    )
+    .unwrap();
 }

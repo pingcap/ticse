@@ -20,7 +20,7 @@ use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
 use kvengine::{
-    Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
+    Engine, IdVer, LOCK_CF, MetaIterator, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
     dfs::Dfs,
     table::{InnerKey, SnapVersion, tiny_meta},
 };
@@ -39,7 +39,9 @@ use log_wrappers::Value as LogValue;
 use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, MergedEngineInitOpts};
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
-    RegionInfoAccessor, coprocessor::RegionInfoProvider, store::util::is_region_initialized,
+    RegionInfoAccessor,
+    coprocessor::{BoxRegionChangeObserver, RegionInfoProvider},
+    store::util::is_region_initialized,
 };
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
@@ -67,6 +69,8 @@ use crate::{
     error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
+    pinned_region_observer::PinnedRegionObserver,
+    pinned_shards::{ranges_intersect, tidb_meta_key_range_encoded, tidb_meta_key_range_raw},
     provisioned::KeyspaceProvisionedService,
     safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
     scheduler::get_cdc_status,
@@ -150,6 +154,14 @@ pub struct ReplicationWorker {
     /// In-flight per-region shard loads, deduplicated by region.
     in_flight_shard_loads: HashMap<u64 /* region_id */, InFlightShardLoadState>,
 
+    /// Pinned region shards that should always be loaded even when
+    /// `lazy_load_shards` is enabled.
+    ///
+    /// Currently, only TiDB meta shards are pinned.
+    pinned_regions: HashSet<u64 /* region_id */>,
+    pinned_regions_by_keyspace: HashMap<u32 /* keyspace_id */, HashSet<u64 /* region_id */>>,
+    last_pinned_regions_ensure: Instant,
+
     working_dir: PathBuf,
     stop: bool,
     force_stop: ForceStop,
@@ -211,7 +223,7 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let merged_engine = box_try!(MergedEngine::new(
+        let mut merged_engine = box_try!(MergedEngine::new(
             ctx.clone(),
             None,
             MergedEngineInitOpts {
@@ -297,6 +309,14 @@ impl ReplicationWorker {
         let mut apply_ctx =
             ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
         let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        if config.lazy_load_shards {
+            merged_engine.register_region_change_observer(
+                100,
+                BoxRegionChangeObserver::new(PinnedRegionObserver::new(tx.clone())),
+            );
+        }
+
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
@@ -331,6 +351,9 @@ impl ReplicationWorker {
             pending_registers: Default::default(),
             pending_registers_total: 0,
             in_flight_shard_loads: Default::default(),
+            pinned_regions: Default::default(),
+            pinned_regions_by_keyspace: Default::default(),
+            last_pinned_regions_ensure: Instant::now_coarse(),
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -373,6 +396,13 @@ impl ReplicationWorker {
         health_service.set_serving_status("", ServingStatus::Serving);
         worker.grpc_server = Some(grpc_server);
         worker.health_service = Some(health_service);
+
+        if worker.config.lazy_load_shards {
+            let _enter = worker.runtime.enter();
+            if let Err(err) = worker.refresh_pinned_regions("startup") {
+                error!("refresh_pinned_regions(startup) failed"; "err" => ?err);
+            }
+        }
         Ok(worker)
     }
 
@@ -484,6 +514,9 @@ impl ReplicationWorker {
                 return;
             }
             try_force_stop!(self);
+
+            self.maybe_ensure_pinned_regions_loaded();
+
             let should_sync = self.should_sync();
             if has_msg || should_sync {
                 // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
@@ -638,6 +671,16 @@ impl ReplicationWorker {
             } => {
                 tikv_util::set_current_region(region_id);
                 self.handle_applied_admin(region_id, region_version, admin);
+            }
+            CdcMsg::RegionChanged {
+                region_id,
+                keyspace_id,
+                start_key,
+                end_key,
+                kind,
+            } => {
+                tikv_util::set_current_region(region_id);
+                self.handle_region_changed(region_id, keyspace_id, start_key, end_key, kind);
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
@@ -1112,7 +1155,9 @@ impl ReplicationWorker {
         compact_guard: Option<tiny_meta::CompactPauseGuard>,
     ) -> Result<()> {
         let res = (|| -> Result<()> {
-            if !self.pending_registers.contains_key(&region_id) {
+            if !self.pending_registers.contains_key(&region_id)
+                && !self.pinned_regions.contains(&region_id)
+            {
                 self.in_flight_shard_loads.remove(&region_id);
                 return Ok(());
             }
@@ -2529,6 +2574,12 @@ impl ReplicationWorker {
         self.keyspaces.insert(keyspace_id, ks);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
+
+        if self.config.lazy_load_shards {
+            if let Err(err) = self.refresh_pinned_regions("add_keyspace") {
+                error!("refresh_pinned_regions(add_keyspace) failed"; "keyspace" => keyspace_id, "err" => ?err);
+            }
+        }
         Ok(())
     }
 
@@ -2578,6 +2629,21 @@ impl ReplicationWorker {
         };
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
+        }
+
+        if self.config.lazy_load_shards {
+            self.pinned_regions_by_keyspace.remove(&keyspace_id);
+            self.pinned_regions.clear();
+            for region_ids in self.pinned_regions_by_keyspace.values() {
+                self.pinned_regions.extend(region_ids.iter().copied());
+            }
+            let keyspace_id_str = keyspace_id.to_string();
+            REP_PINNED_REGIONS
+                .with_label_values(&[&keyspace_id_str])
+                .set(0);
+            REP_PINNED_LOADED_REGIONS
+                .with_label_values(&[&keyspace_id_str])
+                .set(0);
         }
         self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
@@ -2756,6 +2822,83 @@ impl ReplicationWorker {
         self.remove_stale_delegate(tag, region_id, error);
     }
 
+    fn handle_region_changed(
+        &mut self,
+        region_id: u64,
+        keyspace_id: u32,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
+        kind: crate::RegionChangeKind,
+    ) {
+        if !self.config.lazy_load_shards {
+            return;
+        }
+
+        // Pinned shard selection is per enabled keyspace.
+        if !self.keyspaces.contains_key(&keyspace_id) {
+            return;
+        }
+
+        if matches!(kind, crate::RegionChangeKind::Destroy) {
+            if let Some(region_ids) = self.pinned_regions_by_keyspace.get_mut(&keyspace_id) {
+                region_ids.remove(&region_id);
+            }
+            self.pinned_regions.remove(&region_id);
+            return;
+        }
+
+        let (meta_start, meta_end) = tidb_meta_key_range_encoded(keyspace_id);
+        let should_pin = ranges_intersect(
+            start_key.as_slice(),
+            end_key.as_slice(),
+            meta_start.as_slice(),
+            meta_end.as_slice(),
+        );
+        if should_pin {
+            let newly_pinned = self
+                .pinned_regions_by_keyspace
+                .entry(keyspace_id)
+                .or_default()
+                .insert(region_id);
+            self.pinned_regions.insert(region_id);
+
+            if newly_pinned {
+                info!("handle_region_changed: pin region shard";
+                    "keyspace" => keyspace_id,
+                    "region" => region_id,
+                    "kind" => ?kind,
+                );
+            }
+
+            // Schedule loading newly pinned (or still-unloaded) meta shards.
+            let kv = self.merged_engine.get_kv();
+            if kv.get_shard(region_id).is_none()
+                && !self.in_flight_shard_loads.contains_key(&region_id)
+                && self.validate_region_without_shard(region_id).is_some()
+            {
+                info!("handle_region_changed: schedule pinned shard load";
+                    "keyspace" => keyspace_id,
+                    "region" => region_id,
+                    "kind" => ?kind,
+                );
+                self.ensure_region_shard_load_scheduled(region_id);
+            }
+        } else {
+            let was_pinned = self
+                .pinned_regions_by_keyspace
+                .get_mut(&keyspace_id)
+                .is_some_and(|x| x.remove(&region_id));
+            self.pinned_regions.remove(&region_id);
+            if was_pinned {
+                info!("handle_region_changed: unpin region shard";
+                    "keyspace" => keyspace_id,
+                    "region" => region_id,
+                    "kind" => ?kind,
+                );
+            }
+        }
+    }
+
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
         if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
             debug!("{} remove_stale_delegate: send error to requests", tag;
@@ -2790,6 +2933,186 @@ impl ReplicationWorker {
         self.in_flight_shard_loads.remove(&region_id);
     }
 
+    fn maybe_ensure_pinned_regions_loaded(&mut self) {
+        if !self.config.lazy_load_shards {
+            return;
+        }
+        if self.pinned_regions.is_empty() {
+            return;
+        }
+
+        let ensure_interval = self.config.report_region_interval.0;
+        if self.last_pinned_regions_ensure.saturating_elapsed() < ensure_interval {
+            return;
+        }
+
+        self.last_pinned_regions_ensure = Instant::now_coarse();
+
+        let kv = self.merged_engine.get_kv();
+        let mut to_schedule = Vec::new();
+
+        // `validate_region_without_shard` mutably borrows `self`, so we need to
+        // copy the IDs out first.
+        let pinned_region_ids: Vec<u64> = self.pinned_regions.iter().copied().collect();
+        for region_id in pinned_region_ids {
+            if kv.get_shard(region_id).is_some()
+                || self.in_flight_shard_loads.contains_key(&region_id)
+            {
+                continue;
+            }
+            if self.validate_region_without_shard(region_id).is_none() {
+                continue;
+            }
+            to_schedule.push(region_id);
+        }
+
+        if to_schedule.is_empty() {
+            return;
+        }
+
+        info!("maybe_ensure_pinned_regions_loaded: schedule pinned shard load";
+            "scheduled" => to_schedule.len(),
+        );
+        for region_id in to_schedule {
+            self.ensure_region_shard_load_scheduled(region_id);
+        }
+    }
+
+    fn refresh_pinned_regions(&mut self, reason: &'static str) -> Result<()> {
+        debug_assert!(self.config.lazy_load_shards);
+
+        self.last_pinned_regions_ensure = Instant::now_coarse();
+
+        let start_time = Instant::now_coarse();
+        if self.keyspaces.is_empty() {
+            self.pinned_regions.clear();
+            self.pinned_regions_by_keyspace.clear();
+            return Ok(());
+        }
+
+        let mut meta_ranges = HashMap::with_capacity(self.keyspaces.len());
+        for &keyspace_id in self.keyspaces.keys() {
+            meta_ranges.insert(keyspace_id, tidb_meta_key_range_raw(keyspace_id));
+        }
+
+        let mut pinned_by_keyspace = HashMap::with_capacity(self.keyspaces.len());
+        for &keyspace_id in self.keyspaces.keys() {
+            pinned_by_keyspace.insert(keyspace_id, HashSet::default());
+        }
+
+        let mut recoverer = self.merged_engine.recover_handler.clone();
+        recoverer
+            .iterate(|cs| {
+                debug_assert!(cs.has_snapshot());
+                let snap = cs.get_snapshot();
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
+                let Some((meta_start, meta_end)) = meta_ranges.get(&keyspace_id) else {
+                    return;
+                };
+
+                // The shard range is `[outer_start, outer_end)` where empty end means
+                // "infinite".
+                if ranges_intersect(
+                    snap.get_outer_start(),
+                    snap.get_outer_end(),
+                    meta_start.as_slice(),
+                    meta_end.as_slice(),
+                ) {
+                    pinned_by_keyspace
+                        .entry(keyspace_id)
+                        .or_default()
+                        .insert(cs.shard_id);
+                }
+            })
+            .map_err(merged_engine::Error::from)?;
+
+        // Filter out candidates that are already tombstone/uninitialized/merged.
+        for region_ids in pinned_by_keyspace.values_mut() {
+            region_ids.retain(|&region_id| self.validate_region_without_shard(region_id).is_some());
+        }
+
+        self.pinned_regions_by_keyspace = pinned_by_keyspace;
+        self.pinned_regions.clear();
+
+        let mut total_pinned = 0usize;
+        for region_ids in self.pinned_regions_by_keyspace.values() {
+            total_pinned = total_pinned.saturating_add(region_ids.len());
+            self.pinned_regions.extend(region_ids.iter().copied());
+        }
+
+        let kv = self.merged_engine.get_kv();
+        let mut to_schedule: Vec<(u32, u64)> = Vec::new();
+        for (&keyspace_id, region_ids) in &self.pinned_regions_by_keyspace {
+            if region_ids.is_empty() {
+                warn!("refresh_pinned_regions: no pinned regions discovered";
+                    "keyspace" => keyspace_id,
+                    "reason" => reason,
+                );
+                continue;
+            }
+
+            for &region_id in region_ids {
+                if kv.get_shard(region_id).is_some()
+                    || self.in_flight_shard_loads.contains_key(&region_id)
+                {
+                    continue;
+                }
+                to_schedule.push((keyspace_id, region_id));
+            }
+        }
+
+        let scheduled_loads = to_schedule.len();
+        for (keyspace_id, region_id) in to_schedule {
+            info!("refresh_pinned_regions: schedule pinned shard load";
+                "keyspace" => keyspace_id,
+                "region" => region_id,
+                "reason" => reason,
+            );
+            self.ensure_region_shard_load_scheduled(region_id);
+        }
+
+        info!("refresh_pinned_regions";
+            "reason" => reason,
+            "keyspaces" => meta_ranges.len(),
+            "pinned" => total_pinned,
+            "scheduled" => scheduled_loads,
+            "takes" => ?Instant::now_coarse().saturating_duration_since(start_time),
+        );
+        Ok(())
+    }
+
+    fn report_pinned_regions_metrics(&self) {
+        if !self.config.lazy_load_shards {
+            return;
+        }
+
+        let kv = self.merged_engine.get_kv();
+        for &keyspace_id in self.keyspaces.keys() {
+            let pinned = self
+                .pinned_regions_by_keyspace
+                .get(&keyspace_id)
+                .map(|x| x.len())
+                .unwrap_or(0);
+            let loaded = self
+                .pinned_regions_by_keyspace
+                .get(&keyspace_id)
+                .map(|x| {
+                    x.iter()
+                        .filter(|&&region_id| kv.get_shard(region_id).is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            let keyspace_id_str = keyspace_id.to_string();
+            REP_PINNED_REGIONS
+                .with_label_values(&[&keyspace_id_str])
+                .set(pinned as i64);
+            REP_PINNED_LOADED_REGIONS
+                .with_label_values(&[&keyspace_id_str])
+                .set(loaded as i64);
+        }
+    }
+
     fn report_metrics(&self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
@@ -2821,6 +3144,8 @@ impl ReplicationWorker {
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
         REP_SHARD_LOAD_IN_FLIGHT.set(self.in_flight_shard_loads.len() as i64);
         REP_PENDING_REGISTERS.set(self.pending_registers_total as i64);
+
+        self.report_pinned_regions_metrics();
     }
 }
 

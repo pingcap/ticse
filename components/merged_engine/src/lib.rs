@@ -52,7 +52,8 @@ use protobuf::Message;
 use raft::StateRole;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use raftstore::coprocessor::{
-    CoprocessorHost, RegionChangeEvent, RegionChangeReason, RegionInfoAccessor,
+    BoxRegionChangeObserver, CoprocessorHost, RegionChangeEvent, RegionChangeReason,
+    RegionInfoAccessor,
 };
 use rfengine::{
     RaftLogOp, RfEngine, TRUNCATE_ALL_INDEX, WriteBatch, iterator::WalIterator, raft_state_key,
@@ -1276,6 +1277,21 @@ impl MergedEngine {
     /// Returns a shared `RegionInfoAccessor` for querying merged regions.
     pub fn get_region_info_accessor(&self) -> RegionInfoAccessor {
         self.region_info_accessor.clone()
+    }
+
+    /// Registers a `RegionChangeObserver` to receive merged-region
+    /// create/update/destroy notifications.
+    ///
+    /// This is primarily used by replication_worker to keep pinned shards
+    /// up-to-date without periodically scanning all persisted shard metas.
+    pub fn register_region_change_observer(
+        &mut self,
+        priority: u32,
+        observer: BoxRegionChangeObserver,
+    ) {
+        self.cop_host
+            .registry
+            .register_region_change_observer(priority, observer);
     }
 
     pub fn get_region_progress(&self, region_id: u64) -> Option<&RegionProgress> {

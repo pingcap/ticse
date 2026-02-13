@@ -2,4 +2,5 @@
 
 mod kv_get_scan;
 mod lazy_register;
+mod pinned_meta;
 mod resolve_lock;

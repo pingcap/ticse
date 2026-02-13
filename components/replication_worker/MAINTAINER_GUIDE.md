@@ -49,6 +49,12 @@
   merged_engine with `MergedEngineInitOpts { load_shards_on_startup: false }`
   so kvengine starts with an empty shard set; shards are loaded on-demand when
   TiCDC registers regions.
+- In lazy shard mode, it also pins and loads TiDB meta shards (the `m` prefix)
+  per enabled keyspace so that TiCDC schema/meta reads via `kv_get`/`kv_scan`
+  do not depend on CDC `Register`.
+  - The pinned set is maintained incrementally via merged_engine region-change
+    notifications (`CoprocessorHost` observer) so meta splits/merges can
+    schedule loads without full shard-meta scans.
 - For each keyspace with persisted state, it recreates the keyspace service and
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged
@@ -189,6 +195,10 @@
     runs synchronously on the worker loop.
   - Load concurrency, timeouts, and pending request counts are bounded by
     config to keep the system stable under retries and DFS issues.
+- Separately from CDC register-driven loads, the worker also pins TiDB meta
+  shards per keyspace and schedules the same two-stage shard load so `kv_get`
+  / `kv_scan` can serve TiDB schema/meta reads even when most table shards
+  remain lazy.
 - After each `sync_merged`, the worker also performs a cheap delegate liveness
   check (rfengine tombstone/uninitialized) so merged/destroyed regions are
   promptly removed even if their merge target shard is not loaded.
@@ -447,32 +457,23 @@
 - The store heartbeat is also periodically sent to keep the merged store alive.
 
 ## Read RPCs (kv_get / kv_scan)
-- The gRPC `Tikv` service proxies `kv_get`/`kv_scan` to upstream TiKV using
-  `tikv-client` snapshot reads (API V2 no-prefix mode).
+- The gRPC `Tikv` service serves `kv_get`/`kv_scan` from the local kvengine
+  snapshot materialized by merged_engine.
 - It validates `context.region_id` and `context.region_epoch.version` against
-  merged region metadata (via `RegionInfoAccessor`) and returns `RegionNotFound`
-  or `EpochNotMatch` on mismatch.
-- It derives `keyspace_id` from the region's `start_key` (from
-  `RegionInfoAccessor`), because `kv_get`/`kv_scan` request keys do **not**
-  include keyspace prefixes.
-- It generates upstream keys/ranges with keyspace prefixes and strips keyspace
-  prefixes for reply keys.
-- For `kv_scan`, an empty `end_key` means "scan to the validated region end"
-  (not "scan to the keyspace end") to preserve region-scoped semantics.
-- **Consistency caveat:** these read RPCs query upstream state at the requested
-  `version`. They are not tied to merged_engine materialization progress or the
-  CDC resolved-ts flow. Callers must not assume the results are consistent with
-  the CDC event stream unless they ensure the read ts is not ahead of the
+  loaded kvengine shard metadata and returns a retry-oriented `region_error`
+  when the shard is missing or stale.
+- Request keys/ranges are "inner" keys (without keyspace prefixes); the service
+  prepends keyspace prefixes based on the loaded shard and trims them from
+  reply keys.
+- For `kv_scan`, an empty `end_key` means "scan to this region's end" (not
+  "scan across regions").
+- **Consistency caveat:** these read RPCs query the local materialized state at
+  the requested `version`. Callers must not assume the results are consistent
+  with the CDC event stream unless they ensure the read ts is not ahead of the
   worker's replication progress.
-- Lock handling is delegated to `tikv-client` snapshot reads (which may resolve
-  locks and retry internally). If the client fails to resolve locks, the error
-  is translated into a retryable `KeyError` instead of being returned in
-  structured form.
-- For TiCDC compatibility, upstream errors are mapped into retry-oriented
-  responses:
-  - Upstream region errors are converted into `region_error` (message-only).
-  - Upstream key/lock errors are converted into `KeyError.retryable`
-    (string-only).
+- With `lazy-load-shards = true`, reads require the target shard to be loaded.
+  TiDB meta shards are pinned and loaded proactively so schema/meta reads work
+  without CDC `Register`, while non-meta shards remain lazy.
 
 ## Backpressure and resource control
 - CDC channels are memory-quotad to prevent unbounded buffering.

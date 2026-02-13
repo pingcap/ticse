@@ -147,7 +147,7 @@ High-level behavior:
 
 Implementation approach (reuse existing machinery):
 
-- Add a small in-memory membership check (e.g., `meta_pinned_regions`) to mark pinned region IDs.
+- Add a small in-memory membership check (e.g., `pinned_regions`) to mark pinned region IDs.
 - Reuse the existing lazy loader entrypoint `ensure_region_shard_load_scheduled(region_id)` to start
   the two-stage load with concurrency limiting and timeout/backoff.
 - Adjust `handle_load_region_shard` so it **does not early-return** when a load finishes but there
@@ -175,19 +175,21 @@ Trigger points:
    meta regions and schedule loads.
    - Location: `handle_load_keyspace_shards` (`components/replication_worker/src/worker.rs`) in the
      `lazy_load_shards` path.
-3. **Topology changes in pinned regions**: when a pinned region applies a split/merge admin command,
-   recompute/pin meta regions for that keyspace and schedule loads for any newly covering regions.
-   - Source of topology events: `CdcApplyObserver::on_apply_admin` emits `CdcMsg::AppliedAdmin`
-     only for **loaded** shards; pinned meta shards are loaded, so this catches meta splits/merges.
-   - Location: `handle_applied_admin` (`components/replication_worker/src/worker.rs`).
-4. **Periodic upkeep (lazy mode only)**: retry/ensure pinned meta shards stay loaded even if a
-   previous attempt timed out or the initial schedule happened before the worker loop started.
+3. **Topology changes (split/merge) in the meta key range**: register a `RegionChangeObserver` on
+   `MergedEngine`'s `CoprocessorHost` and update pinned regions incrementally on region
+   `Create`/`Update`/`Destroy`.
+   - This is independent of whether a kvengine shard is loaded (unlike `AppliedAdmin`, which is
+     emitted only for loaded shards).
+   - Location:
+     - Observer wiring: `ReplicationWorker::new` (`components/replication_worker/src/worker.rs`)
+     - Handler: `handle_region_changed` (`components/replication_worker/src/worker.rs`)
+4. **Periodic ensure (lazy mode only)**: retry/ensure pinned meta shards stay loaded even if a
+   previous attempt timed out.
    - Location: the replication_worker main loop (`run` / `handle_msg` paths in
      `components/replication_worker/src/worker.rs`), gated by a coarse interval (e.g. reuse
-     `report_region_interval` or a dedicated `meta_shard_refresh_interval`).
+     `report_region_interval`).
    - Behavior:
-     - Re-run the meta-shard discovery scan described in §2 (single pass over persisted metas).
-     - Update the pinned set per keyspace.
+     - Iterate the current pinned set (maintained by the observer).
      - Call `ensure_region_shard_load_scheduled` for any pinned meta region that is not loaded.
 
 Recompute logic should be idempotent:
@@ -210,8 +212,7 @@ Because pinned loads may occur without any CDC register requests to “naturally
 design must ensure retries still happen. Recommended approach:
 
 - Keep the region pinned after a failed attempt.
-- Periodically re-run the meta-region computation and re-schedule loads for pinned-but-unloaded
-  meta regions (see “Periodic upkeep” above).
+- Periodically re-schedule loads for pinned-but-unloaded meta regions (see “Periodic ensure” above).
 
 ## Observability
 
@@ -223,8 +224,8 @@ Reuse existing shard-load metrics where possible, and add minimal additional vis
   - `REP_SHARD_LOAD_DURATION` histogram
   - `REP_SHARD_LOAD_TOTAL{result=...}` counter
 - Add (recommended):
-  - `rep_meta_pinned_regions{keyspace_id=...}` gauge: number of pinned meta regions per keyspace.
-  - `rep_meta_loaded_regions{keyspace_id=...}` gauge: number of pinned meta regions currently
+  - `tikv_cdc_rep_pinned_regions{keyspace=...}` gauge: number of pinned regions per keyspace.
+  - `tikv_cdc_rep_pinned_loaded_regions{keyspace=...}` gauge: number of pinned regions currently
     loaded in kvengine.
 
 Logs:

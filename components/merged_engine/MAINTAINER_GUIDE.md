@@ -219,6 +219,9 @@
   and shard meta iteration.
 - `load_region_shard` loads a single region shard into kvengine using the
   latest shard meta persisted in merged rfengine (used by lazy shard loading).
+- `register_region_change_observer` allows replication_worker to observe merged
+  region create/update/destroy events via `CoprocessorHost` (used to maintain
+  pinned shards without periodic full scans).
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
 
 ## Maintenance tips
