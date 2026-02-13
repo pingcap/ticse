@@ -365,6 +365,7 @@ impl TikvServer {
                 .unwrap(),
             Some(pd_client.clone().as_tso_provider()),
             config.storage.max_ts.max_drift.0,
+            config.storage.check_backup_ts,
         );
 
         // use different quota for front-end and back-end requests

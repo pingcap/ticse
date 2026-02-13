@@ -142,25 +142,14 @@ pub struct ConcurrencyManager {
 }
 
 impl ConcurrencyManager {
-    pub fn new_opt(latest_ts: TimeStamp, need_check_backup_ts: bool) -> Self {
-        Self::new_with_config_and_backup(
-            latest_ts,
-            need_check_backup_ts,
-            DEFAULT_LIMIT_VALID_DURATION,
-            ActionOnInvalidMaxTs::Panic,
-            None,
-            Duration::ZERO,
-        )
-    }
-
     pub fn new(latest_ts: TimeStamp) -> Self {
-        Self::new_with_config_and_backup(
+        Self::new_with_config(
             latest_ts,
-            false,
             DEFAULT_LIMIT_VALID_DURATION,
             ActionOnInvalidMaxTs::Panic,
             None,
             Duration::ZERO,
+            false,
         )
     }
 
@@ -174,6 +163,7 @@ impl ConcurrencyManager {
             ActionOnInvalidMaxTs::Panic,
             None,
             DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            false,
         )
     }
 
@@ -183,24 +173,7 @@ impl ConcurrencyManager {
         action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
         tso: Option<Arc<dyn TsoProvider>>,
         max_ts_drift_allowance: Duration,
-    ) -> Self {
-        Self::new_with_config_and_backup(
-            latest_ts,
-            false,
-            limit_valid_duration,
-            action_on_invalid_max_ts_update,
-            tso,
-            max_ts_drift_allowance,
-        )
-    }
-
-    pub fn new_with_config_and_backup(
-        latest_ts: TimeStamp,
         need_check_backup_ts: bool,
-        limit_valid_duration: Duration,
-        action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
-        tso: Option<Arc<dyn TsoProvider>>,
-        max_ts_drift_allowance: Duration,
     ) -> Self {
         let initial_limit = MaxTsLimit {
             limit: TimeStamp::new(0),
@@ -929,7 +902,14 @@ mod tests {
 
     #[test]
     fn test_tracked_backup_ts() {
-        let cm = ConcurrencyManager::new_opt(10.into(), true);
+        let cm = ConcurrencyManager::new_with_config(
+            10.into(),
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            true,
+        );
         assert!(!cm.replace_backup_ts(1.into()));
         assert!(cm.replace_backup_ts(20.into()));
     }
@@ -1026,6 +1006,7 @@ mod tests {
             ActionOnInvalidMaxTs::Error,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         // Initially limit should be 0
@@ -1076,6 +1057,7 @@ mod tests {
             ActionOnInvalidMaxTs::Error,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         // Set limit to 200
@@ -1166,6 +1148,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         cm.set_max_ts_limit(TimeStamp::new(200));
@@ -1198,6 +1181,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd.clone()),
             Duration::ZERO,
+            false,
         );
 
         cm.set_max_ts_limit(TimeStamp::new(200));
@@ -1220,6 +1204,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd.clone()),
             Duration::ZERO,
+            false,
         );
         cm.set_max_ts_limit(200.into());
 
