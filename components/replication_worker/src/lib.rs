@@ -47,7 +47,7 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::MergedEngineConfig;
+use merged_engine::{KeyspaceShardMetas, MergedEngineConfig};
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
@@ -259,6 +259,10 @@ pub enum CdcMsg {
         keyspace_id: u32,
         pinned_ranges: Vec<(Vec<u8>, Vec<u8>)>,
         cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
+    },
+    LoadKeyspaceShardMetasForPrepare {
+        keyspace_id: u32,
+        cb: Box<dyn FnOnce(Result<KeyspaceShardMetas>) + Send>,
     },
     LoadRegionShard {
         region_id: u64,

@@ -155,6 +155,31 @@ pub enum LoadShardsMode {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyspaceShardMetaScope {
+    /// Do not prepare/load any shards for the keyspace.
+    None,
+    /// Prepare/load all shards for the keyspace.
+    All,
+    /// Prepare/load only pinned shards for the keyspace.
+    Pinned,
+}
+
+impl KeyspaceShardMetaScope {
+    pub fn label(&self) -> &'static str {
+        match self {
+            KeyspaceShardMetaScope::None => "none",
+            KeyspaceShardMetaScope::All => "all",
+            KeyspaceShardMetaScope::Pinned => "pinned",
+        }
+    }
+}
+
+pub struct KeyspaceShardMetas {
+    pub scope: KeyspaceShardMetaScope,
+    pub metas: StdHashMap<u64 /* region_id */, ShardMeta>,
+}
+
 #[derive(Clone)]
 pub struct MergedEngineInitOpts {
     pub load_shards_mode: LoadShardsMode,
@@ -457,6 +482,7 @@ pub struct MergedEngine {
     raft: RfEngine,
     pub kv: kvengine::Engine,
     pub recover_handler: RecoverHandler,
+    load_shards_mode: LoadShardsMode,
     pinned_shard_ranges_provider: Option<PinnedShardRangesProvider>,
     preprocessors: HashMap<u64, Preprocessor>,
     appliers: HashMap<u64, Applier>,
@@ -663,6 +689,7 @@ impl MergedEngine {
             raft,
             kv,
             recover_handler,
+            load_shards_mode: init_opts.load_shards_mode,
             pinned_shard_ranges_provider,
             preprocessors,
             appliers: HashMap::default(),
@@ -866,6 +893,18 @@ impl MergedEngine {
         )
     }
 
+    pub fn load_shards_for_load_mode(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
+        match &self.load_shards_mode {
+            LoadShardsMode::EagerAll => self.load_shards(keyspace_states),
+            LoadShardsMode::Lazy {
+                pinned_provider: Some(_),
+            } => self.load_pinned_shards(keyspace_states),
+            LoadShardsMode::Lazy {
+                pinned_provider: None,
+            } => Ok(()),
+        }
+    }
+
     /// Loads a single region shard into kvengine using the latest shard meta
     /// persisted in the merged rfengine.
     ///
@@ -916,32 +955,44 @@ impl MergedEngine {
             return Ok(StdHashMap::default());
         }
 
-        let engine_id = self.ctx.config.merged_store_id;
-        let mut metas = StdHashMap::default();
+        let mut states = HashMap::with_capacity(1);
+        states.insert(keyspace_id, Bytes::new());
         let mut recoverer = self.recover_handler.clone();
-        recoverer.iterate(|cs| {
-            debug_assert!(cs.has_snapshot());
-            let snap = cs.get_snapshot();
-            if get_keyspace_id_of_snapshot(snap) != keyspace_id {
-                return;
+        let provider = |id: u32| -> PinnedShardRanges {
+            if id == keyspace_id {
+                pinned_ranges.to_vec()
+            } else {
+                Vec::new()
             }
+        };
+        Self::load_pinned_shard_metas_impl(&self.ctx, &mut recoverer, &states, None, &provider)
+    }
 
-            let shard_start = snap.get_outer_start();
-            let shard_end = snap.get_outer_end();
-            if pinned_ranges.iter().any(|(range_start, range_end)| {
-                util::ranges_intersect(
-                    shard_start,
-                    shard_end,
-                    range_start.as_slice(),
-                    range_end.as_slice(),
-                )
-            }) {
-                let meta = ShardMeta::new(engine_id, &cs);
-                info!("{} load pinned shard meta: {:?}", meta.tag(), cs);
-                metas.insert(meta.id, meta);
+    pub fn load_keyspace_shard_metas_for_load_mode(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<KeyspaceShardMetas> {
+        match &self.load_shards_mode {
+            LoadShardsMode::EagerAll => Ok(KeyspaceShardMetas {
+                scope: KeyspaceShardMetaScope::All,
+                metas: self.load_keyspace_shard_metas(keyspace_id)?,
+            }),
+            LoadShardsMode::Lazy {
+                pinned_provider: Some(provider),
+            } => {
+                let ranges = provider(keyspace_id);
+                Ok(KeyspaceShardMetas {
+                    scope: KeyspaceShardMetaScope::Pinned,
+                    metas: self.load_keyspace_pinned_shard_metas(keyspace_id, ranges.as_slice())?,
+                })
             }
-        })?;
-        Ok(metas)
+            LoadShardsMode::Lazy {
+                pinned_provider: None,
+            } => Ok(KeyspaceShardMetas {
+                scope: KeyspaceShardMetaScope::None,
+                metas: StdHashMap::default(),
+            }),
+        }
     }
 
     pub fn close(&mut self) {
