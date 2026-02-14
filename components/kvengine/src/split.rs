@@ -304,8 +304,9 @@ impl Engine {
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
 
-            // If shards have different encryption meta (even within the same keyspace), merging
-            // could drop the newer meta and effectively roll back encryption state/config.
+            // If shards have different encryption meta (even within the same keyspace),
+            // merging could drop the newer meta and effectively roll back
+            // encryption state/config.
             let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
             let target_meta = target_shard.get_property(ENCRYPTION_META_KEY);
             let encryption_meta_mismatch = match (&source_meta, &target_meta) {
@@ -710,8 +711,7 @@ pub fn need_clear_region_data_on_merge(
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator;
-    use std::sync::Arc;
+    use std::{iter::Iterator, sync::Arc};
 
     use protobuf::Message;
 
@@ -782,8 +782,16 @@ mod tests {
             Arc::new(shard)
         };
 
-        let shard2 = make_shard(2, key_builder.i_to_outer_key(0), key_builder.i_to_outer_key(10));
-        let shard3 = make_shard(3, key_builder.i_to_outer_key(10), key_builder.i_to_outer_key(20));
+        let shard2 = make_shard(
+            2,
+            key_builder.i_to_outer_key(0),
+            key_builder.i_to_outer_key(10),
+        );
+        let shard3 = make_shard(
+            3,
+            key_builder.i_to_outer_key(10),
+            key_builder.i_to_outer_key(20),
+        );
         engine.insert_shard(shard2.clone());
         engine.insert_shard(shard3.clone());
 

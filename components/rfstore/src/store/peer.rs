@@ -505,11 +505,12 @@ pub(crate) struct Peer {
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
-    /// The last raft log index of an in-flight `ENCRYPTION_META_KEY` property update proposed by
-    /// this peer.
+    /// The last raft log index of an in-flight `ENCRYPTION_META_KEY` property
+    /// update proposed by this peer.
     ///
-    /// Used to serialize encryption meta changes at the proposal stage by requiring the previous
-    /// change to be applied before allowing a new proposal.
+    /// Used to serialize encryption meta changes at the proposal stage by
+    /// requiring the previous change to be applied before allowing a new
+    /// proposal.
     pub(crate) pending_encryption_meta_change: Option<u64>,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
