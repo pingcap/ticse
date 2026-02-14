@@ -1116,7 +1116,7 @@ impl ApplyObserver for ApplyLogger {
             let entry_key = entry.key(buf);
 
             if entry.value(buf).is_empty() {
-                debug!("{} add_lock (untrack)", tag;
+                info!("{} add_lock (untrack)", tag;
                     "key" => LogValue::key(entry_key),
                     "version" => entry.version,
                     "log_index" => log_index,
@@ -1125,7 +1125,7 @@ impl ApplyObserver for ApplyLogger {
             }
 
             let lock = Lock::parse(entry.value(buf)).unwrap();
-            debug!("{} add_lock", tag;
+            info!("{} add_lock", tag;
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "lock.ts" => lock.ts,
@@ -1167,6 +1167,6 @@ impl ApplyLogger {
         txn_file_refs
             .merge_from_bytes(txn_file_refs_bin)
             .unwrap_or_else(|err| panic!("{} failed to unmarshal TxnFileRefs: {:?}", tag, err));
-        debug!("{} on apple txn file: {:?}", tag, txn_file_refs);
+        info!("{} on apply txn file: {:?}", tag, txn_file_refs);
     }
 }

@@ -268,7 +268,7 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            trace!("{} add_lock (untrack)", self.tag();
+            debug!("{} add_lock (untrack)", self.tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "log_index" => self.index,
@@ -279,7 +279,7 @@ impl EventBuilder {
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
 
-        trace!("{} add_lock", self.tag();
+        debug!("{} add_lock", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,
@@ -317,7 +317,7 @@ impl EventBuilder {
         self.tracked_locks
             .push((key.to_vec(), lock_ts.into_inner()));
 
-        trace!("{} track_txn_file_lock", self.tag();
+        debug!("{} track_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "lock_ts" => lock_ts,
             "log_index" => self.index,
@@ -328,7 +328,7 @@ impl EventBuilder {
     fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
         self.tracked_locks.push((key.to_vec(), 0));
 
-        trace!("{} untrack_txn_file_lock", self.tag();
+        debug!("{} untrack_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "start_ts" => start_ts,
             "log_index" => self.index,
