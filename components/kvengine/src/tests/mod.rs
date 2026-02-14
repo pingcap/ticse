@@ -71,7 +71,7 @@ async fn test_engine() {
 }
 
 #[test]
-fn test_load_shards_propagates_worker_panic() {
+fn test_load_shards_propagates_task_panic() {
     ::test_util::init_log_for_test();
     let (engine, _applier_tx) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();

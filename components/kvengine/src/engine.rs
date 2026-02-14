@@ -247,6 +247,7 @@ impl Engine {
             return Ok(());
         };
 
+        const MAX_ERR_LOG: usize = 10;
         let start_time = Instant::now_coarse();
         info!("load_shards: start load parents");
         let mut parents = HashMap::new();
@@ -287,7 +288,7 @@ impl Engine {
         for _ in 0..concurrency {
             token_tx.send(true).unwrap();
         }
-        let (result_tx, result_rx) = tikv_util::mpsc::unbounded();
+        let (err_tx, err_rx) = tikv_util::mpsc::bounded(MAX_ERR_LOG);
         for meta in metas.values() {
             tikv_util::set_current_region(meta.id);
             let meta = meta.clone();
@@ -302,7 +303,7 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
-            let result_tx = result_tx.clone();
+            let err_tx = err_tx.clone();
             spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -325,21 +326,21 @@ impl Engine {
                         panic_payload_to_string(panic)
                     ))),
                 };
-                let _ = result_tx.send(res);
+                if let Err(err) = res {
+                    let _ = err_tx.try_send((meta.tag(), err));
+                }
                 let _ = token_tx.send(true);
             });
         }
+        for _ in 0..concurrency {
+            token_rx.recv().unwrap();
+        }
 
         let mut first_err: Option<Error> = None;
-        for _ in 0..metas.len() {
-            match result_rx.recv().unwrap() {
-                Ok(()) => {}
-                Err(err) => {
-                    error!("load_shard failed"; "err" => ?err);
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+        while let Ok((tag, err)) = err_rx.try_recv() {
+            error!("{} load_shards failed: {:?}", tag, err);
+            if first_err.is_none() {
+                first_err = Some(err);
             }
         }
 
@@ -350,15 +351,15 @@ impl Engine {
             .load_parent_shards
             .inc_by(parents.len() as u64);
         PREPARE_COUNTER_VEC.load_shards.inc_by(metas.len() as u64);
-        if let Some(err) = first_err {
-            return Err(err);
-        }
         info!("load_shards: finished";
             "shards" => metas.len(),
             "parents" => parents.len(),
             "takes" => ?total_dur,
             "load_parents" => ?load_parents_dur,
         );
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
