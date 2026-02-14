@@ -17,7 +17,7 @@ use crate::table::{
     fts::{
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
-        test_util::{CountingFile, doc, new_packed},
+        test_util::{doc, new_packed},
     },
 };
 

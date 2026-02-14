@@ -21,7 +21,7 @@ use crate::table::{
     fts::{
         FtsCache,
         iter::{CommonPk, IntPk, PkReader},
-        test_util::{CountingFile, doc, new_ded},
+        test_util::{doc, new_ded},
     },
 };
 
