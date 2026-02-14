@@ -739,34 +739,6 @@ fn build_ids_config(state: PdEncryptionMetaFileIdState) -> HashMap<String, Strin
     config
 }
 
-fn region_current_id(
-    region_id: u64,
-    meta: Option<EncryptionMeta>,
-    keyspace_id: u32,
-) -> Result<u64, String> {
-    let Some(meta) = meta else {
-        // Missing meta is treated as file_id=0 to support first-time enable-cmek.
-        return Ok(0);
-    };
-
-    if !meta.has_current() {
-        return Err(format!(
-            "Region {} encryption meta missing current epoch\nPlease run: {}",
-            region_id,
-            sync_meta_hint(keyspace_id)
-        ));
-    }
-    let file_id = meta.get_current().get_file_id();
-    if file_id == 0 {
-        return Err(format!(
-            "Region {} encryption meta current.file_id is 0\nPlease run: {}",
-            region_id,
-            sync_meta_hint(keyspace_id)
-        ));
-    }
-    Ok(file_id)
-}
-
 fn ensure_non_system_keyspace(keyspace_id: u32) {
     if keyspace_id == 0 {
         eprintln!("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
@@ -849,78 +821,35 @@ async fn sync_keyspace_regions(
         if let Some(leader) = leader {
             match ctx.pd_client.get_store_async(leader.get_store_id()).await {
                 Ok(store) => {
-                    let region_current_file_id =
-                        match fetch_encryption_meta(ctx, &store, region_id).await {
-                            Ok(meta) => match region_current_id(region_id, meta, keyspace_id) {
-                                Ok(id) => Some(id),
-                                Err(e) => {
-                                    eprintln!("{}", e);
-                                    total_errors += 1;
-                                    None
-                                }
-                            },
-                            Err(e) => {
+                    let result = sync_region_encryption_meta(
+                        ctx,
+                        &store,
+                        keyspace_id,
+                        region_id,
+                        pd_current_file_id,
+                        pd_next_file_id,
+                    )
+                    .await;
+                    match result {
+                        Ok(resp) => {
+                            if resp.file_id != pd_next_file_id {
                                 eprintln!(
-                                    "Failed to read current encryption meta for region {}: {}",
-                                    region_id, e
+                                    "Failed to sync region {}: unexpected response file_id {}, expected {}",
+                                    region_id, resp.file_id, pd_next_file_id
                                 );
                                 total_errors += 1;
-                                None
-                            }
-                        };
-
-                    if let Some(region_current_file_id) = region_current_file_id {
-                        if region_current_file_id == pd_next_file_id {
-                            if verbose {
-                                println!(
-                                    "Region {} already synced: current.file_id={}",
-                                    region_id, region_current_file_id
-                                );
-                            }
-                            total_success += 1;
-                        } else if region_current_file_id < pd_next_file_id
-                            && region_current_file_id == pd_current_file_id
-                        {
-                            let result = sync_region_encryption_meta(
-                                ctx,
-                                &store,
-                                keyspace_id,
-                                region_id,
-                                pd_current_file_id,
-                                pd_next_file_id,
-                            )
-                            .await;
-                            match result {
-                                Ok(resp) => {
-                                    if resp.file_id != pd_next_file_id {
-                                        eprintln!(
-                                            "Failed to sync region {}: unexpected response file_id {}, expected {}",
-                                            region_id, resp.file_id, pd_next_file_id
-                                        );
-                                        total_errors += 1;
-                                    } else {
-                                        if verbose || resp.synced {
-                                            println!(
-                                                "Region {} synced: file_id={}, synced={}",
-                                                region_id, resp.file_id, resp.synced
-                                            );
-                                        }
-                                        total_success += 1;
-                                    }
+                            } else {
+                                if verbose || resp.synced {
+                                    println!(
+                                        "Region {} synced: file_id={}, synced={}",
+                                        region_id, resp.file_id, resp.synced
+                                    );
                                 }
-                                Err(e) => {
-                                    eprintln!("Failed to sync region {}: {}", region_id, e);
-                                    total_errors += 1;
-                                }
+                                total_success += 1;
                             }
-                        } else {
-                            eprintln!(
-                                "Region {} has incompatible file_id state: region_current_file_id={}, pd_current_file_id={}, pd_next_file_id={}",
-                                region_id,
-                                region_current_file_id,
-                                pd_current_file_id,
-                                pd_next_file_id
-                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to sync region {}: {}", region_id, e);
                             total_errors += 1;
                         }
                     }
