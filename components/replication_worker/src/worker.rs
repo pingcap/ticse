@@ -37,8 +37,8 @@ use kvproto::{
 };
 use log_wrappers::Value as LogValue;
 use merged_engine::{
-    ForceStop, MergedEngine, MergedEngineContext, MergedEngineInitOpts, PinnedShardRangesProvider,
-    StartupShardLoadMode, util::ranges_intersect,
+    ForceStop, LoadShardsMode, MergedEngine, MergedEngineContext, MergedEngineInitOpts,
+    PinnedShardRangesProvider, util::ranges_intersect,
 };
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
@@ -229,21 +229,19 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let startup_shard_load_mode = if config.lazy_load.lazy_load_shards {
+        let load_shards_mode = if config.lazy_load.lazy_load_shards {
             let provider: PinnedShardRangesProvider =
                 Arc::new(|keyspace_id| vec![tidb_meta_key_range_raw(keyspace_id)]);
-            StartupShardLoadMode::Lazy {
+            LoadShardsMode::Lazy {
                 pinned_provider: Some(provider),
             }
         } else {
-            StartupShardLoadMode::EagerAll
+            LoadShardsMode::EagerAll
         };
         let mut merged_engine = box_try!(MergedEngine::new(
             ctx.clone(),
             None,
-            MergedEngineInitOpts {
-                startup_shard_load_mode,
-            },
+            MergedEngineInitOpts { load_shards_mode },
         ));
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();

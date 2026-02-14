@@ -141,7 +141,7 @@ pub type PinnedShardRanges = Vec<(Vec<u8>, Vec<u8>)>;
 pub type PinnedShardRangesProvider = Arc<dyn Fn(u32) -> PinnedShardRanges + Send + Sync>;
 
 #[derive(Clone)]
-pub enum StartupShardLoadMode {
+pub enum LoadShardsMode {
     /// Load kvengine shards for all enabled keyspaces on startup.
     EagerAll,
 
@@ -157,13 +157,13 @@ pub enum StartupShardLoadMode {
 
 #[derive(Clone)]
 pub struct MergedEngineInitOpts {
-    pub startup_shard_load_mode: StartupShardLoadMode,
+    pub load_shards_mode: LoadShardsMode,
 }
 
 impl Default for MergedEngineInitOpts {
     fn default() -> Self {
         Self {
-            startup_shard_load_mode: StartupShardLoadMode::EagerAll,
+            load_shards_mode: LoadShardsMode::EagerAll,
         }
     }
 }
@@ -596,12 +596,12 @@ impl MergedEngine {
             &mut meta_iter,
             recover_handler.clone(),
         ));
-        let pinned_shard_ranges_provider = match &init_opts.startup_shard_load_mode {
-            StartupShardLoadMode::EagerAll => None,
-            StartupShardLoadMode::Lazy { pinned_provider } => pinned_provider.clone(),
+        let pinned_shard_ranges_provider = match &init_opts.load_shards_mode {
+            LoadShardsMode::EagerAll => None,
+            LoadShardsMode::Lazy { pinned_provider } => pinned_provider.clone(),
         };
-        match &init_opts.startup_shard_load_mode {
-            StartupShardLoadMode::EagerAll => {
+        match &init_opts.load_shards_mode {
+            LoadShardsMode::EagerAll => {
                 box_try!(tikv_util::init_task_local_sync(|| {
                     Self::load_shards_impl(
                         &ctx,
@@ -612,7 +612,7 @@ impl MergedEngine {
                     )
                 }));
             }
-            StartupShardLoadMode::Lazy {
+            LoadShardsMode::Lazy {
                 pinned_provider: Some(provider),
             } => {
                 box_try!(tikv_util::init_task_local_sync(|| {
@@ -626,7 +626,7 @@ impl MergedEngine {
                     )
                 }));
             }
-            StartupShardLoadMode::Lazy {
+            LoadShardsMode::Lazy {
                 pinned_provider: None,
             } => {
                 // Populate the rfengine dependency graph and perform the same stale/removed
