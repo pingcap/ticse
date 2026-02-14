@@ -556,18 +556,6 @@ impl ReplicationWorker {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
             }
-            CdcMsg::LoadKeyspacePinnedShardMetas {
-                keyspace_id,
-                pinned_ranges,
-                cb,
-            } => {
-                let res = self.handle_load_keyspace_pinned_shard_metas(keyspace_id, pinned_ranges);
-                cb(res);
-            }
-            CdcMsg::LoadKeyspaceShardMetasForPrepare { keyspace_id, cb } => {
-                let res = self.handle_load_keyspace_shard_metas_for_prepare(keyspace_id);
-                cb(res);
-            }
             CdcMsg::LoadRegionShard {
                 region_id,
                 prepare_res,
@@ -2001,37 +1989,37 @@ impl ReplicationWorker {
                 let scheduler = scheduler.clone();
                 let kv = kv.clone();
                 let prepare_res = runtime
-                    .spawn_blocking(move || {
+                    .spawn_blocking(move || -> Result<()> {
                         let mut metas = HashMap::default();
-                        let scope = Self::prepare_keyspace_shard_metas_for_load_mode(
+                        let scope = Self::prepare_keyspace_shard_metas(
                             keyspace_id,
                             &scheduler,
                             &kv,
                             &mut metas,
                         )?;
                         if scope == KeyspaceShardMetaScope::None {
-                            return Ok(scope);
+                            return Ok(());
                         }
                         // Prepare again in case some shards are changed during last prepare.
-                        let scope2 = Self::prepare_keyspace_shard_metas_for_load_mode(
+                        let scope2 = Self::prepare_keyspace_shard_metas(
                             keyspace_id,
                             &scheduler,
                             &kv,
                             &mut metas,
                         )?;
                         debug_assert_eq!(scope, scope2);
-                        Ok(scope)
+                        Ok(())
                     })
                     .await;
                 match prepare_res {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        cb(Err(e));
+                        cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
                         return;
                     }
                     Err(e) => {
                         if e.is_panic() {
-                            panic!("prepare_keyspace_shard_metas_for_load_mode panicked");
+                            panic!("prepare_keyspace_shard_metas panicked");
                         }
                         cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
                         return;
@@ -2063,15 +2051,15 @@ impl ReplicationWorker {
         }));
     }
 
-    fn load_keyspace_shard_metas_for_prepare_via_scheduler(
+    fn load_keyspace_shard_metas_via_scheduler(
         keyspace_id: u32,
         scheduler: &ReplicationScheduler,
     ) -> Result<KeyspaceShardMetas> {
         let (cb, fut) = tikv_util::mpsc::paired_callback();
-        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetasForPrepare { keyspace_id, cb });
+        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
         fut.recv()
-            .map_err(|_| -> Error { box_err!("load keyspace metas for prepare canceled") })?
-            .map_err(|e| -> Error { box_err!("load keyspace metas for prepare failed: {:?}", e) })
+            .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
+            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })
     }
 
     fn retain_and_diff_shard_metas(
@@ -2105,7 +2093,7 @@ impl ReplicationWorker {
         }
     }
 
-    fn prepare_keyspace_shard_metas_for_load_mode(
+    fn prepare_keyspace_shard_metas(
         keyspace_id: u32,
         scheduler: &ReplicationScheduler,
         kv: &Engine,
@@ -2115,13 +2103,13 @@ impl ReplicationWorker {
         let KeyspaceShardMetas {
             scope,
             metas: latest,
-        } = Self::load_keyspace_shard_metas_for_prepare_via_scheduler(keyspace_id, scheduler)?;
+        } = Self::load_keyspace_shard_metas_via_scheduler(keyspace_id, scheduler)?;
         let load_time = Instant::now_coarse();
 
         if scope == KeyspaceShardMetaScope::None {
             metas.clear();
             let end_time = Instant::now_coarse();
-            info!("prepare_keyspace_shard_metas_for_load_mode";
+            info!("prepare_keyspace_shard_metas";
                 "keyspace" => keyspace_id,
                 "scope" => scope.label(),
                 "count" => 0,
@@ -2141,7 +2129,7 @@ impl ReplicationWorker {
         }
 
         let end_time = Instant::now_coarse();
-        info!("prepare_keyspace_shard_metas_for_load_mode";
+        info!("prepare_keyspace_shard_metas";
             "keyspace" => keyspace_id,
             "scope" => scope.label(),
             "count" => metas.len(),
@@ -2192,29 +2180,7 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn handle_load_keyspace_shard_metas(
-        &mut self,
-        keyspace_id: u32,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
-        self.merged_engine
-            .load_keyspace_shard_metas(keyspace_id)
-            .map_err(Into::into)
-    }
-
-    fn handle_load_keyspace_pinned_shard_metas(
-        &mut self,
-        keyspace_id: u32,
-        pinned_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
-        self.merged_engine
-            .load_keyspace_pinned_shard_metas(keyspace_id, pinned_ranges.as_slice())
-            .map_err(Into::into)
-    }
-
-    fn handle_load_keyspace_shard_metas_for_prepare(
-        &mut self,
-        keyspace_id: u32,
-    ) -> Result<KeyspaceShardMetas> {
+    fn handle_load_keyspace_shard_metas(&mut self, keyspace_id: u32) -> Result<KeyspaceShardMetas> {
         self.merged_engine
             .load_keyspace_shard_metas_for_load_mode(keyspace_id)
             .map_err(Into::into)

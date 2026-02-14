@@ -18,10 +18,7 @@ mod wal_fetcher;
 mod wal_spool;
 mod worker;
 
-use std::{
-    collections::{HashMap, HashMap as StdHashMap},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use api_version::ApiV2;
 use apply_observer::is_index_key;
@@ -29,11 +26,12 @@ pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId};
+use collections::HashMap;
 pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
+use kvengine::{LOCK_CF, Shard, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -252,15 +250,6 @@ pub enum CdcMsg {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     LoadKeyspaceShardMetas {
-        keyspace_id: u32,
-        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
-    },
-    LoadKeyspacePinnedShardMetas {
-        keyspace_id: u32,
-        pinned_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
-    },
-    LoadKeyspaceShardMetasForPrepare {
         keyspace_id: u32,
         cb: Box<dyn FnOnce(Result<KeyspaceShardMetas>) + Send>,
     },

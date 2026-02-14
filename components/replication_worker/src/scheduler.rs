@@ -547,11 +547,7 @@ mod tests {
                         CdcMsg::GetKeyspaces { cb } => {
                             cb(Vec::new());
                         }
-                        CdcMsg::LoadKeyspaceShardMetas { cb, .. }
-                        | CdcMsg::LoadKeyspacePinnedShardMetas { cb, .. } => {
-                            cb(Ok(std::collections::HashMap::new()));
-                        }
-                        CdcMsg::LoadKeyspaceShardMetasForPrepare { cb, .. } => {
+                        CdcMsg::LoadKeyspaceShardMetas { cb, .. } => {
                             cb(Ok(merged_engine::KeyspaceShardMetas {
                                 scope: merged_engine::KeyspaceShardMetaScope::None,
                                 metas: std::collections::HashMap::new(),

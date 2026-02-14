@@ -19,7 +19,7 @@ pub enum Error {
     #[error("{0} store progress not found")]
     StoreProgressNotFound(u64),
     #[error("region {0} shard meta not ready")]
-    RegionShardMetaNotReady(u64),
+    ShardMetaNotReady(u64),
 
     #[cfg(feature = "testexport")]
     #[error("merged engine force stopped")]

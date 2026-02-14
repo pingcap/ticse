@@ -401,7 +401,7 @@ impl ReplicationWorker {
                     }
                     Ok(())
                 }
-                Err(merged_engine::Error::RegionShardMetaNotReady(_)) => {
+                Err(merged_engine::Error::ShardMetaNotReady(_)) => {
                     let Some(load_state) =
                         self.lazy_state.in_flight_shard_loads.get_mut(&region_id)
                     else {

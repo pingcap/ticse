@@ -98,7 +98,7 @@ fn test_merged_engine_once() {
     let merged_kv = merged_engine.get_kv();
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
-    merged_engine.load_shards(&keyspaces).unwrap();
+    merged_engine.load_all_shards(&keyspaces).unwrap();
     merged_engine
         .set_keyspace_states(keyspace_id, vec![0].into())
         .unwrap();
