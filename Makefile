@@ -366,7 +366,7 @@ unset-override:
 
 pre-format: unset-override
 	@rustup component add rustfmt
-	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked --version 1.0.9
+	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked
 
 format: pre-format
 	@cargo fmt
@@ -512,3 +512,4 @@ test-cloud-engine-integration: pre-test
 
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2
+
