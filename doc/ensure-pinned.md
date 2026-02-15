@@ -109,6 +109,17 @@ with the following semantics:
 - `started_at`: start time for the *current attempt* (used for timeout and duration metrics).
 - `retry_backoff`: exponential backoff delay for the next attempt (per region).
 
+Implementation note (code alignment):
+
+- In current code, `schedule_region_shard_load_attempt` computes a timeout budget and then applies an
+  optional `delay` before starting the prepare stage
+  (`components/replication_worker/src/worker/lazy_load.rs`: `schedule_region_shard_load_attempt`).
+  For the “per-attempt” `started_at` semantics above to hold (especially with long pinned backoffs),
+  the prepare-stage timeout budget must be computed **after** the delay, using the captured
+  `started_at`. Otherwise, a long `delay` is not accounted for and the prepare stage can run past
+  the attempt budget, causing `handle_load_region_shard` to report a timeout even though the prepare
+  path still had time remaining.
+
 Backoff policy (suggested):
 
 - Initial delay: `100ms` (current behavior).
@@ -117,6 +128,15 @@ Backoff policy (suggested):
   - `ShardMetaNotReady`: keep existing cap `<= 1s` (fast retry while meta becomes ready).
   - Other errors/timeouts: cap at `30s` (reduce DFS thrash and log volume).
 - Optional: add small jitter (±10%) to avoid herd effects if many regions fail together.
+
+Implementation note (shared backoff field):
+
+- Today `retry_backoff` is only used for the `ShardMetaNotReady` retry path and is capped at `<= 1s`
+  (`components/replication_worker/src/worker/lazy_load.rs`: `handle_load_region_shard`).
+- With pinned retry extended to cover other error classes (cap `30s`), `retry_backoff` may become
+  larger than `1s`. The `ShardMetaNotReady` handler must therefore clamp the **scheduled delay**
+  to `<= 1s` (not just the updated `retry_backoff`), otherwise a previous large backoff can
+  accidentally turn “meta not ready” into a very slow retry.
 
 #### Retry points
 
@@ -141,6 +161,9 @@ For pinned retry:
 
 - Do **not** drop the in-flight state entry.
 - Record per-attempt metrics (see “Observability”).
+- If there were pending CDC registers for this region, keep existing behavior: respond to those
+  callers (typically `server_is_busy`) and drop the pending queue, but still keep the pinned retry
+  loop alive in the background.
 - Set:
   - `state.started_at = Instant::now_coarse()` (reset timeout budget per attempt).
   - `state.retry_backoff = next_backoff(state.retry_backoff, error_class)`
@@ -191,6 +214,17 @@ that are pinned under the current policy.
 The worker re-validates pinnedness using rfengine region state + pinned policy before scheduling a
 load (see below).
 
+Implementation note (current code):
+
+- `ReplicationService::{kv_get, kv_scan}` currently use `kv.get_shard_with_ver(region_id,
+  region_epoch.version)` (`components/replication_worker/src/lib.rs`). This returns
+  `kvengine::Error::ShardNotFound` when the shard is missing and `kvengine::Error::ShardNotMatch`
+  when the shard is present but epoch mismatches (`components/kvengine/src/engine.rs`:
+  `Engine::get_shard_with_ver`).
+- The ensure-on-read path must only trigger on “missing shard” (`ShardNotFound` / `get_shard ==
+  None`). It should **not** trigger on epoch mismatch, because the caller needs to refresh region
+  metadata instead of forcing a load of a likely-stale shard.
+
 #### Scheduling mechanism (reuse lazy loader)
 
 `ReplicationService` already has a `scheduler: Sender<CdcMsg>`. Add a lightweight “ensure” message
@@ -213,24 +247,46 @@ pub enum CdcMsg {
 Worker handling (`ReplicationWorker`):
 
 1. If shard already exists in kvengine: no-op.
-2. Load the latest rfengine region state (`load_last_peer_state`) and validate:
+2. If a shard load is already in-flight for this region: no-op.
+3. Load the latest rfengine region state (`load_last_peer_state`) and validate:
    - the keyspace is currently enabled,
    - the region is not tombstone/skippable,
    - and `PinnedShardPolicy::should_pin_region_encoded(...)` is true for the region’s encoded
      `[start_key, end_key)`.
-3. Ensure the shard-load pipeline will not early-exit when there are no pending CDC registers by
+4. Ensure the shard-load pipeline will not early-exit when there are no pending CDC registers by
    using the same pinned-policy check in `handle_load_region_shard` keep-alive/retry logic (see
    “C) Unify pinned policy and remove pinned-membership state”).
 5. Call `ensure_region_shard_load_scheduled(region_id)` to kick off the prepare+load pipeline.
 
 RPC behavior:
 
-- `kv_get` / `kv_scan` should still return a region error immediately (e.g. `region_not_found`),
-  because shard loading is asynchronous.
+- `kv_get` / `kv_scan` should still return a region error immediately (today this code path returns
+  `epoch_not_match` on shard miss), because shard loading is asynchronous.
 - TiCDC/test callers already retry meta reads; the next retry should succeed once the shard loads.
 
 This reuses the exact same shard-load machinery as TiCDC register, but without introducing a
 separate “pending kv_get” queue.
+
+#### RPC implementation sketch (localized, no new queues)
+
+In `components/replication_worker/src/lib.rs` (`impl Tikv for ReplicationService`):
+
+- `kv_get`:
+  - If `!lazy_load_shards`: unchanged.
+  - If `context.api_version != ApiVersion::V2`: unchanged.
+  - If `key` is not in `[m, n)`: unchanged.
+  - If `kv.get_shard_with_ver(region_id, region_ver)` returns `ShardNotFound`:
+    - best-effort `scheduler.send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger: kv_get })`
+      (ignore send errors; the worker may already be stopping).
+    - return the existing region error (server is busy) immediately.
+  - If it returns `ShardNotMatch`: return the existing region error; do **not** schedule ensure.
+- `kv_scan`:
+  - Same, but guard by range intersection with `[m, n)` in inner keys before sending ensure.
+
+Important: keep the RPC side “dumb” and cheap:
+
+- Do **not** read rfengine or consult pinned policy in the gRPC handler thread.
+- Do **not** store pending read requests; shard loading remains asynchronous and driven by retries.
 
 #### Interaction with the pinned-region observer
 
@@ -297,6 +353,9 @@ pub trait PinnedShardPolicy: Send + Sync {
     ///
     /// Use encoded keys because region boundaries in region-change events and rfengine peer state
     /// are already encoded (memcomparable).
+    ///
+    /// The encoded keys here are **outer encoded keys** (including the keyspace prefix), matching
+    /// what is stored in `metapb::Region::{start_key,end_key}` and in rfengine peer state.
     fn should_pin_region_encoded(
         &self,
         keyspace_id: u32,
@@ -331,6 +390,15 @@ the worker decides whether the region is pinned and whether to schedule a load.
 Proposal: for `Create` / `Update`, the observer checks `should_pin_region_encoded(...)`. If true,
 send a load message directly. This avoids worker-side pin bookkeeping and avoids emitting events for
 non-pinned regions.
+
+Performance note (observer hot path):
+
+- The current observer forwards `start_key`/`end_key` by cloning into `Vec<u8>`
+  (`components/replication_worker/src/pinned_shards.rs`: `PinnedRegionObserver::on_region_changed`).
+  With the new design, the observer should compute the pin predicate using the borrowed key slices
+  from `context.region()` and send **only** `region_id` (plus an optional trigger enum). The worker
+  already re-reads `RegionLocalState` as the source of truth before scheduling a load, so including
+  keys in the message is unnecessary overhead.
 
 Suggested message:
 
@@ -372,8 +440,10 @@ Design:
 - `PinnedRegionObserver::on_region_changed`:
   - derive `keyspace_id` from the region start key (encoded keys contain the keyspace prefix bytes)
     - note: this works today because the memcomparable encoding preserves the initial key bytes;
-      the codebase already uses `ApiV2::get_u32_keyspace_id_by_key` on encoded region keys
-      (e.g. merged_engine `sync_region`).
+      the codebase already uses `ApiV2::get_u32_keyspace_id_by_key` on encoded region keys in
+      `PinnedRegionObserver` today (`components/replication_worker/src/pinned_shards.rs`).
+    - for the default keyspace, `get_u32_keyspace_id_by_key` returns `None`; treat it as
+      `DEFAULT_KEYSPACE_ID` (0) consistently on both observer and worker sides.
   - return early if `!enabled_keyspaces.contains(keyspace_id)`
   - call `policy.should_pin_region_encoded(keyspace_id, start_key, end_key)`
   - if true: send `EnsurePinnedShardLoaded { region_id }`
@@ -413,6 +483,17 @@ Key places this is required:
 
 This matches the intended correctness behavior: pinned retries stop automatically when the region is
 no longer pinned, without needing explicit unpin messages or pinned-region sets.
+
+Implementation note (avoid duplicated rfengine reads):
+
+- Today, `validate_region_without_shard` already loads `RegionLocalState` and checks tombstone /
+  uninitialized (`components/replication_worker/src/worker/lazy_load.rs`:
+  `validate_region_without_shard`, `merged_engine::peer_is_skippable`).
+- The new keep-alive / retry logic also needs `RegionLocalState` to compute
+  `should_pin_region_encoded`.
+- Prefer a single helper that loads `RegionLocalState` once and returns the pieces needed by both
+  validation and pin checks (e.g. `keyspace_id`, encoded `[start_key,end_key)`, and “skippable”),
+  so `handle_load_region_shard` does not perform multiple rfengine reads for the same decision.
 
 ### C.5 Move `pinned_shards.rs` into `worker/lazy_load.rs` (code organization)
 
@@ -462,6 +543,15 @@ Keep existing shard-load metrics, but ensure they remain meaningful with retries
 
 - `REP_SHARD_LOAD_TOTAL{result=...}`: increment for each attempt (including pinned retries).
 - `REP_SHARD_LOAD_DURATION`: observe per-attempt duration (reset `started_at` per attempt).
+
+Implementation note (metrics without dropping in-flight state):
+
+- Today `finish_in_flight_shard_load(region_id, result)` both records metrics and removes the
+  in-flight state (`components/replication_worker/src/worker/lazy_load.rs`).
+- Pinned retries must record per-attempt metrics **without** removing the in-flight entry. Add a
+  small helper (e.g. `record_shard_load_attempt_result`) that observes
+  `now - state.started_at` and increments `REP_SHARD_LOAD_TOTAL`, but keeps the entry so the retry
+  scheduler can update `started_at`/`retry_backoff` and re-arm the next attempt.
 
 Optional additions (nice-to-have, not required):
 
