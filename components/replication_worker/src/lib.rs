@@ -7,7 +7,6 @@ mod delegate;
 mod error;
 mod kube;
 mod metrics;
-mod pinned_shards;
 mod provisioned;
 mod safepoint;
 mod scheduler;
@@ -20,7 +19,7 @@ mod worker;
 
 use std::sync::Arc;
 
-use api_version::ApiV2;
+use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
 use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
@@ -231,10 +230,13 @@ pub trait KeyspaceService: Send {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegionChangeKind {
-    Create,
-    Update,
-    Destroy,
+pub enum PinnedLoadTrigger {
+    /// Triggered by merged_engine region create/update events.
+    RegionChange,
+    /// Triggered by `kv_get` when a pinned shard is missing.
+    KvGet,
+    /// Triggered by `kv_scan` when a pinned shard is missing.
+    KvScan,
 }
 
 pub enum CdcMsg {
@@ -306,12 +308,9 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
-    RegionChanged {
+    EnsurePinnedShardLoaded {
         region_id: u64,
-        keyspace_id: u32,
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-        kind: RegionChangeKind,
+        trigger: PinnedLoadTrigger,
     },
     Deregister(Deregister),
     RemoveTask {
@@ -347,6 +346,7 @@ pub enum Deregister {
 struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+    lazy_load_shards: bool,
     memory_quota: Arc<MemoryQuota>,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
@@ -357,6 +357,7 @@ impl ReplicationService {
     pub fn new(
         kv: kvengine::Engine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+        lazy_load_shards: bool,
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
@@ -387,6 +388,7 @@ impl ReplicationService {
         Ok(Self {
             kv,
             scheduler,
+            lazy_load_shards,
             memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
             runtime,
             txn_client: Arc::new(txn_client),
@@ -712,21 +714,48 @@ impl Tikv for ReplicationService {
             return;
         }
         let mut resp = ScanResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
+        let rpc_ctx = req.get_context();
+        let region_id = rpc_ctx.get_region_id();
+        let region_version = rpc_ctx.get_region_epoch().get_version();
+        let shard = match self.kv.get_shard_with_ver(region_id, region_version) {
+            Ok(shard) => shard,
+            Err(kvengine::Error::ShardNotFound)
+                if self.lazy_load_shards
+                    && rpc_ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V2
+                    && merged_engine::util::ranges_intersect(
+                        req.get_start_key(),
+                        req.get_end_key(),
+                        &[TIDB_META_KEY_PREFIX],
+                        &[TIDB_META_KEY_PREFIX + 1],
+                    ) =>
+            {
+                let _ = self.scheduler.send(CdcMsg::EnsurePinnedShardLoaded {
+                    region_id,
+                    trigger: PinnedLoadTrigger::KvScan,
+                });
+                let mut region_err = kvproto::errorpb::Error::default();
+                region_err
+                    .mut_server_is_busy()
+                    .set_reason(format!("pinned shard not loaded: region {}", region_id));
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
+                );
+                return;
+            }
+            Err(_) => {
+                let mut region_err = kvproto::errorpb::Error::default();
+                let epoch_not_match = EpochNotMatch::default();
+                region_err.set_epoch_not_match(epoch_not_match);
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
+                );
+                return;
+            }
+        };
         let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
             .unwrap_or_else(|| shard.outer_start.clone());
         let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
@@ -786,21 +815,46 @@ impl Tikv for ReplicationService {
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
         let mut resp = GetResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
+        let rpc_ctx = req.get_context();
+        let region_id = rpc_ctx.get_region_id();
+        let region_version = rpc_ctx.get_region_epoch().get_version();
+        let shard = match self.kv.get_shard_with_ver(region_id, region_version) {
+            Ok(shard) => shard,
+            Err(kvengine::Error::ShardNotFound)
+                if self.lazy_load_shards
+                    && rpc_ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V2
+                    && req
+                        .get_key()
+                        .first()
+                        .is_some_and(|b| *b == TIDB_META_KEY_PREFIX) =>
+            {
+                let _ = self.scheduler.send(CdcMsg::EnsurePinnedShardLoaded {
+                    region_id,
+                    trigger: PinnedLoadTrigger::KvGet,
+                });
+                let mut region_err = kvproto::errorpb::Error::default();
+                region_err
+                    .mut_server_is_busy()
+                    .set_reason(format!("pinned shard not loaded: region {}", region_id));
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
+                );
+                return;
+            }
+            Err(_) => {
+                let mut region_err = kvproto::errorpb::Error::default();
+                let epoch_not_match = EpochNotMatch::default();
+                region_err.set_epoch_not_match(epoch_not_match);
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
+                );
+                return;
+            }
+        };
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
         let task = async move {

@@ -131,14 +131,34 @@ pub struct MergedEngineContext {
 /// Startup options for `MergedEngine`.
 pub type PinnedShardRanges = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Returns pinned raw key ranges for a keyspace.
+/// Policy for selecting pinned shards in lazy shard loading mode.
 ///
-/// The range is half-open: `[start, end)`. An empty end key means an infinite
-/// upper bound.
-///
-/// These ranges are matched against the raw `outer_start`/`outer_end` recorded
-/// in persisted shard meta (`kvenginepb::Snapshot`).
-pub type PinnedShardRangesProvider = Arc<dyn Fn(u32) -> PinnedShardRanges + Send + Sync>;
+/// A pinned shard is expected to stay available (loaded in kvengine) even when
+/// lazy shard loading is enabled.
+pub trait PinnedShardPolicy: Send + Sync {
+    /// Raw outer-key ranges that should be pinned for a keyspace.
+    ///
+    /// The range is half-open: `[start, end)`. An empty end key means an
+    /// infinite upper bound.
+    ///
+    /// These ranges are matched against the raw `outer_start`/`outer_end`
+    /// recorded in persisted shard meta (`kvenginepb::Snapshot`).
+    fn pinned_ranges(&self, keyspace_id: u32) -> PinnedShardRanges;
+
+    /// Returns whether the region (encoded `[start_key, end_key)`) should be
+    /// pinned.
+    ///
+    /// `start_key`/`end_key` are outer encoded keys, matching what is stored in
+    /// `metapb::Region::{start_key,end_key}` and in rfengine peer state.
+    ///
+    /// An empty end key represents an infinite upper bound.
+    fn should_pin_region_encoded(
+        &self,
+        keyspace_id: u32,
+        region_start_key: &[u8],
+        region_end_key: &[u8],
+    ) -> bool;
+}
 
 #[derive(Clone)]
 pub enum LoadShardsMode {
@@ -149,9 +169,9 @@ pub enum LoadShardsMode {
     ///
     /// Shards will be loaded on-demand by replication_worker (e.g. on TiCDC
     /// register), but a bounded subset can still be loaded eagerly if
-    /// `pinned_provider` is configured.
+    /// `pinned_policy` is configured.
     Lazy {
-        pinned_provider: Option<PinnedShardRangesProvider>,
+        pinned_policy: Option<Arc<dyn PinnedShardPolicy>>,
     },
 }
 
@@ -686,7 +706,7 @@ impl MergedEngine {
                 }));
             }
             LoadShardsMode::Lazy {
-                pinned_provider: Some(provider),
+                pinned_policy: Some(policy),
             } => {
                 box_try!(tikv_util::init_task_local_sync(|| {
                     Self::load_pinned_shards_impl(
@@ -695,12 +715,12 @@ impl MergedEngine {
                         recover_handler.clone(),
                         keyspace_states,
                         Some(tombstone_regions),
-                        provider.as_ref(),
+                        policy.as_ref(),
                     )
                 }));
             }
             LoadShardsMode::Lazy {
-                pinned_provider: None,
+                pinned_policy: None,
             } => {
                 // Populate the rfengine dependency graph and perform the same stale/removed
                 // peer cleanup as the eager shard-loading path, but keep kvengine empty.
@@ -790,14 +810,21 @@ impl MergedEngine {
         mut recoverer: RecoverHandler,
         keyspace_states: &HashMap<u32, Bytes>,
         tombstone_regions: Option<&HashMap<u64 /* region_id */, u32 /* keyspace_id */>>,
-        pinned_shard_ranges_provider: &dyn Fn(u32) -> PinnedShardRanges,
+        pinned_shard_policy: &dyn PinnedShardPolicy,
     ) -> Result<()> {
+        fail::fail_point!("merged_engine::skip_load_pinned_shards", |_| {
+            // Keep kvengine empty (as if `pinned_policy` is unset), but still
+            // populate the rfengine dependency graph and perform stale peer
+            // cleanup.
+            recoverer.iterate(|_| {})?;
+            Ok(())
+        });
         let metas = Self::load_pinned_shard_metas_impl(
             ctx,
             &mut recoverer,
             keyspace_states,
             tombstone_regions,
-            pinned_shard_ranges_provider,
+            pinned_shard_policy,
         )?;
         kv.load_shards(metas, recoverer, None)?;
         Ok(())
@@ -831,14 +858,14 @@ impl MergedEngine {
         recoverer: &mut RecoverHandler,
         keyspace_states: &HashMap<u32, Bytes>,
         tombstone_regions: Option<&HashMap<u64 /* region_id */, u32 /* keyspace_id */>>,
-        pinned_shard_ranges_provider: &dyn Fn(u32) -> PinnedShardRanges,
+        pinned_shard_policy: &dyn PinnedShardPolicy,
     ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         let engine_id = ctx.config.merged_store_id;
 
         let mut pinned_ranges_by_keyspace: StdHashMap<u32, PinnedShardRanges> =
             StdHashMap::default();
         for &keyspace_id in keyspace_states.keys() {
-            let ranges = pinned_shard_ranges_provider(keyspace_id);
+            let ranges = pinned_shard_policy.pinned_ranges(keyspace_id);
             if ranges.is_empty() {
                 continue;
             }
@@ -895,7 +922,7 @@ impl MergedEngine {
 
     pub fn load_pinned_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
         let LoadShardsMode::Lazy {
-            pinned_provider: Some(provider),
+            pinned_policy: Some(policy),
         } = &self.load_shards_mode
         else {
             return Ok(());
@@ -906,7 +933,7 @@ impl MergedEngine {
             self.recover_handler.clone(),
             keyspace_states,
             None,
-            provider.as_ref(),
+            policy.as_ref(),
         )
     }
 
@@ -914,10 +941,10 @@ impl MergedEngine {
         match &self.load_shards_mode {
             LoadShardsMode::EagerAll => self.load_all_shards(keyspace_states),
             LoadShardsMode::Lazy {
-                pinned_provider: Some(_),
+                pinned_policy: Some(_),
             } => self.load_pinned_shards(keyspace_states),
             LoadShardsMode::Lazy {
-                pinned_provider: None,
+                pinned_policy: None,
             } => Ok(()),
         }
     }
@@ -932,6 +959,12 @@ impl MergedEngine {
     /// been persisted yet (e.g. the region is newly inserted and has not been
     /// preprocessed by `sync_merged`).
     pub fn load_region_shard(&self, region_id: u64) -> Result<()> {
+        fail::fail_point!("merged_engine::load_region_shard_err", |_| {
+            Err(Error::Other(box_err!(
+                "failpoint merged_engine::load_region_shard_err: {}",
+                region_id
+            )))
+        });
         let store_id = self.merged_store_id();
         let peer_id = region_id; // merged_engine uses `region_id` as `peer_id`.
         let Some(meta) =
@@ -966,7 +999,7 @@ impl MergedEngine {
     pub fn load_keyspace_pinned_shard_metas(
         &self,
         keyspace_id: u32,
-        pinned_shard_ranges_provider: &dyn Fn(u32) -> PinnedShardRanges,
+        pinned_shard_policy: &dyn PinnedShardPolicy,
     ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         let mut states = HashMap::with_capacity(1);
         states.insert(keyspace_id, Bytes::new());
@@ -976,7 +1009,7 @@ impl MergedEngine {
             &mut recoverer,
             &states,
             None,
-            pinned_shard_ranges_provider,
+            pinned_shard_policy,
         )
     }
 
@@ -990,13 +1023,13 @@ impl MergedEngine {
                 metas: self.load_keyspace_all_shard_metas(keyspace_id)?,
             }),
             LoadShardsMode::Lazy {
-                pinned_provider: Some(provider),
+                pinned_policy: Some(policy),
             } => Ok(KeyspaceShardMetas {
                 scope: KeyspaceShardMetaScope::Pinned,
-                metas: self.load_keyspace_pinned_shard_metas(keyspace_id, provider.as_ref())?,
+                metas: self.load_keyspace_pinned_shard_metas(keyspace_id, policy.as_ref())?,
             }),
             LoadShardsMode::Lazy {
-                pinned_provider: None,
+                pinned_policy: None,
             } => Ok(KeyspaceShardMetas {
                 scope: KeyspaceShardMetaScope::None,
                 metas: StdHashMap::default(),

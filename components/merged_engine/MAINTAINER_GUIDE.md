@@ -181,16 +181,15 @@
 - This avoids rewinding commit decisions after restart.
 
 ## Keyspace and shard loading
-- By default, shards whose keyspace IDs exist in the manifest are loaded into
-  kvengine on startup.
-- Startup shard loading is controlled by `MergedEngineInitOpts::startup_shard_load_mode`
+- Startup shard loading is controlled by `MergedEngineInitOpts::load_shards_mode`
   (used by replication_worker lazy shard loading).
-  - `StartupShardLoadMode::EagerAll`: kvengine loads all shards on startup.
-  - `StartupShardLoadMode::Lazy { pinned_provider: Some(...) }`: kvengine loads a
-    bounded shard subset (e.g. TiDB meta shards for replication_worker) on
-    startup, while keeping other shards unloaded.
-  - `StartupShardLoadMode::Lazy { pinned_provider: None }`: kvengine keeps empty
+  - `LoadShardsMode::EagerAll`: kvengine loads shards for all enabled keyspaces
     on startup.
+  - `LoadShardsMode::Lazy { pinned_policy: Some(Arc<dyn PinnedShardPolicy>) }`:
+    kvengine loads a bounded shard subset (e.g. TiDB meta shards for
+    replication_worker) on startup, while keeping other shards unloaded.
+  - `LoadShardsMode::Lazy { pinned_policy: None }`: kvengine keeps empty on
+    startup.
   - A recover pass still runs to populate the rfengine dependency graph and to
     perform the same stale/removed peer cleanup as the eager path.
   - Tombstone regions are then destroyed as usual, and truncation/destroy still

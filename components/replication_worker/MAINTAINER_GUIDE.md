@@ -45,17 +45,21 @@
 ## Startup and recovery
 - `ReplicationWorker::new` bootstraps merged_engine and loads its keyspace
   states from the manifest.
-- When `replication_worker.lazy_load_shards` is enabled, it initializes
-  merged_engine with `MergedEngineInitOpts { startup_shard_load_mode: StartupShardLoadMode::Lazy { pinned_provider: Some(...) } }`
-  so kvengine eagerly loads pinned shards on startup while keeping the rest
-  unloaded; non-pinned shards are loaded on-demand when TiCDC registers
-  regions.
+- When `replication_worker.lazy_load.lazy_load_shards` is enabled, it initializes
+  merged_engine with `MergedEngineInitOpts { load_shards_mode: LoadShardsMode::Lazy { pinned_policy: Some(Arc<dyn PinnedShardPolicy>) } }`
+  so kvengine eagerly loads a bounded set of pinned shards (e.g. TiDB meta
+  shards) on startup while keeping the rest unloaded; non-pinned shards are
+  loaded on-demand when TiCDC registers regions.
 - In lazy shard mode, it also pins and loads TiDB meta shards (the `m` prefix)
   per enabled keyspace so that TiCDC schema/meta reads via `kv_get`/`kv_scan`
   do not depend on CDC `Register`.
-  - The pinned set is maintained incrementally via merged_engine region-change
-    notifications (`CoprocessorHost` observer) so meta splits/merges can
-    schedule loads without full shard-meta scans.
+  - Pinned shard loads are event-driven:
+    - Topology changes are observed by a `CoprocessorHost` observer
+      (`PinnedRegionObserver`) which schedules loads only for pinned regions.
+    - `kv_get` / `kv_scan` schedule a best-effort pinned load when a meta read
+      observes a missing shard.
+    - Failed pinned loads are retried with per-region backoff from
+      `handle_load_region_shard`.
 - For each keyspace with persisted state, it recreates the keyspace service and
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged

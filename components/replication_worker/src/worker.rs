@@ -16,6 +16,7 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
+use dashmap::DashSet;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
@@ -38,7 +39,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use merged_engine::{
     ForceStop, KeyspaceShardMetaScope, KeyspaceShardMetas, LoadShardsMode, MergedEngine,
-    MergedEngineContext, MergedEngineInitOpts, PinnedShardRangesProvider, util::ranges_intersect,
+    MergedEngineContext, MergedEngineInitOpts, PinnedShardPolicy,
 };
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
@@ -72,7 +73,6 @@ use crate::{
     error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
-    pinned_shards::{PinnedRegionObserver, tidb_meta_key_range_encoded, tidb_meta_key_range_raw},
     provisioned::KeyspaceProvisionedService,
     safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
     scheduler::get_cdc_status,
@@ -124,6 +124,9 @@ pub struct ReplicationWorker {
     runtime: Arc<tokio::runtime::Runtime>,
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
+
+    pinned_shard_policy: Option<Arc<dyn PinnedShardPolicy>>,
+    enabled_keyspaces: Arc<DashSet<u32>>,
 
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -214,11 +217,15 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
+        let pinned_shard_policy: Option<Arc<dyn PinnedShardPolicy>> =
+            if config.lazy_load.lazy_load_shards {
+                Some(Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default()))
+            } else {
+                None
+            };
         let load_shards_mode = if config.lazy_load.lazy_load_shards {
-            let provider: PinnedShardRangesProvider =
-                Arc::new(|keyspace_id| vec![tidb_meta_key_range_raw(keyspace_id)]);
             LoadShardsMode::Lazy {
-                pinned_provider: Some(provider),
+                pinned_policy: pinned_shard_policy.clone(),
             }
         } else {
             LoadShardsMode::EagerAll
@@ -231,6 +238,7 @@ impl ReplicationWorker {
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
+        let enabled_keyspaces: Arc<DashSet<u32>> = Arc::new(DashSet::new());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -269,6 +277,7 @@ impl ReplicationWorker {
             }
             cdc_addrs.insert(keyspace_id, cdc_addr);
             keyspaces.insert(keyspace_id, Keyspace::from(task_service));
+            enabled_keyspaces.insert(keyspace_id);
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
@@ -312,10 +321,14 @@ impl ReplicationWorker {
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
 
-        if config.lazy_load.lazy_load_shards {
+        if let Some(pinned_shard_policy) = pinned_shard_policy.clone() {
             merged_engine.register_region_change_observer(
                 100,
-                BoxRegionChangeObserver::new(PinnedRegionObserver::new(tx.clone())),
+                BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
+                    tx.clone(),
+                    pinned_shard_policy,
+                    enabled_keyspaces.clone(),
+                )),
             );
         }
 
@@ -334,6 +347,8 @@ impl ReplicationWorker {
             kube_api,
             gc_worker: Some(gc_worker),
             safepoint_mgr: Some(safepoint_mgr),
+            pinned_shard_policy,
+            enabled_keyspaces,
             keyspaces,
             cdc_addrs,
             conns: Default::default(),
@@ -376,6 +391,7 @@ impl ReplicationWorker {
         let service = ReplicationService::new(
             worker.merged_engine.get_kv(),
             tx.clone(),
+            worker.config.lazy_load.lazy_load_shards,
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
@@ -504,8 +520,6 @@ impl ReplicationWorker {
                 return;
             }
             try_force_stop!(self);
-
-            self.maybe_ensure_pinned_regions_loaded();
 
             let should_sync = self.should_sync();
             if has_msg || should_sync {
@@ -662,15 +676,10 @@ impl ReplicationWorker {
                 tikv_util::set_current_region(region_id);
                 self.handle_applied_admin(region_id, region_version, admin);
             }
-            CdcMsg::RegionChanged {
-                region_id,
-                keyspace_id,
-                start_key,
-                end_key,
-                kind,
-            } => {
+            CdcMsg::EnsurePinnedShardLoaded { region_id, trigger } => {
                 tikv_util::set_current_region(region_id);
-                self.handle_region_changed(region_id, keyspace_id, start_key, end_key, kind);
+                let res = self.handle_ensure_pinned_shard_loaded(region_id, trigger);
+                self.handle_result(res, "ensure_pinned_shard_loaded");
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
@@ -2175,6 +2184,7 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
+        self.enabled_keyspaces.insert(keyspace_id);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
         Ok(())
@@ -2221,27 +2231,9 @@ impl ReplicationWorker {
                 e.remove()
             }
         };
+        self.enabled_keyspaces.remove(&keyspace_id);
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
-        }
-
-        if self.config.lazy_load.lazy_load_shards {
-            self.lazy_state
-                .pinned_regions_by_keyspace
-                .remove(&keyspace_id);
-            self.lazy_state.pinned_regions.clear();
-            for region_ids in self.lazy_state.pinned_regions_by_keyspace.values() {
-                self.lazy_state
-                    .pinned_regions
-                    .extend(region_ids.iter().copied());
-            }
-            let keyspace_id_str = keyspace_id.to_string();
-            REP_PINNED_REGIONS
-                .with_label_values(&[&keyspace_id_str])
-                .set(0);
-            REP_PINNED_LOADED_REGIONS
-                .with_label_values(&[&keyspace_id_str])
-                .set(0);
         }
         self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
@@ -2487,8 +2479,6 @@ impl ReplicationWorker {
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
         REP_SHARD_LOAD_IN_FLIGHT.set(self.lazy_state.in_flight_shard_loads.len() as i64);
         REP_PENDING_REGISTERS.set(self.lazy_state.pending_registers_total as i64);
-
-        self.report_pinned_regions_metrics();
     }
 }
 
