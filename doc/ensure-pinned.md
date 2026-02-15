@@ -13,8 +13,7 @@ and replacing it with two event-driven mechanisms:
    `ReplicationWorker::handle_load_region_shard`, using **per-region backoff**.
 2. **Make `kv_get` / `kv_scan` trigger shard loading for TiDB meta ranges** when the target shard
    is missing, reusing the same lazy shard-load pipeline used by TiCDC `Register`.
-3. (Optional, further simplification) **Unify pinned policy and remove pinned-membership state**
-   by:
+3. **Unify pinned policy and remove pinned-membership state** by:
    - replacing `PinnedShardRangesProvider` with a trait that also answers “should this region be
      pinned?”,
    - pushing the pin decision into `PinnedRegionObserver` (only emit load messages for pinned
@@ -125,8 +124,8 @@ Extend `ReplicationWorker::handle_load_region_shard` to schedule a retry when **
 hold:
 
 - `lazy_load_shards` is enabled,
-- the region is still pinned (either via in-memory pinned membership, or by checking the pinned
-  policy against the latest rfengine region state; see “C) Simplify pinned maintenance”),
+- the region is still pinned (by checking the pinned policy against the latest rfengine region
+  state; see “C) Unify pinned policy and remove pinned-membership state”),
 - the region is still valid (`validate_region_without_shard(region_id).is_some()`),
 - the shard is still not loaded (`kv.get_shard(region_id).is_none()`),
 - there is no in-flight attempt already scheduled other than the current one (true in this handler).
@@ -164,7 +163,7 @@ Retries should stop automatically when the region is no longer relevant:
 
 This relies on existing guards; no additional periodic scan is needed.
 
-### B) Allow `kv_get` / `kv_scan` to trigger meta shard loading
+### B) Allow `kv_get` / `kv_scan` to trigger pinned shard loading (TiDB meta)
 
 #### Why
 
@@ -181,48 +180,47 @@ the moment a missing-shard read is observed**.
 
 Only trigger loading when:
 
-- Lazy shard mode is enabled (`lazy_load_shards == true`), and
+- Lazy shard mode is enabled (`lazy_load_shards == true`).
 - The request targets the **TiDB meta key range**:
   - `kv_get`: `req.key` (inner key) is in `[b"m", b"n")` (prefix `b'm'`).
   - `kv_scan`: `[req.start_key, req.end_key)` intersects `[b"m", b"n")`.
-- The *region* provided by the caller actually intersects the meta range in encoded keys:
-  - Load region state from rfengine (`load_last_peer_state`) and verify its encoded
-    `[start_key, end_key)` intersects `tidb_meta_key_range_encoded(keyspace_id)`.
+- The kvengine shard is missing (`kv.get_shard(region_id).is_none()`).
 
-This prevents accidental loading from arbitrary scans and ensures we only pin/load true meta shards.
+This prevents accidental loading from arbitrary scans and ensures we only schedule loads for shards
+that are pinned under the current policy.
+The worker re-validates pinnedness using rfengine region state + pinned policy before scheduling a
+load (see below).
 
 #### Scheduling mechanism (reuse lazy loader)
 
-`ReplicationService` already has a `scheduler: Sender<CdcMsg>`. Add a lightweight “ensure” message:
+`ReplicationService` already has a `scheduler: Sender<CdcMsg>`. Add a lightweight “ensure” message
+that is shared by both:
+
+- `kv_get` / `kv_scan` “ensure-on-read”, and
+- `PinnedRegionObserver` “ensure-on-topology-change”.
 
 ```rust
 // components/replication_worker/src/lib.rs
 pub enum CdcMsg {
     // ...
-    EnsureMetaShardLoaded {
+    EnsurePinnedShardLoaded {
         region_id: u64,
-        keyspace_id: u32,
-        region_epoch_version: u64,
-        trigger: MetaLoadTrigger, // kv_get | kv_scan (optional)
+        trigger: PinnedLoadTrigger, // kv_get | kv_scan | region_change (optional)
     },
 }
 ```
 
-If you also adopt the policy-trait simplification in (C), prefer a more general message name such
-as `EnsurePinnedShardLoaded { region_id, ... }` and reuse it for both “ensure-on-read” and
-region-change observer triggers.
-
 Worker handling (`ReplicationWorker`):
 
 1. If shard already exists in kvengine: no-op.
-2. Validate region/keyspace via `validate_region_without_shard` and epoch check.
-3. Validate region range intersects the encoded meta range.
-4. Ensure the shard-load pipeline will not early-exit when there are no pending CDC registers:
-   - In the minimal-change variant, this is done by maintaining pinned membership
-     (`LazyLoadState::{pinned_regions,pinned_regions_by_keyspace}`).
-   - In the simplified variant, `handle_load_region_shard` derives pinnedness from the pinned
-     policy and the latest rfengine region state (no pinned-membership state; see “C) Simplify pinned
-     maintenance”).
+2. Load the latest rfengine region state (`load_last_peer_state`) and validate:
+   - the keyspace is currently enabled,
+   - the region is not tombstone/skippable,
+   - and `PinnedShardPolicy::should_pin_region_encoded(...)` is true for the region’s encoded
+     `[start_key, end_key)`.
+3. Ensure the shard-load pipeline will not early-exit when there are no pending CDC registers by
+   using the same pinned-policy check in `handle_load_region_shard` keep-alive/retry logic (see
+   “C) Unify pinned policy and remove pinned-membership state”).
 5. Call `ensure_region_shard_load_scheduled(region_id)` to kick off the prepare+load pipeline.
 
 RPC behavior:
@@ -236,10 +234,10 @@ separate “pending kv_get” queue.
 
 #### Interaction with the pinned-region observer
 
-This “ensure-on-read” path makes pinned membership **self-healing**:
+This “ensure-on-read” path makes pinned meta availability **self-healing**:
 
-- If region-change notifications are delayed or missed, the first failing meta read will still pin
-  and load the correct shard (after verifying the region truly covers meta range).
+- If region-change notifications are delayed or missed, the first failing meta read will still
+  schedule loading of the correct shard (after verifying the region truly covers the meta range).
 - The observer remains valuable to proactively pin/load on topology changes, but the system no
   longer depends on a periodic scan to recover from transient failures.
 
@@ -248,30 +246,31 @@ This “ensure-on-read” path makes pinned membership **self-healing**:
 This document is a proposal; implementation details will follow existing patterns and keep changes
 localized.
 
-1. Remove:
+1. Replace `PinnedShardRangesProvider` with a pinned-policy trait and wire it through:
+   - merged_engine startup/add-keyspace pinned loading
+   - region-change observer “should pin?” checks
+   - replication_worker lazy-load keep-alive / retry decisions
+2. Update `PinnedRegionObserver` to only emit load messages for pinned regions, gated by enabled
+   keyspaces (see C.3).
+3. Remove:
    - `ReplicationWorker::maybe_ensure_pinned_regions_loaded`
    - call site in `ReplicationWorker::run`
    - `LazyLoadState::last_pinned_regions_ensure`
-2. Add worker-side pinned retry logic in `handle_load_region_shard`:
-   - On pinned failure/timeout: record metrics, update backoff, schedule retry.
-3. Add `CdcMsg::EnsureMetaShardLoaded` and handler:
-   - Worker schedules shard load for true meta shards and ensures the load is treated as pinned
-     for keep-alive/retry (either via pinned membership state or via the pinned policy as in (C)).
-4. Update `ReplicationService::{kv_get, kv_scan}`:
-   - When shard is missing and request intersects meta range: send `EnsureMetaShardLoaded`.
+   - `LazyLoadState::{pinned_regions,pinned_regions_by_keyspace}` (replaced by policy + rfengine checks)
+4. Add worker-side pinned retry logic in `handle_load_region_shard`:
+   - On pinned failure/timeout: re-check “still pinned?” via rfengine + policy, then schedule delayed retry.
+5. Add a lightweight ensure message (`CdcMsg::EnsurePinnedShardLoaded`) and handler:
+   - Used by both `kv_get`/`kv_scan` and `PinnedRegionObserver`.
+   - Worker schedules shard load only when the region is a true pinned shard under the current policy.
+6. Update `ReplicationService::{kv_get, kv_scan}`:
+   - When shard is missing and request intersects meta range: send the ensure message.
    - Return region error immediately.
-5. (Optional) Simplify pinned maintenance:
-   - Introduce a pinned-policy trait (replacing `PinnedShardRangesProvider`) and use it both for
-     merged_engine startup pinned loading and for runtime “should pin?” checks.
-   - Update `PinnedRegionObserver` to only emit messages for pinned regions (and to gate by enabled
-     keyspaces).
-   - Remove `LazyLoadState::{pinned_regions,pinned_regions_by_keyspace}` and replace their usage
-     with pinned-policy checks against rfengine region state at load completion / retry time.
 
-## C) Simplify pinned maintenance (policy trait + observer-driven pin loads)
+## C) Unify pinned policy and remove pinned-membership state
 
-This section is an optional follow-up that further reduces bookkeeping and message volume. It is
-compatible with (A) and (B).
+This section is required: it defines how pinnedness is determined and removes pinned-membership
+state from replication_worker. It is the foundation that makes (A) and (B) fully event-driven (no
+periodic scans and no pinned-region sets).
 
 ### C.1 Replace `PinnedShardRangesProvider` with a policy trait
 
@@ -341,6 +340,7 @@ pub enum CdcMsg {
     // ...
     EnsurePinnedShardLoaded {
         region_id: u64,
+        trigger: PinnedLoadTrigger, // region_change (optional)
         // optional: keyspace_id, start/end keys for logging/debug
     },
 }
@@ -473,12 +473,14 @@ Optional additions (nice-to-have, not required):
 - `INFO` once when scheduling a pinned retry (include region_id, keyspace_id, delay, error).
 - `WARN` if a pinned shard has failed many times (attempt count) or if backoff reaches the cap.
 
-If `LazyLoadState::{pinned_regions,pinned_regions_by_keyspace}` are removed (C.4), the existing
-per-keyspace pinned membership gauges (`REP_PINNED_REGIONS`, `REP_PINNED_LOADED_REGIONS`) cannot be
-computed exactly without reintroducing some form of membership tracking. Options:
+Because this design removes pinned-membership state (`LazyLoadState::{pinned_regions,pinned_regions_by_keyspace}`),
+the existing per-keyspace pinned membership gauges (`REP_PINNED_REGIONS`, `REP_PINNED_LOADED_REGIONS`) cannot be
+computed exactly without reintroducing membership tracking.
 
-- Drop these two gauges and rely on shard-load retry metrics/logs instead.
-- Replace them with counters (e.g., “pinned loads scheduled/ok/failed”) rather than set sizes.
+Recommended adjustment:
+
+- Drop these two gauges and replace them with counters that reflect pinned shard load behavior (e.g.
+  “pinned load attempts/ok/timeout/error”, optionally labeled by keyspace).
 
 ## Correctness discussion
 
@@ -489,16 +491,17 @@ computed exactly without reintroducing some form of membership tracking. Options
 - Topology changes still pin/unpin via the observer, and schedule initial loads.
 - If a pinned shard load attempt fails, **the retry loop is now driven by the failure itself** and
   continues with backoff until success or until the shard is no longer relevant.
-- If reads occur before pinning/loading (or if observer updates are delayed), `kv_get`/`kv_scan`
-  triggers the same load pipeline, after verifying the region truly covers meta range.
+- If reads occur before pinned loading completes (or if observer updates are delayed), `kv_get`/`kv_scan`
+  triggers the same load pipeline, after the worker verifies the region is pinned under the current
+  policy (using rfengine region state as source of truth).
 
 ### Avoiding accidental non-meta loads
 
 The ensure-on-read path must not load arbitrary shards. This is enforced by:
 
 1. Only triggering on meta-key requests (`[m, n)` in inner keys).
-2. Verifying the region’s encoded key range intersects the meta range
-   (`tidb_meta_key_range_encoded(keyspace_id)`), using rfengine region state as source of truth.
+2. Having the worker validate pinnedness using `PinnedShardPolicy::should_pin_region_encoded(...)`
+   against the latest rfengine region state before scheduling a load.
 
 ### Key encoding (important)
 
