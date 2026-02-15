@@ -21,7 +21,7 @@ use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
 use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
-use txn_types::{Lock, TimeStamp};
+use txn_types::{Lock, LockType, TimeStamp};
 
 use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
 
@@ -276,8 +276,20 @@ impl EventBuilder {
             return;
         }
         let lock = Lock::parse(entry.value(buf)).unwrap();
+        if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
+            // Note: other lock types is not tracked, but will still be untracked.
+            // The resolver can handle this case.
+            debug!("{} add_lock (skip)", self.tag();
+                "key" => LogValue::key(entry_key),
+                "version" => entry.version,
+                "lock.ts" => lock.ts,
+                "lock.ty" => ?lock.lock_type,
+                "log_index" => self.index,
+            );
+            return;
+        }
         self.tracked_locks
-            .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
+            .push((entry_key.to_vec(), lock.ts.into_inner()));
 
         debug!("{} add_lock", self.tag();
             "key" => LogValue::key(entry_key),
@@ -483,4 +495,134 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
     }
     let trimmed_key = &key[..PREFIX_LEN];
     trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+}
+
+#[cfg(test)]
+mod tests {
+    use api_version::ApiV2;
+    use kvengine::test_engine;
+    use txn_types::Lock;
+
+    use super::*;
+
+    #[test]
+    fn test_add_lock_tracks() {
+        let (engine, _apply_tx) = test_engine::new_test_engine_api_v2();
+        let snap_access = engine.get_snap_access(1).unwrap();
+        let mut event_builder = EventBuilder::new(snap_access, 1);
+
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
+        let mut outer_key_put = keyspace_prefix.clone();
+        outer_key_put.extend_from_slice(b"k_put");
+        let mut outer_key_lock = keyspace_prefix.clone();
+        outer_key_lock.extend_from_slice(b"k_lock");
+        let mut outer_key_pess = keyspace_prefix.clone();
+        outer_key_pess.extend_from_slice(b"k_pess");
+        let mut outer_key_del = keyspace_prefix;
+        outer_key_del.extend_from_slice(b"k_del");
+
+        let lock_put_ts = 10;
+        let lock_del_ts = 20;
+        let lock_lock_ts = 30;
+        let lock_pess_ts = 40;
+
+        let put_lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            lock_put_ts.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+        let lock_only_lock = Lock::new(
+            LockType::Lock,
+            b"pk".to_vec(),
+            lock_lock_ts.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+        let pessimistic_lock = Lock::new(
+            LockType::Pessimistic,
+            b"pk".to_vec(),
+            lock_pess_ts.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+        let delete_lock = Lock::new(
+            LockType::Delete,
+            b"pk".to_vec(),
+            lock_del_ts.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &outer_key_put, &put_lock, 0, &[], 0);
+        wb.put(LOCK_CF, &outer_key_lock, &lock_only_lock, 0, &[], 0);
+        wb.put(LOCK_CF, &outer_key_pess, &pessimistic_lock, 0, &[], 0);
+        wb.put(LOCK_CF, &outer_key_del, &delete_lock, 0, &[], 0);
+
+        let lock_cf = wb.get_cf(LOCK_CF);
+        lock_cf.iterate(|entry, buf| {
+            event_builder.add_lock(entry, buf);
+        });
+
+        assert_eq!(
+            event_builder.tracked_locks,
+            vec![
+                (b"k_put".to_vec(), lock_put_ts),
+                (b"k_del".to_vec(), lock_del_ts),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_add_lock_untracks() {
+        let (engine, _apply_tx) = test_engine::new_test_engine_api_v2();
+        let snap_access = engine.get_snap_access(1).unwrap();
+        let mut event_builder = EventBuilder::new(snap_access, 1);
+
+        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(1);
+        outer_key.extend_from_slice(b"k");
+
+        let lock_only_lock = Lock::new(
+            LockType::Lock,
+            b"pk".to_vec(),
+            10.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .to_bytes();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &outer_key, &lock_only_lock, 0, &[], 0);
+        wb.delete(LOCK_CF, &outer_key, 0);
+
+        let lock_cf = wb.get_cf(LOCK_CF);
+        lock_cf.iterate(|entry, buf| {
+            event_builder.add_lock(entry, buf);
+        });
+
+        assert_eq!(event_builder.tracked_locks, vec![(b"k".to_vec(), 0)]);
+    }
 }
