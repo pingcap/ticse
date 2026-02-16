@@ -663,6 +663,11 @@ fn execute_status(args: StatusArgs) {
     } else {
         println!("Encryption Meta Next File ID: {}", next_file_id);
     }
+    if let Some(owner_store_id) = status.encryption_meta_job_owner_store_id {
+        println!("Encryption Meta Job Owner Store ID: {}", owner_store_id);
+    } else {
+        println!("Encryption Meta Job Owner Store ID: (not set)");
+    }
 
     if let Some(cfg) = &status.encryption_config {
         println!("CMEK ID: {}", cfg.cmek_id.as_deref().unwrap_or("(not set)"));
@@ -731,10 +736,13 @@ fn execute_gen_meta(args: GenMetaArgs) {
 
     if result.pd_updated {
         println!(
-            "Updated PD keyspace config: current_file_id={}, next_file_id={}, owner={}",
+            "Updated PD keyspace config: current_file_id={}, next_file_id={}, owner_store_id={}",
             result.pd_after.current_file_id,
             result.pd_after.next_file_id,
-            result.owner_id.as_deref().unwrap_or("(not set)"),
+            result
+                .owner_store_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "(not set)".to_owned()),
         );
     }
 
@@ -830,7 +838,7 @@ fn execute_sync_meta(args: SyncMetaArgs) {
         }
         SyncMetaMode::Remote => {
             let resp = match runtime
-                .block_on(async { mgr.execute_rollout_job_remote(keyspace_id).await })
+                .block_on(async { mgr.start_rollout_job_on_owner(keyspace_id).await })
             {
                 Ok(resp) => resp,
                 Err(e) => {

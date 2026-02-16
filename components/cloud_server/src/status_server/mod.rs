@@ -2425,14 +2425,10 @@ impl StatusServer {
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         C: ServerConnection,
     {
-        let owner_id = self
-            .addr
-            .as_ref()
-            .map(|addr| addr.to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
+        let owner_store_id = self.kvengine.get_engine_id();
         let encryption_conf_change_mgr = EncryptionConfChangeManager::new(
             self.pd_client.clone(),
-            OwnerCheckMode::Enforced { owner_id },
+            OwnerCheckMode::Enforced { owner_store_id },
         );
         let ctx = Arc::new(StatusContext {
             s3fs_pool: self.s3fs_pool.clone().unwrap(),

@@ -7474,6 +7474,7 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
+ "encryption_conf_change",
  "engine_rocks",
  "engine_traits",
  "error_code",

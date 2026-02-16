@@ -129,7 +129,10 @@ fn test_start_rollout_job_end_to_end() {
         "encryption_meta_next_file_id".to_owned(),
         next_file_id.to_string(),
     );
-    pd_config.insert("encryption_meta_owner".to_owned(), status_addr.clone());
+    pd_config.insert(
+        "encryption_meta_job_owner_store_id".to_owned(),
+        cluster.get_store_id(node_id).to_string(),
+    );
     runtime
         .block_on(pd_client.patch_keyspace_config(keyspace_id, pd_config))
         .unwrap();

@@ -292,13 +292,15 @@ fn _assert_send_sync() {
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
-const KEYSPACE_CONFIG_ENCRYPTION_META_OWNER: &str = "encryption_meta_owner";
+const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
+    "encryption_meta_job_owner_store_id";
+const KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD: &str = "cmek_data_key_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
 #[derive(Clone, Debug)]
 pub enum OwnerCheckMode {
     Disabled,
-    Enforced { owner_id: String },
+    Enforced { owner_store_id: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -339,7 +341,7 @@ pub struct GenMetaResult {
     pub keyspace_id: u32,
     pub pd_before: PdEncryptionMetaState,
     pub pd_after: PdEncryptionMetaState,
-    pub owner_id: Option<String>,
+    pub owner_store_id: Option<u64>,
     pub gen_meta: EncryptionMetaGenResponse,
     pub pd_updated: bool,
 }
@@ -348,7 +350,7 @@ pub struct GenMetaResult {
 struct GenMetaTarget {
     region_id: u64,
     store_status_addr: String,
-    owner_id: String,
+    owner_store_id: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -394,8 +396,8 @@ pub struct RolloutJobSummary {
 pub enum EncryptionConfChangeError {
     Canceled,
     WrongOwner {
-        expected_owner_id: String,
-        pd_owner_id: String,
+        expected_owner_store_id: u64,
+        pd_owner_store_id: u64,
     },
     Failed(String),
 }
@@ -405,12 +407,12 @@ impl fmt::Display for EncryptionConfChangeError {
         match self {
             EncryptionConfChangeError::Canceled => write!(f, "canceled"),
             EncryptionConfChangeError::WrongOwner {
-                expected_owner_id,
-                pd_owner_id,
+                expected_owner_store_id,
+                pd_owner_store_id,
             } => write!(
                 f,
-                "wrong owner: expected {}, PD has {}",
-                expected_owner_id, pd_owner_id
+                "wrong owner: expected store_id {}, PD has store_id {}",
+                expected_owner_store_id, pd_owner_store_id
             ),
             EncryptionConfChangeError::Failed(msg) => write!(f, "{}", msg),
         }
@@ -436,14 +438,15 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_id: u32,
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
+    pub cmek_data_key_rotation_period: Option<Duration>,
     pub meta_state: PdEncryptionMetaState,
-    pub encryption_meta_owner: Option<String>,
+    pub encryption_meta_job_owner_store_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 struct PDEncryptionJobState {
     meta_state: PdEncryptionMetaState,
-    owner: Option<String>,
+    owner_store_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -522,11 +525,19 @@ impl EncryptionConfChangeManager {
             keyspace_id: meta.get_id(),
             keyspace_name: meta.get_name().to_owned(),
             encryption_config,
+            cmek_data_key_rotation_period: parse_keyspace_config_duration(
+                config,
+                KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD,
+            )?,
             meta_state: PdEncryptionMetaState {
                 current_file_id,
                 next_file_id,
             },
-            encryption_meta_owner: config.get(KEYSPACE_CONFIG_ENCRYPTION_META_OWNER).cloned(),
+            encryption_meta_job_owner_store_id: parse_keyspace_config_u64(
+                config,
+                KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID,
+            )?
+            .filter(|id| *id != 0),
         })
     }
 
@@ -611,19 +622,19 @@ impl EncryptionConfChangeManager {
             match &outcome {
                 Ok(summary) => {
                     info!(
-                        "encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}",
+                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}",
                         keyspace_id, summary.regions_success, summary.regions_failed
                     );
                 }
                 Err(EncryptionConfChangeError::Canceled) => {
                     info!(
-                        "encryption conf-change job canceled: keyspace_id={}",
+                        "[CMEK] encryption conf-change job canceled: keyspace_id={}",
                         keyspace_id
                     );
                 }
                 Err(e) => {
                     error!(
-                        "encryption conf-change job failed: keyspace_id={}, err={}",
+                        "[CMEK] encryption conf-change job failed: keyspace_id={}, err={}",
                         keyspace_id, e
                     );
                 }
@@ -672,7 +683,7 @@ impl EncryptionConfChangeManager {
         })
     }
 
-    pub async fn execute_rollout_job_remote(
+    pub async fn start_rollout_job_on_owner(
         &self,
         keyspace_id: u32,
     ) -> Result<StartRolloutJobResponse, EncryptionConfChangeError> {
@@ -689,15 +700,12 @@ impl EncryptionConfChangeManager {
             });
         }
 
-        let owner = job_state
-            .owner
-            .as_deref()
-            .map(normalize_addr)
-            .unwrap_or_default();
-        if owner.is_empty() {
-            return Err(EncryptionConfChangeError::failed(
-                "PD keyspace config missing encryption_meta_owner".to_owned(),
-            ));
+        let owner_store_id = job_state.owner_store_id.unwrap_or(0);
+        if owner_store_id == 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config missing {}",
+                KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
+            )));
         }
 
         let pd_client = self.inner.pd_client.clone();
@@ -708,9 +716,26 @@ impl EncryptionConfChangeManager {
                 EncryptionConfChangeError::failed(format!("failed to build http client: {}", e))
             })?;
 
+        let store = pd_client
+            .get_store_async(owner_store_id)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!(
+                    "get_store_async failed: store_id={}, err={}",
+                    owner_store_id, e
+                ))
+            })?;
+        let store_status_addr = store.get_status_address();
+        if store_status_addr.is_empty() {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "store {} has empty status address",
+                owner_store_id
+            )));
+        }
+
         let uri = build_uri(
             security_mgr.as_ref(),
-            &owner,
+            store_status_addr,
             "/encryption/start_rollout_job",
         )?;
         let req_body = StartRolloutJobRequest { keyspace_id };
@@ -833,8 +858,8 @@ impl EncryptionConfChangeManager {
 
         Ok(GenMetaTarget {
             region_id,
-            owner_id: normalize_addr(&store_status_addr),
             store_status_addr,
+            owner_store_id: leader_store_id,
         })
     }
 
@@ -895,7 +920,7 @@ impl EncryptionConfChangeManager {
         &self,
         keyspace_id: u32,
         pd_before: PdEncryptionMetaState,
-        owner_id: String,
+        owner_store_id: u64,
         mode: &EncryptionMetaGenMode,
         gen_resp: EncryptionMetaGenResponse,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
@@ -917,7 +942,7 @@ impl EncryptionConfChangeManager {
                 keyspace_id,
                 pd_before,
                 pd_after: pd_before,
-                owner_id: None,
+                owner_store_id: None,
                 gen_meta: gen_resp,
                 pd_updated: false,
             });
@@ -958,8 +983,8 @@ impl EncryptionConfChangeManager {
             target_state.next_file_id.to_string(),
         );
         config.insert(
-            KEYSPACE_CONFIG_ENCRYPTION_META_OWNER.to_owned(),
-            owner_id.clone(),
+            KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+            owner_store_id.to_string(),
         );
 
         if let EncryptionMetaGenMode::EnableCmek {
@@ -1004,15 +1029,11 @@ impl EncryptionConfChangeManager {
                 after_job_state.meta_state.next_file_id
             )));
         }
-        let after_owner = after_job_state
-            .owner
-            .as_deref()
-            .map(normalize_addr)
-            .unwrap_or_default();
-        if after_owner != owner_id {
+        let after_owner_store_id = after_job_state.owner_store_id.unwrap_or(0);
+        if after_owner_store_id != owner_store_id {
             return Err(EncryptionConfChangeError::failed(format!(
-                "PD keyspace config verification failed after update: expected owner_id={}, actual owner_id={}",
-                owner_id, after_owner
+                "PD keyspace config verification failed after update: expected owner_store_id={}, actual owner_store_id={}",
+                owner_store_id, after_owner_store_id
             )));
         }
 
@@ -1020,7 +1041,7 @@ impl EncryptionConfChangeManager {
             keyspace_id,
             pd_before,
             pd_after: after_job_state.meta_state,
-            owner_id: Some(owner_id),
+            owner_store_id: Some(owner_store_id),
             gen_meta: gen_resp,
             pd_updated: true,
         })
@@ -1049,8 +1070,14 @@ impl EncryptionConfChangeManager {
             )
             .await?;
 
-        self.apply_gen_meta_to_pd(keyspace_id, pd_before, target.owner_id, &mode, gen_resp)
-            .await
+        self.apply_gen_meta_to_pd(
+            keyspace_id,
+            pd_before,
+            target.owner_store_id,
+            &mode,
+            gen_resp,
+        )
+        .await
     }
 
     fn remove_job(&self, keyspace_id: u32) {
@@ -1062,22 +1089,20 @@ impl EncryptionConfChangeManager {
         &self,
         job_state: &PDEncryptionJobState,
     ) -> Result<(), EncryptionConfChangeError> {
-        let OwnerCheckMode::Enforced { owner_id } = &self.inner.owner_check else {
+        let OwnerCheckMode::Enforced { owner_store_id } = &self.inner.owner_check else {
             return Ok(());
         };
 
-        let Some(pd_owner) = job_state.owner.as_ref() else {
+        let Some(pd_owner_store_id) = job_state.owner_store_id else {
             return Ok(());
         };
-        let pd_owner = normalize_addr(pd_owner);
-        let expected_owner = normalize_addr(owner_id);
-        if pd_owner.is_empty() || pd_owner == expected_owner {
+        if pd_owner_store_id == 0 || pd_owner_store_id == *owner_store_id {
             return Ok(());
         }
 
         Err(EncryptionConfChangeError::WrongOwner {
-            expected_owner_id: owner_id.clone(),
-            pd_owner_id: job_state.owner.clone().unwrap_or_default(),
+            expected_owner_store_id: *owner_store_id,
+            pd_owner_store_id,
         })
     }
 
@@ -1106,7 +1131,11 @@ impl EncryptionConfChangeManager {
                 current_file_id,
                 next_file_id,
             },
-            owner: config.get(KEYSPACE_CONFIG_ENCRYPTION_META_OWNER).cloned(),
+            owner_store_id: parse_keyspace_config_u64(
+                config,
+                KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID,
+            )?
+            .filter(|id| *id != 0),
         })
     }
 
@@ -1313,4 +1342,107 @@ fn parse_keyspace_config_u64(
         ))
     })?;
     Ok(Some(parsed))
+}
+
+fn parse_keyspace_config_duration(
+    config: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<Duration>, EncryptionConfChangeError> {
+    let Some(v) = config.get(key) else {
+        return Ok(None);
+    };
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+
+    let (num_str, unit) = match v.chars().last() {
+        Some(last) if last.is_ascii_digit() => (v, 's'),
+        Some(last) => (&v[..v.len() - last.len_utf8()], last.to_ascii_lowercase()),
+        None => return Ok(None),
+    };
+
+    if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+        return Err(EncryptionConfChangeError::failed(format!(
+            "invalid {} in PD keyspace config: value={:?}, err=expected <int>[s|h|d] (or integer seconds)",
+            key, v
+        )));
+    }
+    let n = num_str.parse::<u64>().map_err(|e| {
+        EncryptionConfChangeError::failed(format!(
+            "invalid {} in PD keyspace config: value={:?}, err={}",
+            key, v, e
+        ))
+    })?;
+
+    let secs = match unit {
+        's' => n,
+        'h' => n.checked_mul(60 * 60).ok_or_else(|| {
+            EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=duration overflow",
+                key, v
+            ))
+        })?,
+        'd' => n.checked_mul(24 * 60 * 60).ok_or_else(|| {
+            EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=duration overflow",
+                key, v
+            ))
+        })?,
+        _ => {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=unsupported unit (expected s|h|d)",
+                key, v
+            )));
+        }
+    };
+    Ok(Some(Duration::from_secs(secs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_keyspace_config_duration_units() {
+        let mut config = HashMap::<String, String>::new();
+
+        config.insert("k".to_owned(), "3600".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+
+        config.insert("k".to_owned(), "1h".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(3600))
+        );
+
+        config.insert("k".to_owned(), "14d".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(14 * 24 * 60 * 60))
+        );
+
+        config.insert("k".to_owned(), "0".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(0))
+        );
+
+        config.insert("k".to_owned(), "0d".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(0))
+        );
+
+        config.insert("k".to_owned(), "x".to_owned());
+        assert!(parse_keyspace_config_duration(&config, "k").is_err());
+
+        config.insert("k".to_owned(), "1w".to_owned());
+        assert!(parse_keyspace_config_duration(&config, "k").is_err());
+    }
 }
