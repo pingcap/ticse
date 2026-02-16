@@ -829,9 +829,9 @@ fn execute_sync_meta(args: SyncMetaArgs) {
             );
         }
         SyncMetaMode::Remote => {
-            let resp = match runtime.block_on(async {
-                mgr.execute_rollout_job_remote(keyspace_id).await
-            }) {
+            let resp = match runtime
+                .block_on(async { mgr.execute_rollout_job_remote(keyspace_id).await })
+            {
                 Ok(resp) => resp,
                 Err(e) => {
                     eprintln!("Remote sync failed: {}", e);

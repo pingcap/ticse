@@ -344,6 +344,13 @@ pub struct GenMetaResult {
     pub pd_updated: bool,
 }
 
+#[derive(Debug)]
+struct GenMetaTarget {
+    region_id: u64,
+    store_status_addr: String,
+    owner_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenRequest {
     pub keyspace_id: u32,
@@ -751,12 +758,11 @@ impl EncryptionConfChangeManager {
         Ok(start_resp)
     }
 
-    pub async fn handle_gen_meta(
+    fn load_pd_state_for_gen_meta(
         &self,
-        req: GenMetaRequest,
-    ) -> Result<GenMetaResult, EncryptionConfChangeError> {
-        let keyspace_id = req.keyspace_id;
-
+        keyspace_id: u32,
+        mode: &EncryptionMetaGenMode,
+    ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
         let before_job_state = self.load_encryption_job_state_from_pd(keyspace_id)?;
         let pd_before = before_job_state.meta_state;
         if pd_before.next_file_id != 0 {
@@ -766,7 +772,7 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        if matches!(&req.mode, EncryptionMetaGenMode::RotateDataKey { .. })
+        if matches!(mode, EncryptionMetaGenMode::RotateDataKey { .. })
             && pd_before.current_file_id == 0
         {
             return Err(EncryptionConfChangeError::failed(format!(
@@ -775,6 +781,13 @@ impl EncryptionConfChangeManager {
             )));
         }
 
+        Ok(pd_before)
+    }
+
+    fn build_pd_http_client(
+        &self,
+    ) -> Result<(Arc<dyn PdClient>, Arc<SecurityManager>, HttpClient), EncryptionConfChangeError>
+    {
         let pd_client = self.inner.pd_client.clone();
         let security_mgr = pd_client.get_security_mgr();
         let http_client = security_mgr
@@ -782,39 +795,62 @@ impl EncryptionConfChangeManager {
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("failed to build http client: {}", e))
             })?;
+        Ok((pd_client, security_mgr, http_client))
+    }
 
+    async fn resolve_gen_meta_target(
+        &self,
+        pd_client: &dyn PdClient,
+        keyspace_id: u32,
+    ) -> Result<GenMetaTarget, EncryptionConfChangeError> {
         let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let encoded_start_key = Key::from_raw(&ks_start_key).into_encoded();
         let first_region_info = pd_client.get_region_info(&encoded_start_key).map_err(|e| {
             EncryptionConfChangeError::failed(format!("failed to get first region: {}", e))
         })?;
-        let first_region_id = first_region_info.region.get_id();
+        let region_id = first_region_info.region.get_id();
         let leader = first_region_info.leader.as_ref().ok_or_else(|| {
             EncryptionConfChangeError::failed(format!(
                 "no leader found for first region {}",
-                first_region_id
+                region_id
             ))
         })?;
+        let leader_store_id = leader.get_store_id();
         let leader_store = pd_client
-            .get_store_async(leader.get_store_id())
+            .get_store_async(leader_store_id)
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("get_store_async failed: {}", e))
             })?;
 
-        let store_status_addr = leader_store.get_status_address();
+        let store_status_addr = leader_store.get_status_address().to_owned();
         if store_status_addr.is_empty() {
             return Err(EncryptionConfChangeError::failed(format!(
                 "store {} has empty status address",
-                leader.get_store_id()
+                leader_store_id
             )));
         }
-        let owner_id = normalize_addr(store_status_addr);
 
+        Ok(GenMetaTarget {
+            region_id,
+            owner_id: normalize_addr(&store_status_addr),
+            store_status_addr,
+        })
+    }
+
+    async fn request_gen_meta(
+        &self,
+        security_mgr: &SecurityManager,
+        http_client: &HttpClient,
+        store_status_addr: &str,
+        keyspace_id: u32,
+        region_id: u64,
+        mode: &EncryptionMetaGenMode,
+    ) -> Result<EncryptionMetaGenResponse, EncryptionConfChangeError> {
         let gen_req = EncryptionMetaGenRequest {
             keyspace_id,
-            region_id: first_region_id,
-            mode: req.mode.clone(),
+            region_id,
+            mode: mode.clone(),
         };
         let body_bytes = serde_json::to_vec(&gen_req).map_err(|e| {
             EncryptionConfChangeError::failed(format!(
@@ -822,11 +858,7 @@ impl EncryptionConfChangeManager {
                 e
             ))
         })?;
-        let uri = build_uri(
-            security_mgr.as_ref(),
-            store_status_addr,
-            "/encryption/gen-meta",
-        )?;
+        let uri = build_uri(security_mgr, store_status_addr, "/encryption/gen-meta")?;
         let http_req = Request::post(uri)
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Body::from(body_bytes))
@@ -850,14 +882,23 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        let gen_resp: EncryptionMetaGenResponse = serde_json::from_slice(&body).map_err(|e| {
+        serde_json::from_slice(&body).map_err(|e| {
             EncryptionConfChangeError::failed(format!(
                 "failed to parse gen-meta response: {}, body={}",
                 e,
                 String::from_utf8_lossy(&body)
             ))
-        })?;
+        })
+    }
 
+    async fn apply_gen_meta_to_pd(
+        &self,
+        keyspace_id: u32,
+        pd_before: PdEncryptionMetaState,
+        owner_id: String,
+        mode: &EncryptionMetaGenMode,
+        gen_resp: EncryptionMetaGenResponse,
+    ) -> Result<GenMetaResult, EncryptionConfChangeError> {
         if gen_resp.file_id == 0 {
             return Err(EncryptionConfChangeError::failed(
                 "invalid generated file_id=0".to_owned(),
@@ -926,7 +967,7 @@ impl EncryptionConfChangeManager {
             vendor,
             region,
             endpoint,
-        } = &req.mode
+        } = mode
         {
             let encryption_cfg = KeyspaceEncryptionConfig {
                 enabled: true,
@@ -945,6 +986,7 @@ impl EncryptionConfChangeManager {
             config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), encryption_json);
         }
 
+        let pd_client = self.inner.pd_client.clone();
         pd_client
             .patch_keyspace_config(keyspace_id, config)
             .await
@@ -982,6 +1024,33 @@ impl EncryptionConfChangeManager {
             gen_meta: gen_resp,
             pd_updated: true,
         })
+    }
+
+    pub async fn handle_gen_meta(
+        &self,
+        req: GenMetaRequest,
+    ) -> Result<GenMetaResult, EncryptionConfChangeError> {
+        let GenMetaRequest { keyspace_id, mode } = req;
+
+        let pd_before = self.load_pd_state_for_gen_meta(keyspace_id, &mode)?;
+
+        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
+        let target = self
+            .resolve_gen_meta_target(pd_client.as_ref(), keyspace_id)
+            .await?;
+        let gen_resp = self
+            .request_gen_meta(
+                security_mgr.as_ref(),
+                &http_client,
+                &target.store_status_addr,
+                keyspace_id,
+                target.region_id,
+                &mode,
+            )
+            .await?;
+
+        self.apply_gen_meta_to_pd(keyspace_id, pd_before, target.owner_id, &mode, gen_resp)
+            .await
     }
 
     fn remove_job(&self, keyspace_id: u32) {
