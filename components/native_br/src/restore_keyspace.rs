@@ -3281,10 +3281,10 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
@@ -3299,10 +3299,10 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;

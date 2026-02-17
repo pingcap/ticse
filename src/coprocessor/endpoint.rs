@@ -622,20 +622,20 @@ impl<E: Engine> Endpoint<E> {
         let latest_buckets = snapshot.ext().get_buckets();
 
         // Check if the buckets version is latest.
-        if let Some(ref buckets) = latest_buckets
-            && buckets.version > tracker.req_ctx.context.buckets_version
-        {
-            // check if the request has large range, we don't need to return error if the
-            // range is small.
-            let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-            let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-            if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                bucket_not_match.set_version(buckets.version);
-                bucket_not_match.set_keys(buckets.keys.clone().into());
-                let mut err = errorpb::Error::default();
-                err.set_bucket_version_not_match(bucket_not_match);
-                return Err(Error::Region(err));
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > tracker.req_ctx.context.buckets_version {
+                // check if the request has large range, we don't need to return error if the
+                // range is small.
+                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
+                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
+                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
+                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                    bucket_not_match.set_version(buckets.version);
+                    bucket_not_match.set_keys(buckets.keys.clone().into());
+                    let mut err = errorpb::Error::default();
+                    err.set_bucket_version_not_match(bucket_not_match);
+                    return Err(Error::Region(err));
+                }
             }
         }
         // When snapshot is retrieved, deadline may exceed.
@@ -708,21 +708,22 @@ impl<E: Engine> Endpoint<E> {
             resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
-        if let Some(resource_publisher) = &resource_publisher
-            && !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-            && processed_size > 0
-        {
-            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Read {
-                    bytes: processed_size as u64,
-                },
-                scope: Scope::Region {
-                    keyspace_id: tracker.req_ctx.context.keyspace_id,
-                    region_id: tracker.req_ctx.context.region_id,
-                },
-                severity: Severity::Normal,
-            }));
+        if let Some(resource_publisher) = &resource_publisher {
+            if !is_remote
+                && matches!(request_type, RequestType::CoprocessorDag)
+                && processed_size > 0
+            {
+                resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                    resource: Resource::Read {
+                        bytes: processed_size as u64,
+                    },
+                    scope: Scope::Region {
+                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                        region_id: tracker.req_ctx.context.region_id,
+                    },
+                    severity: Severity::Normal,
+                }));
+            }
         }
         Ok(resp)
     }

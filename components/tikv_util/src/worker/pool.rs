@@ -430,10 +430,12 @@ impl Worker {
             .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
-            while !stop.load(Ordering::Relaxed)
-                && let Some(Ok(_)) = interval.next().await
-            {
-                func();
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(Ok(_)) = interval.next().await {
+                    func();
+                } else {
+                    break;
+                }
             }
         });
     }
@@ -448,11 +450,13 @@ impl Worker {
             .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
-            while !stop.load(Ordering::Relaxed)
-                && let Some(Ok(_)) = interval.next().await
-            {
-                let fut = func();
-                fut.await;
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(Ok(_)) = interval.next().await {
+                    let fut = func();
+                    fut.await;
+                } else {
+                    break;
+                }
             }
         });
     }

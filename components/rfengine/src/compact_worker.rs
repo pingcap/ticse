@@ -291,9 +291,12 @@ impl CompactWorker {
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
         let timer = Instant::now_coarse();
-        let batch = if let Some(wb) = self.cached_write_batches.front()
-            && wb.epoch_id <= epoch_id
+        let batch = if self
+            .cached_write_batches
+            .front()
+            .is_some_and(|wb| wb.epoch_id <= epoch_id)
         {
+            let wb = self.cached_write_batches.front().unwrap();
             assert_eq!(wb.epoch_id, epoch_id);
             let wb = self.cached_write_batches.pop_front().unwrap();
             // only verify in memory WriteBatch with disk file in test environment.
@@ -457,11 +460,13 @@ impl CompactWorker {
             while i + count < raft_logs.len() {
                 let op = &raft_logs[i + count];
                 let size = (op.encoded_len() as u32) + 4 /* checksum */;
-                if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= self.rlog_file_size
-                {
-                    log_end_off = new_off;
-                    count += 1;
+                if let Some(new_off) = log_end_off.checked_add(size) {
+                    if new_off <= self.rlog_file_size {
+                        log_end_off = new_off;
+                        count += 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }

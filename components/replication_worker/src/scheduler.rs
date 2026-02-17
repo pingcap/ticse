@@ -504,8 +504,9 @@ mod tests {
                         StatusCode::OK
                     }
                 } else if path == "/api/v2/changefeeds" {
-                    if let Some(state) = query_pairs.get("state")
-                        && !VALID_CHANGEFEED_STATES.contains(&state.as_ref())
+                    if query_pairs
+                        .get("state")
+                        .is_some_and(|state| !VALID_CHANGEFEED_STATES.contains(&state.as_ref()))
                     {
                         StatusCode::BAD_REQUEST
                     } else {

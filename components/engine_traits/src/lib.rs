@@ -247,7 +247,6 @@
 //!   Likewise `engine_rocks` can temporarily call code from inside `engine`.
 #![cfg_attr(test, feature(test))]
 #![feature(min_specialization)]
-#![feature(assert_matches)]
 
 // These modules contain traits that need to be implemented by engines, either
 // they are required by KvEngine or are an associated type of KvEngine. It is

@@ -637,10 +637,10 @@ pub struct MetaPackScheduler {
 
 impl MetaPackScheduler {
     pub fn try_pack(&self, meta: TinyMeta) {
-        if let Err(err) = self.tx.try_send(MetaPackTask::Pack(meta))
-            && !err.is_disconnected()
-        {
-            warn!("MetaPacker pack request dropped: {:?}", err);
+        if let Err(err) = self.tx.try_send(MetaPackTask::Pack(meta)) {
+            if !err.is_disconnected() {
+                warn!("MetaPacker pack request dropped: {:?}", err);
+            }
         }
     }
 }

@@ -974,28 +974,35 @@ impl EngineCore {
             meta_file_path.clone(),
             tiny_meta.meta_size(),
         );
-        if table_meta_file.is_err()
-            && let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size())
-        {
-            let table_meta_off = fm.table_meta_off as u64;
-            // Read table meta from local sst file.
-            if let Ok(data) = local_file
-                .read(
-                    table_meta_off,
-                    local_file.size() as usize - table_meta_off as usize,
-                )
-                .map_err(Into::into)
-                .and_then(|data| validate_table_meta_off(tag, id, fm, data))
+        if table_meta_file.is_err() {
+            if let Ok(local_file) =
+                self.open_local_file(id, fm.file_type, tiny_meta.file_size())
             {
-                let data_len = data.len() as u64;
-                self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
-                table_meta_file = self.open_local_file_with_file_path(
-                    id,
-                    ia_mgr.get_meta_fd_cache(),
-                    meta_file_path,
-                    Some(data_len),
-                );
-            };
+                let table_meta_off = fm.table_meta_off as u64;
+                // Read table meta from local sst file.
+                if let Ok(data) = local_file
+                    .read(
+                        table_meta_off,
+                        local_file.size() as usize - table_meta_off as usize,
+                    )
+                    .map_err(Into::into)
+                    .and_then(|data| validate_table_meta_off(tag, id, fm, data))
+                {
+                    let data_len = data.len() as u64;
+                    self.write_local_file_with_file_path(
+                        id,
+                        data,
+                        use_direct_io,
+                        &meta_file_path,
+                    )?;
+                    table_meta_file = self.open_local_file_with_file_path(
+                        id,
+                        ia_mgr.get_meta_fd_cache(),
+                        meta_file_path,
+                        Some(data_len),
+                    );
+                };
+            }
         }
         if let Ok(table_meta_file) = table_meta_file {
             if let Ok(ia_file) =

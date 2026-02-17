@@ -911,13 +911,13 @@ impl S3FsCore {
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
-            if let Some(read_speed_limiter) = self.read_speed_limiter.as_ref()
-                && need_throttle
-            {
-                let sleep_dur = read_speed_limiter.consume_duration(chunk.len());
-                if !sleep_dur.is_zero() {
-                    tokio::time::sleep(sleep_dur).await;
-                    throttled += sleep_dur;
+            if need_throttle {
+                if let Some(read_speed_limiter) = self.read_speed_limiter.as_ref() {
+                    let sleep_dur = read_speed_limiter.consume_duration(chunk.len());
+                    if !sleep_dur.is_zero() {
+                        tokio::time::sleep(sleep_dur).await;
+                        throttled += sleep_dur;
+                    }
                 }
             }
         }

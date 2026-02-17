@@ -1,5 +1,4 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
-#![feature(let_chains)]
 #![feature(box_patterns)]
 
 mod error;
@@ -888,32 +887,32 @@ impl MergedEngine {
                     });
 
                     // Depends on other region.
-                    if let Some(box parent) = &shard_meta.parent
-                        && parent.id != region_id
-                    {
-                        let parent_tag = parent.tag();
-                        let parent_peer_id = *region_peers_map.get(&parent.id).unwrap_or_else(|| {
-                            panic!("{} recover_from_backup: parent region not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
-                        });
-                        // The state value of parent version should be the latest. It's safe to
-                        // overwrite.
-                        let state_keys = [raft_state_key(parent.ver), region_state_key(parent.ver)];
-                        for k in state_keys {
-                            let state_val = origin.get_state(parent_peer_id, &k).unwrap_or_else(|| {
-                                panic!("{} recover_from_backup: parent state key not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
+                    if let Some(box parent) = &shard_meta.parent {
+                        if parent.id != region_id {
+                            let parent_tag = parent.tag();
+                            let parent_peer_id = *region_peers_map.get(&parent.id).unwrap_or_else(|| {
+                                panic!("{} recover_from_backup: parent region not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
                             });
-                            update_peer_state_without_engine_meta(
-                                &mut raft_wb,
-                                &k,
-                                &state_val,
-                                merged_store_id,
-                                parent.id,
-                                keyspace_id,
-                            );
-                        }
+                            // The state value of parent version should be the latest. It's safe to
+                            // overwrite.
+                            let state_keys = [raft_state_key(parent.ver), region_state_key(parent.ver)];
+                            for k in state_keys {
+                                let state_val = origin.get_state(parent_peer_id, &k).unwrap_or_else(|| {
+                                    panic!("{} recover_from_backup: parent state key not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
+                                });
+                                update_peer_state_without_engine_meta(
+                                    &mut raft_wb,
+                                    &k,
+                                    &state_val,
+                                    merged_store_id,
+                                    parent.id,
+                                    keyspace_id,
+                                );
+                            }
 
-                        debug!("{} recover_from_backup: set parent states", tag;
-                            "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
+                            debug!("{} recover_from_backup: set parent states", tag;
+                                "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
+                        }
                     }
 
                     region_progress.update_commit_index(origin_commit);

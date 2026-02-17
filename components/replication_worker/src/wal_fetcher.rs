@@ -136,10 +136,10 @@ impl WalFetcherHandle {
 
         self.target_fetcher.wait().await;
 
-        if let Err(err) = join_res
-            && err.is_panic()
-        {
-            panic!("WalFetcher panic: {err:?}");
+        if let Err(err) = join_res {
+            if err.is_panic() {
+                panic!("WalFetcher panic: {err:?}");
+            }
         }
     }
 }
@@ -669,14 +669,14 @@ impl WalFetcher {
             TargetDecision::Advance(target_ts) => {
                 // Encode force-advances for errors with explicit targets.
                 for err in active.errors.values() {
-                    if let Some(target) = err.target
-                        && err.is_force_advance_eligible()
-                    {
-                        items.push(FetchedWalItem::ForceAdvance {
-                            store_id: target.store_id,
-                            epoch: target.epoch,
-                            offset: target.offset,
-                        });
+                    if let Some(target) = err.target {
+                        if err.is_force_advance_eligible() {
+                            items.push(FetchedWalItem::ForceAdvance {
+                                store_id: target.store_id,
+                                epoch: target.epoch,
+                                offset: target.offset,
+                            });
+                        }
                     }
                 }
                 REP_FETCH_WAL_ADVANCE_TARGET_TS.set(target_ts.physical() as i64);
