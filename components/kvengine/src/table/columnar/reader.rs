@@ -1476,8 +1476,8 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
             .to_le_bytes()
             .to_vec(),
         DECIMAL_FLAG => {
-            warn!("unimplemented decimal default");
-            return None;
+            let decimal = default_val.read_decimal().unwrap();
+            decode_decimal_as_int(col_info, &decimal)
         }
         VECTOR_FLOAT32_FLAG => {
             warn!("unimplemented vector default");
@@ -2111,7 +2111,10 @@ pub mod tests {
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi,
         FieldTypeTp,
-        codec::row::v2::encoder_for_test::{Column, RowEncoder},
+        codec::{
+            mysql::DecimalEncoder,
+            row::v2::encoder_for_test::{Column, RowEncoder},
+        },
         expr::EvalContext,
     };
 
@@ -2906,6 +2909,52 @@ pub mod tests {
         assert_eq!(column.length(), block.handles.length());
         for i in 0..block.handles.length() {
             assert_eq!(column.get_value(i).unwrap(), 666_u64.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn test_read_decimal_column_default_value() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let (file, ref_row) = build_table(1, &schema, 0, 100, 100);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(1);
+        let mut columns = schema.columns.clone();
+        let mut column_info = ColumnInfo::new();
+        column_info.set_tp(FieldTypeTp::NewDecimal as i32);
+        column_info.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        column_info.set_column_len(10);
+        column_info.set_decimal(2);
+        let decimal = "12345678.90".parse::<Decimal>().unwrap();
+        let expected = decode_decimal_as_int(&column_info, &decimal);
+        let mut default_val = vec![DECIMAL_FLAG];
+        let res = default_val.write_decimal(&decimal, 10, 2).unwrap();
+        assert!(res.is_ok(), "unexpected decimal encode result: {:?}", res);
+        column_info.set_default_val(default_val);
+        column_info.set_column_id(100);
+        columns.push(column_info);
+        schema_buf_builder.columns(
+            schema.handle_column.clone(),
+            schema.version_column.clone(),
+            columns,
+            schema.pk_col_ids.clone(),
+            100,
+            schema.vector_indexes.clone(),
+            schema.fulltext_indexes.clone(),
+        );
+        let new_schema = Schema::new(schema_buf_builder.build());
+
+        // Add a new decimal column with default value to read.
+        let mut mvcc_reader = new_mvcc_reader(&new_schema, &[file], 110, None);
+        block_on(mvcc_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&new_schema);
+        block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
+        let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);
+        verify_with_ref_rows(&block, &merged_refs);
+        let column = block.get_column(100);
+        assert_eq!(column.length(), block.handles.length());
+        for i in 0..block.handles.length() {
+            assert_eq!(column.get_value(i).unwrap(), expected.as_slice());
         }
     }
 
