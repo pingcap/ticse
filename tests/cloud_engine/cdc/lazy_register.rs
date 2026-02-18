@@ -2,6 +2,7 @@
 
 use std::{str::FromStr, sync::Arc, time::Duration};
 
+use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
 use cloud_worker::CloudWorker;
 use futures::{SinkExt, StreamExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, WriteFlags};
@@ -9,7 +10,7 @@ use http::Uri;
 use hyper::{Body, Method, Request};
 use kvproto::{
     cdcpb::{ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister, EventLogType},
-    kvrpcpb::{ApiVersion, Context, ScanLockRequest},
+    kvrpcpb::{Context, ScanLockRequest},
     tikvpb::TikvClient,
 };
 use native_br::{backup, backup_worker};
@@ -45,6 +46,13 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
 
+    // Split at the end of TiDB meta prefix so meta keys (`m...`) are isolated.
+    // The source/target regions in this test then stay non-pinned in lazy mode.
+    let mut meta_end_key_full = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+    meta_end_key_full.push(TIDB_META_KEY_PREFIX + 1); // 'n'
+    client.split(&meta_end_key_full);
+    cluster.wait_region_replicated(&meta_end_key_full, 3);
+
     let key = |i: u32| make_row_key(KEYSPACE_ID, TABLE_ID, format!("k{i:08}").as_bytes());
 
     // Split inside the keyspace to build a merge source/target pair.
@@ -61,17 +69,9 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
 
     let source_key = key(10);
     let target_key = key(90);
-    let source_region = pd_client
-        .get_region(&encode_bytes(&source_key))
-        .expect("get source region");
-    let target_region = pd_client
-        .get_region(&encode_bytes(&target_key))
-        .expect("get target region");
-    assert_ne!(
-        source_region.get_id(),
-        target_region.get_id(),
-        "source/target must be different regions"
-    );
+    let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID).len();
+    let source_key_inner = source_key[keyspace_prefix_len..].to_vec();
+    let target_key_inner = target_key[keyspace_prefix_len..].to_vec();
 
     // Take an initial backup for replication worker to recover from.
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -159,6 +159,18 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
         10,
         || "wait replication worker store registered".into(),
     );
+    let keyspace_pd_client = keyspace_svc.pd_client_ext();
+    let source_region = keyspace_pd_client
+        .get_region(&encode_bytes(&source_key_inner))
+        .expect("get source region");
+    let target_region = keyspace_pd_client
+        .get_region(&encode_bytes(&target_key_inner))
+        .expect("get target region");
+    assert_ne!(
+        source_region.get_id(),
+        target_region.get_id(),
+        "source/target must be different regions"
+    );
 
     let env: Arc<Environment> = Arc::new(EnvBuilder::new().cq_count(1).build());
     let channel = ChannelBuilder::new(env)
@@ -172,8 +184,6 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
     // should return region_not_found before any register.
     let region_id = source_region.get_id();
     let mut ctx = Context::default();
-    ctx.set_api_version(ApiVersion::V2);
-    ctx.set_keyspace_id(KEYSPACE_ID);
     ctx.set_region_id(region_id);
     ctx.mut_region_epoch()
         .set_version(source_region.get_region_epoch().get_version());

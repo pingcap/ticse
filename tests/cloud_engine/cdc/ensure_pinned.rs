@@ -8,7 +8,7 @@ use grpcio::{ChannelBuilder, EnvBuilder, Environment};
 use http::Uri;
 use hyper::{Body, Method, Request};
 use kvproto::{
-    kvrpcpb::{ApiVersion, Context, GetRequest, ScanLockRequest, ScanRequest},
+    kvrpcpb::{Context, GetRequest, ScanLockRequest, ScanRequest},
     tikvpb::TikvClient,
 };
 use native_br::{backup, backup_worker};
@@ -192,6 +192,7 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         10,
         || "wait replication worker store registered".into(),
     );
+    let keyspace_pd_client = keyspace_svc.pd_client_ext();
 
     let env: Arc<Environment> = Arc::new(EnvBuilder::new().cq_count(1).build());
     let channel = ChannelBuilder::new(env)
@@ -204,12 +205,10 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let meta_key_inner = meta_key_full[prefix_len..].to_vec();
     let table_key_inner = table_key_full[prefix_len..].to_vec();
 
-    let meta_region = pd_client
-        .get_region(&encode_bytes(&meta_key_full))
+    let meta_region = keyspace_pd_client
+        .get_region(&encode_bytes(&meta_key_inner))
         .expect("get meta region from pd");
     let mut meta_ctx = Context::default();
-    meta_ctx.set_api_version(ApiVersion::V2);
-    meta_ctx.set_keyspace_id(KEYSPACE_ID);
     meta_ctx.set_region_id(meta_region.get_id());
     meta_ctx
         .mut_region_epoch()
@@ -300,12 +299,10 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     );
 
     // Non-meta reads should not auto-load shards in lazy mode.
-    let table_region = pd_client
-        .get_region(&encode_bytes(&table_key_full))
+    let table_region = keyspace_pd_client
+        .get_region(&encode_bytes(&table_key_inner))
         .expect("get table region from pd");
     let mut table_ctx = Context::default();
-    table_ctx.set_api_version(ApiVersion::V2);
-    table_ctx.set_keyspace_id(KEYSPACE_ID);
     table_ctx.set_region_id(table_region.get_id());
     table_ctx
         .mut_region_epoch()
@@ -335,8 +332,8 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let table_get_resp = tikv.kv_get(&table_get_req).unwrap();
     assert!(
         table_get_resp.has_region_error()
-            && table_get_resp.get_region_error().has_epoch_not_match(),
-        "expected epoch_not_match for unloaded non-meta shard, got: {:?}",
+            && table_get_resp.get_region_error().has_region_not_found(),
+        "expected region_not_found for unloaded non-meta shard, got: {:?}",
         table_get_resp
     );
 

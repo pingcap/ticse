@@ -406,6 +406,27 @@ impl ReplicationService {
         }
     }
 
+    fn handle_lazy_load_shard_not_found(
+        &self,
+        region_id: u64,
+        trigger: PinnedLoadTrigger,
+        should_ensure_pinned_shard: bool,
+    ) -> Option<kvproto::errorpb::Error> {
+        if !self.lazy_load_shards || !should_ensure_pinned_shard {
+            return None;
+        }
+
+        let _ = self
+            .scheduler
+            .send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger });
+
+        let mut region_err = kvproto::errorpb::Error::default();
+        region_err
+            .mut_server_is_busy()
+            .set_reason(format!("pinned shard not loaded: region {}", region_id));
+        Some(region_err)
+    }
+
     fn get_shard(
         kv: &kvengine::Engine,
         ctx: &kvproto::kvrpcpb::Context,
@@ -443,6 +464,28 @@ impl ReplicationService {
             return Err(region_err);
         }
         Ok(shard)
+    }
+
+    fn get_shard_with_lazy_load(
+        &self,
+        rpc_ctx: &kvproto::kvrpcpb::Context,
+        trigger: PinnedLoadTrigger,
+        should_ensure_pinned_shard: bool,
+    ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
+        match Self::get_shard(&self.kv, rpc_ctx) {
+            Ok(shard) => Ok(shard),
+            Err(region_err) if region_err.has_region_not_found() => {
+                if let Some(err) = self.handle_lazy_load_shard_not_found(
+                    rpc_ctx.get_region_id(),
+                    trigger,
+                    should_ensure_pinned_shard,
+                ) {
+                    return Err(err);
+                }
+                Err(region_err)
+            }
+            Err(region_err) => Err(region_err),
+        }
     }
 
     async fn kv_scan_lock_impl(
@@ -716,38 +759,19 @@ impl Tikv for ReplicationService {
         let mut resp = ScanResponse::default();
         let rpc_ctx = req.get_context();
         let region_id = rpc_ctx.get_region_id();
-        let region_version = rpc_ctx.get_region_epoch().get_version();
-        let shard = match self.kv.get_shard_with_ver(region_id, region_version) {
+        let should_ensure_pinned_shard = merged_engine::util::ranges_intersect(
+            req.get_start_key(),
+            req.get_end_key(),
+            &[TIDB_META_KEY_PREFIX],
+            &[TIDB_META_KEY_PREFIX + 1],
+        );
+        let shard = match self.get_shard_with_lazy_load(
+            rpc_ctx,
+            PinnedLoadTrigger::KvScan,
+            should_ensure_pinned_shard,
+        ) {
             Ok(shard) => shard,
-            Err(kvengine::Error::ShardNotFound)
-                if self.lazy_load_shards
-                    && rpc_ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V2
-                    && merged_engine::util::ranges_intersect(
-                        req.get_start_key(),
-                        req.get_end_key(),
-                        &[TIDB_META_KEY_PREFIX],
-                        &[TIDB_META_KEY_PREFIX + 1],
-                    ) =>
-            {
-                let _ = self.scheduler.send(CdcMsg::EnsurePinnedShardLoaded {
-                    region_id,
-                    trigger: PinnedLoadTrigger::KvScan,
-                });
-                let mut region_err = kvproto::errorpb::Error::default();
-                region_err
-                    .mut_server_is_busy()
-                    .set_reason(format!("pinned shard not loaded: region {}", region_id));
-                resp.set_region_error(region_err);
-                ctx.spawn(
-                    sink.success(resp)
-                        .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
-                );
-                return;
-            }
-            Err(_) => {
-                let mut region_err = kvproto::errorpb::Error::default();
-                let epoch_not_match = EpochNotMatch::default();
-                region_err.set_epoch_not_match(epoch_not_match);
+            Err(region_err) => {
                 resp.set_region_error(region_err);
                 ctx.spawn(
                     sink.success(resp)
@@ -817,36 +841,17 @@ impl Tikv for ReplicationService {
         let mut resp = GetResponse::default();
         let rpc_ctx = req.get_context();
         let region_id = rpc_ctx.get_region_id();
-        let region_version = rpc_ctx.get_region_epoch().get_version();
-        let shard = match self.kv.get_shard_with_ver(region_id, region_version) {
+        let should_ensure_pinned_shard = req
+            .get_key()
+            .first()
+            .is_some_and(|b| *b == TIDB_META_KEY_PREFIX);
+        let shard = match self.get_shard_with_lazy_load(
+            rpc_ctx,
+            PinnedLoadTrigger::KvGet,
+            should_ensure_pinned_shard,
+        ) {
             Ok(shard) => shard,
-            Err(kvengine::Error::ShardNotFound)
-                if self.lazy_load_shards
-                    && rpc_ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V2
-                    && req
-                        .get_key()
-                        .first()
-                        .is_some_and(|b| *b == TIDB_META_KEY_PREFIX) =>
-            {
-                let _ = self.scheduler.send(CdcMsg::EnsurePinnedShardLoaded {
-                    region_id,
-                    trigger: PinnedLoadTrigger::KvGet,
-                });
-                let mut region_err = kvproto::errorpb::Error::default();
-                region_err
-                    .mut_server_is_busy()
-                    .set_reason(format!("pinned shard not loaded: region {}", region_id));
-                resp.set_region_error(region_err);
-                ctx.spawn(
-                    sink.success(resp)
-                        .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
-                );
-                return;
-            }
-            Err(_) => {
-                let mut region_err = kvproto::errorpb::Error::default();
-                let epoch_not_match = EpochNotMatch::default();
-                region_err.set_epoch_not_match(epoch_not_match);
+            Err(region_err) => {
                 resp.set_region_error(region_err);
                 ctx.spawn(
                     sink.success(resp)
