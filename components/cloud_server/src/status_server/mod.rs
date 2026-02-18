@@ -1,6 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod encryption_meta;
+mod encryption_meta_prefetch;
 mod encryption_meta_sync;
 mod profile;
 
@@ -2629,6 +2630,9 @@ impl StatusServer {
                             },
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
                                 Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption/prefetch-kms") => {
+                                Self::prefetch_encryption_meta(req, ctx.kvengine.clone()).await
                             },
                             (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
                                 Self::sync_latest_encryption_meta(req, ctx.kvengine.clone(), ctx.router.clone()).await
