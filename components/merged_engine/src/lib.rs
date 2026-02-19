@@ -148,8 +148,7 @@ pub trait PinnedShardPolicy: Send + Sync {
 
     /// Returns whether an inner key should be treated as pinned.
     ///
-    /// `key` is an inner key (without keyspace prefix), matching TiKV read RPC
-    /// request keys in API v2.
+    /// `key` is an inner key (without keyspace prefix).
     fn should_pin_inner_key(&self, key: &[u8]) -> bool;
 
     /// Returns whether an inner key range should be treated as pinned.

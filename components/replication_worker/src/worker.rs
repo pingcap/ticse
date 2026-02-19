@@ -16,7 +16,6 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
-use dashmap::DashSet;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
@@ -125,9 +124,6 @@ pub struct ReplicationWorker {
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
 
-    load_shards_mode: LoadShardsMode,
-    enabled_keyspaces: Arc<DashSet<u32>>,
-
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
@@ -153,8 +149,7 @@ pub struct ReplicationWorker {
     pending_wals_batch: Option<PendingWalsBatch>,
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
-    shard_load_concurrency_limit: Arc<Semaphore>,
-    lazy_state: lazy_load::LazyLoadState,
+    shard_load_state: lazy_load::ShardLoadState,
 
     working_dir: PathBuf,
     stop: bool,
@@ -166,16 +161,6 @@ pub struct ReplicationWorker {
 struct PendingWalsBatch {
     batch: FetchedWalsBatch,
     appended: bool,
-}
-
-struct PendingRegister {
-    conn_id: ConnId,
-    request: ChangeDataRequest,
-}
-
-struct InFlightShardLoadState {
-    started_at: Instant,
-    retry_backoff: Duration,
 }
 
 impl Drop for ReplicationWorker {
@@ -234,7 +219,6 @@ impl ReplicationWorker {
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
-        let enabled_keyspaces: Arc<DashSet<u32>> = Arc::new(DashSet::new());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -273,7 +257,6 @@ impl ReplicationWorker {
             }
             cdc_addrs.insert(keyspace_id, cdc_addr);
             keyspaces.insert(keyspace_id, Keyspace::from(task_service));
-            enabled_keyspaces.insert(keyspace_id);
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
@@ -281,9 +264,6 @@ impl ReplicationWorker {
         let interval = config.report_region_interval.0;
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
-        let shard_load_concurrency =
-            std::cmp::max(1, config.lazy_load.load_shard_concurrency_limit);
-        let shard_load_concurrency_limit = Arc::new(Semaphore::new(shard_load_concurrency));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
         let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
@@ -316,17 +296,31 @@ impl ReplicationWorker {
             None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
-
-        if let LoadShardsMode::Lazy { pinned_policy } = &load_shards_mode {
-            merged_engine.register_region_change_observer(
-                100,
-                BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
-                    tx.clone(),
+        let shard_load_state = match &load_shards_mode {
+            LoadShardsMode::Lazy { pinned_policy } => {
+                let enabled_keyspaces = Arc::new(dashmap::DashSet::new());
+                for &keyspace_id in keyspaces.keys() {
+                    enabled_keyspaces.insert(keyspace_id);
+                }
+                let shard_load_concurrency =
+                    std::cmp::max(1, config.lazy_load.load_shard_concurrency_limit);
+                let shard_load_concurrency_limit = Arc::new(Semaphore::new(shard_load_concurrency));
+                merged_engine.register_region_change_observer(
+                    100,
+                    BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
+                        tx.clone(),
+                        pinned_policy.clone(),
+                        enabled_keyspaces.clone(),
+                    )),
+                );
+                lazy_load::ShardLoadState::Lazy(lazy_load::LazyLoadState::new(
                     pinned_policy.clone(),
-                    enabled_keyspaces.clone(),
-                )),
-            );
-        }
+                    enabled_keyspaces,
+                    shard_load_concurrency_limit,
+                ))
+            }
+            LoadShardsMode::EagerAll => lazy_load::ShardLoadState::Eager,
+        };
 
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
@@ -343,8 +337,6 @@ impl ReplicationWorker {
             kube_api,
             gc_worker: Some(gc_worker),
             safepoint_mgr: Some(safepoint_mgr),
-            load_shards_mode: load_shards_mode.clone(),
-            enabled_keyspaces,
             keyspaces,
             cdc_addrs,
             conns: Default::default(),
@@ -360,8 +352,7 @@ impl ReplicationWorker {
             wal_fetcher: None,
             pending_wals_batch: None,
             incr_scan_concurrency_limit,
-            shard_load_concurrency_limit,
-            lazy_state: Default::default(),
+            shard_load_state,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -387,7 +378,7 @@ impl ReplicationWorker {
         let service = ReplicationService::new(
             worker.merged_engine.get_kv(),
             tx.clone(),
-            worker.load_shards_mode.clone(),
+            load_shards_mode,
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
@@ -516,7 +507,6 @@ impl ReplicationWorker {
                 return;
             }
             try_force_stop!(self);
-
             let should_sync = self.should_sync();
             if has_msg || should_sync {
                 // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
@@ -835,12 +825,15 @@ impl ReplicationWorker {
             return self.handle_register_with_shard(request, conn_id, shard);
         }
 
-        if !self.config.lazy_load.lazy_load_shards {
-            self.send_region_not_found(conn_id, &request);
-            return Ok(());
+        match &self.shard_load_state {
+            lazy_load::ShardLoadState::Eager => {
+                self.send_region_not_found(conn_id, &request);
+                Ok(())
+            }
+            lazy_load::ShardLoadState::Lazy(_) => {
+                self.handle_register_lazy_missing_shard(request, conn_id)
+            }
         }
-
-        self.handle_register_lazy_missing_shard(request, conn_id)
     }
 
     fn handle_register_with_shard(
@@ -1964,7 +1957,7 @@ impl ReplicationWorker {
         let runtime = self.runtime.handle().clone();
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
-        let lazy_load_shards = self.config.lazy_load.lazy_load_shards;
+        let lazy_load_shards = matches!(self.shard_load_state, lazy_load::ShardLoadState::Lazy(_));
         // Pause meta pack compaction during prepare shards. Otherwise, the prepared
         // files may be compacted before load shards into kvengine.
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
@@ -2164,7 +2157,9 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
-        self.enabled_keyspaces.insert(keyspace_id);
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.enabled_keyspaces.insert(keyspace_id);
+        }
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
         Ok(())
@@ -2211,7 +2206,9 @@ impl ReplicationWorker {
                 e.remove()
             }
         };
-        self.enabled_keyspaces.remove(&keyspace_id);
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.enabled_keyspaces.remove(&keyspace_id);
+        }
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
         }
@@ -2419,13 +2416,13 @@ impl ReplicationWorker {
         for conn_regions in self.conn_regions.values_mut() {
             conn_regions.remove(&region_id);
         }
-        if let Some(pending) = self.lazy_state.pending_registers.remove(&region_id) {
-            self.lazy_state.pending_registers_total = self
-                .lazy_state
-                .pending_registers_total
-                .saturating_sub(pending.len());
+        if let lazy_load::ShardLoadState::Lazy(state) = &mut self.shard_load_state {
+            if let Some(pending) = state.pending_registers.remove(&region_id) {
+                state.pending_registers_total =
+                    state.pending_registers_total.saturating_sub(pending.len());
+            }
+            state.in_flight_shard_loads.remove(&region_id);
         }
-        self.lazy_state.in_flight_shard_loads.remove(&region_id);
     }
 
     fn report_metrics(&self) {
@@ -2457,8 +2454,15 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
 
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
-        REP_SHARD_LOAD_IN_FLIGHT.set(self.lazy_state.in_flight_shard_loads.len() as i64);
-        REP_PENDING_REGISTERS.set(self.lazy_state.pending_registers_total as i64);
+        let (in_flight_shard_loads, pending_registers) = match &self.shard_load_state {
+            lazy_load::ShardLoadState::Lazy(state) => (
+                state.in_flight_shard_loads.len() as i64,
+                state.pending_registers_total as i64,
+            ),
+            lazy_load::ShardLoadState::Eager => (0, 0),
+        };
+        REP_SHARD_LOAD_IN_FLIGHT.set(in_flight_shard_loads);
+        REP_PENDING_REGISTERS.set(pending_registers);
     }
 }
 

@@ -200,6 +200,10 @@
     runs synchronously on the worker loop.
   - Load concurrency, timeouts, and pending request counts are bounded by
     config to keep the system stable under retries and DFS issues.
+- Internally, lazy-only runtime state (pinned policy, enabled keyspaces, shard
+  load semaphore, pending registers, and in-flight loads) is stored in a
+  worker mode enum (`Eager` vs `Lazy`) so eager mode does not maintain lazy
+  bookkeeping.
 - Separately from CDC register-driven loads, the worker also pins TiDB meta
   shards per keyspace and schedules the same two-stage shard load so `kv_get`
   / `kv_scan` can serve TiDB schema/meta reads even when most table shards

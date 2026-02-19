@@ -201,22 +201,57 @@ impl Default for LazyLoadConfig {
     fn default() -> Self {
         Self {
             lazy_load_shards: false,
-            load_shard_concurrency_limit: 4,
+            load_shard_concurrency_limit: 64,
             shard_load_timeout: ReadableDuration::minutes(5),
-            pending_registers_per_region_limit: 64,
-            pending_registers_total_limit: 4096,
+            pending_registers_per_region_limit: 32,
+            pending_registers_total_limit: 1024,
         }
     }
 }
 
-#[derive(Default)]
+pub(super) enum ShardLoadState {
+    Eager,
+    Lazy(LazyLoadState),
+}
+
+pub(super) struct PendingRegister {
+    conn_id: ConnId,
+    request: ChangeDataRequest,
+}
+
+pub(super) struct InFlightShardLoadState {
+    started_at: Instant,
+    retry_backoff: Duration,
+}
+
 pub(super) struct LazyLoadState {
+    pub(super) pinned_policy: Arc<dyn PinnedShardPolicy>,
+    pub(super) enabled_keyspaces: Arc<DashSet<u32>>,
+    pub(super) shard_load_concurrency_limit: Arc<Semaphore>,
+
     /// Pending CDC register requests waiting for per-region shard loading.
     pub(super) pending_registers: HashMap<u64 /* region_id */, Vec<PendingRegister>>,
     pub(super) pending_registers_total: usize,
 
     /// In-flight per-region shard loads, deduplicated by region.
     pub(super) in_flight_shard_loads: HashMap<u64 /* region_id */, InFlightShardLoadState>,
+}
+
+impl LazyLoadState {
+    pub(super) fn new(
+        pinned_policy: Arc<dyn PinnedShardPolicy>,
+        enabled_keyspaces: Arc<DashSet<u32>>,
+        shard_load_concurrency_limit: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            pinned_policy,
+            enabled_keyspaces,
+            shard_load_concurrency_limit,
+            pending_registers: HashMap::default(),
+            pending_registers_total: 0,
+            in_flight_shard_loads: HashMap::default(),
+        }
+    }
 }
 
 struct LazyLoadRegionInfo {
@@ -226,6 +261,20 @@ struct LazyLoadRegionInfo {
 }
 
 impl ReplicationWorker {
+    fn lazy_state(&self) -> Option<&LazyLoadState> {
+        match &self.shard_load_state {
+            ShardLoadState::Lazy(state) => Some(state),
+            ShardLoadState::Eager => None,
+        }
+    }
+
+    fn lazy_state_mut(&mut self) -> Option<&mut LazyLoadState> {
+        match &mut self.shard_load_state {
+            ShardLoadState::Lazy(state) => Some(state),
+            ShardLoadState::Eager => None,
+        }
+    }
+
     pub(super) fn handle_register_lazy_missing_shard(
         &mut self,
         request: ChangeDataRequest,
@@ -239,11 +288,11 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        let Some((_keyspace_id, region_ver)) = self.validate_region_without_shard(region_id) else {
+        let Some(region_info) = self.get_region_info_from_raft(region_id) else {
             self.send_region_not_found(conn_id, &request);
             return Ok(());
         };
-        if region_ver != request_ver {
+        if region_info.region_ver != request_ver {
             self.send_epoch_not_match(conn_id, &request);
             return Ok(());
         }
@@ -256,15 +305,7 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn validate_region_without_shard(
-        &mut self,
-        region_id: u64,
-    ) -> Option<(u32 /* keyspace_id */, u64 /* region_ver */)> {
-        let info = self.load_lazy_load_region_info(region_id)?;
-        Some((info.keyspace_id, info.region_ver))
-    }
-
-    fn load_lazy_load_region_info(&mut self, region_id: u64) -> Option<LazyLoadRegionInfo> {
+    fn get_region_info_from_raft(&self, region_id: u64) -> Option<LazyLoadRegionInfo> {
         let raft = self.merged_engine.get_raft();
         if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
             return None;
@@ -281,10 +322,9 @@ impl ReplicationWorker {
             return None;
         }
         let region_ver = region.get_region_epoch().get_version();
-        let should_pin = match &self.load_shards_mode {
-            LoadShardsMode::Lazy { pinned_policy } => pinned_policy.should_pin_region(region),
-            LoadShardsMode::EagerAll => false,
-        };
+        let should_pin = self
+            .lazy_state()
+            .is_some_and(|state| state.pinned_policy.should_pin_region(region));
         Some(LazyLoadRegionInfo {
             keyspace_id,
             region_ver,
@@ -298,12 +338,16 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request: ChangeDataRequest,
     ) -> bool {
+        let per_region_limit = self.config.lazy_load.pending_registers_per_region_limit;
+        let total_limit = self.config.lazy_load.pending_registers_total_limit;
+        let Some(lazy_state) = self.lazy_state_mut() else {
+            debug_assert!(false, "enqueue_pending_register in eager mode");
+            return false;
+        };
+
         let request_id = request.get_request_id();
-        let pending = self
-            .lazy_state
-            .pending_registers
-            .entry(region_id)
-            .or_default();
+        let pending_registers_total = lazy_state.pending_registers_total;
+        let pending = lazy_state.pending_registers.entry(region_id).or_default();
         if pending
             .iter()
             .any(|p| p.conn_id == conn_id && p.request.get_request_id() == request_id)
@@ -312,7 +356,7 @@ impl ReplicationWorker {
             return false;
         }
 
-        if pending.len() >= self.config.lazy_load.pending_registers_per_region_limit {
+        if pending.len() >= per_region_limit {
             self.send_server_is_busy(
                 conn_id,
                 &request,
@@ -320,9 +364,7 @@ impl ReplicationWorker {
             );
             return false;
         }
-        if self.lazy_state.pending_registers_total
-            >= self.config.lazy_load.pending_registers_total_limit
-        {
+        if pending_registers_total >= total_limit {
             self.send_server_is_busy(
                 conn_id,
                 &request,
@@ -332,20 +374,19 @@ impl ReplicationWorker {
         }
 
         pending.push(PendingRegister { conn_id, request });
-        self.lazy_state.pending_registers_total += 1;
+        lazy_state.pending_registers_total += 1;
         true
     }
 
     fn ensure_region_shard_load_scheduled(&mut self, region_id: u64) {
-        if self
-            .lazy_state
-            .in_flight_shard_loads
-            .contains_key(&region_id)
-        {
+        let Some(lazy_state) = self.lazy_state_mut() else {
+            return;
+        };
+        if lazy_state.in_flight_shard_loads.contains_key(&region_id) {
             return;
         }
 
-        self.lazy_state.in_flight_shard_loads.insert(
+        lazy_state.in_flight_shard_loads.insert(
             region_id,
             InFlightShardLoadState {
                 started_at: Instant::now_coarse(),
@@ -360,23 +401,19 @@ impl ReplicationWorker {
         region_id: u64,
         trigger: PinnedLoadTrigger,
     ) -> Result<()> {
-        if !matches!(&self.load_shards_mode, LoadShardsMode::Lazy { .. }) {
+        let Some(lazy_state) = self.lazy_state() else {
             return Ok(());
-        }
+        };
 
         let kv = self.merged_engine.get_kv();
         if kv.get_shard(region_id).is_some() {
             return Ok(());
         }
-        if self
-            .lazy_state
-            .in_flight_shard_loads
-            .contains_key(&region_id)
-        {
+        if lazy_state.in_flight_shard_loads.contains_key(&region_id) {
             return Ok(());
         }
 
-        let Some(info) = self.load_lazy_load_region_info(region_id) else {
+        let Some(info) = self.get_region_info_from_raft(region_id) else {
             return Ok(());
         };
         if !info.should_pin {
@@ -393,15 +430,23 @@ impl ReplicationWorker {
     }
 
     fn schedule_region_shard_load_attempt(&mut self, region_id: u64, delay: Duration) {
-        let Some(load_state) = self.lazy_state.in_flight_shard_loads.get(&region_id) else {
+        let Some((started_at, semaphore)) = self.lazy_state().and_then(|state| {
+            state
+                .in_flight_shard_loads
+                .get(&region_id)
+                .map(|load_state| {
+                    (
+                        load_state.started_at,
+                        state.shard_load_concurrency_limit.clone(),
+                    )
+                })
+        }) else {
             return;
         };
-        let started_at = load_state.started_at;
         let timeout = self.config.lazy_load.shard_load_timeout.0;
 
         let runtime = self.runtime.handle().clone();
         let tx = self.tx.clone();
-        let semaphore = self.shard_load_concurrency_limit.clone();
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
         let kv = self.merged_engine.get_kv();
         let raft = self.merged_engine.get_raft();
@@ -505,13 +550,14 @@ impl ReplicationWorker {
     }
 
     fn take_pending_registers(&mut self, region_id: u64) -> Vec<PendingRegister> {
-        let pending = self
-            .lazy_state
+        let Some(lazy_state) = self.lazy_state_mut() else {
+            return vec![];
+        };
+        let pending = lazy_state
             .pending_registers
             .remove(&region_id)
             .unwrap_or_default();
-        self.lazy_state.pending_registers_total = self
-            .lazy_state
+        lazy_state.pending_registers_total = lazy_state
             .pending_registers_total
             .saturating_sub(pending.len());
         pending
@@ -523,14 +569,20 @@ impl ReplicationWorker {
     }
 
     fn record_in_flight_shard_load_attempt(&self, region_id: u64, result: &'static str) {
-        let Some(state) = self.lazy_state.in_flight_shard_loads.get(&region_id) else {
+        let Some(state) = self
+            .lazy_state()
+            .and_then(|lazy_state| lazy_state.in_flight_shard_loads.get(&region_id))
+        else {
             return;
         };
         Self::record_shard_load_attempt_result(state, result);
     }
 
     fn finish_in_flight_shard_load(&mut self, region_id: u64, result: &'static str) {
-        let Some(state) = self.lazy_state.in_flight_shard_loads.remove(&region_id) else {
+        let Some(state) = self
+            .lazy_state_mut()
+            .and_then(|lazy_state| lazy_state.in_flight_shard_loads.remove(&region_id))
+        else {
             return;
         };
         Self::record_shard_load_attempt_result(&state, result);
@@ -546,11 +598,16 @@ impl ReplicationWorker {
 
         // Stop retrying if the shard is already loaded.
         if self.merged_engine.get_kv().get_shard(region_id).is_some() {
-            self.lazy_state.in_flight_shard_loads.remove(&region_id);
+            if let Some(lazy_state) = self.lazy_state_mut() {
+                lazy_state.in_flight_shard_loads.remove(&region_id);
+            }
             return;
         }
 
-        let Some(state) = self.lazy_state.in_flight_shard_loads.get_mut(&region_id) else {
+        let Some(state) = self
+            .lazy_state_mut()
+            .and_then(|lazy_state| lazy_state.in_flight_shard_loads.get_mut(&region_id))
+        else {
             return;
         };
         let delay = std::cmp::min(state.retry_backoff, MAX_RETRY_BACKOFF);
@@ -576,18 +633,19 @@ impl ReplicationWorker {
         let res = (|| -> Result<()> {
             // Stale async task result after cancellation.
             if !self
-                .lazy_state
-                .in_flight_shard_loads
-                .contains_key(&region_id)
+                .lazy_state()
+                .is_some_and(|state| state.in_flight_shard_loads.contains_key(&region_id))
             {
                 return Ok(());
             }
 
-            let has_pending_registers = self.lazy_state.pending_registers.contains_key(&region_id);
+            let has_pending_registers = self
+                .lazy_state()
+                .is_some_and(|state| state.pending_registers.contains_key(&region_id));
 
             // Re-check region/keyspace validity. The region may have been removed or the
             // keyspace may have been deleted while the shard load was in-flight.
-            let Some(region_info) = self.load_lazy_load_region_info(region_id) else {
+            let Some(region_info) = self.get_region_info_from_raft(region_id) else {
                 let pending = self.take_pending_registers(region_id);
                 for p in pending {
                     self.send_region_not_found(p.conn_id, &p.request);
@@ -599,15 +657,16 @@ impl ReplicationWorker {
             // Keep the shard-load pipeline alive when there are no pending CDC
             // registers only if the region is still pinned under the current policy.
             if !has_pending_registers && !region_info.should_pin {
-                self.lazy_state.in_flight_shard_loads.remove(&region_id);
+                if let Some(state) = self.lazy_state_mut() {
+                    state.in_flight_shard_loads.remove(&region_id);
+                }
                 return Ok(());
             }
 
             let timeout = self.config.lazy_load.shard_load_timeout.0;
             let timed_out = self
-                .lazy_state
-                .in_flight_shard_loads
-                .get(&region_id)
+                .lazy_state()
+                .and_then(|state| state.in_flight_shard_loads.get(&region_id))
                 .is_some_and(|s| s.started_at.saturating_elapsed() >= timeout);
             if timed_out {
                 let pending = self.take_pending_registers(region_id);
@@ -680,14 +739,12 @@ impl ReplicationWorker {
                     Ok(())
                 }
                 Err(merged_engine::Error::ShardMetaNotReady(_)) => {
-                    let Some(load_state) =
-                        self.lazy_state.in_flight_shard_loads.get_mut(&region_id)
-                    else {
-                        return Ok(());
-                    };
-
                     let timeout = self.config.lazy_load.shard_load_timeout.0;
-                    if load_state.started_at.saturating_elapsed() >= timeout {
+                    let timed_out = self
+                        .lazy_state()
+                        .and_then(|state| state.in_flight_shard_loads.get(&region_id))
+                        .is_some_and(|state| state.started_at.saturating_elapsed() >= timeout);
+                    if timed_out {
                         let pending = self.take_pending_registers(region_id);
                         for p in pending {
                             self.send_server_is_busy(
@@ -709,8 +766,20 @@ impl ReplicationWorker {
                         return Ok(());
                     }
 
-                    let delay = std::cmp::min(load_state.retry_backoff, Duration::from_secs(1));
-                    load_state.retry_backoff = std::cmp::min(delay * 2, Duration::from_secs(1));
+                    let Some(delay) = self.lazy_state_mut().and_then(|state| {
+                        state
+                            .in_flight_shard_loads
+                            .get_mut(&region_id)
+                            .map(|load_state| {
+                                let delay =
+                                    std::cmp::min(load_state.retry_backoff, Duration::from_secs(1));
+                                load_state.retry_backoff =
+                                    std::cmp::min(delay * 2, Duration::from_secs(1));
+                                delay
+                            })
+                    }) else {
+                        return Ok(());
+                    };
                     self.schedule_region_shard_load_attempt(region_id, delay);
                     Ok(())
                 }
@@ -741,40 +810,49 @@ impl ReplicationWorker {
         res
     }
 
+    fn should_keep_in_flight_shard_load(&self, region_id: u64) -> bool {
+        self.lazy_state()
+            .is_some_and(|state| state.in_flight_shard_loads.contains_key(&region_id))
+            && self
+                .get_region_info_from_raft(region_id)
+                .is_some_and(|info| info.should_pin)
+            && self.merged_engine.get_kv().get_shard(region_id).is_none()
+    }
+
     pub(super) fn remove_pending_registers_for_conn(&mut self, conn_id: ConnId) {
-        if self.lazy_state.pending_registers_total == 0 {
+        if self
+            .lazy_state()
+            .is_none_or(|state| state.pending_registers_total == 0)
+        {
             return;
         }
 
         let mut removed = 0usize;
         let mut empty_regions = Vec::new();
-        for (&region_id, pending) in self.lazy_state.pending_registers.iter_mut() {
-            let before = pending.len();
-            pending.retain(|p| p.conn_id != conn_id);
-            removed += before.saturating_sub(pending.len());
-            if pending.is_empty() {
-                empty_regions.push(region_id);
+        if let Some(state) = self.lazy_state_mut() {
+            for (&region_id, pending) in state.pending_registers.iter_mut() {
+                let before = pending.len();
+                pending.retain(|p| p.conn_id != conn_id);
+                removed += before.saturating_sub(pending.len());
+                if pending.is_empty() {
+                    empty_regions.push(region_id);
+                }
             }
         }
 
         for region_id in empty_regions {
-            self.lazy_state.pending_registers.remove(&region_id);
-            let keep_in_flight = self
-                .lazy_state
-                .in_flight_shard_loads
-                .contains_key(&region_id)
-                && self
-                    .load_lazy_load_region_info(region_id)
-                    .is_some_and(|info| info.should_pin)
-                && self.merged_engine.get_kv().get_shard(region_id).is_none();
-            if !keep_in_flight {
-                self.lazy_state.in_flight_shard_loads.remove(&region_id);
+            if let Some(state) = self.lazy_state_mut() {
+                state.pending_registers.remove(&region_id);
+            }
+            if !self.should_keep_in_flight_shard_load(region_id)
+                && let Some(state) = self.lazy_state_mut()
+            {
+                state.in_flight_shard_loads.remove(&region_id);
             }
         }
-        self.lazy_state.pending_registers_total = self
-            .lazy_state
-            .pending_registers_total
-            .saturating_sub(removed);
+        if let Some(state) = self.lazy_state_mut() {
+            state.pending_registers_total = state.pending_registers_total.saturating_sub(removed);
+        }
     }
 
     pub(super) fn remove_pending_registers_for_request(
@@ -782,40 +860,42 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request_id: RequestId,
     ) {
-        if self.lazy_state.pending_registers_total == 0 {
+        if self
+            .lazy_state()
+            .is_none_or(|state| state.pending_registers_total == 0)
+        {
             return;
         }
 
         let request_id = request_id.into_inner();
         let mut removed = 0usize;
         let mut empty_regions = Vec::new();
-        for (&region_id, pending) in self.lazy_state.pending_registers.iter_mut() {
-            let before = pending.len();
-            pending.retain(|p| !(p.conn_id == conn_id && p.request.get_request_id() == request_id));
-            removed += before.saturating_sub(pending.len());
-            if pending.is_empty() {
-                empty_regions.push(region_id);
+        if let Some(state) = self.lazy_state_mut() {
+            for (&region_id, pending) in state.pending_registers.iter_mut() {
+                let before = pending.len();
+                pending.retain(|p| {
+                    !(p.conn_id == conn_id && p.request.get_request_id() == request_id)
+                });
+                removed += before.saturating_sub(pending.len());
+                if pending.is_empty() {
+                    empty_regions.push(region_id);
+                }
             }
         }
 
         for region_id in empty_regions {
-            self.lazy_state.pending_registers.remove(&region_id);
-            let keep_in_flight = self
-                .lazy_state
-                .in_flight_shard_loads
-                .contains_key(&region_id)
-                && self
-                    .load_lazy_load_region_info(region_id)
-                    .is_some_and(|info| info.should_pin)
-                && self.merged_engine.get_kv().get_shard(region_id).is_none();
-            if !keep_in_flight {
-                self.lazy_state.in_flight_shard_loads.remove(&region_id);
+            if let Some(state) = self.lazy_state_mut() {
+                state.pending_registers.remove(&region_id);
+            }
+            if !self.should_keep_in_flight_shard_load(region_id)
+                && let Some(state) = self.lazy_state_mut()
+            {
+                state.in_flight_shard_loads.remove(&region_id);
             }
         }
-        self.lazy_state.pending_registers_total = self
-            .lazy_state
-            .pending_registers_total
-            .saturating_sub(removed);
+        if let Some(state) = self.lazy_state_mut() {
+            state.pending_registers_total = state.pending_registers_total.saturating_sub(removed);
+        }
     }
 
     pub(super) fn remove_pending_register_for_region(
@@ -824,28 +904,27 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request_id: RequestId,
     ) {
-        let Some(pending) = self.lazy_state.pending_registers.get_mut(&region_id) else {
-            return;
-        };
-        let before = pending.len();
         let request_id = request_id.into_inner();
-        pending.retain(|p| !(p.conn_id == conn_id && p.request.get_request_id() == request_id));
-        self.lazy_state.pending_registers_total = self
-            .lazy_state
-            .pending_registers_total
-            .saturating_sub(before.saturating_sub(pending.len()));
-        if pending.is_empty() {
-            self.lazy_state.pending_registers.remove(&region_id);
-            let keep_in_flight = self
-                .lazy_state
-                .in_flight_shard_loads
-                .contains_key(&region_id)
-                && self
-                    .load_lazy_load_region_info(region_id)
-                    .is_some_and(|info| info.should_pin)
-                && self.merged_engine.get_kv().get_shard(region_id).is_none();
-            if !keep_in_flight {
-                self.lazy_state.in_flight_shard_loads.remove(&region_id);
+        let mut pending_is_empty = false;
+        if let Some(state) = self.lazy_state_mut() {
+            let Some(pending) = state.pending_registers.get_mut(&region_id) else {
+                return;
+            };
+            let before = pending.len();
+            pending.retain(|p| !(p.conn_id == conn_id && p.request.get_request_id() == request_id));
+            state.pending_registers_total = state
+                .pending_registers_total
+                .saturating_sub(before.saturating_sub(pending.len()));
+            pending_is_empty = pending.is_empty();
+        }
+        if pending_is_empty {
+            if let Some(state) = self.lazy_state_mut() {
+                state.pending_registers.remove(&region_id);
+            }
+            if !self.should_keep_in_flight_shard_load(region_id)
+                && let Some(state) = self.lazy_state_mut()
+            {
+                state.in_flight_shard_loads.remove(&region_id);
             }
         }
     }
