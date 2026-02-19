@@ -151,9 +151,9 @@ def main():
                         help="Output directory for findings (default: .)")
     parser.add_argument("--model", choices=["claude", "codex"], required=True)
     parser.add_argument("--offset", type=int, default=0,
-                        help="Skip first N candidates (0-based, default: 0)")
+                        help="Skip first N rules or candidates (0-based, default: 0)")
     parser.add_argument("--limit", type=int, default=0,
-                        help="Max candidates to verify (0 = all remaining, default: 0)")
+                        help="Max rules or candidates to process (0 = all remaining, default: 0)")
     args = parser.parse_args()
 
     rules = load_rules(args.rules)
@@ -165,25 +165,54 @@ def main():
         list_rules(rules)
         return
 
-    if not args.rule:
-        print("--rule is required (use --list-rules to see available rules)")
-        return
-
-    idx, rule = resolve_rule(rules, args.rule)
-    sid = rule_short_id(rule)
-
-    candidates_path = args.candidates
-    if not candidates_path:
-        candidates_path = find_candidates_file(sid)
-    if not candidates_path:
-        print(f"No candidates file found for rule {sid}. Run stage3 first, or use --candidates.")
-        return
-
     os.makedirs(args.out_dir, exist_ok=True)
-    written = process_one_rule(
-        rule, idx, args.model, candidates_path, args.out_dir, args.offset, args.limit,
-    )
-    print(f"[DONE] Stage 4 => {written} findings")
+
+    # Single rule mode: --offset/--limit apply to candidates within that rule.
+    if args.rule:
+        idx, rule = resolve_rule(rules, args.rule)
+        sid = rule_short_id(rule)
+
+        candidates_path = args.candidates
+        if not candidates_path:
+            candidates_path = find_candidates_file(sid)
+        if not candidates_path:
+            print(f"No candidates file found for rule {sid}. Run stage3 first, or use --candidates.")
+            return
+
+        written = process_one_rule(
+            rule, idx, args.model, candidates_path, args.out_dir, args.offset, args.limit,
+        )
+        print(f"[DONE] Stage 4 => {written} findings")
+        return
+
+    # Batch mode: --offset/--limit apply to rules. All candidates per rule.
+    total = len(rules)
+    start = min(args.offset, total)
+    end = total if args.limit == 0 else min(start + args.limit, total)
+    batch = list(enumerate(rules))[start:end]
+
+    if not batch:
+        print(f"No rules in range [offset={args.offset}, limit={args.limit}] (total: {total})")
+        return
+
+    print(f"[INFO] Processing rules {start}..{end - 1} of {total} (batch size: {len(batch)})")
+
+    total_written = 0
+    skipped_rules = 0
+    for idx, rule in batch:
+        sid = rule_short_id(rule)
+        candidates_path = find_candidates_file(sid)
+        if not candidates_path:
+            print(f"  No candidates for rule #{idx} ({sid}), skip.")
+            skipped_rules += 1
+            continue
+
+        written = process_one_rule(
+            rule, idx, args.model, candidates_path, args.out_dir, 0, 0,
+        )
+        total_written += written
+
+    print(f"[DONE] Stage 4 => {len(batch) - skipped_rules} rules, {total_written} total findings")
 
 
 if __name__ == "__main__":
