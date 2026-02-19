@@ -52,7 +52,7 @@ def run_git(args, cwd):
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Stage 1: Extract bugfix commits to JSONL.")
-    ap.add_argument("--repo", default=".", help="Path to git repo (default: .)")
+    ap.add_argument("--repo", default=None, help="Path to git repo (default: current repo root)")
     ap.add_argument("--out", default="s1_commits.jsonl", help="Output JSONL (default: s1_commits.jsonl)")
     ap.add_argument("--since", default=None, help="Since date or git relative (e.g. '2024-01-01')")
     ap.add_argument("--until", default=None, help="Until date")
@@ -122,7 +122,15 @@ def extract_commit(repo, commit, context):
 
 def main():
     args = parse_args()
-    repo = os.path.abspath(args.repo)
+    if args.repo:
+        repo = os.path.abspath(args.repo)
+    else:
+        repo = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        if not repo:
+            raise RuntimeError("Not inside a git repo. Use --repo to specify one.")
     run_git(["rev-parse", "--is-inside-work-tree"], repo)
 
     grep_regex = build_grep_regex(args.keywords)
