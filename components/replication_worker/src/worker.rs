@@ -149,6 +149,7 @@ pub struct ReplicationWorker {
     pending_wals_batch: Option<PendingWalsBatch>,
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
+
     shard_load_state: lazy_load::ShardLoadState,
 
     working_dir: PathBuf,
@@ -296,6 +297,10 @@ impl ReplicationWorker {
             None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
+        let apply_observer =
+            CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
+        apply_ctx.set_apply_observer(Box::new(apply_observer));
+
         let shard_load_state = match &load_shards_mode {
             LoadShardsMode::Lazy { pinned_policy } => {
                 let enabled_keyspaces = Arc::new(dashmap::DashSet::new());
@@ -322,9 +327,6 @@ impl ReplicationWorker {
             LoadShardsMode::EagerAll => lazy_load::ShardLoadState::Eager,
         };
 
-        let apply_observer =
-            CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
-        apply_ctx.set_apply_observer(Box::new(apply_observer));
         let mut worker = Self {
             config,
             ctx,
