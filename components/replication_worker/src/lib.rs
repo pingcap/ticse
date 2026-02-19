@@ -19,7 +19,7 @@ mod worker;
 
 use std::sync::Arc;
 
-use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
+use api_version::ApiV2;
 use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
@@ -44,7 +44,7 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::{KeyspaceShardMetas, MergedEngineConfig};
+use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig};
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
@@ -346,18 +346,26 @@ pub enum Deregister {
 struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
-    lazy_load_shards: bool,
+    load_shards_mode: LoadShardsMode,
     memory_quota: Arc<MemoryQuota>,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
     enable_resolve_lock: bool,
 }
 
+enum PinnedShardCheck<'a> {
+    InnerKey(&'a [u8]),
+    InnerRange {
+        start_key: &'a [u8],
+        end_key: &'a [u8],
+    },
+}
+
 impl ReplicationService {
     pub fn new(
         kv: kvengine::Engine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
-        lazy_load_shards: bool,
+        load_shards_mode: LoadShardsMode,
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
@@ -388,7 +396,7 @@ impl ReplicationService {
         Ok(Self {
             kv,
             scheduler,
-            lazy_load_shards,
+            load_shards_mode,
             memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
             runtime,
             txn_client: Arc::new(txn_client),
@@ -410,9 +418,19 @@ impl ReplicationService {
         &self,
         region_id: u64,
         trigger: PinnedLoadTrigger,
-        should_ensure_pinned_shard: bool,
+        pin_check: PinnedShardCheck<'_>,
     ) -> Option<kvproto::errorpb::Error> {
-        if !self.lazy_load_shards || !should_ensure_pinned_shard {
+        let should_ensure_pinned_shard = match (&self.load_shards_mode, pin_check) {
+            (LoadShardsMode::Lazy { pinned_policy }, PinnedShardCheck::InnerKey(key)) => {
+                pinned_policy.should_pin_inner_key(key)
+            }
+            (
+                LoadShardsMode::Lazy { pinned_policy },
+                PinnedShardCheck::InnerRange { start_key, end_key },
+            ) => pinned_policy.should_pin_inner_range(start_key, end_key),
+            (LoadShardsMode::EagerAll, _) => false,
+        };
+        if !should_ensure_pinned_shard {
             return None;
         }
 
@@ -470,7 +488,7 @@ impl ReplicationService {
         &self,
         rpc_ctx: &kvproto::kvrpcpb::Context,
         trigger: PinnedLoadTrigger,
-        should_ensure_pinned_shard: bool,
+        pin_check: PinnedShardCheck<'_>,
     ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
         match Self::get_shard(&self.kv, rpc_ctx) {
             Ok(shard) => Ok(shard),
@@ -478,7 +496,7 @@ impl ReplicationService {
                 if let Some(err) = self.handle_lazy_load_shard_not_found(
                     rpc_ctx.get_region_id(),
                     trigger,
-                    should_ensure_pinned_shard,
+                    pin_check,
                 ) {
                     return Err(err);
                 }
@@ -759,16 +777,13 @@ impl Tikv for ReplicationService {
         let mut resp = ScanResponse::default();
         let rpc_ctx = req.get_context();
         let region_id = rpc_ctx.get_region_id();
-        let should_ensure_pinned_shard = merged_engine::util::ranges_intersect(
-            req.get_start_key(),
-            req.get_end_key(),
-            &[TIDB_META_KEY_PREFIX],
-            &[TIDB_META_KEY_PREFIX + 1],
-        );
         let shard = match self.get_shard_with_lazy_load(
             rpc_ctx,
             PinnedLoadTrigger::KvScan,
-            should_ensure_pinned_shard,
+            PinnedShardCheck::InnerRange {
+                start_key: req.get_start_key(),
+                end_key: req.get_end_key(),
+            },
         ) {
             Ok(shard) => shard,
             Err(region_err) => {
@@ -841,14 +856,10 @@ impl Tikv for ReplicationService {
         let mut resp = GetResponse::default();
         let rpc_ctx = req.get_context();
         let region_id = rpc_ctx.get_region_id();
-        let should_ensure_pinned_shard = req
-            .get_key()
-            .first()
-            .is_some_and(|b| *b == TIDB_META_KEY_PREFIX);
         let shard = match self.get_shard_with_lazy_load(
             rpc_ctx,
             PinnedLoadTrigger::KvGet,
-            should_ensure_pinned_shard,
+            PinnedShardCheck::InnerKey(req.get_key()),
         ) {
             Ok(shard) => shard,
             Err(region_err) => {

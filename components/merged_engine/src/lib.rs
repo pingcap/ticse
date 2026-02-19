@@ -145,6 +145,19 @@ pub trait PinnedShardPolicy: Send + Sync {
     ///
     /// An empty end key represents an infinite upper bound.
     fn should_pin_region(&self, region: &metapb::Region) -> bool;
+
+    /// Returns whether an inner key should be treated as pinned.
+    ///
+    /// `key` is an inner key (without keyspace prefix), matching TiKV read RPC
+    /// request keys in API v2.
+    fn should_pin_inner_key(&self, key: &[u8]) -> bool;
+
+    /// Returns whether an inner key range should be treated as pinned.
+    ///
+    /// `start_key` / `end_key` are inner keys (without keyspace prefixes).
+    ///
+    /// An empty end key represents an infinite upper bound.
+    fn should_pin_inner_range(&self, start_key: &[u8], end_key: &[u8]) -> bool;
 }
 
 #[derive(Clone)]

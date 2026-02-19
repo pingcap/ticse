@@ -39,7 +39,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use merged_engine::{
     ForceStop, KeyspaceShardMetaScope, KeyspaceShardMetas, LoadShardsMode, MergedEngine,
-    MergedEngineContext, MergedEngineInitOpts, PinnedShardPolicy,
+    MergedEngineContext, MergedEngineInitOpts,
 };
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
@@ -125,7 +125,7 @@ pub struct ReplicationWorker {
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
 
-    pinned_shard_policy: Arc<dyn PinnedShardPolicy>,
+    load_shards_mode: LoadShardsMode,
     enabled_keyspaces: Arc<DashSet<u32>>,
 
     keyspaces: HashMap<u32, Keyspace>,
@@ -217,11 +217,9 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let pinned_shard_policy: Arc<dyn PinnedShardPolicy> =
-            Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default());
         let load_shards_mode = if config.lazy_load.lazy_load_shards {
             LoadShardsMode::Lazy {
-                pinned_policy: pinned_shard_policy.clone(),
+                pinned_policy: Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default()),
             }
         } else {
             LoadShardsMode::EagerAll
@@ -229,7 +227,9 @@ impl ReplicationWorker {
         let mut merged_engine = box_try!(MergedEngine::new(
             ctx.clone(),
             None,
-            MergedEngineInitOpts { load_shards_mode },
+            MergedEngineInitOpts {
+                load_shards_mode: load_shards_mode.clone(),
+            },
         ));
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
@@ -317,12 +317,12 @@ impl ReplicationWorker {
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
 
-        if config.lazy_load.lazy_load_shards {
+        if let LoadShardsMode::Lazy { pinned_policy } = &load_shards_mode {
             merged_engine.register_region_change_observer(
                 100,
                 BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
                     tx.clone(),
-                    pinned_shard_policy.clone(),
+                    pinned_policy.clone(),
                     enabled_keyspaces.clone(),
                 )),
             );
@@ -343,7 +343,7 @@ impl ReplicationWorker {
             kube_api,
             gc_worker: Some(gc_worker),
             safepoint_mgr: Some(safepoint_mgr),
-            pinned_shard_policy,
+            load_shards_mode: load_shards_mode.clone(),
             enabled_keyspaces,
             keyspaces,
             cdc_addrs,
@@ -387,7 +387,7 @@ impl ReplicationWorker {
         let service = ReplicationService::new(
             worker.merged_engine.get_kv(),
             tx.clone(),
-            worker.config.lazy_load.lazy_load_shards,
+            worker.load_shards_mode.clone(),
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
