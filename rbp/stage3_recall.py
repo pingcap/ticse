@@ -7,7 +7,8 @@ import os
 import subprocess
 
 from common import (
-    run_model, parse_json_loose, add_rule_args, require_rule, rule_short_id,
+    run_model, parse_json_loose, load_rules, list_rules, resolve_rule,
+    print_rule_summary, rule_short_id,
 )
 
 SOURCE_EXTS = {".rs", ".go", ".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".java", ".toml"}
@@ -58,42 +59,46 @@ def extract_snippet(file_path, line_number, context=20):
     return snippet, start + 1, end
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Stage 3: Recall candidates for a rule.")
-    add_rule_args(parser)
-    parser.add_argument("--repo", required=True, help="Path to source repo to search")
-    parser.add_argument("--out", default=None,
-                        help="Output JSONL (default: s3_candidates_<rule_id>.jsonl)")
-    parser.add_argument("--model", choices=["claude", "codex"], required=True)
-    parser.add_argument("--max-per-keyword", type=int, default=30)
-    args = parser.parse_args()
+def resolve_repo(repo_arg):
+    if repo_arg:
+        return os.path.abspath(repo_arg)
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    repo = result.stdout.strip()
+    if not repo:
+        raise RuntimeError("Not inside a git repo. Use --repo to specify one.")
+    return repo
 
-    _rules, idx, rule, sid = require_rule(args)
 
+def process_one_rule(rule, idx, repo, model, max_per_keyword, out_dir):
+    """Process a single rule: LLM recall -> rg search -> write candidates."""
+    sid = rule_short_id(rule)
     general_rule = rule.get("general_rule", "")
     rule_id = rule.get("commit_id", f"rule_{idx}")
+    out_path = os.path.join(out_dir, f"s3_candidates_{sid}.jsonl")
 
-    out_path = args.out or f"s3_candidates_{sid}.jsonl"
+    print_rule_summary(idx, rule)
 
-    # Call LLM to generate recall keywords
     prompt = PROMPT_RECALL.format(general_rule=general_rule)
-    raw = run_model(prompt, args.model)
+    raw = run_model(prompt, model)
     parsed = parse_json_loose(raw)
     keywords = parsed.get("recall_keywords", [])
 
     if not keywords:
-        print("No recall keywords generated.")
-        return
+        print(f"  No recall keywords for rule #{idx}, skip.")
+        return 0
 
-    print("Recall keywords:", keywords)
+    print(f"  Keywords: {keywords}")
 
     written = 0
     with open(out_path, "w", encoding="utf-8") as fout:
         for kw in keywords:
-            matches = run_rg(kw, args.repo)
+            matches = run_rg(kw, repo)
             count = 0
             for m in matches:
-                if count >= args.max_per_keyword:
+                if count >= max_per_keyword:
                     break
                 try:
                     file_path, line_str = m.split(":")[:2]
@@ -116,7 +121,70 @@ def main():
                 except Exception:
                     continue
 
-    print(f"[DONE] Stage 3 => {written} candidates written to {out_path}")
+    print(f"  => {written} candidates -> {out_path}")
+    return written
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Stage 3: Recall candidates for rules.")
+    parser.add_argument("--rules", default="s2_rules.jsonl",
+                        help="Rules JSONL file (default: s2_rules.jsonl)")
+    parser.add_argument("--rule", default=None,
+                        help="Single rule: index number or commit hash prefix")
+    parser.add_argument("--list-rules", action="store_true", help="List all rules and exit")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="Skip first N rules (0-based, default: 0)")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Max rules to process (0 = all remaining, default: 0)")
+    parser.add_argument("--repo", default=None,
+                        help="Path to source repo (default: current repo root)")
+    parser.add_argument("--out-dir", default=".",
+                        help="Output directory for candidate files (default: .)")
+    parser.add_argument("--model", choices=["claude", "codex"], required=True)
+    parser.add_argument("--max-per-keyword", type=int, default=30)
+    args = parser.parse_args()
+
+    rules = load_rules(args.rules)
+    if not rules:
+        print(f"No rules found in {args.rules}")
+        return
+
+    if args.list_rules:
+        list_rules(rules)
+        return
+
+    repo = resolve_repo(args.repo)
+
+    # Single rule mode.
+    if args.rule:
+        idx, rule = resolve_rule(rules, args.rule)
+        written = process_one_rule(
+            rule, idx, repo, args.model, args.max_per_keyword, args.out_dir,
+        )
+        print(f"[DONE] Stage 3 => {written} candidates")
+        return
+
+    # Batch mode: rules[offset:offset+limit].
+    total = len(rules)
+    start = min(args.offset, total)
+    end = total if args.limit == 0 else min(start + args.limit, total)
+    batch = list(enumerate(rules))[start:end]
+
+    if not batch:
+        print(f"No rules in range [offset={args.offset}, limit={args.limit}] (total: {total})")
+        return
+
+    print(f"[INFO] Processing rules {start}..{end - 1} of {total} (batch size: {len(batch)})")
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    total_written = 0
+    for idx, rule in batch:
+        written = process_one_rule(
+            rule, idx, repo, args.model, args.max_per_keyword, args.out_dir,
+        )
+        total_written += written
+
+    print(f"[DONE] Stage 3 => {len(batch)} rules, {total_written} total candidates")
 
 
 if __name__ == "__main__":
