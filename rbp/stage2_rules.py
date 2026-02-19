@@ -42,53 +42,76 @@ def main():
     parser.add_argument("--out", default="s2_rules.jsonl",
                         help="Output rules JSONL (default: s2_rules.jsonl)")
     parser.add_argument("--model", choices=["claude", "codex"], required=True)
-    parser.add_argument("--max", type=int, default=0, help="Max commits to process (0 = all)")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="Skip first N commits (0-based, default: 0)")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Max commits to process (0 = all remaining, default: 0)")
     args = parser.parse_args()
 
+    # Load all lines, then slice by offset/limit.
+    with open(args.input, "r", encoding="utf-8") as fin:
+        all_lines = fin.readlines()
+
+    total = len(all_lines)
+    start = min(args.offset, total)
+    end = total if args.limit == 0 else min(start + args.limit, total)
+    batch = all_lines[start:end]
+
+    if not batch:
+        print(f"No commits in range [offset={args.offset}, limit={args.limit}] (total: {total})")
+        return
+
+    print(f"[INFO] Processing commits {start}..{end - 1} of {total} (batch size: {len(batch)})")
+
     processed = 0
-    with open(args.out, "w", encoding="utf-8") as fout:
-        with open(args.input, "r", encoding="utf-8") as fin:
-            for line in fin:
-                if args.max and processed >= args.max:
-                    break
+    filtered = 0
+    with open(args.out, "a", encoding="utf-8") as fout:
+        for i, line in enumerate(batch):
+            commit = json.loads(line)
+            subject = commit.get("subject", "")[:70]
+            global_idx = start + i
+            print(f"  [{global_idx}/{total}] {subject}...", end="", flush=True)
 
-                commit = json.loads(line)
+            # Step 1: Filter
+            filter_prompt = FILTER_PROMPT.format(commit_json=json.dumps(commit))
+            raw_filter = run_model(filter_prompt, args.model)
+            try:
+                filter_result = parse_json_loose(raw_filter)
+            except (json.JSONDecodeError, RuntimeError):
+                print(" parse error, skip")
+                continue
 
-                # Step 1: Filter
-                filter_prompt = FILTER_PROMPT.format(commit_json=json.dumps(commit))
-                raw_filter = run_model(filter_prompt, args.model)
-                try:
-                    filter_result = parse_json_loose(raw_filter)
-                except (json.JSONDecodeError, RuntimeError):
-                    continue
+            if not filter_result.get("is_real_bug_fix", False):
+                filtered += 1
+                print(" not a bug fix")
+                continue
 
-                if not filter_result.get("is_real_bug_fix", False):
-                    continue
+            # Step 2: Extract rule
+            rule_prompt = RULE_PROMPT.format(commit_json=json.dumps(commit))
+            raw_rule = run_model(rule_prompt, args.model)
+            try:
+                rule_result = parse_json_loose(raw_rule)
+            except (json.JSONDecodeError, RuntimeError):
+                print(" rule parse error, skip")
+                continue
 
-                # Step 2: Extract rule
-                rule_prompt = RULE_PROMPT.format(commit_json=json.dumps(commit))
-                raw_rule = run_model(rule_prompt, args.model)
-                try:
-                    rule_result = parse_json_loose(raw_rule)
-                except (json.JSONDecodeError, RuntimeError):
-                    continue
+            output = {
+                "commit_id": commit.get("commit_id", ""),
+                "subject": commit.get("subject", ""),
+                "committer_date": commit.get("committer_date", ""),
+                "root_cause": rule_result.get("root_cause", ""),
+                "violated_invariant": rule_result.get("violated_invariant", ""),
+                "general_rule": rule_result.get("general_rule", ""),
+                "bug_category": rule_result.get("bug_category", ""),
+                "confidence": rule_result.get("confidence", 0),
+                "seed_diff": commit.get("diff", ""),
+            }
 
-                output = {
-                    "commit_id": commit.get("commit_id", ""),
-                    "subject": commit.get("subject", ""),
-                    "committer_date": commit.get("committer_date", ""),
-                    "root_cause": rule_result.get("root_cause", ""),
-                    "violated_invariant": rule_result.get("violated_invariant", ""),
-                    "general_rule": rule_result.get("general_rule", ""),
-                    "bug_category": rule_result.get("bug_category", ""),
-                    "confidence": rule_result.get("confidence", 0),
-                    "seed_diff": commit.get("diff", ""),
-                }
+            fout.write(json.dumps(output, ensure_ascii=False) + "\n")
+            processed += 1
+            print(" OK")
 
-                fout.write(json.dumps(output, ensure_ascii=False) + "\n")
-                processed += 1
-
-    print(f"[DONE] Stage 2 => {processed} rules written to {args.out}")
+    print(f"[DONE] Stage 2 => {processed} rules extracted, {filtered} filtered out => {args.out}")
 
 
 if __name__ == "__main__":
