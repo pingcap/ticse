@@ -4,7 +4,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -50,6 +49,17 @@ pub(crate) async fn handle_txn_chunk(
         Some(keyspace_id) => keyspace_id,
     };
     let _keyspace_permit = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await;
+
+    // TODO: remove this API after client-go is updated.
+    if *req.method() == http::Method::GET {
+        let resp = GetAvailabilityResp { available: true };
+        let json = serde_json::to_string(&resp).unwrap();
+        return Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json.into())
+            .unwrap());
+    }
+
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -63,16 +73,6 @@ pub(crate) async fn handle_txn_chunk(
             ));
         }
     };
-
-    // TODO: remove this API after client-go is updated.
-    if *req.method() == http::Method::GET {
-        let resp = GetAvailabilityResp { available: true };
-        let json = serde_json::to_string(&resp).unwrap();
-        return Ok(Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(json.into())
-            .unwrap());
-    }
 
     let chunk_id = match ctx.pd.get_tso().await {
         Ok(tso) => tso.into_inner(),
@@ -165,15 +165,11 @@ pub(crate) struct KeyspaceInfo {
 
 pub(crate) struct TxnChunkHandler {
     target_block_entries: usize,
-    keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceInfo>,
 }
 
 impl TxnChunkHandler {
     pub(crate) fn new(target_block_entries: usize) -> Self {
-        Self {
-            target_block_entries,
-            keyspaces: DashMap::new(),
-        }
+        Self { target_block_entries }
     }
 
     async fn acquire_keyspace_info(
@@ -181,10 +177,6 @@ impl TxnChunkHandler {
         ctx: Arc<Context>,
         keyspace_id: u32,
     ) -> Result<KeyspaceInfo> {
-        if let Some(keyspace_info) = self.keyspaces.get(&keyspace_id) {
-            return Ok(keyspace_info.value().clone());
-        }
-
         let encryption_key = encryption::load_encryption_key_for_keyspace(
             keyspace_id,
             ctx.pd.clone(),
@@ -193,9 +185,7 @@ impl TxnChunkHandler {
         )
         .await?;
 
-        let keyspace_info = KeyspaceInfo { encryption_key };
-        self.keyspaces.insert(keyspace_id, keyspace_info.clone());
-        Ok(keyspace_info)
+        Ok(KeyspaceInfo { encryption_key })
     }
 }
 

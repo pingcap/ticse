@@ -151,9 +151,11 @@ pub async fn handle_write_sst(
                 }
 
                 if builder.is_none() {
-                    // Fetch the encryption key for the keyspace.
-                    let encryption_key = match encryption::load_encryption_key_for_keyspace(
-                        current_keyspace_id,
+                    // Fetch the encryption key from the shard (region) that contains
+                    // the first key, to avoid using a keyspace-level cached meta that
+                    // may reflect partial encryption rollout.
+                    let encryption_key = match encryption::load_encryption_key_for_key(
+                        key,
                         ctx.pd.clone(),
                         ctx.encryption_key_manager.clone(),
                         &ctx.master_key,
