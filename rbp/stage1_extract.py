@@ -53,6 +53,7 @@ def run_git(args, cwd):
 def parse_args():
     ap = argparse.ArgumentParser(description="Stage 1: Extract bugfix commits to JSONL.")
     ap.add_argument("--repo", default=None, help="Path to git repo (default: current repo root)")
+    ap.add_argument("--branch", default=None, help="Branch to scan (default: current branch)")
     ap.add_argument("--out", default="s1_commits.jsonl", help="Output JSONL (default: s1_commits.jsonl)")
     ap.add_argument("--since", default=None, help="Since date or git relative (e.g. '2024-01-01')")
     ap.add_argument("--until", default=None, help="Until date")
@@ -135,7 +136,10 @@ def main():
 
     grep_regex = build_grep_regex(args.keywords)
 
-    log_args = ["log", "--all", "--date=iso-strict", "--format=%H", "--extended-regexp"]
+    branch = args.branch or run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo).strip()
+    print(f"[INFO] Scanning branch: {branch}")
+
+    log_args = ["log", branch, "--date=iso-strict", "--format=%H", "--extended-regexp"]
     if not args.include_merges:
         log_args.append("--no-merges")
     if args.since:
