@@ -2419,11 +2419,7 @@ impl ReplicationWorker {
             conn_regions.remove(&region_id);
         }
         if let lazy_load::ShardLoadState::Lazy(state) = &mut self.shard_load_state {
-            if let Some(pending) = state.pending_registers.remove(&region_id) {
-                state.pending_registers_total =
-                    state.pending_registers_total.saturating_sub(pending.len());
-            }
-            state.in_flight_shard_loads.remove(&region_id);
+            state.remove_region(region_id);
         }
     }
 
@@ -2456,15 +2452,9 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
 
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
-        let (in_flight_shard_loads, pending_registers) = match &self.shard_load_state {
-            lazy_load::ShardLoadState::Lazy(state) => (
-                state.in_flight_shard_loads.len() as i64,
-                state.pending_registers_total as i64,
-            ),
-            lazy_load::ShardLoadState::Eager => (0, 0),
-        };
-        REP_SHARD_LOAD_IN_FLIGHT.set(in_flight_shard_loads);
-        REP_PENDING_REGISTERS.set(pending_registers);
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.report_metrics();
+        }
     }
 }
 

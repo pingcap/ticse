@@ -252,6 +252,19 @@ impl LazyLoadState {
             in_flight_shard_loads: HashMap::default(),
         }
     }
+
+    pub(super) fn remove_region(&mut self, region_id: u64) {
+        if let Some(pending) = self.pending_registers.remove(&region_id) {
+            self.pending_registers_total =
+                self.pending_registers_total.saturating_sub(pending.len());
+        }
+        self.in_flight_shard_loads.remove(&region_id);
+    }
+
+    pub(super) fn report_metrics(&self) {
+        REP_SHARD_LOAD_IN_FLIGHT.set(self.in_flight_shard_loads.len() as i64);
+        REP_PENDING_REGISTERS.set(self.pending_registers_total as i64);
+    }
 }
 
 struct LazyLoadRegionInfo {
