@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use api_version::api_v2::TIDB_META_KEY_PREFIX;
-use dashmap::{DashMap, DashSet};
-use merged_engine::{PinnedShardPolicy, PinnedShardRanges};
+use dashmap::DashSet;
+use merged_engine::PinnedShardPolicy;
 use raft::StateRole;
 use raftstore::coprocessor::{
     Coprocessor, ObserverContext, RegionChangeEvent, RegionChangeObserver,
@@ -18,9 +18,7 @@ use super::*;
 use crate::{CdcMsg, PinnedLoadTrigger};
 
 #[derive(Default)]
-pub(in crate::worker) struct TidbMetaPinnedShardPolicy {
-    encoded_ranges_by_keyspace: DashMap<u32, (Vec<u8>, Vec<u8>)>,
-}
+pub(in crate::worker) struct TidbMetaPinnedShardPolicy {}
 
 impl TidbMetaPinnedShardPolicy {
     fn tidb_meta_key_range_raw(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
@@ -35,38 +33,35 @@ impl TidbMetaPinnedShardPolicy {
 
         (start, end)
     }
+
+    fn tidb_meta_key_range_encoded(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+        let (start_raw, end_raw) = Self::tidb_meta_key_range_raw(keyspace_id);
+        (encode_bytes(&start_raw), encode_bytes(&end_raw))
+    }
 }
 
 impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
-    fn pinned_ranges(&self, keyspace_id: u32) -> PinnedShardRanges {
-        vec![Self::tidb_meta_key_range_raw(keyspace_id)]
+    fn should_pin_snapshot(&self, snapshot: &kvenginepb::Snapshot) -> bool {
+        let keyspace_id =
+            ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start()).unwrap_or_default();
+        let (start_raw, end_raw) = Self::tidb_meta_key_range_raw(keyspace_id);
+        merged_engine::util::ranges_intersect(
+            snapshot.get_outer_start(),
+            snapshot.get_outer_end(),
+            &start_raw,
+            &end_raw,
+        )
     }
 
-    fn should_pin_region_encoded(
-        &self,
-        keyspace_id: u32,
-        region_start_key: &[u8],
-        region_end_key: &[u8],
-    ) -> bool {
-        let encoded_range = if let Some(r) = self.encoded_ranges_by_keyspace.get(&keyspace_id) {
-            r
-        } else {
-            let (start_raw, end_raw) = Self::tidb_meta_key_range_raw(keyspace_id);
-            let start_enc = encode_bytes(&start_raw);
-            let end_enc = encode_bytes(&end_raw);
-            self.encoded_ranges_by_keyspace
-                .entry(keyspace_id)
-                .or_insert((start_enc, end_enc));
-            self.encoded_ranges_by_keyspace
-                .get(&keyspace_id)
-                .expect("encoded range must exist after insertion")
-        };
-
+    fn should_pin_region(&self, region: &metapb::Region) -> bool {
+        let keyspace_id =
+            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let (start_enc, end_enc) = Self::tidb_meta_key_range_encoded(keyspace_id);
         merged_engine::util::ranges_intersect(
-            region_start_key,
-            region_end_key,
-            encoded_range.value().0.as_slice(),
-            encoded_range.value().1.as_slice(),
+            region.get_start_key(),
+            region.get_end_key(),
+            &start_enc,
+            &end_enc,
         )
     }
 }
@@ -117,11 +112,7 @@ impl RegionChangeObserver for PinnedRegionObserver {
             return;
         }
 
-        if !self.pinned_policy.should_pin_region_encoded(
-            keyspace_id,
-            region.get_start_key(),
-            region.get_end_key(),
-        ) {
+        if !self.pinned_policy.should_pin_region(region) {
             return;
         }
 
@@ -260,13 +251,7 @@ impl ReplicationWorker {
             return None;
         }
         let region_ver = region.get_region_epoch().get_version();
-        let should_pin = self.pinned_shard_policy.as_ref().is_some_and(|policy| {
-            policy.should_pin_region_encoded(
-                keyspace_id,
-                region.get_start_key(),
-                region.get_end_key(),
-            )
-        });
+        let should_pin = self.pinned_shard_policy.should_pin_region(region);
         Some(LazyLoadRegionInfo {
             keyspace_id,
             region_ver,
@@ -839,17 +824,36 @@ mod tests {
 
     #[test]
     fn test_tidb_meta_key_range_raw_default_keyspace() {
-        let policy = TidbMetaPinnedShardPolicy::default();
-        let ranges = policy.pinned_ranges(0);
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].0, b"m");
-        assert_eq!(ranges[0].1, b"n");
+        let (start, end) = TidbMetaPinnedShardPolicy::tidb_meta_key_range_raw(0);
+        assert_eq!(start, b"m");
+        assert_eq!(end, b"n");
     }
 
     #[test]
-    fn test_should_pin_region_encoded_default_keyspace() {
+    fn test_should_pin_snapshot_default_keyspace() {
         let policy = TidbMetaPinnedShardPolicy::default();
-        assert!(policy.should_pin_region_encoded(0, &encode_bytes(b"m"), &encode_bytes(b"n"),));
-        assert!(!policy.should_pin_region_encoded(0, &encode_bytes(b"a"), &encode_bytes(b"b"),));
+        let mut pinned = kvenginepb::Snapshot::default();
+        pinned.set_outer_start(b"m".to_vec());
+        pinned.set_outer_end(b"n".to_vec());
+        assert!(policy.should_pin_snapshot(&pinned));
+
+        let mut not_pinned = kvenginepb::Snapshot::default();
+        not_pinned.set_outer_start(b"a".to_vec());
+        not_pinned.set_outer_end(b"b".to_vec());
+        assert!(!policy.should_pin_snapshot(&not_pinned));
+    }
+
+    #[test]
+    fn test_should_pin_region_default_keyspace() {
+        let policy = TidbMetaPinnedShardPolicy::default();
+        let mut pinned = metapb::Region::default();
+        pinned.set_start_key(encode_bytes(b"m"));
+        pinned.set_end_key(encode_bytes(b"n"));
+        assert!(policy.should_pin_region(&pinned));
+
+        let mut not_pinned = metapb::Region::default();
+        not_pinned.set_start_key(encode_bytes(b"a"));
+        not_pinned.set_end_key(encode_bytes(b"b"));
+        assert!(!policy.should_pin_region(&not_pinned));
     }
 }

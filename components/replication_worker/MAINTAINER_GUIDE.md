@@ -46,7 +46,7 @@
 - `ReplicationWorker::new` bootstraps merged_engine and loads its keyspace
   states from the manifest.
 - When `replication_worker.lazy_load.lazy_load_shards` is enabled, it initializes
-  merged_engine with `MergedEngineInitOpts { load_shards_mode: LoadShardsMode::Lazy { pinned_policy: Some(Arc<dyn PinnedShardPolicy>) } }`
+  merged_engine with `MergedEngineInitOpts { load_shards_mode: LoadShardsMode::Lazy { pinned_policy: Arc<dyn PinnedShardPolicy> } }`
   so kvengine eagerly loads a bounded set of pinned shards (e.g. TiDB meta
   shards) on startup while keeping the rest unloaded; non-pinned shards are
   loaded on-demand when TiCDC registers regions.

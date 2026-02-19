@@ -185,13 +185,12 @@
   (used by replication_worker lazy shard loading).
   - `LoadShardsMode::EagerAll`: kvengine loads shards for all enabled keyspaces
     on startup.
-  - `LoadShardsMode::Lazy { pinned_policy: Some(Arc<dyn PinnedShardPolicy>) }`:
+  - `LoadShardsMode::Lazy { pinned_policy: Arc<dyn PinnedShardPolicy> }`:
     kvengine loads a bounded shard subset (e.g. TiDB meta shards for
     replication_worker) on startup, while keeping other shards unloaded.
-  - `LoadShardsMode::Lazy { pinned_policy: None }`: kvengine keeps empty on
-    startup.
-  - A recover pass still runs to populate the rfengine dependency graph and to
-    perform the same stale/removed peer cleanup as the eager path.
+  - If no snapshot matches the policy, kvengine remains empty on startup.
+  - Snapshot iteration still runs to populate the rfengine dependency graph and
+    to perform the same stale/removed peer cleanup as the eager path.
   - Tombstone regions are then destroyed as usual, and truncation/destroy still
     respects `raft.has_dependents`.
 - Shard metas are built by iterating snapshots via the recover handler.

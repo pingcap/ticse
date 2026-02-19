@@ -549,7 +549,7 @@ mod tests {
                         }
                         CdcMsg::LoadKeyspaceShardMetas { cb, .. } => {
                             cb(Ok(merged_engine::KeyspaceShardMetas {
-                                scope: merged_engine::KeyspaceShardMetaScope::None,
+                                scope: merged_engine::KeyspaceShardMetaScope::Pinned,
                                 metas: std::collections::HashMap::new(),
                             }));
                         }

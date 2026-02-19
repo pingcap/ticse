@@ -125,7 +125,7 @@ pub struct ReplicationWorker {
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
 
-    pinned_shard_policy: Option<Arc<dyn PinnedShardPolicy>>,
+    pinned_shard_policy: Arc<dyn PinnedShardPolicy>,
     enabled_keyspaces: Arc<DashSet<u32>>,
 
     keyspaces: HashMap<u32, Keyspace>,
@@ -217,12 +217,8 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let pinned_shard_policy: Option<Arc<dyn PinnedShardPolicy>> =
-            if config.lazy_load.lazy_load_shards {
-                Some(Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default()))
-            } else {
-                None
-            };
+        let pinned_shard_policy: Arc<dyn PinnedShardPolicy> =
+            Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default());
         let load_shards_mode = if config.lazy_load.lazy_load_shards {
             LoadShardsMode::Lazy {
                 pinned_policy: pinned_shard_policy.clone(),
@@ -321,12 +317,12 @@ impl ReplicationWorker {
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
 
-        if let Some(pinned_shard_policy) = pinned_shard_policy.clone() {
+        if config.lazy_load.lazy_load_shards {
             merged_engine.register_region_change_observer(
                 100,
                 BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
                     tx.clone(),
-                    pinned_shard_policy,
+                    pinned_shard_policy.clone(),
                     enabled_keyspaces.clone(),
                 )),
             );
@@ -2006,9 +2002,6 @@ impl ReplicationWorker {
                             &kv,
                             &mut metas,
                         )?;
-                        if scope == KeyspaceShardMetaScope::None {
-                            return Ok(());
-                        }
                         // Prepare again in case some shards are changed during last prepare.
                         let scope2 = Self::prepare_keyspace_shard_metas(
                             keyspace_id,
@@ -2114,19 +2107,6 @@ impl ReplicationWorker {
             metas: latest,
         } = Self::load_keyspace_shard_metas_via_scheduler(keyspace_id, scheduler)?;
         let load_time = Instant::now_coarse();
-
-        if scope == KeyspaceShardMetaScope::None {
-            metas.clear();
-            let end_time = Instant::now_coarse();
-            info!("prepare_keyspace_shard_metas";
-                "keyspace" => keyspace_id,
-                "scope" => scope.label(),
-                "count" => 0,
-                "load" => ?load_time.saturating_duration_since(start_time),
-                "prepare" => ?end_time.saturating_duration_since(load_time),
-            );
-            return Ok(scope);
-        }
 
         Self::retain_and_diff_shard_metas(metas, latest);
 
