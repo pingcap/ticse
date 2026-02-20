@@ -318,6 +318,8 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
+const KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION: &str = "encryption_data_key_rotation";
+// Backward compatibility for older config key name.
 const KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD: &str = "cmek_data_key_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
@@ -462,7 +464,7 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_id: u32,
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
-    pub cmek_data_key_rotation_period: Option<Duration>,
+    pub encryption_data_key_rotation: Option<Duration>,
     pub meta_state: PdEncryptionMetaState,
     pub encryption_meta_job_owner_store_id: Option<u64>,
 }
@@ -545,14 +547,22 @@ impl EncryptionConfChangeManager {
             .get(KEYSPACE_CONFIG_ENCRYPTION)
             .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
 
+        let encryption_data_key_rotation = match parse_keyspace_config_duration(
+            config,
+            KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION,
+        )? {
+            Some(d) => Some(d),
+            None => parse_keyspace_config_duration(
+                config,
+                KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD,
+            )?,
+        };
+
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
             keyspace_name: meta.get_name().to_owned(),
             encryption_config,
-            cmek_data_key_rotation_period: parse_keyspace_config_duration(
-                config,
-                KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD,
-            )?,
+            encryption_data_key_rotation,
             meta_state: PdEncryptionMetaState {
                 current_file_id,
                 next_file_id,

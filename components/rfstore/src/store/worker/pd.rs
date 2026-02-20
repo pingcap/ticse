@@ -313,7 +313,7 @@ const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 // How often a store checks PD keyspace config for CMEK auto-rotation work.
 //
-// Note: `cmek_data_key_rotation_period` is per-keyspace and can be set as low as seconds.
+// Note: `encryption_data_key_rotation` is per-keyspace and can be set as low as seconds.
 // The check interval must be reasonably small if you want frequent rotations in local tests.
 const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
@@ -2230,10 +2230,10 @@ async fn run_cmek_auto_rotate_loop(
         let mut pending = status.meta_state.next_file_id != 0;
 
         if !pending {
-            // `cmek_data_key_rotation_period` is configured per keyspace via PD keyspace
+            // `encryption_data_key_rotation` is configured per keyspace via PD keyspace
             // config. If it's missing or set to 0, auto rotation is disabled.
             let max_data_key_age = status
-                .cmek_data_key_rotation_period
+                .encryption_data_key_rotation
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
 
