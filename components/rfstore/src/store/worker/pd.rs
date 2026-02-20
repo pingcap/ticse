@@ -2247,26 +2247,37 @@ async fn run_cmek_auto_rotate_loop(
                 let mode = EncryptionMetaGenMode::RotateDataKey {
                     max_data_key_age: Some(max_data_key_age),
                 };
+                let gen_start = Instant::now();
                 match mgr
                     .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
                     .await
                 {
                     Ok(gen) => {
+                        let elapsed = gen_start.elapsed();
                         if gen.pd_updated {
                             pending = true;
                             info!(
                                 "[CMEK] auto rotate: generated new encryption meta";
                                 "keyspace_id" => keyspace_id,
+                                "elapsed_ms" => elapsed.as_millis() as u64,
                                 "current_file_id" => gen.pd_after.current_file_id,
                                 "next_file_id" => gen.pd_after.next_file_id,
                                 "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
                             );
+                        } else {
+                            debug!(
+                                "[CMEK] auto rotate: rotation check finished (no new meta)";
+                                "keyspace_id" => keyspace_id,
+                                "elapsed_ms" => elapsed.as_millis() as u64,
+                            );
                         }
                     }
                     Err(e) => {
+                        let elapsed = gen_start.elapsed();
                         warn!(
                             "[CMEK] auto rotate: handle_gen_meta failed";
                             "keyspace_id" => keyspace_id,
+                            "elapsed_ms" => elapsed.as_millis() as u64,
                             "err" => %e,
                         );
                     }
@@ -2283,11 +2294,14 @@ async fn run_cmek_auto_rotate_loop(
         // The owner is recorded in PD keyspace config when `next_file_id` is written.
         // Here we always go through the owner's status API for simplicity (including
         // when we are the owner).
+        let start_start = Instant::now();
         match mgr.start_rollout_job_on_owner(keyspace_id).await {
             Ok(resp) => {
+                let elapsed = start_start.elapsed();
                 info!(
                     "[CMEK] auto rotate: requested rollout job start on owner";
                     "keyspace_id" => keyspace_id,
+                    "elapsed_ms" => elapsed.as_millis() as u64,
                     "started" => resp.started,
                     "running" => resp.running,
                     "current_file_id" => resp.current_file_id,
@@ -2297,9 +2311,11 @@ async fn run_cmek_auto_rotate_loop(
                 continue;
             }
             Err(e) => {
+                let elapsed = start_start.elapsed();
                 warn!(
                     "[CMEK] auto rotate: failed to request rollout job start on owner";
                     "keyspace_id" => keyspace_id,
+                    "elapsed_ms" => elapsed.as_millis() as u64,
                     "err" => %e,
                 );
             }
@@ -2338,21 +2354,26 @@ async fn run_cmek_auto_rotate_loop(
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
             local_store_id.to_string(),
         );
+        let takeover_start = Instant::now();
         if let Err(e) = pd_client.patch_keyspace_config(keyspace_id, config).await {
+            let elapsed = takeover_start.elapsed();
             warn!(
                 "[CMEK] auto rotate: failed to patch keyspace owner_store_id in PD";
                 "keyspace_id" => keyspace_id,
                 "local_store_id" => local_store_id,
+                "elapsed_ms" => elapsed.as_millis() as u64,
                 "err" => ?e,
             );
             continue;
         }
 
+        let elapsed = takeover_start.elapsed();
         info!(
             "[CMEK] auto rotate: took over rollout ownership in PD";
             "keyspace_id" => keyspace_id,
             "old_owner_store_id" => owner_store_id,
             "new_owner_store_id" => local_store_id,
+            "elapsed_ms" => elapsed.as_millis() as u64,
         );
 
         // Restart the loop to reload PD state and start the job via the

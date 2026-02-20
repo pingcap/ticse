@@ -5,7 +5,7 @@ use std::{
     error::Error as StdError,
     fmt,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use api_version::ApiV2;
@@ -639,27 +639,35 @@ impl EncryptionConfChangeManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
+            let job_start = Instant::now();
             let outcome = mgr
                 .run_rollout_job(keyspace_id, meta_state, cancel_rx)
                 .await;
+            let elapsed = job_start.elapsed();
 
             match &outcome {
                 Ok(summary) => {
                     info!(
-                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}",
-                        keyspace_id, summary.regions_success, summary.regions_failed
+                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+                        keyspace_id,
+                        summary.regions_success,
+                        summary.regions_failed,
+                        elapsed.as_millis() as u64
                     );
                 }
                 Err(EncryptionConfChangeError::Canceled) => {
                     info!(
-                        "[CMEK] encryption conf-change job canceled: keyspace_id={}",
-                        keyspace_id
+                        "[CMEK] encryption conf-change job canceled: keyspace_id={}, elapsed_ms={}",
+                        keyspace_id,
+                        elapsed.as_millis() as u64
                     );
                 }
                 Err(e) => {
                     error!(
-                        "[CMEK] encryption conf-change job failed: keyspace_id={}, err={}",
-                        keyspace_id, e
+                        "[CMEK] encryption conf-change job failed: keyspace_id={}, elapsed_ms={}, err={}",
+                        keyspace_id,
+                        elapsed.as_millis() as u64,
+                        e
                     );
                 }
             }
@@ -1222,6 +1230,7 @@ impl EncryptionConfChangeManager {
         let current_file_id = meta_state.current_file_id;
         let next_file_id = meta_state.next_file_id;
 
+        let prefetch_start = Instant::now();
         self.prefetch_encryption_meta_on_all_stores(
             pd_client.as_ref(),
             security_mgr.as_ref(),
@@ -1231,15 +1240,24 @@ impl EncryptionConfChangeManager {
             &cancel_rx,
         )
         .await?;
+        info!(
+            "[CMEK] encryption conf-change job prefetch finished: keyspace_id={}, file_id={}, elapsed_ms={}",
+            keyspace_id,
+            next_file_id,
+            prefetch_start.elapsed().as_millis() as u64
+        );
 
         let mut summary = RolloutJobSummary::default();
         let mut first_failure: Option<(u64, String)> = None;
         let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
+        let sync_start = Instant::now();
+        let mut regions_total: u64 = 0;
 
         while let Some(region_info) = scanner
             .next_region(pd_client.as_ref())
             .map_err(|e| EncryptionConfChangeError::failed(e.to_string()))?
         {
+            regions_total += 1;
             if *cancel_rx.borrow() {
                 return Err(EncryptionConfChangeError::Canceled);
             }
@@ -1282,6 +1300,16 @@ impl EncryptionConfChangeManager {
                 }
             }
         }
+        info!(
+            "[CMEK] encryption conf-change job sync finished: keyspace_id={}, current_file_id={}, next_file_id={}, regions_total={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+            keyspace_id,
+            current_file_id,
+            next_file_id,
+            regions_total,
+            summary.regions_success,
+            summary.regions_failed,
+            sync_start.elapsed().as_millis() as u64
+        );
 
         if *cancel_rx.borrow() {
             return Err(EncryptionConfChangeError::Canceled);
@@ -1310,6 +1338,7 @@ impl EncryptionConfChangeManager {
             )));
         }
 
+        let finalize_start = Instant::now();
         let mut config = HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
@@ -1336,6 +1365,11 @@ impl EncryptionConfChangeManager {
                 next_file_id, final_state.current_file_id, final_state.next_file_id
             )));
         }
+        info!(
+            "[CMEK] encryption conf-change job finalize finished: keyspace_id={}, elapsed_ms={}",
+            keyspace_id,
+            finalize_start.elapsed().as_millis() as u64
+        );
 
         Ok(summary)
     }
