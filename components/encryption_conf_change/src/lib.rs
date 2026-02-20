@@ -319,8 +319,6 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
 const KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION: &str = "encryption_data_key_rotation";
-// Backward compatibility for older config key name.
-const KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD: &str = "cmek_data_key_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
 #[derive(Clone, Debug)]
@@ -547,16 +545,10 @@ impl EncryptionConfChangeManager {
             .get(KEYSPACE_CONFIG_ENCRYPTION)
             .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
 
-        let encryption_data_key_rotation = match parse_keyspace_config_duration(
+        let encryption_data_key_rotation = parse_keyspace_config_duration(
             config,
             KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION,
-        )? {
-            Some(d) => Some(d),
-            None => parse_keyspace_config_duration(
-                config,
-                KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD,
-            )?,
-        };
+        )?;
 
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
