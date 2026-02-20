@@ -546,8 +546,6 @@ impl SnapAccessCore {
             skip_blob: false,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
