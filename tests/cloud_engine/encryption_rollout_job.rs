@@ -172,7 +172,11 @@ fn test_start_rollout_job_end_to_end() {
                 .get("encryption_meta_next_file_id")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            current == next_file_id && next == 0
+            let owner = cfg
+                .get("encryption_meta_job_owner_store_id")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            current == next_file_id && next == 0 && owner == 0
         },
         30,
     );

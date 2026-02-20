@@ -1350,6 +1350,10 @@ impl EncryptionConfChangeManager {
             KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
             "0".to_owned(),
         );
+        config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+            "0".to_owned(),
+        );
 
         pd_client
             .patch_keyspace_config(keyspace_id, config)
