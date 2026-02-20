@@ -316,10 +316,6 @@ const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 // Note: `cmek_data_key_rotation_period` is per-keyspace and can be set as low as seconds.
 // The check interval must be reasonably small if you want frequent rotations in local tests.
 const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-// For "gap" keyspace IDs (e.g. region start_key boundary prefixes that don't
-// correspond to a real keyspace), avoid spamming warnings and reduce PD load by
-// retrying at a slower rate.
-const CMEK_AUTO_ROTATE_MISSING_KEYSPACE_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
 
@@ -948,7 +944,26 @@ impl PdRunner {
     }
 
     fn is_keyspace_anchor_region(region: &Region, keyspace_id: u32) -> bool {
-        raw_start_key(region) == ApiV2::get_keyspace_prefix_by_id(keyspace_id)
+        // The "anchor region" is the first region whose start key is the keyspace prefix.
+        // However, PD/TiKV may create regions to cover "gap" ranges between real keyspaces.
+        // Those regions also start with a keyspace boundary prefix (e.g. prefix(3)), but
+        // their end key jumps to the next *existing* keyspace prefix (e.g. prefix(101)).
+        //
+        // Such gap regions should not drive CMEK auto-rotation tasks.
+        if raw_start_key(region) != ApiV2::get_keyspace_prefix_by_id(keyspace_id) {
+            return false;
+        }
+
+        let raw_end = raw_end_key(region);
+        match ApiV2::get_u32_keyspace_id_by_key(&raw_end) {
+            // Unbounded end (e.g. initial/system range). Keep the old behavior.
+            None => true,
+            // A region is allowed to end within the same keyspace (after split), or at the
+            // next keyspace boundary.
+            Some(end_keyspace_id) => {
+                end_keyspace_id == keyspace_id || end_keyspace_id == keyspace_id + 1
+            }
+        }
     }
 
     fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
@@ -2163,8 +2178,6 @@ async fn run_cmek_auto_rotate_loop(
 ) {
     let mut cancel_rx = cancel_rx;
     let mut delay = Duration::from_secs(0);
-    let not_found_prefix = format!("keyspace {} not found", keyspace_id);
-
     loop {
         if *cancel_rx.borrow() {
             return;
@@ -2187,14 +2200,15 @@ async fn run_cmek_auto_rotate_loop(
             Ok(status) => status,
             Err(e) => {
                 if let EncryptionConfChangeError::Failed(msg) = &e {
-                    if msg.starts_with(&not_found_prefix) {
+                    // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
+                    // boundaries). In that case there's no point in keeping this task running.
+                    if msg.starts_with(&format!("keyspace {} not found", keyspace_id)) {
                         debug!(
                             "[CMEK] auto rotate: keyspace does not exist; skip";
                             "keyspace_id" => keyspace_id,
                             "err" => %e,
                         );
-                        delay = CMEK_AUTO_ROTATE_MISSING_KEYSPACE_RETRY_INTERVAL;
-                        continue;
+                        return;
                     }
                 }
 
