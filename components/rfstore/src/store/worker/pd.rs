@@ -20,7 +20,8 @@ use cloud_encryption::{KeyspaceEncryptionConfig, MasterKeyConfig};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use encryption_conf_change::{
-    EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
+    EncryptionConfChangeError, EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest,
+    OwnerCheckMode,
 };
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
@@ -310,7 +311,15 @@ const STATS_CHANNEL_CAPACITY_LIMIT: usize = 128;
 const DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+// How often a store checks PD keyspace config for CMEK auto-rotation work.
+//
+// Note: `cmek_data_key_rotation_period` is per-keyspace and can be set as low as seconds.
+// The check interval must be reasonably small if you want frequent rotations in local tests.
+const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+// For "gap" keyspace IDs (e.g. region start_key boundary prefixes that don't
+// correspond to a real keyspace), avoid spamming warnings and reduce PD load by
+// retrying at a slower rate.
+const CMEK_AUTO_ROTATE_MISSING_KEYSPACE_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
 
@@ -2154,6 +2163,7 @@ async fn run_cmek_auto_rotate_loop(
 ) {
     let mut cancel_rx = cancel_rx;
     let mut delay = Duration::from_secs(0);
+    let not_found_prefix = format!("keyspace {} not found", keyspace_id);
 
     loop {
         if *cancel_rx.borrow() {
@@ -2176,6 +2186,18 @@ async fn run_cmek_auto_rotate_loop(
         let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
             Ok(status) => status,
             Err(e) => {
+                if let EncryptionConfChangeError::Failed(msg) = &e {
+                    if msg.starts_with(&not_found_prefix) {
+                        debug!(
+                            "[CMEK] auto rotate: keyspace does not exist; skip";
+                            "keyspace_id" => keyspace_id,
+                            "err" => %e,
+                        );
+                        delay = CMEK_AUTO_ROTATE_MISSING_KEYSPACE_RETRY_INTERVAL;
+                        continue;
+                    }
+                }
+
                 warn!(
                     "[CMEK] auto rotate: failed to load keyspace status from PD";
                     "keyspace_id" => keyspace_id,
