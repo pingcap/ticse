@@ -423,6 +423,10 @@ pub enum EncryptionConfChangeError {
         expected_owner_store_id: u64,
         pd_owner_store_id: u64,
     },
+    KeyspaceNotFound {
+        keyspace_id: u32,
+        got_keyspace_id: Option<u32>,
+    },
     Failed(String),
 }
 
@@ -438,6 +442,17 @@ impl fmt::Display for EncryptionConfChangeError {
                 "wrong owner: expected store_id {}, PD has store_id {}",
                 expected_owner_store_id, pd_owner_store_id
             ),
+            EncryptionConfChangeError::KeyspaceNotFound {
+                keyspace_id,
+                got_keyspace_id,
+            } => match got_keyspace_id {
+                Some(got) => write!(
+                    f,
+                    "keyspace {} not found (got {} from PD)",
+                    keyspace_id, got
+                ),
+                None => write!(f, "keyspace {} not found", keyspace_id),
+            },
             EncryptionConfChangeError::Failed(msg) => write!(f, "{}", msg),
         }
     }
@@ -545,10 +560,8 @@ impl EncryptionConfChangeManager {
             .get(KEYSPACE_CONFIG_ENCRYPTION)
             .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
 
-        let encryption_data_key_rotation = parse_keyspace_config_duration(
-            config,
-            KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION,
-        )?;
+        let encryption_data_key_rotation =
+            parse_keyspace_config_duration(config, KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION)?;
 
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
@@ -1184,15 +1197,17 @@ impl EncryptionConfChangeManager {
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("get_all_keyspaces failed: {}", e))
             })?;
-        let meta = metas.pop().ok_or_else(|| {
-            EncryptionConfChangeError::failed(format!("keyspace {} not found", keyspace_id))
-        })?;
-        if meta.get_id() != keyspace_id {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "keyspace {} not found (got {} from PD)",
+        let meta = metas
+            .pop()
+            .ok_or_else(|| EncryptionConfChangeError::KeyspaceNotFound {
                 keyspace_id,
-                meta.get_id()
-            )));
+                got_keyspace_id: None,
+            })?;
+        if meta.get_id() != keyspace_id {
+            return Err(EncryptionConfChangeError::KeyspaceNotFound {
+                keyspace_id,
+                got_keyspace_id: Some(meta.get_id()),
+            });
         }
         Ok(meta)
     }
@@ -1412,7 +1427,10 @@ impl EncryptionConfChangeManager {
             }
 
             let uri = build_uri(security_mgr, store_status_addr, "/encryption/prefetch-kms")?;
-            let req_body = EncryptionMetaPrefetchRequest { keyspace_id, file_id };
+            let req_body = EncryptionMetaPrefetchRequest {
+                keyspace_id,
+                file_id,
+            };
             let body_bytes = serde_json::to_vec(&req_body).map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
                     "failed to serialize prefetch request: {}",
@@ -1444,8 +1462,8 @@ impl EncryptionConfChangeManager {
                 )));
             }
 
-            let prefetch_resp: EncryptionMetaPrefetchResponse =
-                serde_json::from_slice(&body).map_err(|e| {
+            let prefetch_resp: EncryptionMetaPrefetchResponse = serde_json::from_slice(&body)
+                .map_err(|e| {
                     EncryptionConfChangeError::failed(format!(
                         "failed to parse prefetch response: {}, body={}",
                         e,

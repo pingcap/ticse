@@ -2214,17 +2214,15 @@ async fn run_cmek_auto_rotate_loop(
         let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
             Ok(status) => status,
             Err(e) => {
-                if let EncryptionConfChangeError::Failed(msg) = &e {
-                    // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
-                    // boundaries). In that case there's no point in keeping this task running.
-                    if msg.starts_with(&format!("keyspace {} not found", keyspace_id)) {
-                        debug!(
-                            "[CMEK] auto rotate: keyspace does not exist; skip";
-                            "keyspace_id" => keyspace_id,
-                            "err" => %e,
-                        );
-                        return;
-                    }
+                // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
+                // boundaries). In that case there's no point in keeping this task running.
+                if matches!(e, EncryptionConfChangeError::KeyspaceNotFound { .. }) {
+                    debug!(
+                        "[CMEK] auto rotate: keyspace does not exist; skip";
+                        "keyspace_id" => keyspace_id,
+                        "err" => %e,
+                    );
+                    return;
                 }
 
                 warn!(
