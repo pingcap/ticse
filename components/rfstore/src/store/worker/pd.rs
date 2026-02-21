@@ -317,6 +317,11 @@ const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 // seconds. The check interval must be reasonably small if you want frequent
 // rotations in local tests.
 const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+// Test-only: how long to wait after a keyspace becomes active (read/write
+// traffic observed on any leader region) before enabling CMEK with
+// `vendor=test`.
+const CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY: Duration = Duration::from_secs(5 * 60);
+const CMEK_TEST_ENABLE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
 const KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION: &str = "encryption_data_key_rotation";
@@ -799,6 +804,10 @@ struct CmekAutoRotateTask {
     join_handle: tokio::task::JoinHandle<()>,
 }
 
+struct CmekTestEnableTask {
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct PdRunner {
     store_id: u64,
     cluster_id: u64,
@@ -806,6 +815,7 @@ pub struct PdRunner {
     encryption_conf_change_mgr: EncryptionConfChangeManager,
     cmek_test_encryption_data_key_rotation: u64,
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
+    cmek_test_enable_tasks: HashMap<u32, CmekTestEnableTask>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
     region_map: RegionMap,
@@ -919,6 +929,7 @@ impl PdRunner {
             encryption_conf_change_mgr,
             cmek_test_encryption_data_key_rotation: cfg.cmek_test_encryption_data_key_rotation,
             cmek_auto_rotate_tasks: HashMap::default(),
+            cmek_test_enable_tasks: HashMap::default(),
             router,
             store_heartbeat_interval,
             is_hb_receiver_scheduled: false,
@@ -1012,6 +1023,39 @@ impl PdRunner {
             "[CMEK] started auto rotation task";
             "keyspace_id" => keyspace_id,
             "store_id" => store_id,
+        );
+    }
+
+    fn ensure_cmek_test_enable_task(&mut self, keyspace_id: u32) {
+        let rotation_secs = self.cmek_test_encryption_data_key_rotation;
+        if rotation_secs == 0 {
+            return;
+        }
+        if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
+            return;
+        }
+        if let Some(task) = self.cmek_test_enable_tasks.get(&keyspace_id) {
+            if !task.join_handle.is_finished() {
+                return;
+            }
+        }
+        self.cmek_test_enable_tasks.remove(&keyspace_id);
+
+        let mgr = self.encryption_conf_change_mgr.clone();
+        let pd_client = self.pd_client.clone();
+        let join_handle = self.kv.fs.get_runtime().spawn(async move {
+            run_cmek_test_enable_after_traffic(mgr, pd_client, keyspace_id, rotation_secs).await;
+        });
+
+        self.cmek_test_enable_tasks
+            .insert(keyspace_id, CmekTestEnableTask { join_handle });
+
+        info!(
+            "[CMEK] test enable: scheduled after traffic";
+            "keyspace_id" => keyspace_id,
+            "store_id" => self.store_id,
+            "delay_secs" => CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY.as_secs(),
+            "rotation_secs" => rotation_secs,
         );
     }
 
@@ -1234,12 +1278,25 @@ impl PdRunner {
         // CMEK auto rotation is driven by the leader of the keyspace's anchor region.
         // `handle_role_changed` is the primary trigger, while this is a cheap fallback
         // to re-arm the task in case the role-change event is dropped.
-        if let Some(keyspace_id) = rfengine::get_region_keyspace_id_u32(&region) {
+        let keyspace_id = rfengine::get_region_keyspace_id_u32(&region);
+        if let Some(keyspace_id) = keyspace_id {
             if keyspace_id != 0
                 && keyspace_id != NULL_KEYSPACE_ID
                 && Self::is_keyspace_anchor_region(&region, keyspace_id)
             {
                 self.ensure_cmek_auto_rotate_task(keyspace_id);
+            }
+        }
+
+        // Test-only: enable CMEK only after the keyspace becomes active.
+        if self.cmek_test_encryption_data_key_rotation != 0
+            && (region_stat.read_keys != 0
+                || region_stat.written_keys != 0
+                || region_stat.read_bytes != 0
+                || region_stat.written_bytes != 0)
+        {
+            if let Some(keyspace_id) = keyspace_id {
+                self.ensure_cmek_test_enable_task(keyspace_id);
             }
         }
 
@@ -2244,7 +2301,12 @@ async fn run_cmek_auto_rotate_loop(
             test_rotation_secs = 0;
         }
 
-        if test_rotation_secs != 0 {
+        let encryption_enabled = status
+            .encryption_config
+            .as_ref()
+            .map_or(false, |c| c.enabled);
+
+        if test_rotation_secs != 0 && encryption_enabled {
             let current_secs = status
                 .encryption_data_key_rotation
                 .map(|d| d.as_secs())
@@ -2283,57 +2345,6 @@ async fn run_cmek_auto_rotate_loop(
         // 1) Make sure there's a pending encryption meta change (either pre-existing or
         //    by generating a new meta for rotation).
         let mut pending = status.meta_state.next_file_id != 0;
-
-        let encryption_enabled = status
-            .encryption_config
-            .as_ref()
-            .map_or(false, |c| c.enabled);
-
-        // Test-only: if requested, enable CMEK on unencrypted keyspaces using the
-        // "test" vendor so local test environments don't need real cloud credentials.
-        if test_rotation_secs != 0 && !encryption_enabled && !pending {
-            let mode = EncryptionMetaGenMode::EnableCmek {
-                cmek_id: format!("test-cmek-{}", keyspace_id),
-                vendor: "test".to_owned(),
-                region: None,
-                endpoint: None,
-            };
-            let enable_start = Instant::now();
-            match mgr
-                .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
-                .await
-            {
-                Ok(gen) => {
-                    let elapsed = enable_start.elapsed();
-                    if gen.pd_updated {
-                        info!(
-                            "[CMEK] auto rotate: enabled test CMEK";
-                            "keyspace_id" => keyspace_id,
-                            "elapsed_ms" => elapsed.as_millis() as u64,
-                            "current_file_id" => gen.pd_after.current_file_id,
-                            "next_file_id" => gen.pd_after.next_file_id,
-                            "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
-                        );
-                        delay = Duration::from_secs(0);
-                        continue;
-                    }
-                    debug!(
-                        "[CMEK] auto rotate: enable CMEK skipped";
-                        "keyspace_id" => keyspace_id,
-                        "elapsed_ms" => elapsed.as_millis() as u64,
-                    );
-                }
-                Err(e) => {
-                    let elapsed = enable_start.elapsed();
-                    warn!(
-                        "[CMEK] auto rotate: failed to enable test CMEK";
-                        "keyspace_id" => keyspace_id,
-                        "elapsed_ms" => elapsed.as_millis() as u64,
-                        "err" => %e,
-                    );
-                }
-            }
-        }
 
         if !pending {
             // `encryption_data_key_rotation` is configured per keyspace via PD keyspace
@@ -2487,6 +2498,147 @@ async fn run_cmek_auto_rotate_loop(
         // regular owner path.
         delay = Duration::from_secs(0);
         continue;
+    }
+}
+
+async fn run_cmek_test_enable_after_traffic(
+    mgr: EncryptionConfChangeManager,
+    pd_client: Arc<dyn PdClient>,
+    keyspace_id: u32,
+    test_rotation_secs: u64,
+) {
+    tokio::time::sleep(CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY).await;
+
+    loop {
+        let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+            Ok(status) => status,
+            Err(e) => {
+                // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
+                // boundaries).
+                if matches!(e, EncryptionConfChangeError::KeyspaceNotFound { .. }) {
+                    return;
+                }
+                warn!(
+                    "[CMEK] test enable: failed to load keyspace status from PD";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                tokio::time::sleep(CMEK_TEST_ENABLE_RETRY_INTERVAL).await;
+                continue;
+            }
+        };
+
+        if status.keyspace_name == "SYSTEM" {
+            return;
+        }
+
+        if test_rotation_secs != 0 {
+            let current_secs = status
+                .encryption_data_key_rotation
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if current_secs != test_rotation_secs {
+                let mut config = std::collections::HashMap::new();
+                config.insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION.to_owned(),
+                    Some(test_rotation_secs.to_string()),
+                );
+                let patch_start = Instant::now();
+                match pd_client.patch_keyspace_config(keyspace_id, config).await {
+                    Ok(()) => info!(
+                        "[CMEK] test enable: patched PD rotation config";
+                        "keyspace_id" => keyspace_id,
+                        "rotation_secs" => test_rotation_secs,
+                        "elapsed_ms" => patch_start.elapsed().as_millis() as u64,
+                    ),
+                    Err(e) => warn!(
+                        "[CMEK] test enable: failed to patch PD rotation config";
+                        "keyspace_id" => keyspace_id,
+                        "rotation_secs" => test_rotation_secs,
+                        "elapsed_ms" => patch_start.elapsed().as_millis() as u64,
+                        "err" => ?e,
+                    ),
+                }
+            }
+        }
+
+        let encryption_enabled = status
+            .encryption_config
+            .as_ref()
+            .map_or(false, |c| c.enabled);
+        if encryption_enabled {
+            return;
+        }
+
+        if status.meta_state.current_file_id != 0 || status.meta_state.next_file_id != 0 {
+            return;
+        }
+
+        let mode = EncryptionMetaGenMode::EnableCmek {
+            cmek_id: format!("test-cmek-{}", keyspace_id),
+            vendor: "test".to_owned(),
+            region: None,
+            endpoint: None,
+        };
+        let enable_start = Instant::now();
+        match mgr
+            .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+            .await
+        {
+            Ok(gen) => {
+                if gen.pd_updated {
+                    info!(
+                        "[CMEK] test enable: enabled test CMEK";
+                        "keyspace_id" => keyspace_id,
+                        "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
+                        "current_file_id" => gen.pd_after.current_file_id,
+                        "next_file_id" => gen.pd_after.next_file_id,
+                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                    );
+                }
+
+                let rollout_start = Instant::now();
+                match mgr.start_rollout_job_on_owner(keyspace_id).await {
+                    Ok(resp) => info!(
+                        "[CMEK] test enable: requested rollout job start on owner";
+                        "keyspace_id" => keyspace_id,
+                        "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
+                        "started" => resp.started,
+                        "running" => resp.running,
+                        "current_file_id" => resp.current_file_id,
+                        "next_file_id" => resp.next_file_id,
+                        "note" => resp.note.clone().unwrap_or_default(),
+                    ),
+                    Err(e) => warn!(
+                        "[CMEK] test enable: failed to request rollout job start on owner";
+                        "keyspace_id" => keyspace_id,
+                        "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
+                        "err" => %e,
+                    ),
+                }
+                return;
+            }
+            Err(e) => warn!(
+                "[CMEK] test enable: failed to enable test CMEK";
+                "keyspace_id" => keyspace_id,
+                "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
+                "err" => %e,
+            ),
+        }
+
+        // Retry on transient errors. If the enable attempt raced with another
+        // store, we should observe PD state changes here and stop retrying.
+        if let Ok(status) = mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+            let encryption_enabled = status
+                .encryption_config
+                .as_ref()
+                .map_or(false, |c| c.enabled);
+            if encryption_enabled || status.meta_state.next_file_id != 0 {
+                return;
+            }
+        }
+
+        tokio::time::sleep(CMEK_TEST_ENABLE_RETRY_INTERVAL).await;
     }
 }
 

@@ -321,10 +321,10 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
-    /// Test-only: when set to non-zero, the leader of each keyspace's anchor
-    /// region will:
-    /// - ensure PD keyspace config `encryption_data_key_rotation` is set to
-    ///   this value (seconds); and
+    /// Test-only: when set to non-zero, TiKV will wait until a keyspace sees
+    /// read/write traffic, then (after 5 minutes) automatically:
+    /// - patch PD keyspace config `encryption_data_key_rotation` to this value
+    ///   (seconds); and
     /// - if the keyspace is not encrypted, enable CMEK using `vendor=test`.
     ///
     /// Set to `0` to disable this behavior.
