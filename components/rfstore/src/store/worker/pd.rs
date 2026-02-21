@@ -313,11 +313,13 @@ const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 // How often a store checks PD keyspace config for CMEK auto-rotation work.
 //
-// Note: `encryption_data_key_rotation` is per-keyspace and can be set as low as seconds.
-// The check interval must be reasonably small if you want frequent rotations in local tests.
+// Note: `encryption_data_key_rotation` is per-keyspace and can be set as low as
+// seconds. The check interval must be reasonably small if you want frequent
+// rotations in local tests.
 const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
+const KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION: &str = "encryption_data_key_rotation";
 
 fn default_collect_tick_interval() -> Duration {
     fail_point!("mock_collect_tick_interval", |_| {
@@ -802,6 +804,7 @@ pub struct PdRunner {
     cluster_id: u64,
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
+    cmek_test_encryption_data_key_rotation: u64,
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
@@ -914,6 +917,7 @@ impl PdRunner {
             cluster_id,
             pd_client,
             encryption_conf_change_mgr,
+            cmek_test_encryption_data_key_rotation: cfg.cmek_test_encryption_data_key_rotation,
             cmek_auto_rotate_tasks: HashMap::default(),
             router,
             store_heartbeat_interval,
@@ -944,10 +948,11 @@ impl PdRunner {
     }
 
     fn is_keyspace_anchor_region(region: &Region, keyspace_id: u32) -> bool {
-        // The "anchor region" is the first region whose start key is the keyspace prefix.
-        // However, PD/TiKV may create regions to cover "gap" ranges between real keyspaces.
-        // Those regions also start with a keyspace boundary prefix (e.g. prefix(3)), but
-        // their end key jumps to the next *existing* keyspace prefix (e.g. prefix(101)).
+        // The "anchor region" is the first region whose start key is the keyspace
+        // prefix. However, PD/TiKV may create regions to cover "gap" ranges
+        // between real keyspaces. Those regions also start with a keyspace
+        // boundary prefix (e.g. prefix(3)), but their end key jumps to the next
+        // *existing* keyspace prefix (e.g. prefix(101)).
         //
         // Such gap regions should not drive CMEK auto-rotation tasks.
         if raw_start_key(region) != ApiV2::get_keyspace_prefix_by_id(keyspace_id) {
@@ -981,9 +986,18 @@ impl PdRunner {
         let mgr = self.encryption_conf_change_mgr.clone();
         let pd_client = self.pd_client.clone();
         let store_id = self.store_id;
+        let cmek_test_encryption_data_key_rotation = self.cmek_test_encryption_data_key_rotation;
 
         let join_handle = self.kv.fs.get_runtime().spawn(async move {
-            run_cmek_auto_rotate_loop(mgr, pd_client, keyspace_id, store_id, cancel_rx).await;
+            run_cmek_auto_rotate_loop(
+                mgr,
+                pd_client,
+                keyspace_id,
+                store_id,
+                cmek_test_encryption_data_key_rotation,
+                cancel_rx,
+            )
+            .await;
         });
 
         self.cmek_auto_rotate_tasks.insert(
@@ -2174,6 +2188,7 @@ async fn run_cmek_auto_rotate_loop(
     pd_client: Arc<dyn PdClient>,
     keyspace_id: u32,
     local_store_id: u64,
+    cmek_test_encryption_data_key_rotation: u64,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let mut cancel_rx = cancel_rx;
@@ -2225,9 +2240,102 @@ async fn run_cmek_auto_rotate_loop(
             return;
         }
 
+        let mut test_rotation_secs = cmek_test_encryption_data_key_rotation;
+        if test_rotation_secs != 0 && status.keyspace_name == "SYSTEM" {
+            // Don't auto-enable CMEK on the SYSTEM keyspace for tests.
+            test_rotation_secs = 0;
+        }
+
+        if test_rotation_secs != 0 {
+            let current_secs = status
+                .encryption_data_key_rotation
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if current_secs != test_rotation_secs {
+                let mut config = std::collections::HashMap::new();
+                config.insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION.to_owned(),
+                    Some(test_rotation_secs.to_string()),
+                );
+                let patch_start = Instant::now();
+                match pd_client.patch_keyspace_config(keyspace_id, config).await {
+                    Ok(()) => {
+                        let elapsed = patch_start.elapsed();
+                        info!(
+                            "[CMEK] auto rotate: patched PD rotation config";
+                            "keyspace_id" => keyspace_id,
+                            "rotation_secs" => test_rotation_secs,
+                            "elapsed_ms" => elapsed.as_millis() as u64,
+                        );
+                    }
+                    Err(e) => {
+                        let elapsed = patch_start.elapsed();
+                        warn!(
+                            "[CMEK] auto rotate: failed to patch PD rotation config";
+                            "keyspace_id" => keyspace_id,
+                            "rotation_secs" => test_rotation_secs,
+                            "elapsed_ms" => elapsed.as_millis() as u64,
+                            "err" => ?e,
+                        );
+                    }
+                }
+            }
+        }
+
         // 1) Make sure there's a pending encryption meta change (either pre-existing or
         //    by generating a new meta for rotation).
         let mut pending = status.meta_state.next_file_id != 0;
+
+        let encryption_enabled = status
+            .encryption_config
+            .as_ref()
+            .map_or(false, |c| c.enabled);
+
+        // Test-only: if requested, enable CMEK on unencrypted keyspaces using the
+        // "test" vendor so local test environments don't need real cloud credentials.
+        if test_rotation_secs != 0 && !encryption_enabled && !pending {
+            let mode = EncryptionMetaGenMode::EnableCmek {
+                cmek_id: format!("test-cmek-{}", keyspace_id),
+                vendor: "test".to_owned(),
+                region: None,
+                endpoint: None,
+            };
+            let enable_start = Instant::now();
+            match mgr
+                .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+                .await
+            {
+                Ok(gen) => {
+                    let elapsed = enable_start.elapsed();
+                    if gen.pd_updated {
+                        info!(
+                            "[CMEK] auto rotate: enabled test CMEK";
+                            "keyspace_id" => keyspace_id,
+                            "elapsed_ms" => elapsed.as_millis() as u64,
+                            "current_file_id" => gen.pd_after.current_file_id,
+                            "next_file_id" => gen.pd_after.next_file_id,
+                            "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                        );
+                        delay = Duration::from_secs(0);
+                        continue;
+                    }
+                    debug!(
+                        "[CMEK] auto rotate: enable CMEK skipped";
+                        "keyspace_id" => keyspace_id,
+                        "elapsed_ms" => elapsed.as_millis() as u64,
+                    );
+                }
+                Err(e) => {
+                    let elapsed = enable_start.elapsed();
+                    warn!(
+                        "[CMEK] auto rotate: failed to enable test CMEK";
+                        "keyspace_id" => keyspace_id,
+                        "elapsed_ms" => elapsed.as_millis() as u64,
+                        "err" => %e,
+                    );
+                }
+            }
+        }
 
         if !pending {
             // `encryption_data_key_rotation` is configured per keyspace via PD keyspace
@@ -2236,12 +2344,13 @@ async fn run_cmek_auto_rotate_loop(
                 .encryption_data_key_rotation
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-
-            let encryption_enabled = status
-                .encryption_config
-                .as_ref()
-                .map_or(false, |c| c.enabled);
             let has_current_meta = status.meta_state.current_file_id != 0;
+
+            let max_data_key_age = if test_rotation_secs != 0 {
+                test_rotation_secs
+            } else {
+                max_data_key_age
+            };
 
             if encryption_enabled && has_current_meta && max_data_key_age != 0 {
                 let mode = EncryptionMetaGenMode::RotateDataKey {

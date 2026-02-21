@@ -321,6 +321,16 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
+    /// Test-only: when set to non-zero, the leader of each keyspace's anchor
+    /// region will:
+    /// - ensure PD keyspace config `encryption_data_key_rotation` is set to
+    ///   this value (seconds); and
+    /// - if the keyspace is not encrypted, enable CMEK using `vendor=test`.
+    ///
+    /// Set to `0` to disable this behavior.
+    #[online_config(skip)]
+    pub cmek_test_encryption_data_key_rotation: u64,
+
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -569,6 +579,7 @@ impl Default for Config {
             split_region_check_tick_interval: ReadableDuration::secs(3),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
+            cmek_test_encryption_data_key_rotation: 0,
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
@@ -1009,6 +1020,7 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        cmek-test-encryption-data-key-rotation = 900
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1020,6 +1032,7 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.cmek_test_encryption_data_key_rotation, 900);
     }
 
     #[test]
