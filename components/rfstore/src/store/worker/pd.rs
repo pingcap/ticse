@@ -2352,7 +2352,7 @@ async fn run_cmek_auto_rotate_loop(
         let mut config = std::collections::HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
-            local_store_id.to_string(),
+            Some(local_store_id.to_string()),
         );
         let takeover_start = Instant::now();
         if let Err(e) = pd_client.patch_keyspace_config(keyspace_id, config).await {

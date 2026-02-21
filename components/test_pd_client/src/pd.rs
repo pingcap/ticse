@@ -2352,19 +2352,40 @@ impl PdClient for TestPdClient {
     fn patch_keyspace_config(
         &self,
         keyspace_id: u32,
-        config: std::collections::HashMap<String, String>,
+        config: std::collections::HashMap<String, Option<String>>,
     ) -> PdFuture<()> {
-        let encryption_cfg = config
-            .get("encryption")
+        let encryption_patch = config.get("encryption").cloned();
+        let encryption_cfg = encryption_patch
+            .as_ref()
+            .and_then(|v| v.as_deref())
             .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
 
         {
             let mut guard = self.keyspace_configs.write().unwrap();
-            guard.entry(keyspace_id).or_default().extend(config);
+            let cfg = guard.entry(keyspace_id).or_default();
+            for (k, v) in config {
+                match v {
+                    Some(v) => {
+                        cfg.insert(k, v);
+                    }
+                    None => {
+                        cfg.remove(&k);
+                    }
+                }
+            }
         }
 
-        if let Some(cfg) = encryption_cfg {
-            let _ = self.set_keyspace_encryption(keyspace_id, cfg);
+        match encryption_patch {
+            Some(Some(_)) => {
+                if let Some(cfg) = encryption_cfg {
+                    let _ = self.set_keyspace_encryption(keyspace_id, cfg);
+                }
+            }
+            Some(None) => {
+                let mut guard = self.keyspace_encryption.write().unwrap();
+                guard.remove(&keyspace_id);
+            }
+            None => {}
         }
 
         Box::pin(ok(()))

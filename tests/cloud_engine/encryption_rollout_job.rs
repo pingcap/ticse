@@ -123,15 +123,15 @@ fn test_start_rollout_job_end_to_end() {
     let mut pd_config = std::collections::HashMap::new();
     pd_config.insert(
         "encryption_meta_current_file_id".to_owned(),
-        current_file_id.to_string(),
+        Some(current_file_id.to_string()),
     );
     pd_config.insert(
         "encryption_meta_next_file_id".to_owned(),
-        next_file_id.to_string(),
+        Some(next_file_id.to_string()),
     );
     pd_config.insert(
         "encryption_meta_job_owner_store_id".to_owned(),
-        cluster.get_store_id(node_id).to_string(),
+        Some(cluster.get_store_id(node_id).to_string()),
     );
     runtime
         .block_on(pd_client.patch_keyspace_config(keyspace_id, pd_config))
@@ -168,15 +168,9 @@ fn test_start_rollout_job_end_to_end() {
                 .get("encryption_meta_current_file_id")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            let next = cfg
-                .get("encryption_meta_next_file_id")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let owner = cfg
-                .get("encryption_meta_job_owner_store_id")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            current == next_file_id && next == 0 && owner == 0
+            let next_present = cfg.get("encryption_meta_next_file_id").is_some();
+            let owner_present = cfg.get("encryption_meta_job_owner_store_id").is_some();
+            current == next_file_id && !next_present && !owner_present
         },
         30,
     );

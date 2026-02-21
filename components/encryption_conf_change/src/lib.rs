@@ -1010,15 +1010,15 @@ impl EncryptionConfChangeManager {
         let mut config = HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
-            target_state.current_file_id.to_string(),
+            Some(target_state.current_file_id.to_string()),
         );
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
-            target_state.next_file_id.to_string(),
+            Some(target_state.next_file_id.to_string()),
         );
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
-            owner_store_id.to_string(),
+            Some(owner_store_id.to_string()),
         );
 
         if let EncryptionMetaGenMode::EnableCmek {
@@ -1042,7 +1042,7 @@ impl EncryptionConfChangeManager {
                     e
                 ))
             })?;
-            config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), encryption_json);
+            config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), Some(encryption_json));
         }
 
         let pd_client = self.inner.pd_client.clone();
@@ -1344,15 +1344,15 @@ impl EncryptionConfChangeManager {
         let mut config = HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
-            next_file_id.to_string(),
+            Some(next_file_id.to_string()),
         );
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
-            "0".to_owned(),
+            None,
         );
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
-            "0".to_owned(),
+            None,
         );
 
         pd_client

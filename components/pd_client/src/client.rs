@@ -1527,7 +1527,7 @@ impl PdClient for RpcClient {
     fn patch_keyspace_config(
         &self,
         keyspace_id: u32,
-        config: HashMap<String, String>,
+        config: HashMap<String, Option<String>>,
     ) -> PdFuture<()> {
         let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
             Ok(mut metas) => metas.pop(),
