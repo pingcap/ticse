@@ -322,7 +322,7 @@ pub struct Config {
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
     /// Test-only: when set to non-zero, TiKV will wait until a keyspace sees
-    /// read/write traffic, then (after 5 minutes) automatically:
+    /// read/write traffic, then (after 3 minutes) automatically:
     /// - patch PD keyspace config `encryption_data_key_rotation` to this value
     ///   (seconds); and
     /// - if the keyspace is not encrypted, enable CMEK using `vendor=test`.
@@ -579,7 +579,9 @@ impl Default for Config {
             split_region_check_tick_interval: ReadableDuration::secs(3),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
-            cmek_test_encryption_data_key_rotation: 0,
+            // Test-only: default to 5 minutes for internal platforms that want
+            // auto-enable+rotation without extra configuration.
+            cmek_test_encryption_data_key_rotation: 5 * 60,
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),

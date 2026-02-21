@@ -320,7 +320,7 @@ const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 // Test-only: how long to wait after a keyspace becomes active (read/write
 // traffic observed on any leader region) before enabling CMEK with
 // `vendor=test`.
-const CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY: Duration = Duration::from_secs(5 * 60);
+const CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY: Duration = Duration::from_secs(3 * 60);
 const CMEK_TEST_ENABLE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
