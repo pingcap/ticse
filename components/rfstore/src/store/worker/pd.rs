@@ -2248,8 +2248,16 @@ async fn run_cmek_auto_rotate_loop(
     cmek_test_encryption_data_key_rotation: u64,
     cancel_rx: watch::Receiver<bool>,
 ) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TestRotateStep {
+        RotateDataKey,
+        ChangeCmek,
+    }
+
     let mut cancel_rx = cancel_rx;
     let mut delay = Duration::from_secs(0);
+    let mut test_rotate_step = TestRotateStep::RotateDataKey;
+    let mut test_next_rotate_at = Instant::now();
     loop {
         if *cancel_rx.borrow() {
             return;
@@ -2347,21 +2355,140 @@ async fn run_cmek_auto_rotate_loop(
         let mut pending = status.meta_state.next_file_id != 0;
 
         if !pending {
-            // `encryption_data_key_rotation` is configured per keyspace via PD keyspace
-            // config. If it's missing or set to 0, auto rotation is disabled.
-            let max_data_key_age = status
-                .encryption_data_key_rotation
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
             let has_current_meta = status.meta_state.current_file_id != 0;
 
-            let max_data_key_age = if test_rotation_secs != 0 {
-                test_rotation_secs
-            } else {
-                max_data_key_age
-            };
+            if test_rotation_secs != 0
+                && encryption_enabled
+                && has_current_meta
+                && Instant::now() >= test_next_rotate_at
+            {
+                match test_rotate_step {
+                    TestRotateStep::RotateDataKey => {
+                        let mode = EncryptionMetaGenMode::RotateDataKey {
+                            max_data_key_age: Some(test_rotation_secs),
+                        };
+                        let gen_start = Instant::now();
+                        match mgr
+                            .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+                            .await
+                        {
+                            Ok(gen) => {
+                                let elapsed = gen_start.elapsed();
+                                if gen.pd_updated {
+                                    pending = true;
+                                    test_rotate_step = TestRotateStep::ChangeCmek;
+                                    test_next_rotate_at =
+                                        Instant::now() + Duration::from_secs(test_rotation_secs);
+                                    info!(
+                                        "[CMEK] auto rotate: generated new encryption meta";
+                                        "keyspace_id" => keyspace_id,
+                                        "elapsed_ms" => elapsed.as_millis() as u64,
+                                        "current_file_id" => gen.pd_after.current_file_id,
+                                        "next_file_id" => gen.pd_after.next_file_id,
+                                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                    );
+                                } else {
+                                    debug!(
+                                        "[CMEK] auto rotate: rotation check finished (no new meta)";
+                                        "keyspace_id" => keyspace_id,
+                                        "elapsed_ms" => elapsed.as_millis() as u64,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let elapsed = gen_start.elapsed();
+                                warn!(
+                                    "[CMEK] auto rotate: handle_gen_meta failed";
+                                    "keyspace_id" => keyspace_id,
+                                    "elapsed_ms" => elapsed.as_millis() as u64,
+                                    "err" => %e,
+                                );
+                            }
+                        }
+                    }
+                    TestRotateStep::ChangeCmek => {
+                        let cfg = match status.encryption_config.as_ref() {
+                            Some(cfg) => cfg,
+                            None => {
+                                warn!(
+                                    "[CMEK] auto rotate: missing encryption config in PD";
+                                    "keyspace_id" => keyspace_id,
+                                );
+                                continue;
+                            }
+                        };
+                        let vendor = cfg.vendor.as_deref().unwrap_or("");
+                        if !vendor.eq_ignore_ascii_case("test") {
+                            debug!(
+                                "[CMEK] auto rotate: skip change-cmek for non-test vendor";
+                                "keyspace_id" => keyspace_id,
+                                "vendor" => vendor,
+                            );
+                            test_rotate_step = TestRotateStep::RotateDataKey;
+                            test_next_rotate_at =
+                                Instant::now() + Duration::from_secs(test_rotation_secs);
+                            continue;
+                        }
 
-            if encryption_enabled && has_current_meta && max_data_key_age != 0 {
+                        let cmek_id =
+                            format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>());
+                        let mode = EncryptionMetaGenMode::ChangeCmek {
+                            cmek_id: cmek_id.clone(),
+                            vendor: vendor.to_owned(),
+                            region: cfg.region.clone(),
+                            endpoint: cfg.endpoint.clone(),
+                        };
+                        let gen_start = Instant::now();
+                        match mgr
+                            .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+                            .await
+                        {
+                            Ok(gen) => {
+                                let elapsed = gen_start.elapsed();
+                                if gen.pd_updated {
+                                    pending = true;
+                                    test_rotate_step = TestRotateStep::RotateDataKey;
+                                    test_next_rotate_at =
+                                        Instant::now() + Duration::from_secs(test_rotation_secs);
+                                    info!(
+                                        "[CMEK] auto rotate: generated new encryption meta (change-cmek)";
+                                        "keyspace_id" => keyspace_id,
+                                        "elapsed_ms" => elapsed.as_millis() as u64,
+                                        "new_cmek_id" => cmek_id,
+                                        "current_file_id" => gen.pd_after.current_file_id,
+                                        "next_file_id" => gen.pd_after.next_file_id,
+                                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let elapsed = gen_start.elapsed();
+                                warn!(
+                                    "[CMEK] auto rotate: handle_gen_meta failed (change-cmek)";
+                                    "keyspace_id" => keyspace_id,
+                                    "elapsed_ms" => elapsed.as_millis() as u64,
+                                    "err" => %e,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if encryption_enabled && has_current_meta {
+                // `encryption_data_key_rotation` is configured per keyspace via PD keyspace
+                // config. If it's missing or set to 0, auto rotation is disabled.
+                let max_data_key_age = status
+                    .encryption_data_key_rotation
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let max_data_key_age = if test_rotation_secs != 0 {
+                    test_rotation_secs
+                } else {
+                    max_data_key_age
+                };
+                if max_data_key_age == 0 {
+                    continue;
+                }
+
                 let mode = EncryptionMetaGenMode::RotateDataKey {
                     max_data_key_age: Some(max_data_key_age),
                 };

@@ -299,9 +299,8 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
     let old_master_key_plaintext = encryption_key_manager
         .decrypt_master_key_only(base_meta.get_master_key())
         .unwrap();
-    let old_epoch = base_meta.get_current().clone();
     let old_data_key_id = base_meta.get_current().get_data_key_id();
-    let old_file_id = base_meta.get_current().get_file_id();
+    let old_created_at = base_meta.get_current().get_created_at();
     let old_master_key_ciphertext = base_meta.get_master_key().get_ciphertext().to_vec();
 
     let res = match block_on(encryption_meta::derive_change_cmek(
@@ -329,12 +328,10 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
             assert_eq!(data_key_id, old_data_key_id);
             assert_eq!(meta.get_current().get_file_id(), file_id);
             assert_eq!(meta.get_current().get_data_key_id(), old_data_key_id);
+            assert_eq!(meta.get_current().get_created_at(), old_created_at);
             assert!(meta.get_data_keys().contains_key(&old_data_key_id));
 
-            assert_eq!(meta.get_history().len(), 1);
-            let history_epoch = meta.get_history().first().unwrap();
-            assert_eq!(history_epoch.get_file_id(), old_file_id);
-            assert_eq!(history_epoch.get_data_key_id(), old_epoch.get_data_key_id());
+            assert_eq!(meta.get_history().len(), 0);
 
             assert_eq!(meta.get_master_key().get_cmek_id(), "new-cmek-key");
             assert_eq!(meta.get_master_key().get_vendor(), "test");

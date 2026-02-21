@@ -317,16 +317,8 @@ pub async fn derive_change_cmek(
         .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
         .into_inner();
 
-    let old_epoch = meta.get_current().clone();
-    let data_key_id = old_epoch.get_data_key_id();
-
-    meta.mut_history().push(old_epoch);
-
-    let mut current = kvenginepb::EncryptionEpoch::default();
-    current.set_file_id(file_id);
-    current.set_data_key_id(data_key_id);
-    current.set_created_at(tikv_util::time::UnixSecs::now().into_inner());
-    meta.set_current(current);
+    let current_data_key_id = meta.get_current().get_data_key_id();
+    meta.mut_current().set_file_id(file_id);
 
     let mut master_key = kvenginepb::MasterKey::default();
     master_key.set_vendor(vendor);
@@ -339,7 +331,7 @@ pub async fn derive_change_cmek(
     Ok(DeriveResult::NewMeta {
         meta,
         file_id,
-        data_key_id,
+        data_key_id: current_data_key_id,
         new_data_key_generated: None,
     })
 }
