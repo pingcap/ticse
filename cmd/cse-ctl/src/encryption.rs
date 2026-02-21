@@ -159,6 +159,7 @@ pub struct StatusArgs {
 enum GenMetaMode {
     RotateDataKey,
     EnableCmek,
+    ChangeCmek,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -578,7 +579,7 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             }
             if !invalid_flags.is_empty() {
                 return Err(format!(
-                    "{} can only be used with --mode enable-cmek",
+                    "{} can only be used with --mode enable-cmek or change-cmek",
                     invalid_flags.join(", ")
                 ));
             }
@@ -586,7 +587,7 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
                 max_data_key_age: args.max_data_key_age,
             })
         }
-        GenMetaMode::EnableCmek => {
+        GenMetaMode::EnableCmek | GenMetaMode::ChangeCmek => {
             if args.max_data_key_age.is_some() {
                 return Err(
                     "--max-data-key-age can only be used with --mode rotate-data-key".to_owned(),
@@ -594,18 +595,27 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             }
 
             let cmek_id = option_non_empty("cmek-id", &args.cmek_id)?
-                .ok_or_else(|| "--cmek-id is required when --mode enable-cmek".to_owned())?;
+                .ok_or_else(|| "--cmek-id is required for this mode".to_owned())?;
             let vendor = option_non_empty("vendor", &args.vendor)?
-                .ok_or_else(|| "--vendor is required when --mode enable-cmek".to_owned())?;
+                .ok_or_else(|| "--vendor is required for this mode".to_owned())?;
             let region = option_non_empty("region", &args.region)?;
             let endpoint = option_non_empty("endpoint", &args.endpoint)?;
 
-            Ok(EncryptionMetaGenMode::EnableCmek {
-                cmek_id,
-                vendor,
-                region,
-                endpoint,
-            })
+            match args.mode {
+                GenMetaMode::EnableCmek => Ok(EncryptionMetaGenMode::EnableCmek {
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                }),
+                GenMetaMode::ChangeCmek => Ok(EncryptionMetaGenMode::ChangeCmek {
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                }),
+                GenMetaMode::RotateDataKey => unreachable!("rotate-data-key handled above"),
+            }
         }
     }
 }
@@ -614,6 +624,7 @@ fn gen_meta_mode_name(mode: &EncryptionMetaGenMode) -> &'static str {
     match mode {
         EncryptionMetaGenMode::RotateDataKey { .. } => "rotate_data_key",
         EncryptionMetaGenMode::EnableCmek { .. } => "enable_cmek",
+        EncryptionMetaGenMode::ChangeCmek { .. } => "change_cmek",
     }
 }
 
@@ -760,11 +771,15 @@ fn execute_gen_meta(args: GenMetaArgs) {
         );
     }
 
-    if let EncryptionMetaGenMode::EnableCmek { cmek_id, .. } = &mode_for_print {
-        println!(
-            "Updated PD keyspace encryption config: enabled=true, cmek_id={}",
-            cmek_id
-        );
+    match &mode_for_print {
+        EncryptionMetaGenMode::EnableCmek { cmek_id, .. }
+        | EncryptionMetaGenMode::ChangeCmek { cmek_id, .. } => {
+            println!(
+                "Updated PD keyspace encryption config: enabled=true, cmek_id={}",
+                cmek_id
+            );
+        }
+        EncryptionMetaGenMode::RotateDataKey { .. } => {}
     }
 }
 
@@ -902,6 +917,9 @@ mod tests {
                 assert!(max_data_key_age.is_none());
             }
             EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected enable-cmek mode"),
+            EncryptionMetaGenMode::ChangeCmek { .. } => {
+                panic!("unexpected change-cmek mode")
+            }
         }
     }
 
@@ -950,6 +968,35 @@ mod tests {
                 assert_eq!(region.as_deref(), Some("us-west-2"));
                 assert_eq!(endpoint.as_deref(), Some("https://kms.example"));
             }
+            EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected rotate mode"),
+            EncryptionMetaGenMode::ChangeCmek { .. } => {
+                panic!("unexpected change-cmek mode")
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_gen_meta_mode_change_cmek_success() {
+        let mut args = base_gen_meta_args();
+        args.mode = GenMetaMode::ChangeCmek;
+        args.cmek_id = Some("k".to_owned());
+        args.vendor = Some("aws".to_owned());
+        args.region = Some("us-west-2".to_owned());
+        args.endpoint = Some("https://kms.example".to_owned());
+
+        match build_gen_meta_mode(&args).unwrap() {
+            EncryptionMetaGenMode::ChangeCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            } => {
+                assert_eq!(cmek_id, "k");
+                assert_eq!(vendor, "aws");
+                assert_eq!(region.as_deref(), Some("us-west-2"));
+                assert_eq!(endpoint.as_deref(), Some("https://kms.example"));
+            }
+            EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected enable mode"),
             EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected rotate mode"),
         }
     }

@@ -30,6 +30,14 @@ pub enum EncryptionMetaGenMode {
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
     },
+    ChangeCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+    },
 }
 
 impl Default for EncryptionMetaGenMode {
@@ -225,6 +233,108 @@ pub async fn derive_enable_cmek(
             })?;
 
     let data_key_id = meta.get_current().get_data_key_id();
+
+    Ok(DeriveResult::NewMeta {
+        meta,
+        file_id,
+        data_key_id,
+        new_data_key_generated: None,
+    })
+}
+
+pub async fn derive_change_cmek(
+    existing_meta: Option<kvenginepb::EncryptionMeta>,
+    cmek_id: String,
+    vendor: String,
+    region: Option<String>,
+    endpoint: Option<String>,
+    encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
+    pd_client: &Arc<dyn PdClient>,
+) -> Result<DeriveResult, DeriveError> {
+    let mut meta = existing_meta
+        .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+
+    if !meta.has_master_key() || meta.get_master_key().get_ciphertext().is_empty() {
+        return Err(DeriveError::BadRequest(
+            "encryption meta missing master key ciphertext".into(),
+        ));
+    }
+    if !meta.has_current() {
+        return Err(DeriveError::BadRequest(
+            "encryption meta missing current epoch".into(),
+        ));
+    }
+
+    let current_master_key = meta.get_master_key();
+    let src_vendor = current_master_key
+        .get_vendor()
+        .parse::<cloud_encryption::KmsVendor>()
+        .map_err(|_| {
+            DeriveError::BadRequest(format!(
+                "unsupported existing KMS vendor: {}",
+                current_master_key.get_vendor()
+            ))
+        })?;
+    let dst_vendor = vendor
+        .parse::<cloud_encryption::KmsVendor>()
+        .map_err(|_| DeriveError::BadRequest(format!("unsupported KMS vendor: {}", vendor)))?;
+    if src_vendor != dst_vendor {
+        return Err(DeriveError::BadRequest(format!(
+            "cannot change KMS vendor: {} -> {}",
+            current_master_key.get_vendor(),
+            vendor
+        )));
+    }
+
+    let region = region.unwrap_or_else(|| current_master_key.get_region().to_owned());
+    let endpoint = endpoint.unwrap_or_else(|| current_master_key.get_endpoint().to_owned());
+
+    let src_cfg = cloud_encryption::MasterKeyConfig {
+        cipher_text: base64::encode(current_master_key.get_ciphertext()),
+        key_id: current_master_key.get_cmek_id().to_owned(),
+        vendor: current_master_key.get_vendor().to_owned(),
+        region: current_master_key.get_region().to_owned(),
+        endpoint: current_master_key.get_endpoint().to_owned(),
+    };
+    let dst_cfg = cloud_encryption::MasterKeyConfig {
+        cipher_text: String::new(),
+        key_id: cmek_id.clone(),
+        vendor: vendor.clone(),
+        region: region.clone(),
+        endpoint: endpoint.clone(),
+    };
+
+    let rt = encryption_key_manager.get_runtime().clone();
+    let encrypted_master_key = rt
+        .spawn(async move { src_cfg.reencrypt_to(&dst_cfg).await })
+        .await
+        .map_err(|e| DeriveError::Internal(format!("tokio join error: {}", e)))?
+        .map_err(|e| DeriveError::Internal(format!("failed to re-encrypt master key: {}", e)))?;
+
+    let file_id = pd_client
+        .batch_get_tso(1)
+        .await
+        .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
+        .into_inner();
+
+    let old_epoch = meta.get_current().clone();
+    let data_key_id = old_epoch.get_data_key_id();
+
+    meta.mut_history().push(old_epoch);
+
+    let mut current = kvenginepb::EncryptionEpoch::default();
+    current.set_file_id(file_id);
+    current.set_data_key_id(data_key_id);
+    current.set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+    meta.set_current(current);
+
+    let mut master_key = kvenginepb::MasterKey::default();
+    master_key.set_vendor(vendor);
+    master_key.set_cmek_id(cmek_id);
+    master_key.set_region(region);
+    master_key.set_endpoint(endpoint);
+    master_key.set_ciphertext(encrypted_master_key.into_inner());
+    meta.set_master_key(master_key);
 
     Ok(DeriveResult::NewMeta {
         meta,

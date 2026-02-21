@@ -443,9 +443,15 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                Ok(MasterKey::new(&master_key))
+                if !self.cipher_text.is_empty() {
+                    let master_key = base64::decode(&self.cipher_text)
+                        .map_err(|e| cloud::Error::Other(Box::new(e)))?;
+                    Ok(MasterKey::new(&master_key))
+                } else {
+                    let mut master_key = self.key_id.as_bytes().to_vec();
+                    master_key.resize(32, 11);
+                    Ok(MasterKey::new(&master_key))
+                }
             }
             _ => {
                 if is_legacy {
@@ -457,6 +463,60 @@ impl MasterKeyConfig {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
             }
+        }
+    }
+
+    /// Re-encrypts the existing encrypted master key (cipher_text) with the
+    /// destination KMS config, keeping the master key plaintext unchanged.
+    ///
+    /// Used for rotating CMEK (KMS key ID) without changing data keys.
+    pub async fn reencrypt_to(&self, dst: &MasterKeyConfig) -> Result<cloud::EncryptedKey> {
+        let start = Instant::now_coarse();
+        defer! {
+            MASTER_KEY_OPS_DURATION
+                .reencrypt
+                .observe(start.saturating_elapsed().as_secs_f64())
+        };
+
+        let src_vendor = self
+            .vendor
+            .parse::<KmsVendor>()
+            .map_err(|_| EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))?;
+        let dst_vendor = dst
+            .vendor
+            .parse::<KmsVendor>()
+            .map_err(|_| EncryptionKeyError::UnsupportedVendor(dst.vendor.clone()))?;
+        if src_vendor != dst_vendor {
+            return Err(EncryptionKeyError::UnsupportedVendor(format!(
+                "unsupported KMS vendor transition: {} -> {}",
+                self.vendor, dst.vendor
+            )));
+        }
+
+        match src_vendor {
+            KmsVendor::Aws => {
+                let mut kms_cfg = MasterKeyKms::default();
+                kms_cfg.key_id = dst.key_id.clone();
+                kms_cfg.vendor = dst.vendor.clone();
+                kms_cfg.endpoint = dst.endpoint.clone();
+                kms_cfg.region = dst.region.clone();
+                let conf = cloud::kms::Config::from_proto(kms_cfg)?;
+                let aws_kms = aws::AwsKms::new(conf)?;
+
+                let encrypted_key_bytes = base64::decode(&self.cipher_text)
+                    .map_err(|e| cloud::Error::Other(Box::new(e)))?;
+                let encrypted_key = cloud::EncryptedKey::new(encrypted_key_bytes)?;
+                let reencrypted = aws_kms
+                    .reencrypt_data_key(&encrypted_key, &self.key_id, &dst.key_id)
+                    .await?;
+                cloud::EncryptedKey::new(reencrypted).map_err(EncryptionKeyError::from)
+            }
+            KmsVendor::Test => {
+                let cipher_bytes = base64::decode(&self.cipher_text)
+                    .map_err(|e| cloud::Error::Other(Box::new(e)))?;
+                cloud::EncryptedKey::new(cipher_bytes).map_err(EncryptionKeyError::from)
+            }
+            KmsVendor::Aliyun => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         }
     }
 }
@@ -754,7 +814,12 @@ impl EncryptionKeyManager {
         let entry = self
             .keyspace_to_encryption_entry
             .entry(m.keyspace_id)
-            .or_insert_with(|| Arc::new(KeyspaceEncryptionEntry::new(m, self.master_key_cache.clone())))
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(
+                    m,
+                    self.master_key_cache.clone(),
+                ))
+            })
             .clone();
         entry.decrypt_master_key(m)
     }

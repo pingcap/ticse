@@ -8,6 +8,7 @@ make_static_metric! {
     pub label_enum MasterKeyOpsType {
         generate,
         decrypt,
+        reencrypt,
     }
 
     pub struct MasterKeyOpsDurationVec: Histogram {

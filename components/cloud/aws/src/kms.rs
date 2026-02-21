@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_credential_types::provider::{error::CredentialsError, ProvideCredentials};
 use aws_sdk_kms::{
-    operation::{decrypt::DecryptError, generate_data_key::GenerateDataKeyError},
+    operation::{
+        decrypt::DecryptError, generate_data_key::GenerateDataKeyError, re_encrypt::ReEncryptError,
+    },
     primitives::Blob,
     types::DataKeySpec,
     Client,
@@ -78,6 +80,23 @@ impl AwsKms {
         let creds = util::new_credentials_provider(client.clone());
         Self::new_with_creds_client(config, client, creds)
     }
+
+    pub async fn reencrypt_data_key(
+        &self,
+        data_key: &EncryptedKey,
+        source_key_id: &str,
+        destination_key_id: &str,
+    ) -> Result<Vec<u8>> {
+        self.client
+            .re_encrypt()
+            .ciphertext_blob(Blob::new(data_key.clone().into_inner()))
+            .source_key_id(source_key_id.to_owned())
+            .destination_key_id(destination_key_id.to_owned())
+            .send()
+            .await
+            .map_err(classify_re_encrypt_error)
+            .map(|response| response.ciphertext_blob().unwrap().as_ref().to_vec())
+    }
 }
 
 #[async_trait]
@@ -142,6 +161,22 @@ fn classify_decrypt_error(err: SdkError<DecryptError>) -> Error {
             }
             DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
             DecryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
+            _ => Error::KmsError(KmsError::Other(verbose(err))),
+        }
+    } else {
+        classify_error(err)
+    }
+}
+
+fn classify_re_encrypt_error(err: SdkError<ReEncryptError>) -> Error {
+    if let SdkError::ServiceError(service_err) = &err {
+        match &service_err.err() {
+            ReEncryptError::NotFoundException(_) => Error::ApiNotFound(verbose(err)),
+            ReEncryptError::InvalidCiphertextException(_) => {
+                Error::KmsError(KmsError::WrongMasterKey(verbose(err)))
+            }
+            ReEncryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
+            ReEncryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
             _ => Error::KmsError(KmsError::Other(verbose(err))),
         }
     } else {

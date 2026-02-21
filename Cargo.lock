@@ -1861,6 +1861,7 @@ dependencies = [
  "async-stream 0.2.0",
  "backtrace",
  "backup",
+ "base64 0.13.0",
  "builtin_dfs",
  "bytes",
  "causal_ts",

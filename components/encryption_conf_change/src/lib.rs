@@ -400,6 +400,14 @@ pub enum EncryptionMetaGenMode {
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
     },
+    ChangeCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -844,8 +852,10 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        if matches!(mode, EncryptionMetaGenMode::RotateDataKey { .. })
-            && pd_before.current_file_id == 0
+        if matches!(
+            mode,
+            EncryptionMetaGenMode::RotateDataKey { .. } | EncryptionMetaGenMode::ChangeCmek { .. }
+        ) && pd_before.current_file_id == 0
         {
             return Err(EncryptionConfChangeError::failed(format!(
                 "keyspace {} has no current encryption meta (PD current_file_id=0); use enable-cmek first",
@@ -1034,28 +1044,36 @@ impl EncryptionConfChangeManager {
             Some(owner_store_id.to_string()),
         );
 
-        if let EncryptionMetaGenMode::EnableCmek {
-            cmek_id,
-            vendor,
-            region,
-            endpoint,
-        } = mode
-        {
-            let encryption_cfg = KeyspaceEncryptionConfig {
-                enabled: true,
-                cmek_id: Some(cmek_id.to_owned()),
-                vendor: Some(vendor.to_owned()),
-                region: region.clone(),
-                endpoint: endpoint.clone(),
-                ..Default::default()
-            };
-            let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
-                EncryptionConfChangeError::failed(format!(
-                    "failed to serialize encryption config: {}",
-                    e
-                ))
-            })?;
-            config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), Some(encryption_json));
+        match mode {
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            }
+            | EncryptionMetaGenMode::ChangeCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            } => {
+                let encryption_cfg = KeyspaceEncryptionConfig {
+                    enabled: true,
+                    cmek_id: Some(cmek_id.to_owned()),
+                    vendor: Some(vendor.to_owned()),
+                    region: region.clone(),
+                    endpoint: endpoint.clone(),
+                    ..Default::default()
+                };
+                let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
+                    EncryptionConfChangeError::failed(format!(
+                        "failed to serialize encryption config: {}",
+                        e
+                    ))
+                })?;
+                config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), Some(encryption_json));
+            }
+            EncryptionMetaGenMode::RotateDataKey { .. } => {}
         }
 
         let pd_client = self.inner.pd_client.clone();

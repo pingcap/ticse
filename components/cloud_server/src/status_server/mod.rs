@@ -1783,6 +1783,23 @@ impl StatusServer {
                 )
                 .await
             }
+            EncryptionMetaGenMode::ChangeCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            } => {
+                encryption_meta::derive_change_cmek(
+                    existing_meta,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
         };
 
         // Handle derive result
