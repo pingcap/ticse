@@ -480,6 +480,7 @@ impl RfEngineCore {
                 let truncated_index = self.get_truncated_index(*peer_id);
                 let last_index = self.get_last_index(*peer_id);
                 let num_logs = match (truncated_index, last_index) {
+                    (Some(TRUNCATE_ALL_INDEX), Some(_)) => 0,
                     // truncated_index is initialized with 0, but the minimum raft
                     // truncated index should be `RAFT_INIT_LOG_INDEX`.
                     // `RAFT_INIT_LOG_INDEX`,
