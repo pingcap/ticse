@@ -3,6 +3,7 @@
 mod metrics;
 
 use std::{
+    io::{Error as IoError, ErrorKind},
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
 };
@@ -20,6 +21,7 @@ use openssl::{
 };
 use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
+use sha2::Digest;
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{defer, info, time::Instant};
@@ -361,6 +363,71 @@ impl MasterKeyConfig {
         Self::env_or_default("AWS_REGION", &mut self.region);
     }
 
+    const TEST_CIPHERTEXT_MAGIC: [u8; 4] = *b"TST1";
+    const TEST_CIPHERTEXT_KEY_ID_HASH_LEN: usize = 8;
+    const TEST_MASTER_KEY_PLAINTEXT_LEN: usize = 32;
+    const TEST_CIPHERTEXT_LEN: usize = Self::TEST_CIPHERTEXT_MAGIC.len()
+        + Self::TEST_CIPHERTEXT_KEY_ID_HASH_LEN
+        + Self::TEST_MASTER_KEY_PLAINTEXT_LEN;
+
+    fn test_key_id_hash8(key_id: &str) -> [u8; Self::TEST_CIPHERTEXT_KEY_ID_HASH_LEN] {
+        let digest = sha2::Sha256::digest(key_id.as_bytes());
+        let mut out = [0u8; Self::TEST_CIPHERTEXT_KEY_ID_HASH_LEN];
+        out.copy_from_slice(&digest[..Self::TEST_CIPHERTEXT_KEY_ID_HASH_LEN]);
+        out
+    }
+
+    fn test_pack_ciphertext(
+        key_id: &str,
+        plaintext: &[u8; Self::TEST_MASTER_KEY_PLAINTEXT_LEN],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::TEST_CIPHERTEXT_LEN);
+        out.extend_from_slice(&Self::TEST_CIPHERTEXT_MAGIC);
+        out.extend_from_slice(&Self::test_key_id_hash8(key_id));
+        out.extend_from_slice(plaintext);
+        out
+    }
+
+    fn test_unpack_ciphertext(
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> Result<[u8; Self::TEST_MASTER_KEY_PLAINTEXT_LEN]> {
+        if ciphertext.len() == Self::TEST_CIPHERTEXT_LEN
+            && ciphertext[0..Self::TEST_CIPHERTEXT_MAGIC.len()] == Self::TEST_CIPHERTEXT_MAGIC
+        {
+            let expected_hash = Self::test_key_id_hash8(key_id);
+            let hash_start = Self::TEST_CIPHERTEXT_MAGIC.len();
+            let hash_end = hash_start + Self::TEST_CIPHERTEXT_KEY_ID_HASH_LEN;
+            if ciphertext[hash_start..hash_end] != expected_hash {
+                return Err(cloud::Error::KmsError(KmsError::WrongMasterKey(Box::new(
+                    IoError::new(ErrorKind::Other, "test KMS wrong master key"),
+                )))
+                .into());
+            }
+            let mut plaintext = [0u8; Self::TEST_MASTER_KEY_PLAINTEXT_LEN];
+            plaintext.copy_from_slice(&ciphertext[hash_end..]);
+            return Ok(plaintext);
+        }
+
+        // Backward compatibility: old test KMS format stores plaintext
+        // directly without binding to key_id.
+        if ciphertext.len() != Self::TEST_MASTER_KEY_PLAINTEXT_LEN {
+            return Err(
+                cloud::Error::KmsError(KmsError::Other(Box::new(IoError::new(
+                    ErrorKind::Other,
+                    format!(
+                        "invalid test KMS master key ciphertext length: {}",
+                        ciphertext.len()
+                    ),
+                ))))
+                .into(),
+            );
+        }
+        let mut plaintext = [0u8; Self::TEST_MASTER_KEY_PLAINTEXT_LEN];
+        plaintext.copy_from_slice(ciphertext);
+        Ok(plaintext)
+    }
+
     fn env_or_default(name: &str, val: &mut String) {
         if let Ok(v) = std::env::var(name) {
             *val = v;
@@ -397,10 +464,11 @@ impl MasterKeyConfig {
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
             Ok(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone()).unwrap(); // no encryption
-                Ok((MasterKey::new(&master_key), master_key_ciphertext))
+                let mut plaintext = [0u8; Self::TEST_MASTER_KEY_PLAINTEXT_LEN];
+                rand::thread_rng().fill_bytes(&mut plaintext);
+                let ciphertext = Self::test_pack_ciphertext(&self.key_id, &plaintext);
+                let encrypted = cloud::EncryptedKey::new(ciphertext)?;
+                Ok((MasterKey::new(&plaintext), encrypted))
             }
             _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         }
@@ -443,15 +511,19 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
-                if !self.cipher_text.is_empty() {
-                    let master_key = base64::decode(&self.cipher_text)
-                        .map_err(|e| cloud::Error::Other(Box::new(e)))?;
-                    Ok(MasterKey::new(&master_key))
-                } else {
-                    let mut master_key = self.key_id.as_bytes().to_vec();
-                    master_key.resize(32, 11);
-                    Ok(MasterKey::new(&master_key))
+                if self.cipher_text.is_empty() {
+                    return Err(
+                        cloud::Error::KmsError(KmsError::Other(Box::new(IoError::new(
+                            ErrorKind::Other,
+                            "test KMS missing master key ciphertext",
+                        ))))
+                        .into(),
+                    );
                 }
+                let cipher_bytes = base64::decode(&self.cipher_text)
+                    .map_err(|e| cloud::Error::Other(Box::new(e)))?;
+                let plaintext = Self::test_unpack_ciphertext(&self.key_id, &cipher_bytes)?;
+                Ok(MasterKey::new(&plaintext))
             }
             _ => {
                 if is_legacy {
@@ -512,9 +584,21 @@ impl MasterKeyConfig {
                 cloud::EncryptedKey::new(reencrypted).map_err(EncryptionKeyError::from)
             }
             KmsVendor::Test => {
+                if self.cipher_text.is_empty() {
+                    return Err(
+                        cloud::Error::KmsError(KmsError::Other(Box::new(IoError::new(
+                            ErrorKind::Other,
+                            "test KMS missing master key ciphertext",
+                        ))))
+                        .into(),
+                    );
+                }
+
                 let cipher_bytes = base64::decode(&self.cipher_text)
                     .map_err(|e| cloud::Error::Other(Box::new(e)))?;
-                cloud::EncryptedKey::new(cipher_bytes).map_err(EncryptionKeyError::from)
+                let plaintext = Self::test_unpack_ciphertext(&self.key_id, &cipher_bytes)?;
+                let new_cipher = Self::test_pack_ciphertext(&dst.key_id, &plaintext);
+                cloud::EncryptedKey::new(new_cipher).map_err(EncryptionKeyError::from)
             }
             KmsVendor::Aliyun => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         }
@@ -1054,6 +1138,59 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_test_kms_wrong_key_id_fails() {
+        let runtime = new_test_runtime();
+        let mut src = MasterKeyConfig::default();
+        src.vendor = "test".to_owned();
+        src.key_id = "k1".to_owned();
+
+        let (master_key, encrypted_key) = runtime.block_on(src.generate_new_master_key()).unwrap();
+        src.cipher_text = base64::encode(encrypted_key.to_vec());
+
+        let mut wrong = src.clone();
+        wrong.key_id = "k2".to_owned();
+        let err = match runtime.block_on(wrong.decrypt(false /* is_legacy */)) {
+            Ok(_) => panic!("expected WrongMasterKey"),
+            Err(err) => err,
+        };
+        match err {
+            EncryptionKeyError::Cloud(cloud::Error::KmsError(KmsError::WrongMasterKey(_))) => {}
+            other => panic!("expected WrongMasterKey, got {:?}", other),
+        }
+
+        // Sanity: correct key_id should still succeed.
+        let decoded = runtime
+            .block_on(src.decrypt(false /* is_legacy */))
+            .unwrap();
+        assert_eq!(master_key.export(), decoded.export());
+    }
+
+    #[test]
+    fn test_test_kms_reencrypt_changes_ciphertext_and_preserves_plaintext() {
+        let runtime = new_test_runtime();
+        let mut src = MasterKeyConfig::default();
+        src.vendor = "test".to_owned();
+        src.key_id = "k1".to_owned();
+
+        let (master_key, encrypted_key) = runtime.block_on(src.generate_new_master_key()).unwrap();
+        let old_cipher = encrypted_key.to_vec();
+        src.cipher_text = base64::encode(&old_cipher);
+
+        let mut dst = MasterKeyConfig::default();
+        dst.vendor = "test".to_owned();
+        dst.key_id = "k2".to_owned();
+
+        let new_cipher = runtime.block_on(src.reencrypt_to(&dst)).unwrap();
+        assert_ne!(new_cipher.to_vec(), old_cipher);
+
+        dst.cipher_text = base64::encode(new_cipher.to_vec());
+        let decoded = runtime
+            .block_on(dst.decrypt(false /* is_legacy */))
+            .unwrap();
+        assert_eq!(master_key.export(), decoded.export());
     }
 
     #[test]

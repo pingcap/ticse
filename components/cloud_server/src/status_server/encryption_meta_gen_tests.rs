@@ -296,6 +296,9 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
         encryption_key_manager.get_runtime().as_ref(),
     ))
     .unwrap();
+    let old_master_key_plaintext = encryption_key_manager
+        .decrypt_master_key_only(base_meta.get_master_key())
+        .unwrap();
     let old_epoch = base_meta.get_current().clone();
     let old_data_key_id = base_meta.get_current().get_data_key_id();
     let old_file_id = base_meta.get_current().get_file_id();
@@ -337,9 +340,17 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
             assert_eq!(meta.get_master_key().get_vendor(), "test");
             assert_eq!(meta.get_master_key().get_region(), "us-west-2");
             assert_eq!(meta.get_master_key().get_endpoint(), "test-endpoint");
-            assert_eq!(
+            assert_ne!(
                 meta.get_master_key().get_ciphertext(),
                 old_master_key_ciphertext.as_slice()
+            );
+
+            let new_master_key_plaintext = encryption_key_manager
+                .decrypt_master_key_only(meta.get_master_key())
+                .unwrap();
+            assert_eq!(
+                old_master_key_plaintext.export(),
+                new_master_key_plaintext.export()
             );
         }
         DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
