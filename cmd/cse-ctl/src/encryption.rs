@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use api_version::ApiV2;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use encryption_conf_change::{
     EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
@@ -496,10 +497,12 @@ fn build_json_output(
 
             if meta.has_current() {
                 let current = meta.get_current();
+                let created_at = current.get_created_at();
                 output["current_epoch"] = serde_json::json!({
                     "file_id": current.get_file_id(),
                     "data_key_id": current.get_data_key_id(),
-                    "created_at": current.get_created_at(),
+                    "created_at": created_at,
+                    "created_at_rfc3339": unix_secs_to_rfc3339(created_at),
                 });
             }
 
@@ -514,10 +517,12 @@ fn build_json_output(
                 let history_json: Vec<serde_json::Value> = history
                     .iter()
                     .map(|epoch| {
+                        let created_at = epoch.get_created_at();
                         serde_json::json!({
                             "file_id": epoch.get_file_id(),
                             "data_key_id": epoch.get_data_key_id(),
-                            "created_at": epoch.get_created_at(),
+                            "created_at": created_at,
+                            "created_at_rfc3339": unix_secs_to_rfc3339(created_at),
                         })
                     })
                     .collect();
@@ -530,6 +535,15 @@ fn build_json_output(
     }
 
     output
+}
+
+fn unix_secs_to_rfc3339(unix_secs: u64) -> Option<String> {
+    if unix_secs == 0 {
+        return None;
+    }
+    let unix_secs: i64 = unix_secs.try_into().ok()?;
+    let dt = NaiveDateTime::from_timestamp_opt(unix_secs, 0)?;
+    Some(DateTime::<Utc>::from_utc(dt, Utc).to_rfc3339())
 }
 
 fn option_non_empty(name: &str, v: &Option<String>) -> Result<Option<String>, String> {
