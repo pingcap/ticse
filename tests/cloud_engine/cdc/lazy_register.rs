@@ -104,7 +104,7 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
     worker_conf.dfs = dfs_config.clone();
     worker_conf.data_dir = data_dir.path().display().to_string();
     worker_conf.replication_worker.enabled = true;
-    worker_conf.replication_worker.lazy_load.lazy_load_shards = true;
+    worker_conf.replication_worker.lazy_load.enabled = true;
     worker_conf.replication_worker.grpc_addr = format!("127.0.0.1:{grpc_port}");
     worker_conf.replication_worker.advertise_addr =
         worker_conf.replication_worker.grpc_addr.clone();

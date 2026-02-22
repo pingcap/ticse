@@ -176,7 +176,7 @@ pub struct LazyLoadConfig {
     ///
     /// This reduces steady-state memory usage when only a subset of regions are
     /// actively replicated.
-    pub lazy_load_shards: bool,
+    pub enabled: bool,
 
     /// Maximum number of region shard loads in-flight.
     ///
@@ -200,7 +200,7 @@ pub struct LazyLoadConfig {
 impl Default for LazyLoadConfig {
     fn default() -> Self {
         Self {
-            lazy_load_shards: false,
+            enabled: false,
             load_shard_concurrency_limit: 64,
             shard_load_timeout: ReadableDuration::minutes(5),
             pending_registers_per_region_limit: 32,

@@ -10,7 +10,9 @@ use kvengine::table::tiny_meta::MetaPackConfig;
 use log_wrappers::Value as LogValue;
 use native_br::common::get_latest_backup_meta;
 use pd_client::{PdClient, RpcClient};
-use replication_worker::{KeyspacesResp, LocalProvider, SafepointConfig, WalConfig};
+use replication_worker::{
+    KeyspacesResp, LazyLoadConfig, LocalProvider, SafepointConfig, WalConfig,
+};
 use rfenginepb::ClusterBackupMeta;
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
@@ -191,6 +193,11 @@ fn test_random_replication() {
         max_pending: 1000,
         try_compact_threshold: ReadableSize::kb(2),
         compact_ratio: 2.0,
+    };
+    let lazy_load_shards = rng.gen_bool(0.5);
+    rep_config.lazy_load = LazyLoadConfig {
+        enabled: lazy_load_shards,
+        ..Default::default()
     };
 
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());

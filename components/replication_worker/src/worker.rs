@@ -203,7 +203,7 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let load_shards_mode = if config.lazy_load.lazy_load_shards {
+        let load_shards_mode = if config.lazy_load.enabled {
             LoadShardsMode::Lazy {
                 pinned_policy: Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default()),
             }

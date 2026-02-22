@@ -114,7 +114,7 @@ fn test_replication_worker_kv_get_and_scan(#[case] lazy_load_shards: bool) {
     worker_conf.dfs = dfs_config.clone();
     worker_conf.data_dir = data_dir.path().display().to_string();
     worker_conf.replication_worker.enabled = true;
-    worker_conf.replication_worker.lazy_load.lazy_load_shards = lazy_load_shards;
+    worker_conf.replication_worker.lazy_load.enabled = lazy_load_shards;
     worker_conf.replication_worker.grpc_addr = format!("127.0.0.1:{grpc_port}");
     worker_conf.replication_worker.advertise_addr =
         worker_conf.replication_worker.grpc_addr.clone();
