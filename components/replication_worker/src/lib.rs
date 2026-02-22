@@ -45,6 +45,8 @@ use kvproto::{
     tikvpb_grpc::Tikv,
 };
 use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig};
+#[cfg(feature = "testexport")]
+pub use metrics::REP_SHARD_LOAD_TOTAL;
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;

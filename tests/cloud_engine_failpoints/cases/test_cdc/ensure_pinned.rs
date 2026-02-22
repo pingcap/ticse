@@ -13,6 +13,7 @@ use kvproto::{
 };
 use native_br::{backup, backup_worker};
 use pd_client::Config as PdConfig;
+use replication_worker::REP_SHARD_LOAD_TOTAL;
 use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, keyspace::make_row_key, must_wait_result,
     oss::prepare_dfs, ticdc::KeyspaceTestService,
@@ -236,6 +237,59 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     scan_req.set_end_key(vec![b'n']);
     scan_req.set_limit(128);
     scan_req.set_version(committed_read_ts);
+
+    let mut scan_lock_req = ScanLockRequest::default();
+    scan_lock_req.set_context(meta_ctx.clone());
+    scan_lock_req.set_max_version(0);
+    scan_lock_req.set_limit(1);
+
+    let shard_load_total = |result| REP_SHARD_LOAD_TOTAL.with_label_values(&[result]).get();
+    let baseline_error_loads = shard_load_total("error");
+    let baseline_ok_loads = shard_load_total("ok");
+
+    // Wait until the first load attempt has actually failed. Without this sync,
+    // the second read may arrive before the failure and be deduplicated.
+    must_wait_result(
+        || {
+            let error_loads = shard_load_total("error");
+            if error_loads > baseline_error_loads {
+                Ok(())
+            } else {
+                Err(format!(
+                    "first load attempt has not failed yet, baseline={}, current={error_loads}",
+                    baseline_error_loads
+                ))
+            }
+        },
+        20,
+        || "wait first pinned shard load failure".into(),
+    );
+
+    // Failed pinned loads should not retry in background. Keep polling with
+    // `kv_scan_lock` (which never triggers pinned loading) and verify metrics
+    // remain unchanged.
+    let error_after_first_failure = shard_load_total("error");
+    sleep(Duration::from_secs(1));
+    let error_after_wait = shard_load_total("error");
+    let ok_after_wait = shard_load_total("ok");
+    assert_eq!(
+        error_after_wait, error_after_first_failure,
+        "expected no automatic retry after a pinned shard load failure"
+    );
+    assert_eq!(
+        ok_after_wait, baseline_ok_loads,
+        "expected no automatic successful load without new kv_get/kv_scan trigger"
+    );
+
+    let scan_lock_resp = tikv.kv_scan_lock(&scan_lock_req).unwrap();
+    assert!(
+        scan_lock_resp.has_region_error()
+            && scan_lock_resp.get_region_error().has_region_not_found(),
+        "expected region_not_found before explicit retry trigger, got: {:?}",
+        scan_lock_resp
+    );
+
+    // Trigger retry explicitly via a second read request.
     let scan_resp = tikv.kv_scan(&scan_req).unwrap();
     assert!(
         scan_resp.has_region_error() && scan_resp.get_region_error().has_server_is_busy(),
@@ -243,12 +297,22 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         scan_resp
     );
 
-    // Wait until the pinned shard is loaded without sending more ensure messages
-    // (kv_scan_lock does not trigger shard loading).
-    let mut scan_lock_req = ScanLockRequest::default();
-    scan_lock_req.set_context(meta_ctx.clone());
-    scan_lock_req.set_max_version(0);
-    scan_lock_req.set_limit(1);
+    must_wait_result(
+        || {
+            let ok_loads = shard_load_total("ok");
+            if ok_loads > baseline_ok_loads {
+                Ok(())
+            } else {
+                Err(format!(
+                    "retry not completed yet, baseline={}, current={ok_loads}",
+                    baseline_ok_loads
+                ))
+            }
+        },
+        60,
+        || "wait pinned shard loaded after kv_scan retry trigger".into(),
+    );
+
     must_wait_result(
         || {
             let resp = tikv
