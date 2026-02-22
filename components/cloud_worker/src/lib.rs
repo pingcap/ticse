@@ -191,7 +191,7 @@ fn start_server(
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
         Arc::new(kvengine::dfs::CacheFs::new(
-            config.cop_cache_size.0,
+            config.cop_cache_size.as_memory_size(),
             s3fs.clone(),
         ))
     };
@@ -803,7 +803,7 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub cop_addr: String,
-    pub cop_cache_size: ReadableSize,
+    pub cop_cache_size: AbsoluteOrPercentSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
@@ -866,7 +866,7 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
-            cop_cache_size: ReadableSize::gb(1),
+            cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -952,6 +952,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::config::AbsoluteOrPercentSize;
+
     use super::*;
 
     #[test]
@@ -973,5 +975,31 @@ mod tests {
 
         // Reset for other tests.
         log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default_is_percent() {
+        let cfg = Config::default();
+        assert_eq!(cfg.cop_cache_size, AbsoluteOrPercentSize::Percent(50.0));
+        let total_mem = tikv_util::sys::SysQuota::memory_limit_in_bytes();
+        let resolved = cfg.cop_cache_size.as_memory_size();
+        assert_eq!(resolved, total_mem / 2);
+    }
+
+    #[test]
+    fn test_cop_cache_size_deserialize_absolute() {
+        let toml = r#"cop-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(
+            cfg.cop_cache_size,
+            AbsoluteOrPercentSize::Abs(ReadableSize::gb(1))
+        );
+    }
+
+    #[test]
+    fn test_cop_cache_size_deserialize_percent() {
+        let toml = r#"cop-cache-size = "50%""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size, AbsoluteOrPercentSize::Percent(50.0));
     }
 }
