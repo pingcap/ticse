@@ -58,8 +58,9 @@
       (`PinnedRegionObserver`) which schedules loads only for pinned regions.
     - `kv_get` / `kv_scan` schedule a best-effort pinned load when a meta read
       observes a missing shard.
-    - Failed pinned loads are retried with per-region backoff from
-      `handle_load_region_shard`.
+    - Failed pinned loads are not retried automatically; the next eligible
+      trigger (a future `kv_get` / `kv_scan` or a region change) will schedule a
+      new best-effort load attempt.
 - For each keyspace with persisted state, it recreates the keyspace service and
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged
@@ -199,7 +200,7 @@
   - Shard prepare (remote file prefetch) runs in the background; load+recover
     runs synchronously on the worker loop.
   - Load concurrency, timeouts, and pending request counts are bounded by
-    config to keep the system stable under retries and DFS issues.
+    config to keep the system stable under client retries and DFS issues.
 - Internally, lazy-only runtime state (pinned policy, enabled keyspaces, shard
   load semaphore, pending registers, and in-flight loads) is stored in a
   worker mode enum (`Eager` vs `Lazy`) so eager mode does not maintain lazy

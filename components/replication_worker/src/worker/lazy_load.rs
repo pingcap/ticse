@@ -221,7 +221,6 @@ pub(super) struct PendingRegister {
 
 pub(super) struct InFlightShardLoadState {
     started_at: Instant,
-    retry_backoff: Duration,
 }
 
 pub(super) struct LazyLoadState {
@@ -273,10 +272,24 @@ struct LazyLoadRegionInfo {
     should_pin: bool,
 }
 
-struct RegionShardLoadFailure {
-    reason: String,
-    result: &'static str,
-    retry_before_timeout: bool,
+enum RegionShardLoadFailure {
+    Timeout(String),
+    Error(String),
+}
+
+impl RegionShardLoadFailure {
+    fn label(&self) -> &'static str {
+        match self {
+            RegionShardLoadFailure::Timeout(_) => "timeout",
+            RegionShardLoadFailure::Error(_) => "error",
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            RegionShardLoadFailure::Timeout(msg) | RegionShardLoadFailure::Error(msg) => msg,
+        }
+    }
 }
 
 impl ReplicationWorker {
@@ -409,7 +422,6 @@ impl ReplicationWorker {
             region_id,
             InFlightShardLoadState {
                 started_at: Instant::now_coarse(),
-                retry_backoff: Duration::from_millis(100),
             },
         );
         self.schedule_region_shard_load_attempt(region_id, Duration::ZERO);
@@ -587,16 +599,6 @@ impl ReplicationWorker {
         REP_SHARD_LOAD_TOTAL.with_label_values(&[result]).inc();
     }
 
-    fn record_in_flight_shard_load_attempt(&self, region_id: u64, result: &'static str) {
-        let Some(state) = self
-            .lazy_state()
-            .and_then(|lazy_state| lazy_state.in_flight_shard_loads.get(&region_id))
-        else {
-            return;
-        };
-        Self::record_shard_load_attempt_result(state, result);
-    }
-
     fn finish_in_flight_shard_load(&mut self, region_id: u64, result: &'static str) {
         let Some(state) = self
             .lazy_state_mut()
@@ -607,41 +609,6 @@ impl ReplicationWorker {
         Self::record_shard_load_attempt_result(&state, result);
     }
 
-    fn schedule_pinned_region_shard_load_retry(
-        &mut self,
-        region_id: u64,
-        keyspace_id: u32,
-        reason: &str,
-    ) {
-        const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
-
-        // Stop retrying if the shard is already loaded.
-        if self.merged_engine.get_kv().get_shard(region_id).is_some() {
-            if let Some(lazy_state) = self.lazy_state_mut() {
-                lazy_state.in_flight_shard_loads.remove(&region_id);
-            }
-            return;
-        }
-
-        let Some(state) = self
-            .lazy_state_mut()
-            .and_then(|lazy_state| lazy_state.in_flight_shard_loads.get_mut(&region_id))
-        else {
-            return;
-        };
-        let delay = std::cmp::min(state.retry_backoff, MAX_RETRY_BACKOFF);
-        state.retry_backoff = std::cmp::min(delay * 2, MAX_RETRY_BACKOFF);
-        state.started_at = Instant::now_coarse();
-
-        info!("schedule pinned region shard retry";
-            "keyspace" => keyspace_id,
-            "region" => region_id,
-            "delay" => ?delay,
-            "reason" => reason,
-        );
-        self.schedule_region_shard_load_attempt(region_id, delay);
-    }
-
     fn is_region_shard_load_timed_out(&self, region_id: u64) -> bool {
         let timeout = self.config.lazy_load.shard_load_timeout.0;
         self.lazy_state()
@@ -649,98 +616,17 @@ impl ReplicationWorker {
             .is_some_and(|state| state.started_at.saturating_elapsed() >= timeout)
     }
 
-    fn schedule_region_shard_load_retry_before_timeout(&mut self, region_id: u64) {
-        let Some(delay) = self.lazy_state_mut().and_then(|state| {
-            state
-                .in_flight_shard_loads
-                .get_mut(&region_id)
-                .map(|load_state| {
-                    let delay = std::cmp::min(load_state.retry_backoff, Duration::from_secs(1));
-                    load_state.retry_backoff = std::cmp::min(delay * 2, Duration::from_secs(1));
-                    delay
-                })
-        }) else {
-            return;
-        };
-        self.schedule_region_shard_load_attempt(region_id, delay);
-    }
-
     fn handle_region_shard_load_failure(
         &mut self,
         region_id: u64,
-        region_info: &LazyLoadRegionInfo,
         failure: RegionShardLoadFailure,
     ) {
-        let is_timeout =
-            failure.result == "timeout" || self.is_region_shard_load_timed_out(region_id);
-        if is_timeout {
-            let pending = self.take_pending_registers(region_id);
-            for p in pending {
-                self.send_server_is_busy(p.conn_id, &p.request, failure.reason.clone());
-            }
-            if region_info.should_pin {
-                self.record_in_flight_shard_load_attempt(region_id, "timeout");
-                self.schedule_pinned_region_shard_load_retry(
-                    region_id,
-                    region_info.keyspace_id,
-                    failure.reason.as_str(),
-                );
-            } else {
-                self.finish_in_flight_shard_load(region_id, "timeout");
-            }
-            return;
-        }
-
-        if failure.retry_before_timeout {
-            self.schedule_region_shard_load_retry_before_timeout(region_id);
-            return;
-        }
-
+        let reason = failure.message().to_string();
         let pending = self.take_pending_registers(region_id);
         for p in pending {
-            self.send_server_is_busy(p.conn_id, &p.request, failure.reason.clone());
+            self.send_server_is_busy(p.conn_id, &p.request, reason.clone());
         }
-        if region_info.should_pin {
-            self.record_in_flight_shard_load_attempt(region_id, failure.result);
-            self.schedule_pinned_region_shard_load_retry(
-                region_id,
-                region_info.keyspace_id,
-                failure.reason.as_str(),
-            );
-        } else {
-            self.finish_in_flight_shard_load(region_id, failure.result);
-        }
-    }
-
-    fn classify_prepare_region_shard_failure(err: Error) -> RegionShardLoadFailure {
-        if matches!(err, Error::ShardLoadTimeout { .. }) {
-            RegionShardLoadFailure {
-                reason: "shard load timeout".to_string(),
-                result: "timeout",
-                retry_before_timeout: false,
-            }
-        } else {
-            RegionShardLoadFailure {
-                reason: format!("prepare shard failed: {}", err),
-                result: "error",
-                retry_before_timeout: true,
-            }
-        }
-    }
-
-    fn classify_load_region_shard_failure(err: merged_engine::Error) -> RegionShardLoadFailure {
-        match err {
-            merged_engine::Error::ShardMetaNotReady(_) => RegionShardLoadFailure {
-                reason: "shard meta not ready".to_string(),
-                result: "error",
-                retry_before_timeout: true,
-            },
-            _ => RegionShardLoadFailure {
-                reason: format!("load shard failed: {}", err),
-                result: "error",
-                retry_before_timeout: false,
-            },
-        }
+        self.finish_in_flight_shard_load(region_id, failure.label());
     }
 
     pub(super) fn handle_load_region_shard(
@@ -786,19 +672,18 @@ impl ReplicationWorker {
             if self.is_region_shard_load_timed_out(region_id) {
                 self.handle_region_shard_load_failure(
                     region_id,
-                    &region_info,
-                    RegionShardLoadFailure {
-                        reason: "shard load timeout".to_string(),
-                        result: "timeout",
-                        retry_before_timeout: false,
-                    },
+                    RegionShardLoadFailure::Timeout("shard load timeout".to_string()),
                 );
                 return Ok(());
             }
 
             if let Err(err) = prepare_res {
-                let failure = Self::classify_prepare_region_shard_failure(err);
-                self.handle_region_shard_load_failure(region_id, &region_info, failure);
+                let failure = if matches!(err, Error::ShardLoadTimeout { .. }) {
+                    RegionShardLoadFailure::Timeout("shard load timeout".to_string())
+                } else {
+                    RegionShardLoadFailure::Error(format!("prepare shard failed: {}", err))
+                };
+                self.handle_region_shard_load_failure(region_id, failure);
                 return Ok(());
             }
 
@@ -828,8 +713,9 @@ impl ReplicationWorker {
                     Ok(())
                 }
                 Err(err) => {
-                    let failure = Self::classify_load_region_shard_failure(err);
-                    self.handle_region_shard_load_failure(region_id, &region_info, failure);
+                    let failure =
+                        RegionShardLoadFailure::Error(format!("load shard failed: {}", err));
+                    self.handle_region_shard_load_failure(region_id, failure);
                     Ok(())
                 }
             }
@@ -839,15 +725,6 @@ impl ReplicationWorker {
         drop(compact_guard);
         drop(permit);
         res
-    }
-
-    fn should_keep_in_flight_shard_load(&self, region_id: u64) -> bool {
-        self.lazy_state()
-            .is_some_and(|state| state.in_flight_shard_loads.contains_key(&region_id))
-            && self
-                .get_region_info_from_raft(region_id)
-                .is_some_and(|info| info.should_pin)
-            && self.merged_engine.get_kv().get_shard(region_id).is_none()
     }
 
     pub(super) fn remove_pending_registers_for_conn(&mut self, conn_id: ConnId) {
@@ -874,11 +751,6 @@ impl ReplicationWorker {
         for region_id in empty_regions {
             if let Some(state) = self.lazy_state_mut() {
                 state.pending_registers.remove(&region_id);
-            }
-            if !self.should_keep_in_flight_shard_load(region_id)
-                && let Some(state) = self.lazy_state_mut()
-            {
-                state.in_flight_shard_loads.remove(&region_id);
             }
         }
         if let Some(state) = self.lazy_state_mut() {
@@ -918,11 +790,6 @@ impl ReplicationWorker {
             if let Some(state) = self.lazy_state_mut() {
                 state.pending_registers.remove(&region_id);
             }
-            if !self.should_keep_in_flight_shard_load(region_id)
-                && let Some(state) = self.lazy_state_mut()
-            {
-                state.in_flight_shard_loads.remove(&region_id);
-            }
         }
         if let Some(state) = self.lazy_state_mut() {
             state.pending_registers_total = state.pending_registers_total.saturating_sub(removed);
@@ -951,11 +818,6 @@ impl ReplicationWorker {
         if pending_is_empty {
             if let Some(state) = self.lazy_state_mut() {
                 state.pending_registers.remove(&region_id);
-            }
-            if !self.should_keep_in_flight_shard_load(region_id)
-                && let Some(state) = self.lazy_state_mut()
-            {
-                state.in_flight_shard_loads.remove(&region_id);
             }
         }
     }
@@ -1040,40 +902,5 @@ mod tests {
         assert!(policy.should_pin_inner_range(b"m", b"n"));
         assert!(!policy.should_pin_inner_range(b"a", b"m"));
         assert!(!policy.should_pin_inner_range(b"n", b"z"));
-    }
-
-    #[test]
-    fn test_classify_prepare_region_shard_failure() {
-        let timeout =
-            ReplicationWorker::classify_prepare_region_shard_failure(Error::ShardLoadTimeout {
-                region_id: 11,
-            });
-        assert_eq!(timeout.result, "timeout");
-        assert!(!timeout.retry_before_timeout);
-        assert_eq!(timeout.reason, "shard load timeout");
-
-        let non_timeout = ReplicationWorker::classify_prepare_region_shard_failure(Error::Stopped(
-            "test".to_string(),
-        ));
-        assert_eq!(non_timeout.result, "error");
-        assert!(non_timeout.retry_before_timeout);
-        assert!(non_timeout.reason.contains("prepare shard failed"));
-    }
-
-    #[test]
-    fn test_classify_load_region_shard_failure() {
-        let retryable = ReplicationWorker::classify_load_region_shard_failure(
-            merged_engine::Error::ShardMetaNotReady(1),
-        );
-        assert_eq!(retryable.result, "error");
-        assert!(retryable.retry_before_timeout);
-        assert_eq!(retryable.reason, "shard meta not ready");
-
-        let non_retryable = ReplicationWorker::classify_load_region_shard_failure(
-            merged_engine::Error::Other(box_err!("other")),
-        );
-        assert_eq!(non_retryable.result, "error");
-        assert!(!non_retryable.retry_before_timeout);
-        assert!(non_retryable.reason.contains("load shard failed"));
     }
 }
