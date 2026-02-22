@@ -7014,6 +7014,24 @@ def PessimisticLocking() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel(
+                title="CacheFS Usage",
+                description="Current memory usage of the CacheFs moka cache",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_cachefs_usage_bytes",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="used-{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
             heatmap_panel(
                 title="Lengths of lock wait queues when transaction enqueues",
                 description="The length includes the entering transaction itself",
