@@ -560,13 +560,19 @@ impl ReplicationWorker {
             }
             CdcMsg::LoadRegionShard {
                 region_id,
+                attempt_token,
                 prepare_res,
                 permit,
                 compact_guard,
             } => {
                 tikv_util::set_current_region(region_id);
-                let res =
-                    self.handle_load_region_shard(region_id, prepare_res, permit, compact_guard);
+                let res = self.handle_load_region_shard(
+                    region_id,
+                    attempt_token,
+                    prepare_res,
+                    permit,
+                    compact_guard,
+                );
                 self.handle_result(res, "load_region_shard");
             }
             CdcMsg::RemoveKeyspace {

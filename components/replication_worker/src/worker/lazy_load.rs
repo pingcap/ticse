@@ -221,12 +221,14 @@ pub(super) struct PendingRegister {
 
 pub(super) struct InFlightShardLoadState {
     started_at: Instant,
+    attempt_token: u64,
 }
 
 pub(super) struct LazyLoadState {
     pub(super) pinned_policy: Arc<dyn PinnedShardPolicy>,
     pub(super) enabled_keyspaces: Arc<DashSet<u32>>,
     pub(super) shard_load_concurrency_limit: Arc<Semaphore>,
+    pub(super) next_attempt_token: u64,
 
     /// Pending CDC register requests waiting for per-region shard loading.
     pub(super) pending_registers: HashMap<u64 /* region_id */, Vec<PendingRegister>>,
@@ -246,6 +248,7 @@ impl LazyLoadState {
             pinned_policy,
             enabled_keyspaces,
             shard_load_concurrency_limit,
+            next_attempt_token: 0,
             pending_registers: HashMap::default(),
             pending_registers_total: 0,
             in_flight_shard_loads: HashMap::default(),
@@ -418,10 +421,13 @@ impl ReplicationWorker {
             return;
         }
 
+        let attempt_token = lazy_state.next_attempt_token;
+        lazy_state.next_attempt_token = lazy_state.next_attempt_token.wrapping_add(1);
         lazy_state.in_flight_shard_loads.insert(
             region_id,
             InFlightShardLoadState {
                 started_at: Instant::now_coarse(),
+                attempt_token,
             },
         );
         self.schedule_region_shard_load_attempt(region_id, Duration::ZERO);
@@ -461,13 +467,14 @@ impl ReplicationWorker {
     }
 
     fn schedule_region_shard_load_attempt(&mut self, region_id: u64, delay: Duration) {
-        let Some((started_at, semaphore)) = self.lazy_state().and_then(|state| {
+        let Some((started_at, attempt_token, semaphore)) = self.lazy_state().and_then(|state| {
             state
                 .in_flight_shard_loads
                 .get(&region_id)
                 .map(|load_state| {
                     (
                         load_state.started_at,
+                        load_state.attempt_token,
                         state.shard_load_concurrency_limit.clone(),
                     )
                 })
@@ -491,6 +498,7 @@ impl ReplicationWorker {
             let Some(remaining) = timeout.checked_sub(elapsed) else {
                 let _ = tx.send(CdcMsg::LoadRegionShard {
                     region_id,
+                    attempt_token,
                     prepare_res: Err(Error::ShardLoadTimeout { region_id }),
                     permit: None,
                     compact_guard: None,
@@ -503,6 +511,7 @@ impl ReplicationWorker {
                 Ok(Err(err)) => {
                     let _ = tx.send(CdcMsg::LoadRegionShard {
                         region_id,
+                        attempt_token,
                         prepare_res: Err(Error::Stopped(format!(
                             "shard load semaphore closed: {:?}",
                             err
@@ -515,6 +524,7 @@ impl ReplicationWorker {
                 Err(_) => {
                     let _ = tx.send(CdcMsg::LoadRegionShard {
                         region_id,
+                        attempt_token,
                         prepare_res: Err(Error::ShardLoadTimeout { region_id }),
                         permit: None,
                         compact_guard: None,
@@ -528,6 +538,7 @@ impl ReplicationWorker {
                 drop(permit);
                 let _ = tx.send(CdcMsg::LoadRegionShard {
                     region_id,
+                    attempt_token,
                     prepare_res: Err(Error::ShardLoadTimeout { region_id }),
                     permit: None,
                     compact_guard: None,
@@ -573,6 +584,7 @@ impl ReplicationWorker {
 
             let _ = tx.send(CdcMsg::LoadRegionShard {
                 region_id,
+                attempt_token,
                 prepare_res,
                 permit: Some(permit),
                 compact_guard,
@@ -632,17 +644,27 @@ impl ReplicationWorker {
     pub(super) fn handle_load_region_shard(
         &mut self,
         region_id: u64,
+        attempt_token: u64,
         prepare_res: Result<()>,
         permit: Option<OwnedSemaphorePermit>,
         compact_guard: Option<tiny_meta::CompactPauseGuard>,
     ) -> Result<()> {
         let res = (|| -> Result<()> {
-            // Stale async task result after cancellation.
-            if !self
+            let Some(state) = self
                 .lazy_state()
-                .is_some_and(|state| state.in_flight_shard_loads.contains_key(&region_id))
-            {
+                .and_then(|state| state.in_flight_shard_loads.get(&region_id))
+            else {
                 return Ok(());
+            };
+            if state.attempt_token != attempt_token {
+                // Stale async task result after cancellation or a new scheduling
+                // cycle (e.g. deregister/re-register).
+                //
+                // Only accept stale successes. Stale failures must not fail the
+                // newest pending requests.
+                if prepare_res.is_err() {
+                    return Ok(());
+                }
             }
 
             let has_pending_registers = self

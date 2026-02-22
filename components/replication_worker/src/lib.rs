@@ -259,6 +259,7 @@ pub enum CdcMsg {
     },
     LoadRegionShard {
         region_id: u64,
+        attempt_token: u64,
         prepare_res: Result<()>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
         compact_guard: Option<kvengine::table::tiny_meta::CompactPauseGuard>,
