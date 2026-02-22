@@ -212,10 +212,28 @@ impl StressCluster {
         let cluster = self.build_cluster(pd_wrapper, dfs_config);
 
         // Wait for recovered regions to heartbeat to PD.
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        cluster.wait_pd_region_min_count(1);
+        // After a region split, there may be multiple regions. Wait until the
+        // PD region count stabilizes so the validation scan can discover all
+        // regions.
+        let mut last_count = 0;
+        let mut stable_ticks = 0;
+        for _ in 0..50 {
+            let count = cluster.get_pd_client_ext().get_regions_number();
+            if count >= 1 && count == last_count {
+                stable_ticks += 1;
+                if stable_ticks >= 5 {
+                    break;
+                }
+            } else {
+                stable_ticks = 0;
+                last_count = count;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
 
-        info!("Cluster restarted"; "regions_recovered" => true);
+        info!("Cluster restarted";
+            "regions_recovered" => true,
+            "pd_region_count" => last_count);
         Self::ensure_default_keyspace(&cluster);
 
         *self.oss.lock().unwrap() = Some(oss);

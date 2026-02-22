@@ -232,6 +232,23 @@ fn remove_stale_lock_files(config: &StressConfig) {
     for name in &["LOCK", "raft/LOCK"] {
         let _ = fs::remove_file(cluster_dir.join(name));
     }
+    // Clean up panic_region files to prevent cross-iteration accumulation.
+    // These files are created by the panic hook when the control process
+    // panics (e.g. validation failure). The hook reads a stale
+    // current_region thread-local, so the file does not indicate a real
+    // region panic. If left across iterations the count can exceed 1 and
+    // trigger the region blacklist.
+    if let Ok(entries) = fs::read_dir(&cluster_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("panic_region_")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
