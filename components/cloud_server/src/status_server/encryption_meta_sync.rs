@@ -82,12 +82,11 @@ fn validate_master_key_match(
 
     let old = existing_meta.get_master_key();
     let new = new_meta.get_master_key();
+    // These fields define how we locate the KMS and must not change during
+    // sync-latest.
     let mut mismatch = Vec::new();
     if old.get_vendor() != new.get_vendor() {
         mismatch.push("vendor");
-    }
-    if old.get_cmek_id() != new.get_cmek_id() {
-        mismatch.push("cmek_id");
     }
     if old.get_region() != new.get_region() {
         mismatch.push("region");
@@ -95,17 +94,136 @@ fn validate_master_key_match(
     if old.get_endpoint() != new.get_endpoint() {
         mismatch.push("endpoint");
     }
-    if old.get_ciphertext() != new.get_ciphertext() {
-        mismatch.push("ciphertext");
-    }
 
-    if mismatch.is_empty() {
-        Ok(())
-    } else {
+    if !mismatch.is_empty() {
         Err(SyncLatestError::BadRequest(format!(
             "new encryption meta has incompatible master key: mismatch={:?}",
             mismatch
         )))
+    } else if old.get_cmek_id() == new.get_cmek_id() && old.get_ciphertext() == new.get_ciphertext()
+    {
+        Ok(())
+    } else {
+        // "change-cmek" rewraps the same master key plaintext to a new cmek_id,
+        // which changes cmek_id and ciphertext while keeping data keys intact.
+        // We can't decrypt/compare plaintext here, so enforce that the current
+        // data key remains unchanged; the caller already validated that all
+        // existing data keys have identical ciphertext.
+        if existing_meta.get_current().get_data_key_id() != new_meta.get_current().get_data_key_id()
+        {
+            return Err(SyncLatestError::BadRequest(format!(
+                "new encryption meta changes master key but also changes current data key (old_data_key_id={}, new_data_key_id={})",
+                existing_meta.get_current().get_data_key_id(),
+                new_meta.get_current().get_data_key_id(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_meta(
+        keyspace_id: u32,
+        file_id: u64,
+        data_key_id: u32,
+        data_key_ciphertext: Vec<u8>,
+        vendor: &str,
+        cmek_id: &str,
+        region: &str,
+        endpoint: &str,
+        master_key_ciphertext: Vec<u8>,
+    ) -> kvenginepb::EncryptionMeta {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+
+        let mut epoch = kvenginepb::EncryptionEpoch::default();
+        epoch.set_file_id(file_id);
+        epoch.set_data_key_id(data_key_id);
+        meta.set_current(epoch);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.set_vendor(vendor.to_owned());
+        mk.set_cmek_id(cmek_id.to_owned());
+        mk.set_region(region.to_owned());
+        mk.set_endpoint(endpoint.to_owned());
+        mk.set_ciphertext(master_key_ciphertext);
+        meta.set_master_key(mk);
+
+        let mut dk = kvenginepb::DataKey::default();
+        dk.set_ciphertext(data_key_ciphertext);
+        meta.mut_data_keys().insert(data_key_id, dk);
+
+        meta
+    }
+
+    #[test]
+    fn test_sync_latest_allows_change_cmek_master_key_ciphertext_change() {
+        let old = make_meta(
+            42,
+            100,
+            7,
+            vec![1, 2, 3],
+            "aws",
+            "old-cmek",
+            "us-west-2",
+            "kms.amazonaws.com",
+            vec![9, 9, 9],
+        );
+        let new = make_meta(
+            42,
+            200,
+            7,
+            vec![1, 2, 3],
+            "aws",
+            "new-cmek",
+            "us-west-2",
+            "kms.amazonaws.com",
+            vec![8, 8, 8],
+        );
+
+        // data keys subset check is done by caller; emulate it here.
+        validate_data_keys_subset(&old, &new).unwrap();
+        validate_master_key_match(&old, &new).unwrap();
+    }
+
+    #[test]
+    fn test_sync_latest_rejects_master_key_change_with_data_key_change() {
+        let old = make_meta(
+            42,
+            100,
+            7,
+            vec![1, 2, 3],
+            "aws",
+            "old-cmek",
+            "us-west-2",
+            "kms.amazonaws.com",
+            vec![9, 9, 9],
+        );
+        let new = make_meta(
+            42,
+            200,
+            8,
+            vec![1, 2, 3],
+            "aws",
+            "new-cmek",
+            "us-west-2",
+            "kms.amazonaws.com",
+            vec![8, 8, 8],
+        );
+
+        // caller would fail subset check already if old data key is missing;
+        // include it so we specifically exercise master-key validation.
+        let mut new2 = new;
+        let mut old_dk = kvenginepb::DataKey::default();
+        old_dk.set_ciphertext(vec![1, 2, 3]);
+        new2.mut_data_keys().insert(7, old_dk);
+
+        validate_data_keys_subset(&old, &new2).unwrap();
+        let err = validate_master_key_match(&old, &new2).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
     }
 }
 
