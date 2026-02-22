@@ -320,7 +320,7 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        let Some(region_info) = self.get_region_info_from_raft(region_id) else {
+        let Some(region_info) = self.get_region_info_from_rfengine(region_id) else {
             self.send_region_not_found(conn_id, &request);
             return Ok(());
         };
@@ -337,7 +337,7 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn get_region_info_from_raft(&self, region_id: u64) -> Option<LazyLoadRegionInfo> {
+    fn get_region_info_from_rfengine(&self, region_id: u64) -> Option<LazyLoadRegionInfo> {
         let raft = self.merged_engine.get_raft();
         if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
             return None;
@@ -444,7 +444,7 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        let Some(info) = self.get_region_info_from_raft(region_id) else {
+        let Some(info) = self.get_region_info_from_rfengine(region_id) else {
             return Ok(());
         };
         if !info.should_pin {
@@ -651,7 +651,7 @@ impl ReplicationWorker {
 
             // Re-check region/keyspace validity. The region may have been removed or the
             // keyspace may have been deleted while the shard load was in-flight.
-            let Some(region_info) = self.get_region_info_from_raft(region_id) else {
+            let Some(region_info) = self.get_region_info_from_rfengine(region_id) else {
                 let pending = self.take_pending_registers(region_id);
                 for p in pending {
                     self.send_region_not_found(p.conn_id, &p.request);
