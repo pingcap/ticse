@@ -1018,9 +1018,8 @@ impl PdRunner {
                 join_handle,
             },
         );
-
-        info!(
-            "[CMEK] started auto rotation task";
+        debug!(
+            "[CMEK] auto rotation task started";
             "keyspace_id" => keyspace_id,
             "store_id" => store_id,
         );
@@ -1033,6 +1032,16 @@ impl PdRunner {
         }
         if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
             return;
+        }
+        // Never auto-enable CMEK for SYSTEM keyspace in tests.
+        // Note: SYSTEM keyspace id is 16777214 in API v2.
+        if keyspace_id == 16_777_214 {
+            return;
+        }
+        if let Some(name) = to_keyspace_name(keyspace_id) {
+            if name.as_str() == "SYSTEM" {
+                return;
+            }
         }
         if let Some(task) = self.cmek_test_enable_tasks.get(&keyspace_id) {
             if !task.join_handle.is_finished() {
@@ -1049,8 +1058,7 @@ impl PdRunner {
 
         self.cmek_test_enable_tasks
             .insert(keyspace_id, CmekTestEnableTask { join_handle });
-
-        info!(
+        debug!(
             "[CMEK] test enable: scheduled after traffic";
             "keyspace_id" => keyspace_id,
             "store_id" => self.store_id,

@@ -318,6 +318,7 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
+const KEYSPACE_CONFIG_ENCRYPTION_META_PREFETCH_KMS: &str = "encryption_meta_prefetch_kms";
 const KEYSPACE_CONFIG_ENCRYPTION_DATA_KEY_ROTATION: &str = "encryption_data_key_rotation";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
@@ -494,6 +495,7 @@ pub struct PdKeyspaceEncryptionStatus {
 struct PDEncryptionJobState {
     meta_state: PdEncryptionMetaState,
     owner_store_id: Option<u64>,
+    prefetch_kms: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1072,8 +1074,21 @@ impl EncryptionConfChangeManager {
                     ))
                 })?;
                 config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), Some(encryption_json));
+                // Prefetch KMS master key on all stores during rollout. This is only
+                // needed when the KMS master key may change (enable/change-cmek).
+                config.insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_META_PREFETCH_KMS.to_owned(),
+                    Some("1".to_owned()),
+                );
             }
-            EncryptionMetaGenMode::RotateDataKey { .. } => {}
+            EncryptionMetaGenMode::RotateDataKey { .. } => {
+                // Data-key rotation doesn't require KMS prefetch because the master
+                // key doesn't change.
+                config.insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_META_PREFETCH_KMS.to_owned(),
+                    None,
+                );
+            }
         }
 
         let pd_client = self.inner.pd_client.clone();
@@ -1201,6 +1216,12 @@ impl EncryptionConfChangeManager {
                 KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID,
             )?
             .filter(|id| *id != 0),
+            prefetch_kms: parse_keyspace_config_u64(
+                config,
+                KEYSPACE_CONFIG_ENCRYPTION_META_PREFETCH_KMS,
+            )?
+            .unwrap_or(0)
+                != 0,
         })
     }
 
@@ -1265,22 +1286,28 @@ impl EncryptionConfChangeManager {
         let current_file_id = meta_state.current_file_id;
         let next_file_id = meta_state.next_file_id;
 
-        let prefetch_start = Instant::now();
-        self.prefetch_encryption_meta_on_all_stores(
-            pd_client.as_ref(),
-            security_mgr.as_ref(),
-            &http_client,
-            keyspace_id,
-            next_file_id,
-            &cancel_rx,
-        )
-        .await?;
-        info!(
-            "[CMEK] encryption conf-change job prefetch finished: keyspace_id={}, file_id={}, elapsed_ms={}",
-            keyspace_id,
-            next_file_id,
-            prefetch_start.elapsed().as_millis() as u64
-        );
+        if job_state.prefetch_kms {
+            info!(
+                "[CMEK] encryption conf-change job prefetch start: keyspace_id={}, file_id={}",
+                keyspace_id, next_file_id
+            );
+            let prefetch_start = Instant::now();
+            self.prefetch_encryption_meta_on_all_stores(
+                pd_client.as_ref(),
+                security_mgr.as_ref(),
+                &http_client,
+                keyspace_id,
+                next_file_id,
+                &cancel_rx,
+            )
+            .await?;
+            info!(
+                "[CMEK] encryption conf-change job prefetch finished: keyspace_id={}, file_id={}, elapsed_ms={}",
+                keyspace_id,
+                next_file_id,
+                prefetch_start.elapsed().as_millis() as u64
+            );
+        }
 
         let mut summary = RolloutJobSummary::default();
         let mut first_failure: Option<(u64, String)> = None;
@@ -1387,6 +1414,10 @@ impl EncryptionConfChangeManager {
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
             None,
         );
+        config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_PREFETCH_KMS.to_owned(),
+            None,
+        );
 
         pd_client
             .patch_keyspace_config(keyspace_id, config)
@@ -1429,7 +1460,6 @@ impl EncryptionConfChangeManager {
         let stores = pd_client.get_all_stores(true).map_err(|e| {
             EncryptionConfChangeError::failed(format!("get_all_stores failed: {}", e))
         })?;
-
         for store in stores.into_iter().filter(|s| !is_tiflash_store(s)) {
             if *cancel_rx.borrow() {
                 return Err(EncryptionConfChangeError::Canceled);
