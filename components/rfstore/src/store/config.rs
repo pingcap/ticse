@@ -342,15 +342,27 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
-    /// Test-only: when set to non-zero, TiKV will wait until a keyspace sees
-    /// read/write traffic, then (after 3 minutes) automatically:
+    /// Test-only: when set to non-zero, TiKV will wait until a keyspace
+    /// accumulates enough write traffic (see `cmek_test_enable_min_written_bytes`),
+    /// then (after 3 minutes) automatically:
     /// - patch PD keyspace config `encryption_data_key_rotation` to this value
     ///   (seconds); and
-    /// - if the keyspace is not encrypted, enable CMEK using `vendor=test`.
+    /// - if the keyspace is not encrypted, enable CMEK using `cmek_test_keys`
+    ///   (if configured), otherwise fall back to `vendor=test`.
     ///
     /// Set to `0` to disable this behavior.
     #[online_config(skip)]
     pub cmek_test_encryption_data_key_rotation: u64,
+
+    /// Test-only: minimum accumulated written bytes in a keyspace before it is
+    /// considered "active" for triggering the test CMEK enable task.
+    ///
+    /// This helps avoid enabling CMEK on tiny background writes (e.g. stats
+    /// updates) in shared staging environments.
+    ///
+    /// Set to `0` to trigger on the first write.
+    #[online_config(skip)]
+    pub cmek_test_enable_min_written_bytes: ReadableSize,
 
     /// Test-only: a list of CMEK configs used by the CMEK test-enable and
     /// auto-rotate tasks.
@@ -615,7 +627,23 @@ impl Default for Config {
             // Test-only: default to 5 minutes for internal platforms that want
             // auto-enable+rotation without extra configuration.
             cmek_test_encryption_data_key_rotation: 5 * 60,
-            cmek_test_keys: Vec::new(),
+            // Test-only: avoid triggering on tiny background writes in staging.
+            cmek_test_enable_min_written_bytes: ReadableSize::mb(SPLIT_SIZE_MB),
+            // Test-only: default AWS test keys for internal staging.
+            cmek_test_keys: vec![
+                CmekTestKey {
+                    vendor: "aws".to_owned(),
+                    cmek_id: "b5562756-0e1a-4515-b5fb-5daa89af8914".to_owned(),
+                    region: Some("us-west-2".to_owned()),
+                    endpoint: None,
+                },
+                CmekTestKey {
+                    vendor: "aws".to_owned(),
+                    cmek_id: "ee305274-0cbb-47fa-a5af-7b214199926c".to_owned(),
+                    region: Some("us-west-2".to_owned()),
+                    endpoint: None,
+                },
+            ],
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),

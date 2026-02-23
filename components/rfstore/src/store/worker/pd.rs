@@ -814,9 +814,11 @@ pub struct PdRunner {
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
     cmek_test_encryption_data_key_rotation: u64,
+    cmek_test_enable_min_written_bytes: u64,
     cmek_test_keys: Vec<CmekTestKey>,
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
     cmek_test_enable_tasks: HashMap<u32, CmekTestEnableTask>,
+    cmek_test_written_bytes: HashMap<u32, u64>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
     region_map: RegionMap,
@@ -929,9 +931,11 @@ impl PdRunner {
             pd_client,
             encryption_conf_change_mgr,
             cmek_test_encryption_data_key_rotation: cfg.cmek_test_encryption_data_key_rotation,
+            cmek_test_enable_min_written_bytes: cfg.cmek_test_enable_min_written_bytes.0,
             cmek_test_keys: cfg.cmek_test_keys.clone(),
             cmek_auto_rotate_tasks: HashMap::default(),
             cmek_test_enable_tasks: HashMap::default(),
+            cmek_test_written_bytes: HashMap::default(),
             router,
             store_heartbeat_interval,
             is_hb_receiver_scheduled: false,
@@ -1313,14 +1317,20 @@ impl PdRunner {
         }
 
         // Test-only: enable CMEK only after the keyspace becomes active.
-        if self.cmek_test_encryption_data_key_rotation != 0
-            && (region_stat.read_keys != 0
-                || region_stat.written_keys != 0
-                || region_stat.read_bytes != 0
-                || region_stat.written_bytes != 0)
-        {
+        if self.cmek_test_encryption_data_key_rotation != 0 && region_stat.written_bytes != 0 {
             if let Some(keyspace_id) = keyspace_id {
-                self.ensure_cmek_test_enable_task(keyspace_id);
+                if keyspace_id != 0 && keyspace_id != NULL_KEYSPACE_ID {
+                    let written = self
+                        .cmek_test_written_bytes
+                        .entry(keyspace_id)
+                        .or_default();
+                    *written = written.saturating_add(region_stat.written_bytes);
+                    if self.cmek_test_enable_min_written_bytes == 0
+                        || *written >= self.cmek_test_enable_min_written_bytes
+                    {
+                        self.ensure_cmek_test_enable_task(keyspace_id);
+                    }
+                }
             }
         }
 
@@ -2451,12 +2461,19 @@ async fn run_cmek_auto_rotate_loop(
                         };
                         let vendor = cfg.vendor.as_deref().unwrap_or("");
                         let current_cmek_id = cfg.cmek_id.as_deref().unwrap_or("");
-                        let cmek_id = if !cmek_test_keys.is_empty() {
+                        let cmek_id = if vendor.eq_ignore_ascii_case("test") {
+                            // Always allow change-cmek for test vendor. If the test key list
+                            // doesn't contain any matching entries, fall back to a random id.
+                            pick_next_test_cmek_id(&cmek_test_keys, cfg, current_cmek_id)
+                                .unwrap_or_else(|| {
+                                    format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>())
+                                })
+                        } else if !cmek_test_keys.is_empty() {
                             match pick_next_test_cmek_id(&cmek_test_keys, cfg, current_cmek_id) {
                                 Some(id) => id,
                                 None => {
                                     debug!(
-                                        "[CMEK] auto rotate: skip change-cmek (no usable test cmek id)";
+                                        "[CMEK] auto rotate: skip change-cmek (no usable cmek id)";
                                         "keyspace_id" => keyspace_id,
                                         "vendor" => vendor,
                                         "current_cmek_id" => current_cmek_id,
@@ -2467,8 +2484,6 @@ async fn run_cmek_auto_rotate_loop(
                                     continue;
                                 }
                             }
-                        } else if vendor.eq_ignore_ascii_case("test") {
-                            format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>())
                         } else {
                             debug!(
                                 "[CMEK] auto rotate: skip change-cmek for non-test vendor";
@@ -2924,13 +2939,23 @@ async fn run_cmek_test_enable_after_traffic(
             return;
         }
 
-        let mode = if cmek_test_keys.is_empty() {
-            EncryptionMetaGenMode::EnableCmek {
-                cmek_id: format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>()),
-                vendor: "test".to_owned(),
-                region: None,
-                endpoint: None,
-            }
+        fn new_test_enable_mode(keyspace_id: u32) -> (EncryptionMetaGenMode, String, String) {
+            let cmek_id = format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>());
+            let vendor = "test".to_owned();
+            (
+                EncryptionMetaGenMode::EnableCmek {
+                    cmek_id: cmek_id.clone(),
+                    vendor: vendor.clone(),
+                    region: None,
+                    endpoint: None,
+                },
+                vendor,
+                cmek_id,
+            )
+        }
+
+        let (primary_mode, primary_vendor, primary_cmek_id) = if cmek_test_keys.is_empty() {
+            new_test_enable_mode(keyspace_id)
         } else {
             let start = (keyspace_id as usize) % cmek_test_keys.len();
             let mut chosen = None;
@@ -2942,64 +2967,113 @@ async fn run_cmek_test_enable_after_traffic(
                 }
             }
             match chosen {
-                Some(k) => EncryptionMetaGenMode::EnableCmek {
-                    cmek_id: k.cmek_id.clone(),
-                    vendor: k.vendor.clone(),
-                    region: k.region.clone(),
-                    endpoint: k.endpoint.clone(),
-                },
-                None => EncryptionMetaGenMode::EnableCmek {
-                    cmek_id: format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>()),
-                    vendor: "test".to_owned(),
-                    region: None,
-                    endpoint: None,
-                },
+                Some(k) => (
+                    EncryptionMetaGenMode::EnableCmek {
+                        cmek_id: k.cmek_id.clone(),
+                        vendor: k.vendor.clone(),
+                        region: k.region.clone(),
+                        endpoint: k.endpoint.clone(),
+                    },
+                    k.vendor.clone(),
+                    k.cmek_id.clone(),
+                ),
+                None => new_test_enable_mode(keyspace_id),
             }
         };
+
         let enable_start = Instant::now();
+
+        let mut enabled_with = None;
         match mgr
-            .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+            .handle_gen_meta(GenMetaRequest {
+                keyspace_id,
+                mode: primary_mode,
+            })
             .await
         {
             Ok(gen) => {
-                if gen.pd_updated {
+                enabled_with = Some((gen, primary_vendor, primary_cmek_id));
+            }
+            Err(primary_err) => {
+                if !primary_vendor.eq_ignore_ascii_case("test") {
                     info!(
-                        "[CMEK] test enable: enabled test CMEK";
+                        "[CMEK] test enable: enable with configured vendor failed; falling back to vendor=test";
+                        "keyspace_id" => keyspace_id,
+                        "vendor" => primary_vendor.clone(),
+                        "cmek_id" => primary_cmek_id.clone(),
+                        "err" => %primary_err,
+                    );
+                    let (fallback_mode, fallback_vendor, fallback_cmek_id) =
+                        new_test_enable_mode(keyspace_id);
+                    match mgr
+                        .handle_gen_meta(GenMetaRequest {
+                            keyspace_id,
+                            mode: fallback_mode,
+                        })
+                        .await
+                    {
+                        Ok(gen) => {
+                            enabled_with = Some((gen, fallback_vendor, fallback_cmek_id));
+                        }
+                        Err(fallback_err) => {
+                            warn!(
+                                "[CMEK] test enable: failed to enable CMEK (fallback vendor=test)";
+                                "keyspace_id" => keyspace_id,
+                                "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
+                                "primary_vendor" => primary_vendor,
+                                "primary_cmek_id" => primary_cmek_id,
+                                "primary_err" => %primary_err,
+                                "fallback_err" => %fallback_err,
+                            );
+                        }
+                    }
+                } else {
+                    warn!(
+                        "[CMEK] test enable: failed to enable CMEK";
                         "keyspace_id" => keyspace_id,
                         "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
-                        "current_file_id" => gen.pd_after.current_file_id,
-                        "next_file_id" => gen.pd_after.next_file_id,
-                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                        "vendor" => primary_vendor,
+                        "cmek_id" => primary_cmek_id,
+                        "err" => %primary_err,
                     );
                 }
-
-                let rollout_start = Instant::now();
-                match mgr.start_rollout_job_on_owner(keyspace_id).await {
-                    Ok(resp) => info!(
-                        "[CMEK] test enable: requested rollout job start on owner";
-                        "keyspace_id" => keyspace_id,
-                        "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
-                        "started" => resp.started,
-                        "running" => resp.running,
-                        "current_file_id" => resp.current_file_id,
-                        "next_file_id" => resp.next_file_id,
-                        "note" => resp.note.clone().unwrap_or_default(),
-                    ),
-                    Err(e) => warn!(
-                        "[CMEK] test enable: failed to request rollout job start on owner";
-                        "keyspace_id" => keyspace_id,
-                        "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
-                        "err" => %e,
-                    ),
-                }
-                return;
             }
-            Err(e) => warn!(
-                "[CMEK] test enable: failed to enable test CMEK";
-                "keyspace_id" => keyspace_id,
-                "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
-                "err" => %e,
-            ),
+        };
+
+        if let Some((gen, vendor, cmek_id)) = enabled_with {
+            if gen.pd_updated {
+                info!(
+                    "[CMEK] test enable: enabled CMEK";
+                    "keyspace_id" => keyspace_id,
+                    "elapsed_ms" => enable_start.elapsed().as_millis() as u64,
+                    "vendor" => vendor.clone(),
+                    "cmek_id" => cmek_id.clone(),
+                    "current_file_id" => gen.pd_after.current_file_id,
+                    "next_file_id" => gen.pd_after.next_file_id,
+                    "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                );
+            }
+
+            let rollout_start = Instant::now();
+            match mgr.start_rollout_job_on_owner(keyspace_id).await {
+                Ok(resp) => info!(
+                    "[CMEK] test enable: requested rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
+                    "started" => resp.started,
+                    "running" => resp.running,
+                    "current_file_id" => resp.current_file_id,
+                    "next_file_id" => resp.next_file_id,
+                    "note" => resp.note.clone().unwrap_or_default(),
+                ),
+                Err(e) => warn!(
+                    "[CMEK] test enable: failed to request rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "elapsed_ms" => rollout_start.elapsed().as_millis() as u64,
+                    "err" => %e,
+                ),
+            }
+            return;
         }
 
         // Retry on transient errors. If the enable attempt raced with another
