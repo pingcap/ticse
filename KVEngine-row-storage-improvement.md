@@ -121,7 +121,7 @@ See [KVEngine-understanding.md](KVEngine-understanding.md) "Q: Is schema needed 
 - New `.stats` file type (`FileType::Stats = 8`) alongside each SST — follows existing pattern of `.col`, `.vec`, `.schema`, `.blob` etc.
 - Stores: per-block min-max (reusing `MinMaxIndex` from columnar), Bernoulli key samples, basic counters (row count, null count, total size per column)
 - Per-SST Histogram/CMSketch/FMSketch are optional/deferred — Bernoulli samples + point reads at ANALYZE time produce better statistics
-- Tracked via `stats_file_id` on `TableCreate` in `changeset.proto`; GC'd alongside SST deletion
+- Tracked via `bool has_stats` on `TableCreate` in `changeset.proto`; stats file shares the SST's file ID (no separate ID needed); GC'd alongside SST deletion
 - SST builder/reader code stays completely untouched — zero format risk
 
 **Option B: Full columnar files without columnar reads**
@@ -430,7 +430,7 @@ The goal is NOT to replace ANALYZE but to **improve** the data gathering that AN
 | `kvengine/src/apply.rs` | On `TableDelete`, also mark companion stats file for GC |
 | `kvengine/src/read.rs` | Check block-level stats from companion file before loading blocks |
 | `kvengine/src/table/sstable/iterator.rs` | Add optional `FilterOperator` + block stats; skip blocks on `FilterOpResult::None` |
-| `kvenginepb/src/changeset.proto` | Add `uint64 stats_file_id = 8` to `TableCreate` |
+| `kvenginepb/src/changeset.proto` | Add `bool has_stats = 8` to `TableCreate` |
 | `src/coprocessor/statistics/sampled_analyze.rs` | **NEW** — `SampledAnalyzeHandler`: collect samples, point-read, build stats |
 
 Note: `builder.rs`, `sstable.rs`, and `schema_file.rs` are **NOT modified** — SST format stays untouched, full schema is unnecessary.

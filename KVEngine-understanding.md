@@ -560,18 +560,18 @@ Adding `.stats` as `Stats = 8` follows this established pattern. Path: `{prefix}
 ### How It Works
 
 - Companion stats file gets its own file ID from `id_allocator`
-- Tracked via `stats_file_id` field on `TableCreate` in `changeset.proto`
+- Tracked via `bool has_stats` flag on `TableCreate` in `changeset.proto` (stats file shares the SST's file ID — no separate ID needed)
 - When SST is deleted via `TableDelete`, cleanup also marks companion stats file for GC
-- **Atomicity**: Upload stats file first → upload SST → propose ChangeSet. If stats upload fails, set `stats_file_id = 0` → graceful degradation (SST works as today, no pushdown)
+- **Atomicity**: Upload `.stats` and `.sst` in parallel → propose ChangeSet only after both complete (ChangeSet is what makes files visible — upload order irrelevant). If stats upload fails, set `has_stats = false` → graceful degradation (SST works as today, no pushdown)
 - **Stats file layout**: `[Header] [Block Stats Section] [Samples Section] [Counters Section] [Section Index] [Footer]`
 
 ### Addressing Concerns
 
 | Concern | Resolution |
 |---|---|
-| Two files to manage | ChangeSet already tracks multiple file types per shard; `stats_file_id` on `TableCreate` links them |
+| Two files to manage | Stats file shares SST's file ID; `bool has_stats` on `TableCreate` is all that's needed |
 | Extra DFS round-trip | Stats files are small (~100KB). One GET. Cached after first load. |
-| Orphaned stats files | `TableDelete` handler marks companion for GC. Periodic scan catches stragglers. |
+| Orphaned stats files | `TableDelete` handler marks stats file (same ID) for GC. Periodic scan catches stragglers. |
 | Remote compaction | Same pattern — upload `.stats` alongside `.sst`, include `stats_file_id` in returned ChangeSet |
 
 See Task 2A in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for full implementation details.

@@ -67,7 +67,7 @@ Instead of modifying the SST file format (new footer, new sections, version bump
 | Extension | `.stats` |
 | FileType enum | `Stats = 8` (new variant in `dfs/mod.rs`) |
 | DFS path | `{prefix}/stats/{:02x}/{:016x}.stats` |
-| File ID | Own unique ID from `id_allocator` |
+| File ID | Same ID as the companion SST (no extra allocation needed) |
 
 **ChangeSet tracking** — extend `TableCreate` in `changeset.proto`:
 
@@ -79,13 +79,13 @@ message TableCreate {
   bytes smallest = 4;
   bytes biggest = 5;
   uint32 meta_offset = 7;
-  uint64 stats_file_id = 8;  // NEW — companion stats file ID; 0 if none
+  bool has_stats = 8;  // NEW — companion .stats file exists with same ID
 }
 ```
 
-When an SST is deleted via `TableDelete`, the cleanup code also marks the companion stats file for GC (same lazy mtime-based deletion used today).
+When an SST is deleted via `TableDelete`, the cleanup code also marks the companion stats file (same ID, `FileType::Stats`) for GC (same lazy mtime-based deletion used today). No separate ID tracking needed.
 
-**Atomicity**: Upload stats file first, then SST, then propose ChangeSet. If stats upload fails, set `stats_file_id = 0` and proceed — graceful degradation (no pushdown for that SST, same as today).
+**Atomicity**: Upload `.stats` and `.sst` files in parallel, then propose ChangeSet only after both complete. The ChangeSet is what makes files visible — upload order is irrelevant. If stats upload fails, set `has_stats = false` and proceed — graceful degradation (no pushdown for that SST, same as today).
 
 **Stats file internal layout:**
 ```
@@ -103,7 +103,7 @@ When an SST is deleted via `TableDelete`, the cleanup code also marks the compan
 |---|---|
 | `components/kvengine/src/table/stats_file.rs` | **NEW** — `StatsFile` struct with `read()`, `write()`, section accessors. Self-contained format with version, magic, checksum. |
 | `components/kvengine/src/dfs/mod.rs` | Add `Stats = 8` to `FileType` enum; add path generation for `.stats` files |
-| `components/kvenginepb/src/changeset.proto` | Add `uint64 stats_file_id = 8` to `TableCreate` |
+| `components/kvenginepb/src/changeset.proto` | Add `bool has_stats = 8` to `TableCreate` |
 | `components/kvengine/src/apply.rs` | On `TableDelete`, also mark companion stats file for GC |
 | `components/kvengine/src/shard.rs` | Load stats files when opening SSTs; cache stats metadata in memory |
 
@@ -268,13 +268,13 @@ This means **phantom rows** can exist in compaction output — a row in L1 that 
 - Bernoulli key samples: configurable rate (e.g., 1%)
 - Counters: observe every row (cheap — just increment counters)
 
-**After SST is built**: serialize stats → write companion stats file → upload to DFS → set `stats_file_id` in `TableCreate`.
+**After SST is built**: serialize stats → write companion stats file (same file ID as the SST) → upload to DFS → set `has_stats = true` in `TableCreate`.
 
 **Files to modify:**
 
 | File | Change |
 |---|---|
-| `components/kvengine/src/compaction.rs` | In `compact_for_cf()` at the `sst_builder.add()` call (~line 5078+): feed surviving rows to stats collectors. After SST is built, serialize stats file, upload to DFS, set `stats_file_id` on `TableCreate`. |
+| `components/kvengine/src/compaction.rs` | In `compact_for_cf()` at the `sst_builder.add()` call (~line 5078+): feed surviving rows to stats collectors. After SST is built, serialize stats file (same ID), upload to DFS, set `has_stats = true` on `TableCreate`. |
 | `components/kvengine/src/flush.rs` | Same hooks during memtable flush with latest-version-only filtering. Upload companion stats file alongside L0 SST. |
 
 ### 2F: Remote Compaction Support
@@ -283,27 +283,27 @@ Remote compaction already uploads SSTs to DFS and returns metadata in ChangeSet.
 
 1. Remote compactor builds SST + collects stats (same code path as local compaction)
 2. Remote compactor uploads both `.sst` and `.stats` files to DFS
-3. Remote compactor sets `stats_file_id` in `TableCreate` within the returned ChangeSet
+3. Remote compactor sets `has_stats = true` in `TableCreate` within the returned ChangeSet
 4. Applier processes ChangeSet normally — stats file ID is just another metadata field
 
-No special handling needed beyond what's already in the compaction pipeline. If the stats file upload fails, `stats_file_id = 0` → graceful degradation.
+No special handling needed beyond what's already in the compaction pipeline. If the stats file upload fails, `has_stats = false` → graceful degradation.
 
 **Files to modify:**
 
 | File | Change |
 |---|---|
-| `components/kvengine/src/compaction.rs` | Remote compaction code path: upload stats file alongside SST, include `stats_file_id` in returned ChangeSet |
+| `components/kvengine/src/compaction.rs` | Remote compaction code path: upload stats file (same ID) alongside SST, set `has_stats = true` in returned ChangeSet |
 
 ### 2G: Retrofitting Existing SSTs (Optional Background Job)
 
 A unique advantage of companion stats files: a background job can generate stats for SSTs that were already compacted, **without rewriting them**.
 
 **Algorithm:**
-1. Find SSTs without companion stats files (`stats_file_id == 0`)
+1. Find SSTs without companion stats files (`has_stats == false`)
 2. Read the SST, iterate all blocks
 3. Collect block min/max, counters, and Bernoulli samples
 4. Write companion stats file, upload to DFS
-5. Propose a lightweight ChangeSet that updates `stats_file_id` for the existing SST
+5. Propose a lightweight ChangeSet that sets `has_stats = true` for the existing SST
 
 This eliminates the cold-start problem where pushdown is unavailable until all SSTs are recompacted.
 
@@ -318,7 +318,7 @@ This eliminates the cold-start problem where pushdown is unavailable until all S
 
 **Integration tests:**
 - Write data → trigger compaction → verify companion stats file is created and uploaded to DFS
-- Verify `stats_file_id` is set in ChangeSet
+- Verify `has_stats` is set in ChangeSet
 - SST deletion → verify companion stats file is also marked for GC
 - Remote compaction: verify stats file is created and uploaded alongside SST
 
@@ -393,7 +393,7 @@ TiDB sends TableScan with pushed_down_filter_conditions
 - **MemTables**: No block stats available — scan fully (no degradation vs today)
 - **L0 SSTs**: Stats available if companion stats file exists — skip blocks when possible
 - **L1+ SSTs**: Stats available if companion stats file exists — skip blocks when possible
-- Graceful fallback: if SST has no companion stats file (`stats_file_id == 0`), scan all blocks (current behavior)
+- Graceful fallback: if SST has no companion stats file (`has_stats == false`), scan all blocks (current behavior)
 
 ### Testing for Task 3
 
@@ -641,7 +641,7 @@ Note: Task 1 (Schema Availability) has been **eliminated** — self-describing k
 |---|---|
 | Stats collection adds >20% compaction overhead | Make stats collection configurable (disable per-column or per-table); per-block min-max is cheap (~0.6% space); Bernoulli sampling at 1% adds negligible CPU |
 | Memory overhead of loading block stats for all SSTs | Lazy load: only load block stats from companion stats file when a scan has pushdown predicates; LRU cache for stats metadata |
-| Companion stats file upload fails | Set `stats_file_id = 0` — graceful degradation. SST works exactly as today. Retry on next compaction. |
+| Companion stats file upload fails | Set `has_stats = false` — graceful degradation. SST works exactly as today. Retry on next compaction. |
 | Orphaned stats files (SST deleted, stats file remains) | Cleanup in `TableDelete` handler marks companion stats file for GC. Belt-and-suspenders: periodic scan for stats files without matching SSTs. |
 | Extra DFS round-trip for stats file | Stats files are small (~100KB). Single GET request. Cached after first load. Amortized across many block skip decisions. |
 | Remote compactor version mismatch | `compactor_version` check already exists. Old compactors produce SSTs without stats files — graceful degradation. |
