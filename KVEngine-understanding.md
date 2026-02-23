@@ -478,4 +478,96 @@ With stored samples as the primary ANALYZE strategy, per-SST aggregate stats (Hi
 2. Bernoulli key samples (for optimized ANALYZE)
 3. Basic aggregate counters (row count, null count, total size)
 
-See Task 2C-ii and Task 4 in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for implementation details.
+See Task 2D and Task 4 in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for implementation details.
+
+---
+
+## Q: Is schema (SchemaFile) needed for statistics collection during compaction?
+
+**No — full SchemaFile is unnecessary.** The key/value encodings are self-describing enough for statistics collection without schema propagation.
+
+### Key/Value Encoding Self-Description
+
+| Encoding | Column IDs? | Type info? | Schema needed? |
+|---|---|---|---|
+| **Table record values (v1)** | Yes — `[VAR_INT_FLAG, col_id]` before each value | Yes — datum type flag byte (INT_FLAG, UINT_FLAG, FLOAT_FLAG, etc.) | **No** |
+| **Table record values (v2)** | Yes — `non_null_ids` / `null_ids` arrays | **No** — raw bytes without type flags | **Partially** — need column type to interpret v2 bytes |
+| **Index keys** | No — positional (but `index_id` in key prefix) | Yes — each datum has type flag in memory-comparable encoding | **No** |
+| **Index values** (when storing data) | Yes — same as table record values | Same as above | Same as above |
+
+### What This Means
+
+- **Table PK**: In the key (`t<table_id>_r<handle>`), cannot change — no schema needed.
+- **Table record v1 values**: Fully self-describing. Each column encoded as `[VAR_INT_FLAG, col_id] [type_flag, value]`. The datum type flag tells you INT vs UINT vs FLOAT etc. Can extract, compare, and compute min/max without any schema.
+- **Table record v2 values**: Column IDs are in the encoding (can count nulls, find columns by ID), but values are raw bytes WITHOUT type flags. To interpret 4 bytes, you need to know: is it INT, FLOAT, or DATE? This requires external type info.
+- **Index keys**: `split_datum()` in `datum.rs` can find datum boundaries purely from the type flag byte. Each datum is self-describing for type. No schema needed.
+- **Bernoulli key samples**: Just store raw keys — zero decoding at compaction time. Decoding happens at ANALYZE time when TiDB point-reads with full schema knowledge.
+
+### V2 Row Format Details
+
+V2 format (`tidb_query_datatype/src/codec/row/v2/row_slice.rs`) stores:
+- Version byte `0x80` (CODEC_VERSION = 128)
+- `non_null_ids` array — column IDs of non-null columns
+- `null_ids` array — column IDs of null columns
+- `offsets` array — byte offsets to each value
+- `values` array — packed values (NO type flags)
+
+The conversion function `write_v2_as_datum()` in `compat_v1.rs` explicitly requires `FieldTypeAccessor` parameter — confirming that v2 values cannot be interpreted without external type info.
+
+### Impact on Plan
+
+**Task 1 (Schema Availability) eliminated.** Instead:
+- For v1 values and index keys: min/max computed using self-describing type flags
+- For v2 values: min/max deferred until a lightweight `(column_id → datum_type)` mapping is available (much simpler than full SchemaFile)
+- For Bernoulli samples, counters (row count, null count): no type info needed at all
+- If TiDB sends column IDs for table data and index IDs for indexes, that's all the storage engine needs
+
+---
+
+## Q: Should statistics be stored inside the SST file or in a separate companion file?
+
+**Separate companion file — this is significantly cleaner and safer.**
+
+### Existing File Type Pattern
+
+The codebase already manages 8 different file types per shard with the same DFS infrastructure:
+
+| Extension | FileType enum | Purpose |
+|---|---|---|
+| `.sst` | `Sst = 0` | SSTable data |
+| `.txn` | `TxnChunk = 1` | Transaction chunks |
+| `.schema` | `Schema = 2` | Schema definitions |
+| `.col` | `Columnar = 3` | Columnar data |
+| `.blob` | `Blob = 4` | Blob tables |
+| `.vec` | `VectorIndex = 5` | Vector indexes |
+| `.ftspack` | `FtsPackedFile = 6` | FTS packed files |
+| `.ftsded` | `FtsDedicatedFile = 7` | FTS dedicated files |
+
+Adding `.stats` as `Stats = 8` follows this established pattern. Path: `{prefix}/stats/{:02x}/{:016x}.stats`.
+
+### Why Companion Files Beat SST Format Changes
+
+1. **Zero SST format risk** — no footer v2, no magic number change, no `table_format_version` bump. Old and new code read the same SSTs identically.
+2. **Can retrofit existing SSTs** — a background job can generate stats files for already-compacted SSTs without rewriting them. Eliminates the "all SSTs must be recompacted before pushdown works" cold-start problem.
+3. **Independent evolution** — adding new stat types later changes only the stats file format, never the SST format.
+4. **Simpler SST builder/reader** — `Builder` and `SSTable` code stays completely untouched. No changes to `builder.rs` or `sstable.rs`.
+5. **Smaller blast radius** — a bug in stats serialization cannot corrupt SST data.
+
+### How It Works
+
+- Companion stats file gets its own file ID from `id_allocator`
+- Tracked via `stats_file_id` field on `TableCreate` in `changeset.proto`
+- When SST is deleted via `TableDelete`, cleanup also marks companion stats file for GC
+- **Atomicity**: Upload stats file first → upload SST → propose ChangeSet. If stats upload fails, set `stats_file_id = 0` → graceful degradation (SST works as today, no pushdown)
+- **Stats file layout**: `[Header] [Block Stats Section] [Samples Section] [Counters Section] [Section Index] [Footer]`
+
+### Addressing Concerns
+
+| Concern | Resolution |
+|---|---|
+| Two files to manage | ChangeSet already tracks multiple file types per shard; `stats_file_id` on `TableCreate` links them |
+| Extra DFS round-trip | Stats files are small (~100KB). One GET. Cached after first load. |
+| Orphaned stats files | `TableDelete` handler marks companion for GC. Periodic scan catches stragglers. |
+| Remote compaction | Same pattern — upload `.stats` alongside `.sst`, include `stats_file_id` in returned ChangeSet |
+
+See Task 2A in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for full implementation details.

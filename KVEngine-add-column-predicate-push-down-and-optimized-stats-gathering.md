@@ -13,140 +13,150 @@ This plan adds:
 
 | Repo | Changes |
 |---|---|
-| `cloud-storage-engine` | Statistics collection, SST format extension, row predicate pushdown, ANALYZE optimization |
-| `tipb` (github.com/pingcap/tipb) | New protobuf messages for pre-computed stats request/response |
-| `tidb` (github.com/pingcap/tidb) | Modified ANALYZE to request pre-computed stats, fallback to full scan |
+| `cloud-storage-engine` | Statistics collection, companion stats files, row predicate pushdown, ANALYZE optimization |
+| `tipb` (github.com/pingcap/tipb) | New protobuf messages for sampled ANALYZE request/response |
+| `tidb` (github.com/pingcap/tidb) | Modified ANALYZE to request sampled stats, fallback to full scan |
 
 ---
 
-## Task 1: Schema Availability for All Tables
+## Task 1: ~~Schema Availability~~ → Eliminated
 
-**Goal**: Make `SchemaFile` available during compaction for non-columnar tables, so row values can be decoded for statistics collection.
+**Original plan**: Make `SchemaFile` available during compaction for non-columnar tables.
 
-**Repo**: `cloud-storage-engine`
+**Why this is unnecessary**: The key/value encodings are self-describing enough that full schema propagation is not needed:
 
-### Files to Modify
+- **Table record values (v1 format)**: Each column is encoded as `[VAR_INT_FLAG, col_id] [type_flag, value]`. The datum type flag (INT_FLAG, UINT_FLAG, FLOAT_FLAG, etc.) provides the type directly. Column IDs are embedded — no schema needed.
+- **Table record values (v2 format)**: Column IDs are stored in `non_null_ids` / `null_ids` arrays. Values are raw bytes WITHOUT type flags. Decoding v2 values requires knowing the column type externally.
+- **Index keys**: `t<table_id>_i<index_id><datum1><datum2>...`. Each datum in the key uses memory-comparable encoding with a self-describing type flag byte. `split_datum()` can find datum boundaries without schema. The `index_id` is in the key prefix.
+- **Bernoulli key samples**: Just store raw keys — no decoding at compaction time. Decoding happens at ANALYZE time when TiDB does point reads with full schema knowledge.
 
-| File | Change |
-|---|---|
-| `components/kvengine/src/table/schema_file.rs` | No structural changes needed — format already supports all tables |
-| `components/kvengine/src/shard.rs` | Load schema files unconditionally (currently gated by `columnar_table_ids` check around line 485) |
-| `components/kvengine/src/compaction.rs` | Pass `SchemaFile` to `compact_for_cf()` even when columnar is disabled |
-| `components/kvengine/src/engine.rs` | Ensure schema file creation/update for non-columnar shards |
-| `components/rfstore/` | Propagate schema through ChangeSet for non-columnar tables |
+**What's needed instead of full schema**:
+- For **per-block min/max on v1 table values**: nothing — self-describing
+- For **per-block min/max on v2 table values**: a lightweight `(column_id → datum_type)` mapping
+- For **index key stats**: nothing — self-describing datums with type flags
+- For **Bernoulli samples**: nothing
+- For **row count / null count**: nothing — column IDs are in both v1 and v2 encodings
 
-### Key Decision
-Schema updates are triggered by DDL (CREATE TABLE, ALTER TABLE). The existing `SchemaFile` propagation through Raft ChangeSets works — the gating check that limits it to columnar-enabled tables just needs relaxing.
+**Lightweight type mapping for v2**: Instead of full SchemaFile, TiDB sends a small `Vec<(column_id, datum_type)>` through the existing ChangeSet DDL flow. This could be a new field on ChangeSet or a small config pushed alongside DDL. This is dramatically simpler than propagating full schema to all non-columnar shards.
 
-### Backward Compatibility
-- Old shards without schema files continue working — statistics collection is simply skipped
-- Schema presence is checked at compaction time; missing schema = no stats = no pushdown (graceful degradation)
-
-### Dependencies
-None — this is the foundation for all other tasks.
-
-### Testing
-- Unit test: create shard without columnar enabled, verify schema file is loaded
-- Integration test: write data to non-columnar table, trigger compaction, verify schema is available
+**Alternative**: Defer v2 per-block min/max to a later phase. Index keys and v1 table values already benefit from pushdown without any type mapping. Over time, compaction could normalize stats encoding. The Bernoulli samples strategy (primary ANALYZE optimization) needs zero type info at compaction time regardless.
 
 ---
 
-## Task 2: Per-Block and Per-SST Statistics During Compaction
+## Task 2: Companion Stats Files & Statistics Collection During Compaction
 
-**Goal**: Collect column-level statistics during SST construction (flush + compaction) and persist them in the SST file.
+**Goal**: Collect column-level statistics during SST construction (flush + compaction) and persist them in **companion stats files** alongside each SST.
 
 **Repo**: `cloud-storage-engine`
 
-### 2A: Extend SST File Format
+### 2A: Companion Stats File (replaces SST format extension)
 
-**New SST layout** (table_format_version = 2):
-```
-[Data Blocks] [Old Data Blocks] [Index] [Old Index] [Aux Index (Bloom)]
-[Block Statistics Section]   ← NEW
-[SST Statistics Section]     ← NEW
-[Properties] [Footer(36B)]  ← Extended from 28B
-```
+Instead of modifying the SST file format (new footer, new sections, version bump), statistics are stored in a **separate companion file** per SST. This follows the existing pattern of multiple file types per shard (`.sst`, `.col`, `.vec`, `.schema`, `.blob`, `.ftspack`, `.ftsded`).
 
-**Files to modify:**
+**Advantages over modifying SST format:**
+1. **Zero SST format risk** — no footer changes, no magic number change, no `table_format_version` bump. Old and new code read the same SSTs identically.
+2. **Can retrofit existing SSTs** — a background job can generate stats files for already-compacted SSTs without rewriting them. No "all SSTs must be recompacted" cold-start problem.
+3. **Independent evolution** — adding new stat types later changes only the stats file format, not the SST format.
+4. **Simpler SST builder/reader** — `Builder` and `SSTable` code stays completely untouched.
+5. **Smaller blast radius** — a bug in stats serialization cannot corrupt SST data.
 
-| File | Change |
+**File type registration:**
+
+| Item | Value |
 |---|---|
-| `components/kvengine/src/table/sstable/builder.rs` | Add `BlockStatsCollector` and `SstStatsCollector` to `Builder`; extend `Footer` to v2 (36 bytes) with `block_stats_offset` and `sst_stats_offset`; collect stats in `add()` and serialize in `finish()` |
-| `components/kvengine/src/table/sstable/sstable.rs` | Parse new sections; add `block_stats()` and `sst_stats()` accessors; handle v1 footer (no stats) gracefully |
+| Extension | `.stats` |
+| FileType enum | `Stats = 8` (new variant in `dfs/mod.rs`) |
+| DFS path | `{prefix}/stats/{:02x}/{:016x}.stats` |
+| File ID | Own unique ID from `id_allocator` |
 
-**Footer v2** (36 bytes, up from 28):
-```rust
-pub struct Footer {
-    pub old_data_offset: u32,
-    pub index_offset: u32,
-    pub old_index_offset: u32,
-    pub aux_index_offset: u32,
-    pub properties_offset: u32,
-    pub block_stats_offset: u32,    // NEW — 0 if no block stats
-    pub sst_stats_offset: u32,      // NEW — 0 if no SST stats
-    pub compression_type: u8,
-    pub checksum_type: u8,
-    pub table_format_version: u16,  // Bump to 2
-    pub magic: u32,
+**ChangeSet tracking** — extend `TableCreate` in `changeset.proto`:
+
+```protobuf
+message TableCreate {
+  uint64 ID = 1;
+  uint32 level = 2;
+  int32 CF = 3;
+  bytes smallest = 4;
+  bytes biggest = 5;
+  uint32 meta_offset = 7;
+  uint64 stats_file_id = 8;  // NEW — companion stats file ID; 0 if none
 }
 ```
 
-**Backward compatibility**: `table_format_version == 1` → skip stats sections. `block_stats_offset == 0` → no block stats available.
+When an SST is deleted via `TableDelete`, the cleanup code also marks the companion stats file for GC (same lazy mtime-based deletion used today).
+
+**Atomicity**: Upload stats file first, then SST, then propose ChangeSet. If stats upload fails, set `stats_file_id = 0` and proceed — graceful degradation (no pushdown for that SST, same as today).
+
+**Stats file internal layout:**
+```
+[Header (version, flags, section count)]
+[Block Stats Section]          — per-block min/max for predicate pushdown
+[Samples Section]              — Bernoulli key samples for ANALYZE
+[Counters Section]             — row count, null count, total size per column_id/index_id
+[Section Index (offsets)]
+[Footer (magic, checksum)]
+```
+
+**Files to create/modify:**
+
+| File | Change |
+|---|---|
+| `components/kvengine/src/table/stats_file.rs` | **NEW** — `StatsFile` struct with `read()`, `write()`, section accessors. Self-contained format with version, magic, checksum. |
+| `components/kvengine/src/dfs/mod.rs` | Add `Stats = 8` to `FileType` enum; add path generation for `.stats` files |
+| `components/kvenginepb/src/changeset.proto` | Add `uint64 stats_file_id = 8` to `TableCreate` |
+| `components/kvengine/src/apply.rs` | On `TableDelete`, also mark companion stats file for GC |
+| `components/kvengine/src/shard.rs` | Load stats files when opening SSTs; cache stats metadata in memory |
 
 ### 2B: Per-Block Statistics (for predicate pushdown)
 
-Collected per 64KB block during `BlockBuilder::add_entry()`:
+Collected per 64KB block during SST construction:
 
-**Per block, per column** (for numeric/temporal columns in schema):
+**Per block, per column** (for numeric/temporal columns):
 - `min_value: i64/u64/f64` (8 bytes)
 - `max_value: i64/u64/f64` (8 bytes)
 - `has_null: bool` (1 bit)
 - `has_value: bool` (1 bit)
 
-**Format**: Reuse `MinMaxIndex` structure from `kvengine/src/table/columnar/columnar.rs:211-419` — it already has `ColumnBuffer` with min/max pairs, `has_null_marks`, `has_value_marks`, and `parse()`/`write_to()` serialization. Store one `MinMaxIndex` per column in the block statistics section.
+**Column identification**: Statistics are keyed by `column_id` (from the self-describing encoding). For v1 table values, the column_id and datum type flag are both in the encoding. For index keys, stats are keyed by `(index_id, position)` since index datums are positional but self-describing for type.
 
-**Overhead**: ~18 bytes/column/block. For 20 columns, 256 blocks: ~92 KB per SST (~0.6% of 16MB SST).
+**Format**: Reuse `MinMaxIndex` structure from `kvengine/src/table/columnar/columnar.rs:211-419` — it already has `ColumnBuffer` with min/max pairs, `has_null_marks`, `has_value_marks`, and `parse()`/`write_to()` serialization. Store one `MinMaxIndex` per column in the block statistics section of the companion stats file.
+
+**Overhead**: ~18 bytes/column/block. For 20 columns, 256 blocks: ~92 KB per stats file (~0.6% of 16MB SST).
 
 **Which columns get min-max**:
-- Fixed-size types: integers, floats, dates, timestamps, durations, year, bit — same as columnar `MinMaxIndex` supports
-- NOT strings, JSON, decimals, enums (collation complexity, same as columnar)
-- Both table record columns and index key columns
+- Table record values (v1): all numeric/temporal columns encountered (type determined from datum flag: INT_FLAG, UINT_FLAG, FLOAT_FLAG, DURATION_FLAG)
+- Table record values (v2): only if lightweight type mapping is available (deferred — see Task 1 discussion)
+- Index key datums: all positional datums (type determined from datum flag in memory-comparable encoding)
+- NOT strings, JSON, decimals (collation complexity, same as columnar)
 
 **New files:**
 
 | File | Purpose |
 |---|---|
-| `components/kvengine/src/table/sstable/block_stats.rs` | `BlockStatsCollector` struct — wraps per-column `MinMaxIndex` builders; methods: `observe_row(table_id, key, decoded_columns)`, `finish_block()`, `serialize()`, `deserialize()` |
+| `components/kvengine/src/table/stats_file/block_stats.rs` | `BlockStatsCollector` struct — wraps per-column `MinMaxIndex` builders; methods: `observe_row(key, value_bytes)`, `finish_block()`, `serialize()`, `deserialize()` |
 
 **Key reuse**: Import `MinMaxIndex`, `ColumnBuffer`, `FilterOperator`, `FilterOpResult` from `kvengine/src/table/columnar/`. The rough_check() logic is identical.
 
-### 2C: Per-SST Statistics (for ANALYZE optimization)
+### 2C: Per-SST Counters
 
-Collected across the entire SST during compaction:
+Basic aggregate counters per SST (lightweight, no complex merging):
 
-**Per SST, per column/index:**
-- `Histogram` — reuse from `src/coprocessor/statistics/histogram.rs`
-- `FMSketch` (NDV) — reuse from `src/coprocessor/statistics/fmsketch.rs`
-- `CMSketch` + TopN — reuse from `src/coprocessor/statistics/cmsketch.rs`
-- `null_count: u64`
-- `total_size: u64`
-- `row_count: u64` (exact count of surviving rows in this SST)
+**Per column_id:**
+- `row_count: u64` — rows where this column appears
+- `null_count: u64` — rows where this column is NULL
+- `total_size: u64` — total bytes for this column's values
 
-**Per SST, per table_id:**
-- Aggregate row count
-- Key range (already exists: smallest/biggest)
+**Per index_id:**
+- `row_count: u64` — index entries for this index
+- Key range (min/max encoded key)
 
-**Per SST, per index_id:**
-- Row count
-- Key range
+**Per table_id:**
+- `row_count: u64` — total table records
+- Key range (min/max handle)
 
-**New files:**
+These are cheap to collect (no encoding transforms, no complex data structures) and useful for basic estimates and auto-analyze triggers.
 
-| File | Purpose |
-|---|---|
-| `components/kvengine/src/table/sstable/sst_stats.rs` | `SstStatsCollector` struct — wraps per-column/per-index counters (row count, null count, total size) and sample collector; methods: `observe_row()`, `observe_index_key()`, `finish()`, `serialize()`, `deserialize()` |
-
-### 2C-ii: Bernoulli Key Samples (Core Strategy for Optimized ANALYZE)
+### 2D: Bernoulli Key Samples (Core Strategy for Optimized ANALYZE)
 
 **This is the primary mechanism for optimized ANALYZE** — it solves the MVCC consistency, schema evolution, phantom row, and histogram merge quality issues that plague per-SST aggregate stats.
 
@@ -154,6 +164,7 @@ Collected across the entire SST during compaction:
 - During compaction (and flush), for each surviving row, compute a deterministic random value: `random_value = farmhash::fingerprint64(key)`
 - If `random_value % sample_denominator < sample_numerator`, store the key as a sample
 - Store per sampled key: `(key: Vec<u8>, random_value: u64)`
+- Store samples in the Samples Section of the companion stats file
 
 **Why deterministic random values matter:**
 - **Consistent sub-sampling**: to get fewer samples, filter by `random_value < lower_threshold` without re-reading SSTs
@@ -162,13 +173,13 @@ Collected across the entire SST during compaction:
 - **Higher-level filtering**: TiDB can request a sub-sample (e.g., 0.1% from a 1% sample) by further filtering on random_value
 
 **Storage overhead** (at 1% sample rate, ~30 byte avg key + 8 byte random value):
-- 10,000 rows per SST → ~100 samples → ~3.8 KB per SST
+- 10,000 rows per SST → ~100 samples → ~3.8 KB per stats file
 - 1,800 SSTs per shard → ~6.8 MB per shard — negligible
 
 **ANALYZE flow using stored samples:**
 ```
 ANALYZE TABLE t (using pre-computed samples):
-  1. Collect sampled keys from all SSTs in each region
+  1. Collect sampled keys from all SSTs in each region (read from companion stats files)
   2. Deduplicate (same key in multiple SSTs → keep one, by random_value)
   3. Point-read each sampled key at ANALYZE start_ts (MVCC consistent!)
      - Key not found / deleted → skip (correctly handles cross-level tombstones)
@@ -194,14 +205,14 @@ ANALYZE TABLE t (using pre-computed samples):
 **For a 100GB table with 1% sample rate**: reads ~1GB via point reads instead of scanning 100GB. Point reads are random I/O, but with S3 parallelism, block cache, and prefetch this is vastly faster than full sequential scan.
 
 **Per-SST aggregate stats (Histogram/CMSketch/FMSketch) become optional:**
-With stored samples as the primary ANALYZE strategy, per-SST aggregate stats serve as an additional optimization for quick approximate estimates (e.g., auto-analyze triggers), but are no longer required for ANALYZE correctness. This simplifies Task 2 significantly — the required per-SST data is:
+With stored samples as the primary ANALYZE strategy, per-SST aggregate stats serve as an additional optimization for quick approximate estimates (e.g., auto-analyze triggers), but are no longer required for ANALYZE correctness. This simplifies Task 2 significantly — the required per-stats-file data is:
 1. Per-block min-max (for predicate pushdown) — Task 2B
-2. Bernoulli key samples (for optimized ANALYZE) — Task 2C-ii
+2. Bernoulli key samples (for optimized ANALYZE) — Task 2D
 3. Row counts, null counts, total sizes (for basic estimates) — Task 2C
 
 Per-SST Histogram/CMSketch/FMSketch can be deferred to a later phase or made optional.
 
-### 2D: Hook into Compaction Pipeline
+### 2E: Hook into Compaction Pipeline
 
 **CRITICAL: MVCC-Aware Collection**
 
@@ -213,7 +224,7 @@ compact_for_cf() iteration:
     [1] MVCC GC logic (existing) — skip_same_key, tombstone drop
     [2] If row survives GC and is NOT a tombstone:
         → feed to BlockStatsCollector (per-block min-max)
-        → feed to SstStatsCollector (histogram, NDV, CMSketch, TopN)
+        → feed to SstStatsCollector (counters + sample collector)
     [3] sst_builder.add(key, val)   ← stats collected HERE, after GC
 ```
 
@@ -222,9 +233,7 @@ This ensures:
 - Deleted rows not counted (tombstones already dropped or skipped)
 - Statistics match what a snapshot read at `safe_ts` would see
 
-**Why this matters**: Without MVCC-aware collection, raw L0 SSTs would inflate row counts, NDV, and histogram buckets by counting every version of every key. Per-block min-max is safe either way (wider ranges are conservative — never incorrect, just less efficient).
-
-**L0 SSTs from flush (no GC)**: Collect all stats (including aggregate) using latest-version-only filtering:
+**L0 SSTs from flush (no GC)**: Collect all stats using latest-version-only filtering:
 - Track `last_key` in the stats collector; MergeIterator presents versions in descending order (highest first)
 - Only count the first (latest) version per key; skip older versions
 - This gives snapshot-like semantics without actual GC
@@ -235,104 +244,127 @@ This ensures:
 - L0→L1: MergeIterator covers L0 + overlapping L1. Does NOT see L2/L3.
 - L1→L2: Covers selected L1 + L2. Does NOT see L3/L4.
 
-This means **phantom rows** can exist in compaction output — a row in L1 that has been deleted by a tombstone in L2 (which the L0→L1 compaction never sees). These phantom rows:
+This means **phantom rows** can exist in compaction output — a row in L1 that has been deleted by a tombstone in L2. These phantom rows:
 - Are invisible to reads (read path checks all levels, tombstone wins)
 - Are temporary (resolved when L1→L2 compaction runs)
-- Cause minor inflation in per-SST stats
-
-Accuracy by level:
-| SST Source | Row Count Accuracy | Phantom Rows? |
-|---|---|---|
-| L0 (flush, latest-version-only) | Good — no old versions, but cross-level tombstones invisible | Possible |
-| L1 (L0→L1 compaction) | Good — GC deduped within L0+L1, but L2+ tombstones invisible | Possible |
-| L2+ (Ln→Ln+1 compaction) | Better — more tombstones resolved | Fewer |
-| Major compaction output | Perfect — all levels merged | None |
-
-**Stats merge strategy for ANALYZE** must account for this:
-- Cross-level dedup: a key in both L0 and L1 SSTs is the same logical row — merge must not double-count
-- Tombstone-aware: SSTs with tombstones (tracked via existing `tombs` property) should subtract from overlapping lower-level row counts
-- Pragmatic default: weight L2+ stats as primary (most accurate), supplement with L0/L1 for recently written data
-
-**Files to modify:**
-
-| File | Change |
-|---|---|
-| `components/kvengine/src/compaction.rs` | In `compact_for_cf()` at the `sst_builder.add()` call (~line 5078+): feed surviving rows to stats collectors. For table records: decode row with `ColumnarRowTableReader` pattern, feed columns to `BlockStatsCollector` and `SstStatsCollector`. For index records: parse key with `decode_index_key()`, feed to stats collectors. Pass schema to compaction functions. |
-| `components/kvengine/src/flush.rs` | Collect all stats (per-block min-max AND aggregate) with latest-version-only filtering (track `last_key`, count first version per key only). |
+- Cause minor inflation in per-SST counters (but NOT in Bernoulli samples + point reads, which resolve tombstones at read time)
 
 **Index vs Table handling:**
 - Detect from key prefix: `check_record_key()` vs `check_index_key()` (both in `tidb_query_datatype/src/codec/table.rs`)
-- Table records: decode value bytes with schema → feed per-column stats
-- Index records: decode key columns (already in key, no value decode needed) → feed per-index stats
-- Both: feed per-block min-max collector
+- Table records (v1): read datum type flags from value encoding → feed per-column min/max and counters
+- Table records (v2): feed counters (column_id from non_null_ids/null_ids); min/max deferred unless type mapping available
+- Index records: split datums from key using `split_datum()` (self-describing) → feed per-index min/max and counters
+- Both: feed Bernoulli sample collector (raw key only, no decoding)
 
 **Sampling control:**
 - Per-block min-max: must observe EVERY row (no sampling — need exact min/max)
-- Per-SST histogram/CMSketch: can sample at configurable rate (default 100% for compaction output, since we're iterating anyway and the overhead is in encoding transforms, not I/O)
 - Bernoulli key samples: configurable rate (e.g., 1%)
+- Counters: observe every row (cheap — just increment counters)
 
-**Remaining gap**: Rows with `version > safe_ts` (very recent commits) are counted in stats but wouldn't be visible to an ANALYZE at an older `start_ts`. In practice `safe_ts` lags by only the GC lifetime (default 10 minutes), so this divergence is minimal.
-
-### 2E: Remote Compaction Support
+**After SST is built**: serialize stats → write companion stats file → upload to DFS → set `stats_file_id` in `TableCreate`.
 
 **Files to modify:**
 
 | File | Change |
 |---|---|
-| `components/kvengine/src/compaction.rs` | Remote compactor builds SSTs with stats (same code path). ChangeSet returned already contains TableCreate with meta_offset. Stats are IN the SST file on DFS — no extra ChangeSet fields needed. |
-| `components/kvenginepb/src/changeset.proto` | Optionally extend `TableCreate` with `bool has_block_stats = 8; bool has_sst_stats = 9;` flags so the applier knows stats are available without reading the SST |
+| `components/kvengine/src/compaction.rs` | In `compact_for_cf()` at the `sst_builder.add()` call (~line 5078+): feed surviving rows to stats collectors. After SST is built, serialize stats file, upload to DFS, set `stats_file_id` on `TableCreate`. |
+| `components/kvengine/src/flush.rs` | Same hooks during memtable flush with latest-version-only filtering. Upload companion stats file alongside L0 SST. |
 
-**Key insight**: Statistics live INSIDE the SST file (new sections). Since remote compaction writes SSTs to DFS and returns metadata in ChangeSet, stats automatically flow through. The only proto change is optional flag fields.
+### 2F: Remote Compaction Support
+
+Remote compaction already uploads SSTs to DFS and returns metadata in ChangeSet. The companion stats file follows the same pattern:
+
+1. Remote compactor builds SST + collects stats (same code path as local compaction)
+2. Remote compactor uploads both `.sst` and `.stats` files to DFS
+3. Remote compactor sets `stats_file_id` in `TableCreate` within the returned ChangeSet
+4. Applier processes ChangeSet normally — stats file ID is just another metadata field
+
+No special handling needed beyond what's already in the compaction pipeline. If the stats file upload fails, `stats_file_id = 0` → graceful degradation.
+
+**Files to modify:**
+
+| File | Change |
+|---|---|
+| `components/kvengine/src/compaction.rs` | Remote compaction code path: upload stats file alongside SST, include `stats_file_id` in returned ChangeSet |
+
+### 2G: Retrofitting Existing SSTs (Optional Background Job)
+
+A unique advantage of companion stats files: a background job can generate stats for SSTs that were already compacted, **without rewriting them**.
+
+**Algorithm:**
+1. Find SSTs without companion stats files (`stats_file_id == 0`)
+2. Read the SST, iterate all blocks
+3. Collect block min/max, counters, and Bernoulli samples
+4. Write companion stats file, upload to DFS
+5. Propose a lightweight ChangeSet that updates `stats_file_id` for the existing SST
+
+This eliminates the cold-start problem where pushdown is unavailable until all SSTs are recompacted.
 
 ### Testing for Task 2
 
 **Unit tests:**
+- `stats_file.rs`: Write and read stats file — verify all sections parse correctly
 - `block_stats.rs`: Build BlockStatsCollector, feed known rows, verify min/max per block per column
-- `sst_stats.rs`: Build SstStatsCollector, feed known rows, verify Histogram/NDV/TopN correctness
-- `builder.rs`: Build SST with stats, read back, verify stats sections parse correctly
-- Backward compat: Read v1 SST (no stats) with v2 code — verify graceful handling
+- Verify v1 datum type flags are correctly used for min/max (INT_FLAG → i64, UINT_FLAG → u64, etc.)
+- Verify index key datums are split and tracked correctly using `split_datum()`
+- Backward compat: SSTs without companion stats files → no errors, no pushdown
 
 **Integration tests:**
-- Write data → trigger compaction → read output SST → verify block stats and SST stats are present and correct
-- Compare SST stats with ANALYZE output for same data — verify equivalence
-- Remote compaction: verify stats are present in remotely-compacted SSTs
+- Write data → trigger compaction → verify companion stats file is created and uploaded to DFS
+- Verify `stats_file_id` is set in ChangeSet
+- SST deletion → verify companion stats file is also marked for GC
+- Remote compaction: verify stats file is created and uploaded alongside SST
 
 **Benchmarks (Criterion):**
 - `kvengine/benches/compaction_stats.rs`: Measure compaction throughput with vs without stats collection
 - Target: <20% overhead for stats collection during compaction
+- Measure stats file upload latency (should be negligible — small files)
 
 ### Dependencies
-- Task 1 (schema availability)
+None — Task 1 (schema) has been eliminated. Self-describing encodings provide sufficient type information for v1 values and index keys. V2 table value min/max is deferred.
 
 ---
 
 ## Task 3: Row Storage Predicate Pushdown
 
-**Goal**: Use per-block min-max statistics from Task 2 to skip blocks during row storage scans.
+**Goal**: Use per-block min-max statistics from companion stats files to skip blocks during row storage scans.
 
 **Repo**: `cloud-storage-engine`
 
-### 3A: Block Skipping in SST Iterator
+### 3A: Load Stats Files for Pushdown
+
+When a scan has pushdown predicates, load the block stats from companion stats files for the SSTs being scanned.
 
 **Files to modify:**
 
 | File | Change |
 |---|---|
-| `components/kvengine/src/table/sstable/sstable.rs` | Add method `rough_check_block(block_idx, filter: &FilterOperator) -> FilterOpResult` that checks block min-max against the filter. Reuse `FilterOperator::rough_check_pack()` logic from `columnar/filter.rs`. |
-| `components/kvengine/src/table/sstable/iterator.rs` | Add optional `FilterOperator` to iterator. In `next()` / `seek()`, before loading a block, call `rough_check_block()`. If result is `FilterOpResult::None`, skip to next block. |
+| `components/kvengine/src/shard.rs` | When opening SSTs, optionally load companion stats file metadata. Lazy load: only read block stats section when a scan requests pushdown. |
+| `components/kvengine/src/table/stats_file.rs` | Add `block_stats()` accessor that reads/caches the block stats section on demand |
+
+**Caching strategy**: Stats file metadata (section offsets) loaded at SST open time. Block stats section loaded on first pushdown scan and cached (LRU eviction for memory control). For S3-backed SSTs, the stats file is a separate small object (~100KB) — one GET request.
+
+### 3B: Block Skipping in SST Iterator
+
+**Files to modify:**
+
+| File | Change |
+|---|---|
+| `components/kvengine/src/table/sstable/sstable.rs` | Add method `rough_check_block(block_idx, block_stats, filter: &FilterOperator) -> FilterOpResult` that checks block min-max against the filter. Reuse `FilterOperator::rough_check_pack()` logic from `columnar/filter.rs`. |
+| `components/kvengine/src/table/sstable/iterator.rs` | Add optional `FilterOperator` + block stats reference to iterator. In `next()` / `seek()`, before loading a block, call `rough_check_block()`. If result is `FilterOpResult::None`, skip to next block. |
 
 **Reuse from columnar:**
 - `FilterOperator` and `FilterType` from `kvengine/src/table/columnar/filter.rs`
 - `MinMaxIndex::check_*` methods for comparing values against stats
 - Move shared filter types to a common module (e.g., `kvengine/src/table/filter.rs`) or make columnar filter module public
 
-### 3B: Wire Predicates Through Row Read Path
+### 3C: Wire Predicates Through Row Read Path
 
 **Files to modify:**
 
 | File | Change |
 |---|---|
-| `components/kvengine/src/read.rs` | Extend `SnapAccessCore` scan methods to accept optional `FilterOperator`. Pass to SST iterators for each level. |
+| `components/kvengine/src/read.rs` | Extend `SnapAccessCore` scan methods to accept optional `FilterOperator`. Pass to SST iterators for each level, along with the block stats from companion stats files. |
 | `components/tidb_query_executors/src/util/scan_executor.rs` | When building row scanner (non-columnar path), extract predicates from `TableScan.pushed_down_filter_conditions`, parse with `TableScanCtx::to_filter_operator()`, pass to storage layer. |
 | `components/tidb_query_executors/src/table_scan_executor.rs` | Pass `FilterOperator` through to underlying scanner/storage when columnar is not available. |
 
@@ -344,24 +376,25 @@ TiDB sends TableScan with pushed_down_filter_conditions
   → Fall through to row-based BatchTableScanExecutor
   → Parse pushed_down_filter_conditions → FilterOperator   ← NEW
   → Pass FilterOperator to RangesScanner / storage layer   ← NEW
-  → SST iterator checks per-block min-max before loading   ← NEW
-  → Blocks with no possible matches are skipped            ← NEW
+  → SST iterator loads block stats from companion stats file ← NEW
+  → Check per-block min-max before loading each block       ← NEW
+  → Blocks with no possible matches are skipped             ← NEW
 ```
 
-### 3C: MemTable and L0 Handling
+### 3D: MemTable and L0 Handling
 
 - **MemTables**: No block stats available — scan fully (no degradation vs today)
-- **L0 SSTs**: Stats available if built with v2 format — skip blocks when possible
-- **L1+ SSTs**: Stats available — skip blocks when possible
-- Graceful fallback: if SST has no stats (v1 format or stats_offset=0), scan all blocks (current behavior)
+- **L0 SSTs**: Stats available if companion stats file exists — skip blocks when possible
+- **L1+ SSTs**: Stats available if companion stats file exists — skip blocks when possible
+- Graceful fallback: if SST has no companion stats file (`stats_file_id == 0`), scan all blocks (current behavior)
 
 ### Testing for Task 3
 
 **Unit tests:**
-- Build SST with known data and block stats → create FilterOperator for `col > X` → verify correct blocks are skipped
+- Build SST with known data → generate companion stats file → create FilterOperator for `col > X` → verify correct blocks are skipped
 - Test all FilterTypes: Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, In, NotIn, IsNull
 - Test compound filters: AND, OR, NOT
-- Test graceful fallback: v1 SST (no stats) → no blocks skipped, no errors
+- Test graceful fallback: SST without stats file → no blocks skipped, no errors
 
 **Integration tests (new file: `tests/integrations/coprocessor/test_row_predicate_pushdown.rs`):**
 - Insert data with known value distribution across blocks
@@ -375,19 +408,19 @@ TiDB sends TableScan with pushed_down_filter_conditions
 - Measure on local storage and simulated S3 latency
 
 ### Dependencies
-- Task 2 (block statistics in SSTs)
+- Task 2 (companion stats files with block statistics)
 
 ---
 
 ## Task 4: Optimized ANALYZE Using Stored Samples
 
-**Goal**: ANALYZE uses stored Bernoulli key samples from SST metadata to do point reads instead of full table scans. This provides MVCC-consistent, schema-correct statistics at a fraction of the I/O cost.
+**Goal**: ANALYZE uses stored Bernoulli key samples from companion stats files to do point reads instead of full table scans. This provides MVCC-consistent, schema-correct statistics at a fraction of the I/O cost.
 
 ### Primary Strategy: Sample-Based ANALYZE
 
 ```
 ANALYZE TABLE t (optimized):
-  1. TiKV: Collect sampled keys from all SSTs in the region
+  1. TiKV: Collect sampled keys from companion stats files for all SSTs in the region
   2. TiKV: Deduplicate (same key in multiple SSTs → keep one, by random_value)
   3. TiKV: Point-read each sampled key at ANALYZE start_ts
      - Key not found / deleted → skip (MVCC consistent, cross-level tombstones handled)
@@ -423,9 +456,9 @@ message AnalyzeSampledReq {
 message AnalyzeSampledResp {
     // Option A: TiKV returns raw samples, TiDB builds stats
     repeated RowSample samples = 1;     // Sampled key+value pairs
-    int64 total_row_count = 2;          // Estimated total rows (from per-SST row counts)
+    int64 total_row_count = 2;          // Estimated total rows (from per-SST counters)
     double actual_sample_rate = 3;      // Actual rate achieved
-    repeated KeyRange uncovered_ranges = 4;  // Ranges with no samples (v1 SSTs)
+    repeated KeyRange uncovered_ranges = 4;  // Ranges with no samples (SSTs without stats files)
 
     // Option B: TiKV builds stats from samples and returns them directly
     // (same format as existing ANALYZE responses)
@@ -455,11 +488,11 @@ message AnalyzeSampledResp {
 
 | File | Purpose |
 |---|---|
-| `src/coprocessor/statistics/sampled_analyze.rs` | `SampledAnalyzeHandler` — collects samples from SSTs, deduplicates, point-reads at start_ts, optionally builds stats |
+| `src/coprocessor/statistics/sampled_analyze.rs` | `SampledAnalyzeHandler` — collects samples from companion stats files, deduplicates, point-reads at start_ts, optionally builds stats |
 
 **Handler algorithm:**
 1. Get snapshot at `start_ts` (same as current ANALYZE)
-2. For each SST in the shard's levels, read the samples section from SST metadata
+2. For each SST in the shard's levels, read the Samples Section from the companion stats file
 3. Deduplicate across SSTs: same key (by random_value) → keep one
 4. If `target_sample_rate < stored_sample_rate`: sub-sample by filtering `random_value < target_threshold`
 5. For each sampled key, point-read at `start_ts`:
@@ -469,7 +502,7 @@ message AnalyzeSampledResp {
    - For index records: decode index key columns
 6. **Option B**: Feed decoded rows to existing ANALYZE collectors (Histogram, CMSketch, FMSketch, TopN)
 7. **Option A**: Return raw samples to TiDB
-8. Report `uncovered_ranges` for SSTs without samples (v1 format)
+8. Report `uncovered_ranges` for SSTs without companion stats files
 
 **Key reuse**: The point-read path is identical to existing `CloudStore::get_inner()`. The stats building reuses existing `SampleBuilder::collect_columns_stats()` logic from `analyze.rs`.
 
@@ -492,7 +525,7 @@ message AnalyzeSampledResp {
 
 ### Secondary Strategy: Per-SST Aggregate Stats (Optional, Deferred)
 
-Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach described earlier) becomes **optional**. It can serve as:
+Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach) becomes **optional**. It can serve as:
 - Quick approximate estimates for auto-analyze trigger decisions (detect when data distribution changes)
 - Fallback for regions where sample-based approach is unavailable
 - But is NOT required for ANALYZE correctness — samples + point reads handle that
@@ -500,20 +533,22 @@ Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach desc
 ### Testing for Task 4
 
 **Unit tests (cloud-storage-engine):**
-- `precomputed.rs`: Merge 2+ SST stats → verify merged Histogram/CMSketch/FMSketch match expected
-- Merge with missing SSTs → verify uncovered_ranges correctly reported
+- `sampled_analyze.rs`: Collect samples from multiple stats files, deduplicate, verify correct sample set
+- Point-read with deleted keys → verify they are skipped
+- Sub-sampling: request lower rate than stored → verify correct filtering by random_value
 
 **Integration tests:**
-- Write data → compaction (stats generated) → request REQ_TYPE_ANALYZE_PRECOMPUTED → verify response matches traditional ANALYZE results within acceptable error bounds
-- Partial coverage: mix v1 and v2 SSTs → verify uncovered_ranges reported
+- Write data → compaction (stats files generated) → request REQ_TYPE_ANALYZE_SAMPLED → verify response matches traditional ANALYZE results within acceptable error bounds
+- Partial coverage: mix SSTs with and without stats files → verify uncovered_ranges reported
+- Full fallback: old TiKV without sampled analyze support → TiDB falls back gracefully
 
 **Accuracy tests:**
-- Compare pre-computed stats vs traditional ANALYZE for identical data
+- Compare sampled ANALYZE vs traditional full-scan ANALYZE for identical data
 - Measure: histogram bucket boundary deviation, NDV estimation error, TopN accuracy
 - Acceptable thresholds: <5% NDV error, >95% TopN overlap
 
 ### Dependencies
-- Task 2 (per-SST statistics)
+- Task 2 (companion stats files with Bernoulli samples)
 - tipb proto changes must be released before TiDB changes
 
 ---
@@ -526,11 +561,11 @@ Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach desc
 
 | File | Purpose |
 |---|---|
+| `components/kvengine/src/tests/test_stats_file.rs` | Unit tests for StatsFile read/write, section parsing |
 | `components/kvengine/src/tests/test_block_stats.rs` | Unit tests for BlockStatsCollector with various data types |
-| `components/kvengine/src/tests/test_sst_stats.rs` | Unit tests for SstStatsCollector, merge operations |
 | `components/kvengine/src/tests/test_row_pushdown.rs` | Unit tests for row predicate pushdown with FilterOperator |
 | `tests/integrations/coprocessor/test_row_predicate_pushdown.rs` | End-to-end predicate pushdown tests |
-| `tests/integrations/coprocessor/test_precomputed_stats.rs` | End-to-end pre-computed ANALYZE tests |
+| `tests/integrations/coprocessor/test_sampled_analyze.rs` | End-to-end sampled ANALYZE tests |
 
 **Extend existing test helpers:**
 
@@ -542,17 +577,16 @@ Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach desc
 
 | Benchmark | What it measures |
 |---|---|
-| `kvengine/benches/compaction_stats.rs` | Compaction throughput: baseline vs with block stats vs with full SST stats |
+| `kvengine/benches/compaction_stats.rs` | Compaction throughput: baseline vs with block stats + samples collection |
 | `kvengine/benches/row_predicate_pushdown.rs` | Scan latency with pushdown at various selectivities (1%, 10%, 50%, 90%) |
-| `kvengine/benches/stats_merge.rs` | Time to merge N SST stats into table-level stats |
-| `kvengine/benches/analyze_precomputed.rs` | ANALYZE latency: traditional full scan vs pre-computed stats |
+| `kvengine/benches/analyze_sampled.rs` | ANALYZE latency: traditional full scan vs sampled approach |
 
 **Metrics to track:**
-- Compaction throughput (MB/s) with/without stats
+- Compaction throughput (MB/s) with/without stats collection
+- Stats file upload latency (should be negligible)
 - Scan latency reduction from pushdown (by selectivity)
 - Block skip rate (blocks skipped / blocks checked)
-- ANALYZE speedup (wall time: pre-computed vs full scan)
-- Memory overhead of stats in SST metadata
+- ANALYZE speedup (wall time: sampled vs full scan)
 
 ### 5C: Observability
 
@@ -562,19 +596,18 @@ Per-SST Histogram/CMSketch/FMSketch (the complex cross-level merge approach desc
 |---|---|---|
 | `tikv_row_pushdown_blocks_checked` | Counter | Total blocks evaluated for predicate pushdown |
 | `tikv_row_pushdown_blocks_skipped` | Counter | Blocks skipped due to min-max filtering |
-| `tikv_sst_stats_collection_duration` | Histogram | Time spent collecting stats during compaction |
-| `tikv_analyze_precomputed_requests` | Counter | Pre-computed ANALYZE requests received |
-| `tikv_analyze_precomputed_fallbacks` | Counter | Requests that required partial/full fallback |
+| `tikv_stats_file_collection_duration` | Histogram | Time spent collecting stats during compaction |
+| `tikv_stats_file_upload_duration` | Histogram | Time spent uploading companion stats files |
+| `tikv_analyze_sampled_requests` | Counter | Sampled ANALYZE requests received |
+| `tikv_analyze_sampled_fallbacks` | Counter | Requests that required partial/full fallback |
+| `tikv_analyze_sampled_keys_read` | Counter | Total sampled keys point-read during ANALYZE |
 
 ---
 
 ## Execution Order & Dependencies
 
 ```
-Task 1: Schema Availability
-    │
-    ▼
-Task 2: Statistics Collection During Compaction
+Task 2: Companion Stats Files + Statistics Collection
     │
     ├──────────────────┐
     ▼                  ▼
@@ -593,73 +626,36 @@ Task 5: Testing & Benchmarking (ongoing throughout)
 
 Tasks 3 and 4A/4B can proceed in parallel after Task 2.
 
+Note: Task 1 (Schema Availability) has been **eliminated** — self-describing key/value encodings provide sufficient information for statistics collection without full schema propagation.
+
 ## Risks & Mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Stats collection adds >20% compaction overhead | Make stats collection configurable (disable per-column or per-table); sampling for CMSketch/Histogram; per-block min-max is cheap (~0.6% space) |
-| Memory overhead of loading block stats for all SSTs | Lazy load: only load block stats when a scan has pushdown predicates; LRU cache for stats metadata |
-| Footer size increase breaks old readers | Version check: `table_format_version >= 2` required to parse new footer. Old code reads 28 bytes from end → still gets valid v1 footer fields. Use different magic number for v2. |
-| Remote compactor version mismatch | `compactor_version` check already exists. Bump version. Old compactors produce v1 SSTs (no stats) — graceful degradation. |
-| TiDB/TiKV version skew during rolling upgrade | TiDB tries pre-computed first, falls back to full scan on error. TiKV returns error for unknown request types. Fully backward compatible. |
+| Stats collection adds >20% compaction overhead | Make stats collection configurable (disable per-column or per-table); per-block min-max is cheap (~0.6% space); Bernoulli sampling at 1% adds negligible CPU |
+| Memory overhead of loading block stats for all SSTs | Lazy load: only load block stats from companion stats file when a scan has pushdown predicates; LRU cache for stats metadata |
+| Companion stats file upload fails | Set `stats_file_id = 0` — graceful degradation. SST works exactly as today. Retry on next compaction. |
+| Orphaned stats files (SST deleted, stats file remains) | Cleanup in `TableDelete` handler marks companion stats file for GC. Belt-and-suspenders: periodic scan for stats files without matching SSTs. |
+| Extra DFS round-trip for stats file | Stats files are small (~100KB). Single GET request. Cached after first load. Amortized across many block skip decisions. |
+| Remote compactor version mismatch | `compactor_version` check already exists. Old compactors produce SSTs without stats files — graceful degradation. |
+| TiDB/TiKV version skew during rolling upgrade | TiDB tries sampled ANALYZE first, falls back to full scan on error. TiKV returns error for unknown request types. Fully backward compatible. |
+| V2 table record values lack min/max | Index keys and v1 values still benefit from pushdown. V2 min/max deferred until lightweight type mapping is available. Bernoulli samples work regardless of encoding version. |
 
-## Known Limitations of Per-SST Stats vs Full-Scan ANALYZE
+## Known Limitations
 
-These are inherent differences that the implementation must handle, primarily via fallback to traditional ANALYZE for affected ranges.
+### V2 Row Encoding and Per-Block Min/Max
 
-### 1. Schema Evolution (Major)
+V2 row encoding stores values without type flags. Per-block min/max for v2 table record columns requires knowing the column type externally. Options:
+1. **Defer**: Only compute min/max for v1 values and index keys initially. V2 benefits from Bernoulli samples (ANALYZE) but not pushdown until type mapping is available.
+2. **Lightweight type mapping**: TiDB sends `Vec<(column_id, datum_type)>` via ChangeSet DDL flow. Much simpler than full SchemaFile.
+3. **Background normalization**: When generating stats, convert v2 values to v1 datum encoding for storage in the stats file.
 
-When `ALTER TABLE ADD COLUMN` runs, older SSTs don't contain the new column. Stats from those SSTs would show the new column as 100% NULL with NDV=0.
+### Phantom Rows in Counters
 
-**Mitigation**: Track `schema_version` per SST stats. When ANALYZE merges stats and detects SSTs with an older schema version than current, report those ranges as `uncovered` so TiDB falls back to traditional scan for them. Over time, compaction rewrites those SSTs with the new schema, and the issue self-heals.
+Level-local GC means phantom rows (deleted in a lower level) inflate per-SST row counts. This affects counters but NOT:
+- Bernoulli samples + point reads (tombstones resolved at read time)
+- Per-block min/max (wider range is conservative — never incorrect)
 
-### 2. Mixed Table + Index Data in Same SST (Critical if not handled)
+### Cold Table Sample Staleness
 
-Both table records (`_r`) and index records (`_i`) live in the same CF (WRITE_CF) and can share an SST. While normal secondary indexes have one entry per row (matching table cardinality), the statistics must still be separated because:
-- Table column stats feed `TypeColumn` ANALYZE, index stats feed `TypeIndex` ANALYZE — they answer different optimizer questions
-- Index keys contain only the indexed columns; mixing them into full-table column histograms would be incorrect
-- Multi-valued indexes and expression indexes do have different cardinality than the base table
-
-**Mitigation**: Already addressed in Task 2D — stats collector must detect key type via `check_record_key()` / `check_index_key()` and maintain **separate statistics per table_id and per index_id**. This is a correctness requirement.
-
-### 3. Cold Table Staleness (Major for delete-heavy tables)
-
-Compaction is triggered by data volume (score > 1.0), not by time. A cold table with no writes never triggers compaction, so:
-- Stats could be arbitrarily old
-- Deleted rows (via tombstones in higher levels) may still be counted
-
-**Mitigation**:
-- Track stats freshness (compaction timestamp) per SST
-- For read-only tables this is actually fine — data hasn't changed, so old stats are correct
-- For tables with ongoing deletes but no inserts: flag as stale, prefer traditional ANALYZE
-- Consider background stats-only refresh (re-read SSTs and recompute without full compaction)
-
-### 4. Inconsistent MVCC Snapshots Across SSTs (Moderate)
-
-SSTs compacted at different times have different `safe_ts` values, creating an inconsistent merged view. A row deleted at commit_ts=150 may be counted in SST A (safe_ts=100) but not SST B (safe_ts=200).
-
-**Mitigation**: In practice, divergence is bounded by GC lifetime (~10 minutes). For hot tables, SSTs are recompacted frequently. For cold tables, safe_ts is uniform. This is unlikely to materially affect optimizer decisions.
-
-### 5. Histogram Merge Quality (Moderate)
-
-Merging per-SST histograms is lossy compared to single-pass histogram building. Bucket boundaries optimized per-SST may not be optimal for the combined distribution.
-
-**Mitigation**: Use larger bucket counts per SST (e.g., 4x target) so the merge has more granularity. The merge re-buckets to the target count, losing less information.
-
-### 6. Column Group Evolution (Low)
-
-Column group definitions (for multi-column NDV) must be known at compaction time. New column groups added after compaction won't have stats in older SSTs.
-
-**Mitigation**: Report missing column groups as uncovered; fall back to traditional ANALYZE for those. Column groups are relatively stable (tied to index definitions).
-
-### Impact on Optimizer
-
-| Limitation | Optimizer Impact | When It Matters |
-|---|---|---|
-| Schema evolution | Wrong NULL ratio and NDV for new columns | ALTER TABLE ADD COLUMN + immediate ANALYZE |
-| Mixed table+index | Wrong cardinality estimates | Only if not handled (must separate by key type) |
-| Cold table staleness | Phantom rows inflate counts | Heavy-delete workloads on cold tables |
-| Inconsistent safe_ts | Small row count divergence | Rarely — bounded by GC lifetime |
-| Histogram merge | Suboptimal bucket boundaries | Tables with very skewed distributions across SSTs |
-
-**Bottom line**: Per-SST stats for ANALYZE are an **approximation** that is excellent for most workloads but degrades in specific scenarios (schema changes, heavy deletes without compaction). The `uncovered_ranges` fallback mechanism in Task 4 is essential — it allows TiDB to detect when pre-computed stats are unreliable and fall back to traditional scanning for those ranges.
+Bernoulli samples are from compaction time. For tables with ongoing deletes but no compaction, the sample set includes keys for deleted rows. At ANALYZE time, point reads for these keys return nothing → correctly excluded. The only impact is wasted point reads (bounded by delete rate since last compaction).
