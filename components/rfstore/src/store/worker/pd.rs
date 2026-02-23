@@ -988,11 +988,12 @@ impl PdRunner {
         if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
             return;
         }
-        // Skip SYSTEM keyspace by name to avoid relying on a fixed ID.
-        if let Some(name) = to_keyspace_name(keyspace_id) {
-            if name.as_str() == "SYSTEM" {
-                return;
-            }
+        // Skip SYSTEM (and any unknown keyspace id inferred from region boundaries).
+        let Some(name) = to_keyspace_name(keyspace_id) else {
+            return;
+        };
+        if name.as_str() == "SYSTEM" {
+            return;
         }
         if let Some(task) = self.cmek_auto_rotate_tasks.get(&keyspace_id) {
             if !task.join_handle.is_finished() {
@@ -1044,14 +1045,11 @@ impl PdRunner {
             return;
         }
         // Never auto-enable CMEK for SYSTEM keyspace in tests.
-        // Note: SYSTEM keyspace id is 16777214 in API v2.
-        if keyspace_id == 16_777_214 {
+        let Some(name) = to_keyspace_name(keyspace_id) else {
             return;
-        }
-        if let Some(name) = to_keyspace_name(keyspace_id) {
-            if name.as_str() == "SYSTEM" {
-                return;
-            }
+        };
+        if name.as_str() == "SYSTEM" {
+            return;
         }
         if let Some(task) = self.cmek_test_enable_tasks.get(&keyspace_id) {
             if !task.join_handle.is_finished() {
