@@ -2314,9 +2314,14 @@ async fn run_cmek_auto_rotate_loop(
         let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
             Ok(status) => status,
             Err(e) => {
-                // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
-                // boundaries). In that case there's no point in keeping this task running.
-                if matches!(e, EncryptionConfChangeError::KeyspaceNotFound { .. }) {
+                // Keyspace may not exist or be in a non-enabled state (e.g. "gap" keyspaces
+                // inferred from region boundaries, or keyspaces that were disabled/archived).
+                // In that case there's no point in keeping this task running.
+                if matches!(
+                    e,
+                    EncryptionConfChangeError::KeyspaceNotFound { .. }
+                        | EncryptionConfChangeError::KeyspaceNotEnabled { .. }
+                ) {
                     debug!(
                         "[CMEK] auto rotate: keyspace does not exist; skip";
                         "keyspace_id" => keyspace_id,
@@ -2878,9 +2883,13 @@ async fn run_cmek_test_enable_after_traffic(
         let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
             Ok(status) => status,
             Err(e) => {
-                // Keyspace may not exist (e.g. "gap" keyspaces inferred from region
-                // boundaries).
-                if matches!(e, EncryptionConfChangeError::KeyspaceNotFound { .. }) {
+                // Keyspace may not exist or be in a non-enabled state (e.g. "gap" keyspaces
+                // inferred from region boundaries, or keyspaces that were disabled/archived).
+                if matches!(
+                    e,
+                    EncryptionConfChangeError::KeyspaceNotFound { .. }
+                        | EncryptionConfChangeError::KeyspaceNotEnabled { .. }
+                ) {
                     return;
                 }
                 warn!(
@@ -3078,14 +3087,26 @@ async fn run_cmek_test_enable_after_traffic(
 
         // Retry on transient errors. If the enable attempt raced with another
         // store, we should observe PD state changes here and stop retrying.
-        if let Ok(status) = mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
-            let encryption_enabled = status
-                .encryption_config
-                .as_ref()
-                .map_or(false, |c| c.enabled);
-            if encryption_enabled || status.meta_state.next_file_id != 0 {
+        match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+            Ok(status) => {
+                let encryption_enabled = status
+                    .encryption_config
+                    .as_ref()
+                    .map_or(false, |c| c.enabled);
+                if encryption_enabled || status.meta_state.next_file_id != 0 {
+                    return;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e,
+                    EncryptionConfChangeError::KeyspaceNotFound { .. }
+                        | EncryptionConfChangeError::KeyspaceNotEnabled { .. }
+                ) =>
+            {
                 return;
             }
+            Err(_) => {}
         }
 
         tokio::time::sleep(CMEK_TEST_ENABLE_RETRY_INTERVAL).await;

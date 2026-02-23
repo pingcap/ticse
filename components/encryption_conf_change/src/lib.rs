@@ -432,6 +432,10 @@ pub enum EncryptionConfChangeError {
         expected_owner_store_id: u64,
         pd_owner_store_id: u64,
     },
+    KeyspaceNotEnabled {
+        keyspace_id: u32,
+        state: kvproto::keyspacepb::KeyspaceState,
+    },
     KeyspaceNotFound {
         keyspace_id: u32,
         got_keyspace_id: Option<u32>,
@@ -451,6 +455,9 @@ impl fmt::Display for EncryptionConfChangeError {
                 "wrong owner: expected store_id {}, PD has store_id {}",
                 expected_owner_store_id, pd_owner_store_id
             ),
+            EncryptionConfChangeError::KeyspaceNotEnabled { keyspace_id, state } => {
+                write!(f, "keyspace {} is not enabled (state {:?})", keyspace_id, state)
+            }
             EncryptionConfChangeError::KeyspaceNotFound {
                 keyspace_id,
                 got_keyspace_id,
@@ -1248,6 +1255,12 @@ impl EncryptionConfChangeManager {
                 got_keyspace_id: Some(meta.get_id()),
             });
         }
+        if meta.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled {
+            return Err(EncryptionConfChangeError::KeyspaceNotEnabled {
+                keyspace_id,
+                state: meta.get_state(),
+            });
+        }
         Ok(meta)
     }
 
@@ -1691,5 +1704,46 @@ mod tests {
         label.value = "tikv".to_owned();
         store.mut_labels().push(label);
         assert!(!is_tiflash_store(&store));
+    }
+
+    #[test]
+    fn test_load_keyspace_meta_rejects_non_enabled_state() {
+        #[derive(Clone)]
+        struct StubPdClient {
+            meta: kvproto::keyspacepb::KeyspaceMeta,
+        }
+
+        impl security::GetSecurityManager for StubPdClient {}
+
+        impl pd_client::PdClient for StubPdClient {
+            fn get_all_keyspaces(
+                &self,
+                _start_id: Option<u32>,
+                _limit: Option<u32>,
+            ) -> pd_client::Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+                Ok(vec![self.meta.clone()])
+            }
+        }
+
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_id(42);
+        meta.set_name("ks".to_owned());
+        meta.set_state(kvproto::keyspacepb::KeyspaceState::Archived);
+
+        let mgr = EncryptionConfChangeManager::new(
+            Arc::new(StubPdClient { meta }),
+            OwnerCheckMode::Disabled,
+        );
+
+        let err = mgr
+            .load_keyspace_encryption_status_from_pd(42)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionConfChangeError::KeyspaceNotEnabled {
+                keyspace_id: 42,
+                state: kvproto::keyspacepb::KeyspaceState::Archived
+            }
+        ));
     }
 }
