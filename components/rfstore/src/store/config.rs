@@ -364,18 +364,6 @@ pub struct Config {
     #[online_config(skip)]
     pub cmek_test_enable_min_written_bytes: ReadableSize,
 
-    /// Test-only: a list of CMEK configs used by the CMEK test-enable and
-    /// auto-rotate tasks.
-    ///
-    /// - When a keyspace is auto-enabled by tests, TiKV picks one item from
-    ///   this list (if any) as the initial CMEK config; otherwise it falls back
-    ///   to `vendor=test`.
-    /// - When the `change-cmek` step triggers, TiKV cycles through items that
-    ///   match the current vendor/region/endpoint, and picks the next `cmek-id`
-    ///   that differs from the current one.
-    #[online_config(skip)]
-    pub cmek_test_keys: Vec<CmekTestKey>,
-
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -531,6 +519,16 @@ pub struct Config {
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
+
+    /// Test-only: a list of CMEK configs used by the CMEK test-enable and
+    /// auto-rotate tasks.
+    ///
+    /// Note: this must stay near the end of the config to keep TOML
+    /// serialization stable. `Vec<struct>` is emitted as TOML "array of
+    /// tables" (`[[...]]`), and the `toml` serializer requires all "values"
+    /// to be emitted before any "tables".
+    #[online_config(skip)]
+    pub cmek_test_keys: Vec<CmekTestKey>,
 }
 
 impl Default for Config {
@@ -1065,11 +1063,11 @@ pub(crate) fn get_max_apply_pool_size() -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+    mod tests {
+        use super::*;
 
-    #[test]
-    fn test_serde_with_custom_config() {
+        #[test]
+        fn test_serde_with_custom_config() {
         let content = r#"
         ### deprecated
         report-region-flow-interval = "55s"
@@ -1106,13 +1104,20 @@ mod tests {
         assert_eq!(cfg.cmek_test_keys[0].cmek_id, "cmek-a");
         assert_eq!(cfg.cmek_test_keys[0].region.as_deref(), Some("us-west-2"));
         assert_eq!(cfg.cmek_test_keys[1].vendor, "aws");
-        assert_eq!(cfg.cmek_test_keys[1].cmek_id, "cmek-b");
-        assert_eq!(cfg.cmek_test_keys[1].region.as_deref(), Some("us-west-2"));
-    }
+            assert_eq!(cfg.cmek_test_keys[1].cmek_id, "cmek-b");
+            assert_eq!(cfg.cmek_test_keys[1].region.as_deref(), Some("us-west-2"));
+        }
 
-    #[test]
-    fn test_serde_with_invalid_custom_config() {
-        let content = r#"
+        #[test]
+        fn test_toml_serialize_with_cmek_test_keys() {
+            // `cmek_test_keys` is emitted as TOML array-of-tables; make sure it doesn't
+            // break serialization ordering ("values must be emitted before tables").
+            let _ = toml::to_string(&Config::new()).unwrap();
+        }
+
+        #[test]
+        fn test_serde_with_invalid_custom_config() {
+            let content = r#"
         ### deprecated
         report_region_flow_interval = "55s"
 
