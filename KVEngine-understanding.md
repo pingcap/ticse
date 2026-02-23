@@ -354,6 +354,128 @@ See [KVEngine-row-storage-improvement.md](KVEngine-row-storage-improvement.md) f
 - **Cross-SST merging**: Per-SST stats need aggregation. Histogram/FMSketch/CMSketch are all mergeable.
 
 **Not actually gaps:**
-- MVCC consistency: post-compaction GC output is effectively a consistent snapshot
+- MVCC consistency: post-compaction GC output is effectively a consistent snapshot (see caveat below)
 - Schema availability: `ColumnarRowTableReader` proves this works
 - Full row access: compaction sees complete key+value pairs
+
+---
+
+## Q: How do per-SST compaction stats differ from MVCC snapshot-based ANALYZE?
+
+### The Core Difference
+
+**ANALYZE** reads at a consistent `start_ts` snapshot — one version per key, deleted rows skipped, point-in-time view.
+
+**Compaction** iterates all versions, applies GC (keep latest ≤ `safe_ts`, drop older), and writes survivors to output SSTs.
+
+### Where to Collect Stats — AFTER GC Dedup
+
+Stats must be collected at the `sst_builder.add()` call in `compact_for_cf()` — this is **after** GC deduplication. At that point each key appears exactly once, tombstones have been dropped, and the surviving data matches what a snapshot at `safe_ts` would see.
+
+Collecting stats **before** GC (e.g., in L0 SSTs from flush) inflates row counts, NDV, and histograms by counting every version of every key.
+
+### Impact by Statistic Type
+
+| Statistic | Collection after GC | Accuracy vs ANALYZE |
+|---|---|---|
+| Per-block min-max | Safe at ANY point — wider range is conservative (never misses data) | Correct for pushdown |
+| Row count | After GC: matches snapshot semantics | Close match |
+| Histogram | After GC: one version per key, no tombstones | Close match |
+| NDV (FMSketch) | After GC: no phantom distinct values from old versions | Close match |
+| TopN / CMSketch | After GC: no inflated frequencies | Close match |
+
+### L0 SSTs from Flush (No GC Applied)
+
+L0 contains raw transaction output — ALL versions. Strategy: collect all stats (including aggregate) using **latest-version-only filtering** — track `last_key`, only count the first (latest) version per key. MergeIterator presents versions in descending order, so the first encountered is always the latest.
+
+### GC Dedup Is Level-Local Only
+
+`compact_for_cf()` only sees data from the levels being compacted:
+- L0→L1: sees L0 + overlapping L1. Does NOT see L2/L3.
+- L1→L2: sees selected L1 + L2. Does NOT see L3/L4.
+
+This means **phantom rows** can exist: a row in L1 that has been deleted by a tombstone in L2 (which L0→L1 compaction never sees). Phantom rows are:
+- Invisible to reads (read path checks all levels, tombstone wins)
+- Temporary (resolved when L1→L2 compaction runs)
+- Cause minor inflation in per-SST stats (bounded by delete rate between compaction cycles)
+
+For **predicate pushdown min-max**: phantom rows only widen ranges — conservative, never incorrect.
+For **ANALYZE stats merge**: must merge level-aware (higher level supersedes lower, subtract tombstones in overlapping ranges).
+
+### Remaining Minor Divergence
+
+Rows with `version > safe_ts` (very recent commits) are counted in compaction stats but wouldn't be visible to an ANALYZE at an older `start_ts`. In practice `safe_ts` lags by only the GC lifetime (~10 minutes), so this divergence is minimal.
+
+---
+
+## Q: What other issues come from using per-SST stats as basis for ANALYZE?
+
+Beyond MVCC concerns, several additional issues exist:
+
+1. **Schema evolution**: `ALTER TABLE ADD COLUMN` means older SSTs lack the new column. Stats show it as 100% NULL, NDV=0. Self-heals as SSTs are recompacted. Mitigation: track schema_version per SST, flag old-schema SSTs as `uncovered` for traditional ANALYZE fallback.
+
+2. **Mixed table + index data in same SST**: Both table records (`_r`) and index records (`_i`) are in WRITE_CF and can share an SST. Normal secondary indexes have one entry per row (same cardinality), but stats must still be separated — table column stats and index stats serve different optimizer purposes, and index keys only contain indexed columns. Stats collector MUST separate by table_id/index_id.
+
+3. **Cold table staleness**: Compaction is volume-triggered (score > 1.0), not time-based. Cold tables never compact → stats could be arbitrarily old. For read-only tables this is fine (data hasn't changed). For tables with ongoing deletes: flag as stale.
+
+4. **Inconsistent safe_ts across SSTs**: SSTs compacted at different times have different GC points. Moderate impact — bounded by GC lifetime (~10 min).
+
+5. **Histogram merge quality**: Merging per-SST histograms is lossy vs single-pass. Mitigate with larger per-SST bucket counts (4x target).
+
+6. **Column group evolution**: Multi-column NDV definitions must be known at compaction time. New groups after compaction → fallback to scan.
+
+See [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for full analysis and mitigations.
+
+---
+
+## Q: Can stored Bernoulli key samples enable proper sampling-based ANALYZE without full table scan?
+
+**Yes — this is the core insight that resolves all per-SST aggregate stats issues.**
+
+### The Problem with Per-SST Aggregate Stats
+
+Merging per-SST Histograms/CMSketch/FMSketch for ANALYZE has fundamental issues:
+- **MVCC inconsistency**: compaction stats see post-GC data, not an ANALYZE-time snapshot
+- **Phantom rows**: level-local GC means deleted rows can persist in output stats
+- **Schema evolution**: old SSTs lack new columns, skewing merged stats
+- **Histogram merge quality**: merging pre-built histograms is lossy compared to single-pass
+- **Column groups**: multi-column correlation stats require full row access at stats-building time
+
+### The Bernoulli Key Samples Solution
+
+During compaction/flush, store a random sample of keys in the SST metadata:
+
+1. Hash each key → deterministic `random_value: u64`
+2. If `random_value % sample_denominator < sample_numerator`, store `(key, random_value)` as a sample
+3. At ANALYZE time:
+   - Collect sampled keys from all SSTs in the region
+   - Deduplicate across SSTs (same key in multiple levels → keep one, using deterministic random_value)
+   - **Point-read each sampled key at ANALYZE `start_ts`** — this gives MVCC-consistent, schema-correct values
+   - Build Histogram, CMSketch+TopN, FMSketch, column groups from the sample set
+   - Scale counts by `1/sample_rate` for cardinality estimates
+
+### Why This Solves Everything
+
+| Issue | How samples + point reads solve it |
+|---|---|
+| MVCC consistency | Point reads use ANALYZE `start_ts` — identical semantics to traditional ANALYZE |
+| Phantom rows | Point read returns nothing for deleted keys → naturally excluded |
+| Schema evolution | Values decoded at ANALYZE time with current schema — always correct |
+| Cold table staleness | Values read fresh; only sample set is from compaction time |
+| Histogram merge quality | Single-pass histogram over all samples — optimal bucket boundaries |
+| Column groups | Computed at ANALYZE time from full row samples — always available |
+
+### Performance
+
+For a 100GB table with 1% sample rate: reads ~1GB via point reads instead of scanning 100GB. Point reads are random I/O, but with S3 parallelism, block cache, and prefetch this is vastly faster than full sequential scan.
+
+Storage overhead: ~3.8 KB per SST at 1% rate with 10K rows/SST — negligible.
+
+### Implications for the Plan
+
+With stored samples as the primary ANALYZE strategy, per-SST aggregate stats (Histogram/CMSketch/FMSketch) become optional — useful only for quick approximate estimates (e.g., auto-analyze triggers). The required per-SST data simplifies to:
+1. Per-block min-max (for predicate pushdown)
+2. Bernoulli key samples (for optimized ANALYZE)
+3. Basic aggregate counters (row count, null count, total size)
+
+See Task 2C-ii and Task 4 in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for implementation details.
