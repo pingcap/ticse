@@ -1085,6 +1085,11 @@ impl EngineCore {
         let shard_use_ia = shard.get_storage_class_spec().can_be_ia();
         for (id, _cover) in del_files {
             self.set_local_file_mtime(id, shard_use_ia);
+            // Also mark companion stats file for lazy GC if it exists.
+            let stats_path = self.local_stats_file_path(id);
+            if stats_path.exists() {
+                let _ = filetime::set_file_mtime(stats_path, filetime::FileTime::now());
+            }
         }
     }
 

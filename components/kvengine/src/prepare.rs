@@ -785,6 +785,7 @@ impl EngineCore {
                     let l2_file = cs.fts_l2_files.get(&id).unwrap().clone();
                     new_fts_levels.insert_l2_file(l2_file);
                 }
+                FileType::Stats => {} // companion file, not loaded independently.
             }
         }
         if !new_fts_l0_files.is_empty() {
@@ -1245,6 +1246,7 @@ impl EngineCore {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
+            FileType::Stats => self.local_stats_file_path(file_id),
         }
     }
 
@@ -1274,6 +1276,10 @@ impl EngineCore {
 
     pub(crate) fn local_fts_dedicated_file_path(&self, file_id: u64) -> PathBuf {
         get_local_dir(&self.opts.local_dirs, file_id).join(new_fts_dedicated_filename(file_id))
+    }
+
+    pub(crate) fn local_stats_file_path(&self, file_id: u64) -> PathBuf {
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_stats_filename(file_id))
     }
 
     fn tmp_file_path(file_path: &Path) -> PathBuf {

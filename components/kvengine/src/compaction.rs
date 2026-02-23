@@ -3541,6 +3541,7 @@ fn load_table_files_from_local(
             FileType::Blob => new_blob_filename(id),
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
+            FileType::Stats => new_stats_filename(id),
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -4925,13 +4926,14 @@ fn persist_sst(
     cf: usize,
     target_lvl: u32,
     builder: &mut sstable::Builder,
+    stats_data: Option<Vec<u8>>,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf);
-    let tbl_create = new_table_create_pb(
+    let mut tbl_create = new_table_create_pb(
         id,
         target_lvl,
         cf as i32,
@@ -4942,13 +4944,25 @@ fn persist_sst(
 
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
+        let sst_result = fs_clone.create(id, buf.into(), opts.clone()).await;
+        if let Err(e) = sst_result {
+            let _ = tx
+                .send(Err(e))
+                .await
+                .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            return;
+        }
+
+        if let Some(stats) = stats_data {
+            let stats_opts = opts.with_type(FileType::Stats);
+            match fs_clone.create(id, stats.into(), stats_opts).await {
+                Ok(_) => tbl_create.has_stats = true,
+                Err(e) => warn!("{} stats file upload failed: {:?}", id, e),
+            }
+        }
+
         let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf.into(), opts)
-                    .await
-                    .map(|_| FilePersistResult::TableCreate(tbl_create)),
-            )
+            .send(Ok(FilePersistResult::TableCreate(tbl_create)))
             .await
             .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
     });
@@ -5066,6 +5080,11 @@ async fn compact_for_cf(
     } else {
         None
     };
+    let mut stats_builder = if cf == WRITE_CF {
+        Some(table::stats_file::StatsFileBuilder::new(100))
+    } else {
+        None
+    };
     let mut cnt = 0;
     let mut last_key = BytesMut::new();
     // Whether to skip the entry if it has the same key as the last entry iterated.
@@ -5090,17 +5109,22 @@ async fn compact_for_cf(
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;
+                    let cur_stats_data = stats_builder.as_ref().map(|sb| sb.finish());
                     persist_sst(
                         cur_sst_id,
                         cf,
                         target_lvl,
                         &mut sst_builder,
+                        cur_stats_data,
                         tx.clone(),
                         fs.clone(),
                         opts,
                     );
                     cur_sst_id = id_allocator.alloc_id().await;
                     sst_builder.reset(cur_sst_id);
+                    if stats_builder.is_some() {
+                        stats_builder = Some(table::stats_file::StatsFileBuilder::new(100));
+                    }
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
                     if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
@@ -5242,15 +5266,28 @@ async fn compact_for_cf(
             }
             sst_builder.add(key, &val, None)?;
         }
+        if let Some(ref mut sb) = stats_builder {
+            let commit_ts = {
+                let um = val.user_meta();
+                if um.len() == USER_META_SIZE {
+                    UserMeta::from_slice(um).commit_ts
+                } else {
+                    0
+                }
+            };
+            sb.observe_entry(&key, commit_ts);
+        }
         iter.next_all_version();
     }
     if !sst_builder.is_empty() {
         cnt += 1;
+        let cur_stats_data = stats_builder.as_ref().map(|sb| sb.finish());
         persist_sst(
             cur_sst_id,
             cf,
             target_lvl,
             &mut sst_builder,
+            cur_stats_data,
             tx.clone(),
             fs.clone(),
             opts,
