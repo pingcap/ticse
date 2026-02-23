@@ -644,6 +644,352 @@ impl StatsFile {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Row Block Filter — predicate pushdown for SST row storage
+// ---------------------------------------------------------------------------
+
+use std::{cmp::Ordering, convert::TryInto};
+
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+use tipb::ColumnInfo;
+
+use crate::table::columnar::filter::{FilterOpResult, FilterOperator, FilterType};
+
+/// Decode a variable-length v2 datum (little-endian signed integer).
+fn decode_v2_signed(bytes: &[u8]) -> Option<i64> {
+    match bytes.len() {
+        1 => Some(bytes[0] as i8 as i64),
+        2 => Some(i16::from_le_bytes(bytes[..2].try_into().ok()?) as i64),
+        4 => Some(i32::from_le_bytes(bytes[..4].try_into().ok()?) as i64),
+        8 => Some(i64::from_le_bytes(bytes[..8].try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// Decode a variable-length v2 datum (little-endian unsigned integer).
+fn decode_v2_unsigned(bytes: &[u8]) -> Option<u64> {
+    match bytes.len() {
+        1 => Some(bytes[0] as u64),
+        2 => Some(u16::from_le_bytes(bytes[..2].try_into().ok()?) as u64),
+        4 => Some(u32::from_le_bytes(bytes[..4].try_into().ok()?) as u64),
+        8 => Some(u64::from_le_bytes(bytes[..8].try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// Decode a filter literal (always 8-byte LE) as i64.
+fn decode_literal_signed(bytes: &[u8]) -> Option<i64> {
+    if bytes.len() == 8 {
+        Some(i64::from_le_bytes(bytes[..8].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+/// Decode a filter literal (always 8-byte LE) as u64.
+fn decode_literal_unsigned(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == 8 {
+        Some(u64::from_le_bytes(bytes[..8].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+/// Returns true if the column type is supported for row block filtering.
+fn is_row_filter_support_type(tp: FieldTypeTp) -> bool {
+    matches!(
+        tp,
+        FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Year
+            | FieldTypeTp::NewDate
+            | FieldTypeTp::Date
+            | FieldTypeTp::Duration
+            | FieldTypeTp::DateTime
+            | FieldTypeTp::Timestamp
+    )
+}
+
+fn is_unsigned_col(col_info: &ColumnInfo) -> bool {
+    use tidb_query_datatype::FieldTypeFlag;
+    FieldTypeFlag::from_bits_truncate(col_info.get_flag() as u32)
+        .contains(FieldTypeFlag::UNSIGNED)
+}
+
+/// Compare a v2-encoded value against an 8-byte filter literal.
+/// Returns None if decoding fails or the type is unsupported.
+fn cmp_v2_with_literal(
+    v2_bytes: &[u8],
+    literal: &[u8],
+    tp: FieldTypeTp,
+    is_unsigned: bool,
+) -> Option<Ordering> {
+    match tp {
+        FieldTypeTp::Tiny
+        | FieldTypeTp::Short
+        | FieldTypeTp::Long
+        | FieldTypeTp::LongLong
+        | FieldTypeTp::Int24 => {
+            if is_unsigned {
+                let v = decode_v2_unsigned(v2_bytes)?;
+                let lit = decode_literal_unsigned(literal)?;
+                Some(v.cmp(&lit))
+            } else {
+                let v = decode_v2_signed(v2_bytes)?;
+                let lit = decode_literal_signed(literal)?;
+                Some(v.cmp(&lit))
+            }
+        }
+        FieldTypeTp::Year | FieldTypeTp::Duration => {
+            let v = decode_v2_signed(v2_bytes)?;
+            let lit = decode_literal_signed(literal)?;
+            Some(v.cmp(&lit))
+        }
+        FieldTypeTp::Timestamp
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Date
+        | FieldTypeTp::NewDate => {
+            let v = decode_v2_unsigned(v2_bytes)?;
+            let lit = decode_literal_unsigned(literal)?;
+            Some(v.cmp(&lit))
+        }
+        _ => None,
+    }
+}
+
+/// Find column min/max in a BlockStats for a given column ID.
+fn find_col_min_max<'a>(block: &'a BlockStats, col_id: i64) -> Option<(&'a [u8], &'a [u8])> {
+    for col in &block.columns {
+        if col.col_id == col_id {
+            return Some((&col.min, &col.max));
+        }
+    }
+    None
+}
+
+/// Pre-computed per-block filter results for row storage predicate pushdown.
+pub struct RowBlockFilter {
+    block_results: Vec<FilterOpResult>,
+}
+
+impl RowBlockFilter {
+    /// Create a filter that evaluates the given filter operator against block stats.
+    /// `columns` provides type info for decoding v2 datum bytes.
+    pub fn new(
+        block_stats: &[BlockStats],
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> Self {
+        let block_results: Vec<FilterOpResult> = block_stats
+            .iter()
+            .map(|bs| Self::eval_filter(bs, filter_op, columns))
+            .collect();
+        RowBlockFilter { block_results }
+    }
+
+    /// Returns true if the block at `block_idx` should be skipped.
+    pub fn should_skip_block(&self, block_idx: usize) -> bool {
+        block_idx < self.block_results.len()
+            && self.block_results[block_idx] == FilterOpResult::None
+    }
+
+    fn eval_filter(
+        block: &BlockStats,
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> FilterOpResult {
+        match filter_op.op {
+            FilterType::And => filter_op
+                .children
+                .iter()
+                .fold(FilterOpResult::Some, |acc, child| {
+                    acc & Self::eval_filter(block, child, columns)
+                }),
+            FilterType::Or => filter_op
+                .children
+                .iter()
+                .fold(FilterOpResult::None, |acc, child| {
+                    acc | Self::eval_filter(block, child, columns)
+                }),
+            FilterType::Not => {
+                if filter_op.children.len() == 1 {
+                    !Self::eval_filter(block, &filter_op.children[0], columns)
+                } else {
+                    FilterOpResult::Unknown
+                }
+            }
+            FilterType::Equal
+            | FilterType::NotEqual
+            | FilterType::Less
+            | FilterType::LessEqual
+            | FilterType::Greater
+            | FilterType::GreaterEqual
+            | FilterType::In
+            | FilterType::NotIn => Self::eval_comparison(block, filter_op, columns),
+            _ => FilterOpResult::Unknown,
+        }
+    }
+
+    fn eval_comparison(
+        block: &BlockStats,
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> FilterOpResult {
+        let compare = match &filter_op.compare {
+            Some(c) => c,
+            None => return FilterOpResult::Unknown,
+        };
+
+        // Find the column info from the scan context columns.
+        let col_info = columns.iter().find(|c| c.get_column_id() == compare.col_id);
+        let col_info = match col_info {
+            Some(ci) => ci,
+            None => return FilterOpResult::Unknown,
+        };
+
+        let tp = col_info.tp();
+        if !is_row_filter_support_type(tp) {
+            return FilterOpResult::Unknown;
+        }
+
+        let is_unsigned = is_unsigned_col(col_info);
+
+        // Find the min/max for this column in this block.
+        let (min, max) = match find_col_min_max(block, compare.col_id) {
+            Some(mm) => mm,
+            None => return FilterOpResult::Unknown,
+        };
+
+        let result = match filter_op.op {
+            FilterType::Equal => {
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                // value >= min && value <= max
+                let val = &compare.values[0];
+                let cmp_min = cmp_v2_with_literal(min, val, tp, is_unsigned);
+                let cmp_max = cmp_v2_with_literal(max, val, tp, is_unsigned);
+                match (cmp_min, cmp_max) {
+                    (Some(cm), Some(cx)) => {
+                        // val >= min (i.e. min <= val) AND val <= max (i.e. max >= val)
+                        cm <= Ordering::Equal && cx >= Ordering::Equal
+                    }
+                    _ => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::NotEqual => {
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                let val = &compare.values[0];
+                let cmp_min = cmp_v2_with_literal(min, val, tp, is_unsigned);
+                let cmp_max = cmp_v2_with_literal(max, val, tp, is_unsigned);
+                match (cmp_min, cmp_max) {
+                    (Some(cm), Some(cx)) => {
+                        // Can prune only if min == max == val (entire block is that value)
+                        !(cm == Ordering::Equal && cx == Ordering::Equal)
+                    }
+                    _ => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::Less => {
+                // Looking for rows where col < value.
+                // Block has rows if min < value.
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                let val = &compare.values[0];
+                match cmp_v2_with_literal(min, val, tp, is_unsigned) {
+                    Some(cmp) => cmp == Ordering::Less,
+                    None => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::LessEqual => {
+                // Looking for rows where col <= value.
+                // Block has rows if min <= value.
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                let val = &compare.values[0];
+                match cmp_v2_with_literal(min, val, tp, is_unsigned) {
+                    Some(cmp) => cmp <= Ordering::Equal,
+                    None => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::Greater => {
+                // Looking for rows where col > value.
+                // Block has rows if max > value.
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                let val = &compare.values[0];
+                match cmp_v2_with_literal(max, val, tp, is_unsigned) {
+                    Some(cmp) => cmp == Ordering::Greater,
+                    None => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::GreaterEqual => {
+                // Looking for rows where col >= value.
+                // Block has rows if max >= value.
+                if compare.values.is_empty() {
+                    return FilterOpResult::Unknown;
+                }
+                let val = &compare.values[0];
+                match cmp_v2_with_literal(max, val, tp, is_unsigned) {
+                    Some(cmp) => cmp >= Ordering::Equal,
+                    None => return FilterOpResult::Unknown,
+                }
+            }
+            FilterType::In => {
+                // Block has rows if any value in the list falls within [min, max].
+                let mut any_match = false;
+                for val in &compare.values {
+                    let cmp_min = cmp_v2_with_literal(min, val, tp, is_unsigned);
+                    let cmp_max = cmp_v2_with_literal(max, val, tp, is_unsigned);
+                    match (cmp_min, cmp_max) {
+                        (Some(cm), Some(cx)) => {
+                            if cm <= Ordering::Equal && cx >= Ordering::Equal {
+                                any_match = true;
+                                break;
+                            }
+                        }
+                        _ => return FilterOpResult::Unknown,
+                    }
+                }
+                any_match
+            }
+            FilterType::NotIn => {
+                // Can only prune if min == max and that value is in the list.
+                if min == max {
+                    // All rows have same value. Check if it's in the list.
+                    let mut in_list = false;
+                    for val in &compare.values {
+                        if let Some(Ordering::Equal) =
+                            cmp_v2_with_literal(min, val, tp, is_unsigned)
+                        {
+                            in_list = true;
+                            break;
+                        }
+                    }
+                    !in_list
+                } else {
+                    true // Can't prune; block might have non-list values.
+                }
+            }
+            _ => return FilterOpResult::Unknown,
+        };
+
+        if result {
+            FilterOpResult::Some
+        } else {
+            FilterOpResult::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tidb_query_datatype::codec::{
@@ -1012,5 +1358,423 @@ mod tests {
         assert_eq!(blocks[0].columns.len(), 2);
         assert_eq!(blocks[0].columns[0].col_id, 1);
         assert_eq!(blocks[0].columns[1].col_id, 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // RowBlockFilter tests
+    // -----------------------------------------------------------------------
+
+    use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
+
+    use crate::table::columnar::filter::{CompareOperator, FilterOperator, FilterType};
+
+    fn make_column_info(col_id: i64, tp: FieldTypeTp, unsigned: bool) -> tipb::ColumnInfo {
+        let mut ci = tipb::ColumnInfo::default();
+        ci.set_column_id(col_id);
+        ci.set_tp(tp as i32);
+        if unsigned {
+            ci.set_flag(FieldTypeFlag::UNSIGNED.bits() as u32 as i32);
+        }
+        ci
+    }
+
+    /// Build BlockStats from known (col_id, min, max) triples with i64 values
+    /// stored as variable-length v2 LE bytes.
+    fn make_block_stats_signed(cols: &[(i64, i64, i64)]) -> BlockStats {
+        let mut columns = Vec::new();
+        for &(col_id, min_val, max_val) in cols {
+            // v2 encoding: use smallest byte width that fits.
+            let min = encode_v2_signed(min_val);
+            let max = encode_v2_signed(max_val);
+            columns.push(ColumnMinMax {
+                col_id,
+                min,
+                max,
+            });
+        }
+        BlockStats { columns }
+    }
+
+    fn encode_v2_signed(val: i64) -> Vec<u8> {
+        if val >= i8::MIN as i64 && val <= i8::MAX as i64 {
+            vec![val as i8 as u8]
+        } else if val >= i16::MIN as i64 && val <= i16::MAX as i64 {
+            (val as i16).to_le_bytes().to_vec()
+        } else if val >= i32::MIN as i64 && val <= i32::MAX as i64 {
+            (val as i32).to_le_bytes().to_vec()
+        } else {
+            val.to_le_bytes().to_vec()
+        }
+    }
+
+    fn encode_v2_unsigned(val: u64) -> Vec<u8> {
+        if val <= u8::MAX as u64 {
+            vec![val as u8]
+        } else if val <= u16::MAX as u64 {
+            (val as u16).to_le_bytes().to_vec()
+        } else if val <= u32::MAX as u64 {
+            (val as u32).to_le_bytes().to_vec()
+        } else {
+            val.to_le_bytes().to_vec()
+        }
+    }
+
+    fn make_literal_signed(val: i64) -> Vec<u8> {
+        val.to_le_bytes().to_vec()
+    }
+
+    fn make_literal_unsigned(val: u64) -> Vec<u8> {
+        val.to_le_bytes().to_vec()
+    }
+
+    // -- Decode tests --
+
+    #[test]
+    fn test_decode_v2_signed() {
+        // 1-byte
+        assert_eq!(super::decode_v2_signed(&[42]), Some(42));
+        assert_eq!(super::decode_v2_signed(&[0xFE]), Some(-2));
+        // 2-byte
+        assert_eq!(
+            super::decode_v2_signed(&300i16.to_le_bytes()),
+            Some(300)
+        );
+        assert_eq!(
+            super::decode_v2_signed(&(-300i16).to_le_bytes()),
+            Some(-300)
+        );
+        // 4-byte
+        assert_eq!(
+            super::decode_v2_signed(&100_000i32.to_le_bytes()),
+            Some(100_000)
+        );
+        // 8-byte
+        assert_eq!(
+            super::decode_v2_signed(&i64::MAX.to_le_bytes()),
+            Some(i64::MAX)
+        );
+        // Invalid size
+        assert_eq!(super::decode_v2_signed(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn test_decode_v2_unsigned() {
+        assert_eq!(super::decode_v2_unsigned(&[200]), Some(200));
+        assert_eq!(
+            super::decode_v2_unsigned(&60000u16.to_le_bytes()),
+            Some(60000)
+        );
+        assert_eq!(
+            super::decode_v2_unsigned(&100_000u32.to_le_bytes()),
+            Some(100_000)
+        );
+        assert_eq!(
+            super::decode_v2_unsigned(&u64::MAX.to_le_bytes()),
+            Some(u64::MAX)
+        );
+        assert_eq!(super::decode_v2_unsigned(&[1, 2, 3]), None);
+    }
+
+    // -- Filter comparison tests --
+
+    #[test]
+    fn test_row_block_filter_equal() {
+        // Block 0: col1 min=10, max=20
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // Equal 15: within range → should NOT skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(15)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Equal 5: below range → should skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Equal 25: above range → should skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(25)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Equal 10: on min boundary → should NOT skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(10)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_range() {
+        // Block: col1 min=100, max=200
+        let blocks = vec![make_block_stats_signed(&[(1, 100, 200)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // Less (col < 50): need min < 50 → 100 < 50 is false → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![make_literal_signed(50)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Less (col < 150): need min < 150 → 100 < 150 is true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![make_literal_signed(150)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Greater (col > 250): need max > 250 → 200 > 250 is false → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![make_literal_signed(250)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Greater (col > 150): need max > 150 → 200 > 150 is true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![make_literal_signed(150)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // LessEqual (col <= 100): need min <= 100 → true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::LessEqual,
+            CompareOperator::new(1, vec![make_literal_signed(100)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // GreaterEqual (col >= 200): need max >= 200 → true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::GreaterEqual,
+            CompareOperator::new(1, vec![make_literal_signed(200)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // GreaterEqual (col >= 201): need max >= 201 → 200 >= 201 is false → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::GreaterEqual,
+            CompareOperator::new(1, vec![make_literal_signed(201)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_and_or() {
+        // Block: col1 min=10, max=20
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // AND(col1 > 5, col1 < 15) → both should pass → keep
+        let child1 = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![make_literal_signed(15)]),
+        );
+        let and_filter = FilterOperator::new(FilterType::And, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(&blocks, &and_filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // AND(col1 > 25, col1 < 30) → first child fails → skip
+        let child1 = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![make_literal_signed(25)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![make_literal_signed(30)]),
+        );
+        let and_filter = FilterOperator::new(FilterType::And, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(&blocks, &and_filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // OR(col1 = 5, col1 = 15) → second child passes → keep
+        let child1 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(15)]),
+        );
+        let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(&blocks, &or_filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // OR(col1 = 5, col1 = 25) → both fail → skip
+        let child1 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(25)]),
+        );
+        let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(&blocks, &or_filter, &columns);
+        assert!(rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_no_column() {
+        // Block has col1 stats, but filter queries col2 → Unknown (no skip)
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(2, FieldTypeTp::LongLong, false)];
+
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![make_literal_signed(15)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        // col2 is not in block stats → Unknown → don't skip
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_unsupported_type() {
+        // String type is unsupported → Unknown (no skip)
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::VarChar, false)];
+
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(15)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_unsigned() {
+        // Unsigned column with min=100, max=200
+        let blocks = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: encode_v2_unsigned(100),
+                max: encode_v2_unsigned(200),
+            }],
+        }];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, true)];
+
+        // Equal 150 → within range → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_unsigned(150)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Equal 50 → below range → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_unsigned(50)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_multiple_blocks() {
+        // Block 0: col1=[10, 20], Block 1: col1=[100, 200]
+        let blocks = vec![
+            make_block_stats_signed(&[(1, 10, 20)]),
+            make_block_stats_signed(&[(1, 100, 200)]),
+        ];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // Equal 15 → block0 keep, block1 skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(15)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+        assert!(rbf.should_skip_block(1));
+
+        // Equal 150 → block0 skip, block1 keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(150)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+        assert!(!rbf.should_skip_block(1));
+    }
+
+    #[test]
+    fn test_row_block_filter_in_not_in() {
+        // Block: col1=[10, 20]
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // IN(5, 15) → 15 is in [10, 20] → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(5), make_literal_signed(15)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // IN(5, 8) → neither is in [10, 20] → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(5), make_literal_signed(8)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_out_of_range_block_idx() {
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        // Out of range block index → should NOT skip (safe fallback)
+        assert!(!rbf.should_skip_block(999));
+    }
+
+    #[test]
+    fn test_row_block_filter_empty_filter() {
+        // Default (unsupported) filter → Unknown → don't skip
+        let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        let filter = FilterOperator::default();
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
     }
 }

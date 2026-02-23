@@ -2,10 +2,13 @@
 
 use std::{fmt, iter::Iterator as _};
 
+use tipb::ColumnInfo;
+
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
     table::{
         InnerKey, Iterator, Value, search,
+        columnar::filter::FilterOperator,
         sstable::{SsTable, TableIterator},
     },
 };
@@ -22,6 +25,7 @@ pub(crate) struct ConcatIterator {
     reversed: bool,
     fill_cache: bool,
     is_tables_sync: bool,
+    filter_ctx: Option<(FilterOperator, Vec<ColumnInfo>)>,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -44,6 +48,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            filter_ctx: None,
         }
     }
 
@@ -57,6 +62,26 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            filter_ctx: None,
+        }
+    }
+
+    pub(crate) fn new_with_filter(
+        level: LevelHandler,
+        reversed: bool,
+        fill_cache: bool,
+        filter_op: FilterOperator,
+        columns: Vec<ColumnInfo>,
+    ) -> Self {
+        let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
+        ConcatIterator {
+            idx: -1,
+            iter: None,
+            level,
+            reversed,
+            fill_cache,
+            is_tables_sync,
+            filter_ctx: Some((filter_op, columns)),
         }
     }
 
@@ -77,9 +102,12 @@ impl ConcatIterator {
         if idx < 0 || idx as usize >= self.num_tables() {
             self.iter = None;
         } else {
-            let mut iter = self
-                .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache);
+            let tbl = self.get_table(idx as usize);
+            let mut iter = if let Some((ref filter_op, ref columns)) = self.filter_ctx {
+                tbl.new_iterator_with_filter(self.reversed, self.fill_cache, filter_op, columns)
+            } else {
+                tbl.new_iterator(self.reversed, self.fill_cache)
+            };
             iter.rewind().await;
             self.iter = Some(iter);
         }

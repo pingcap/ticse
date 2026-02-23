@@ -27,6 +27,7 @@ use crate::{
         fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
         schema_file::SchemaFile,
         sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable},
+        stats_file::StatsFile,
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
     },
@@ -191,6 +192,13 @@ impl ChangeSet {
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
         Ok(())
+    }
+
+    /// Set the companion stats file for an Ln SST that has already been loaded.
+    pub fn set_stats_file(&mut self, id: u64, stats_file: Arc<StatsFile>) {
+        if let Some(tbl) = self.ln_tables.get_mut(&id) {
+            tbl.set_stats_file(stats_file);
+        }
     }
 
     pub fn set_schema_file(&mut self, schema_file: Option<SchemaFile>) {

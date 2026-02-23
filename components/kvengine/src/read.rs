@@ -460,6 +460,52 @@ impl SnapAccessCore {
         }
     }
 
+    /// Like `new_iterator_skip_blob` but with predicate pushdown for row storage.
+    /// When `scan_ctx` has filter conditions, Ln SST block-level stats are used to
+    /// skip blocks that cannot contain matching rows.
+    pub fn new_iterator_skip_blob_with_filter(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+        fill_cache: bool,
+        scan_ctx: Option<&TableScanCtx>,
+    ) -> Iterator {
+        let read_ts = if let Some(ts) = read_ts {
+            ts
+        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
+            self.managed_ts
+        } else {
+            u64::MAX
+        };
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        let inner = match scan_ctx {
+            Some(ctx) if !ctx.is_empty_filter() => {
+                self.new_table_iterator_with_filter(cf, reversed, fill_cache, None, ctx)
+            }
+            _ => self.new_table_iterator(cf, reversed, fill_cache, None),
+        };
+        Iterator {
+            all_versions,
+            reversed,
+            read_ts,
+            key,
+            val: table::Value::new(),
+            inner,
+            blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
+            data,
+            range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
+        }
+    }
+
     #[maybe_async::both]
     pub async fn new_iterator(
         &self,
@@ -760,6 +806,84 @@ impl SnapAccessCore {
                 lh.clone(),
                 reversed,
                 fill_cache,
+            )));
+        }
+        table::new_merge_iterator(iters, reversed)
+    }
+
+    fn new_table_iterator_with_filter(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+        scan_ctx: &TableScanCtx,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(cf);
+        let filter_op = scan_ctx.to_filter_operator();
+        let columns = {
+            let is_partition_scan = scan_ctx.table_scan_executor().get_tp()
+                == tipb::ExecType::TypePartitionTableScan;
+            if is_partition_scan {
+                scan_ctx
+                    .table_scan_executor()
+                    .get_partition_table_scan()
+                    .get_columns()
+                    .to_vec()
+            } else {
+                scan_ctx
+                    .table_scan_executor()
+                    .get_tbl_scan()
+                    .get_columns()
+                    .to_vec()
+            }
+        };
+
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
+            for txn_file in &self.data.lock_txn_files {
+                if skip_txn_file_with_start_ts
+                    .is_some_and(|start_ts| txn_file.start_ts() == start_ts)
+                {
+                    continue;
+                }
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
+                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+                iters.push(Box::new(skip_op_iter))
+            }
+        }
+        // MemTables and L0 tables: no stats available, use regular iterators.
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(cf) {
+                iters.push(tbl.new_iterator(reversed, fill_cache));
+            }
+        }
+        // Ln levels: use filtered iterators.
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.is_empty() {
+                continue;
+            }
+            if lh.tables.len() == 1 {
+                iters.push(
+                    lh.tables[0].new_iterator_with_filter(
+                        reversed,
+                        fill_cache,
+                        &filter_op,
+                        &columns,
+                    ),
+                );
+                continue;
+            }
+            iters.push(Box::new(ConcatIterator::new_with_filter(
+                lh.clone(),
+                reversed,
+                fill_cache,
+                filter_op.clone(),
+                columns.clone(),
             )));
         }
         table::new_merge_iterator(iters, reversed)

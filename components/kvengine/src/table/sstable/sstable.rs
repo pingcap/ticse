@@ -24,6 +24,7 @@ use crate::{
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
+        stats_file::StatsFile,
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
@@ -127,8 +128,39 @@ impl SsTable {
         })
     }
 
+    /// Set the companion stats file. Must be called before the SsTable is cloned/shared.
+    pub fn set_stats_file(&mut self, sf: Arc<StatsFile>) {
+        Arc::get_mut(&mut self.core)
+            .expect("set_stats_file called after SsTable was shared")
+            .stats_file = Some(sf);
+    }
+
+    pub fn stats_file(&self) -> Option<&Arc<StatsFile>> {
+        self.core.stats_file.as_ref()
+    }
+
     pub fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
         let it = TableIterator::new(self.clone(), reversed, fill_cache);
+        Box::new(it)
+    }
+
+    pub fn new_iterator_with_filter(
+        &self,
+        reversed: bool,
+        fill_cache: bool,
+        filter_op: &crate::table::columnar::filter::FilterOperator,
+        columns: &[tipb::ColumnInfo],
+    ) -> Box<TableIterator> {
+        let mut it = TableIterator::new(self.clone(), reversed, fill_cache);
+        if let Some(stats) = self.stats_file() {
+            let block_stats = stats.block_stats();
+            if !block_stats.is_empty() {
+                let filter = crate::table::stats_file::RowBlockFilter::new(
+                    block_stats, filter_op, columns,
+                );
+                it.set_block_filter(filter);
+            }
+        }
         Box::new(it)
     }
 
@@ -323,6 +355,7 @@ pub struct SsTableCore {
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
+    stats_file: Option<Arc<StatsFile>>,
 }
 
 pub enum SsTableProperty {
@@ -417,6 +450,7 @@ impl SsTableCore {
             encryption_ver,
             encryption_key,
             snap_version,
+            stats_file: None,
         };
         Ok(core)
     }

@@ -10,6 +10,7 @@ use super::SsTable;
 use crate::table::{
     InnerKey, Iterator, LocalAddr, search,
     sstable::{BLOCK_FORMAT_V1, Index},
+    stats_file::RowBlockFilter,
     table::{self, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
@@ -215,6 +216,7 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
+    block_filter: Option<RowBlockFilter>,
 }
 
 impl fmt::Debug for TableIterator {
@@ -230,6 +232,7 @@ impl fmt::Debug for TableIterator {
             .field("key_buf", &self.key_buf)
             .field("iter_state", &self.iter_state)
             .field("is_sync", &self.t.is_sync())
+            .field("has_block_filter", &self.block_filter.is_some())
             .finish()
     }
 }
@@ -252,7 +255,12 @@ impl TableIterator {
             iter_state: IterState::NewVersion,
             block_buf: vec![],
             decryption_buf: vec![],
+            block_filter: None,
         }
+    }
+
+    pub fn set_block_filter(&mut self, filter: RowBlockFilter) {
+        self.block_filter = Some(filter);
     }
 
     fn reset(&mut self) {
@@ -316,6 +324,32 @@ impl TableIterator {
         true
     }
 
+    /// Advance b_pos forward past any blocks that the filter says to skip.
+    fn advance_past_filtered_blocks(&mut self) {
+        if let Some(ref filter) = self.block_filter {
+            while (self.b_pos as usize) < self.idx.num_blocks() {
+                if filter.should_skip_block(self.b_pos as usize) {
+                    self.b_pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Retreat b_pos backward past any blocks that the filter says to skip.
+    fn retreat_past_filtered_blocks(&mut self) {
+        if let Some(ref filter) = self.block_filter {
+            while self.b_pos >= 0 {
+                if filter.should_skip_block(self.b_pos as usize) {
+                    self.b_pos -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     #[maybe_async::both]
     async fn seek_to_first(&mut self) {
         self.reset();
@@ -324,7 +358,12 @@ impl TableIterator {
             self.err = Some(table::Error::Eof);
             return;
         }
-        if !self.set_block(0).await {
+        self.advance_past_filtered_blocks();
+        if self.b_pos as usize >= num_blocks {
+            self.err = Some(table::Error::Eof);
+            return;
+        }
+        if !self.set_block(self.b_pos).await {
             return;
         }
         self.bi.seek_to_first();
@@ -339,7 +378,13 @@ impl TableIterator {
             self.err = Some(table::Error::Eof);
             return;
         }
-        if !self.set_block(num_blocks as i32 - 1).await {
+        self.b_pos = num_blocks as i32 - 1;
+        self.retreat_past_filtered_blocks();
+        if self.b_pos < 0 {
+            self.err = Some(table::Error::Eof);
+            return;
+        }
+        if !self.set_block(self.b_pos).await {
             return;
         }
         self.bi.seek_to_last();
@@ -422,6 +467,11 @@ impl TableIterator {
             return;
         }
         if self.bi.b.is_empty() {
+            self.advance_past_filtered_blocks();
+            if self.b_pos >= self.idx.num_blocks() as i32 {
+                self.err = Some(table::Error::Eof);
+                return;
+            }
             if !self.set_block(self.b_pos).await {
                 return;
             }
@@ -451,6 +501,11 @@ impl TableIterator {
             return;
         }
         if self.bi.b.is_empty() {
+            self.retreat_past_filtered_blocks();
+            if self.b_pos < 0 {
+                self.err = Some(table::Error::Eof);
+                return;
+            }
             if !self.set_block(self.b_pos).await {
                 return;
             }

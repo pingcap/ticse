@@ -45,6 +45,7 @@ use crate::{
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{PROP_KEY_MAX_TS, SsTable, SsTableCore, SsTableProperty},
+        stats_file::StatsFile,
         tiny_meta::{MetaPackReader, TypedTinyMeta},
         vector_index::VectorIndexFile,
     },
@@ -530,6 +531,9 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 )?;
+                if fm.has_stats && fm.level > 0 {
+                    self.try_load_stats_file(id, cs);
+                }
                 continue;
             }
 
@@ -671,8 +675,9 @@ impl EngineCore {
                     Arc::new(f) as _
                 })?,
         };
+        let file_id = file.id();
         cs.add_file(
-            file.id(),
+            file_id,
             file,
             &fm,
             self.cache.clone(),
@@ -684,9 +689,29 @@ impl EngineCore {
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         )?;
+        if fm.has_stats && fm.level > 0 {
+            self.try_load_stats_file(file_id, cs);
+        }
         // _memory_guard will be dropped here, releasing the memory after file
         // processing is complete
         Ok(())
+    }
+
+    fn try_load_stats_file(&self, id: u64, cs: &mut ChangeSet) {
+        let path = self.local_file_path(id, FileType::Stats);
+        match std::fs::read(&path) {
+            Ok(data) => match StatsFile::open(&data) {
+                Ok(sf) => {
+                    cs.set_stats_file(id, Arc::new(sf));
+                }
+                Err(e) => {
+                    warn!("failed to parse stats file for {}: {}", id, e);
+                }
+            },
+            Err(_) => {
+                // Stats file not available locally; skip silently.
+            }
+        }
     }
 
     pub fn load_unloaded_tables(
