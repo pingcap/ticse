@@ -988,6 +988,12 @@ impl PdRunner {
         if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
             return;
         }
+        // Skip SYSTEM keyspace by name to avoid relying on a fixed ID.
+        if let Some(name) = to_keyspace_name(keyspace_id) {
+            if name.as_str() == "SYSTEM" {
+                return;
+            }
+        }
         if let Some(task) = self.cmek_auto_rotate_tasks.get(&keyspace_id) {
             if !task.join_handle.is_finished() {
                 return;
@@ -1080,14 +1086,14 @@ impl PdRunner {
     }
 
     fn stop_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
-        let Some(task) = self.cmek_auto_rotate_tasks.get(&keyspace_id) else {
+        let Some(task) = self.cmek_auto_rotate_tasks.remove(&keyspace_id) else {
             return;
         };
 
         let _ = task.cancel_tx.send(true);
         task.join_handle.abort();
 
-        info!(
+        debug!(
             "[CMEK] stopping auto rotation task";
             "keyspace_id" => keyspace_id,
             "store_id" => self.store_id,
