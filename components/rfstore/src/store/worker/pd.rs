@@ -1207,6 +1207,39 @@ impl PdRunner {
                     }
                 };
 
+            // The split request carries encryption metas and applies them to the state machine,
+            // so PD should also observe `encryption_meta_current_file_id` for these keyspaces.
+            //
+            // Otherwise PD-based CMEK rotation logic may never start (current_file_id stays 0)
+            // even though encryption is already enabled.
+            for meta in &encryption_metas {
+                let file_id = meta.get_current().get_file_id();
+                if file_id == 0 {
+                    continue;
+                }
+                let mut config = std::collections::HashMap::new();
+                config.insert(
+                    "encryption_meta_current_file_id".to_owned(),
+                    Some(file_id.to_string()),
+                );
+                let patch_start = Instant::now();
+                match pd_client.patch_keyspace_config(meta.keyspace_id, config).await {
+                    Ok(()) => info!(
+                        "[CMEK] split: patched PD current_file_id";
+                        "keyspace_id" => meta.keyspace_id,
+                        "current_file_id" => file_id,
+                        "elapsed_ms" => patch_start.elapsed().as_millis() as u64,
+                    ),
+                    Err(e) => warn!(
+                        "[CMEK] split: failed to patch PD current_file_id";
+                        "keyspace_id" => meta.keyspace_id,
+                        "current_file_id" => file_id,
+                        "elapsed_ms" => patch_start.elapsed().as_millis() as u64,
+                        "err" => ?e,
+                    ),
+                }
+            }
+
             info!(
                 "try to batch split region";
                 "region" => tag,
