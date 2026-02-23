@@ -628,7 +628,7 @@ impl Default for Config {
             // auto-enable+rotation without extra configuration.
             cmek_test_encryption_data_key_rotation: 5 * 60,
             // Test-only: avoid triggering on tiny background writes in staging.
-            cmek_test_enable_min_written_bytes: ReadableSize::mb(SPLIT_SIZE_MB),
+            cmek_test_enable_min_written_bytes: ReadableSize::mb(10),
             // Test-only: default AWS test keys for internal staging.
             cmek_test_keys: vec![
                 CmekTestKey {
