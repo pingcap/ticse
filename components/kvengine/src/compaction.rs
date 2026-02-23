@@ -5085,6 +5085,7 @@ async fn compact_for_cf(
     } else {
         None
     };
+    let mut prev_block_count: usize = 0;
     let mut cnt = 0;
     let mut last_key = BytesMut::new();
     // Whether to skip the entry if it has the same key as the last entry iterated.
@@ -5109,6 +5110,9 @@ async fn compact_for_cf(
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;
+                    if let Some(ref mut sb) = stats_builder {
+                        sb.finish_block();
+                    }
                     let cur_stats_data = stats_builder.as_ref().map(|sb| sb.finish());
                     persist_sst(
                         cur_sst_id,
@@ -5124,6 +5128,7 @@ async fn compact_for_cf(
                     sst_builder.reset(cur_sst_id);
                     if stats_builder.is_some() {
                         stats_builder = Some(table::stats_file::StatsFileBuilder::new(100));
+                        prev_block_count = 0;
                     }
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
@@ -5267,6 +5272,11 @@ async fn compact_for_cf(
             sst_builder.add(key, &val, None)?;
         }
         if let Some(ref mut sb) = stats_builder {
+            let new_block_count = sst_builder.completed_block_count();
+            if new_block_count > prev_block_count {
+                sb.finish_block();
+                prev_block_count = new_block_count;
+            }
             let commit_ts = {
                 let um = val.user_meta();
                 if um.len() == USER_META_SIZE {
@@ -5275,12 +5285,15 @@ async fn compact_for_cf(
                     0
                 }
             };
-            sb.observe_entry(&key, commit_ts);
+            sb.observe_entry(&key, val.get_value(), commit_ts);
         }
         iter.next_all_version();
     }
     if !sst_builder.is_empty() {
         cnt += 1;
+        if let Some(ref mut sb) = stats_builder {
+            sb.finish_block();
+        }
         let cur_stats_data = stats_builder.as_ref().map(|sb| sb.finish());
         persist_sst(
             cur_sst_id,

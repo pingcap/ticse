@@ -435,6 +435,10 @@ impl Builder {
         LittleEndian::write_u32(&mut buf[origin_len..], checksum);
     }
 
+    pub fn completed_block_count(&self) -> usize {
+        self.block_builder.block_addrs.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.smallest.is_empty()
     }

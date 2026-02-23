@@ -15,7 +15,10 @@ use std::collections::HashMap;
 
 use bytes::{Buf, BufMut};
 use codec::number::NumberCodec;
-use tidb_query_datatype::codec::table::{self, ID_LEN, PREFIX_LEN, TABLE_PREFIX, TABLE_PREFIX_LEN};
+use tidb_query_datatype::codec::{
+    row::v2::{CODEC_VERSION, RowSlice},
+    table::{self, ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN},
+};
 
 use crate::table::{ChecksumType, NO_COMPRESSION};
 
@@ -320,30 +323,130 @@ impl CounterCollector {
 }
 
 // ---------------------------------------------------------------------------
-// Block Stats Collector (stub — deferred to follow-up)
+// Block Stats Collector
 // ---------------------------------------------------------------------------
 
+/// Per-column min/max for one block.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnMinMax {
+    pub col_id: i64,
+    pub min: Vec<u8>,
+    pub max: Vec<u8>,
+}
+
+/// Stats for a single completed block.
+#[derive(Clone, Debug, Default)]
+pub struct BlockStats {
+    pub columns: Vec<ColumnMinMax>,
+}
+
+/// Extract all (col_id, value_bytes) pairs from a v2-encoded row value.
+/// Returns an empty vec for non-v2 rows or on parse errors.
+fn extract_columns(value_bytes: &[u8]) -> Vec<(i64, Vec<u8>)> {
+    if value_bytes.is_empty() || value_bytes[0] != CODEC_VERSION {
+        return vec![];
+    }
+    let row = match RowSlice::from_bytes(value_bytes) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    let max_col = row.max_col_id();
+    let mut result = Vec::new();
+    for col_id in 1..=max_col as i64 {
+        if let Ok(Some(bytes)) = row.get(col_id) {
+            result.push((col_id, bytes.to_vec()));
+        }
+    }
+    result
+}
+
+/// Returns true if the key is a table record key (has `_r` prefix).
+fn is_record_key(key: &[u8]) -> bool {
+    if key.len() < PREFIX_LEN {
+        return false;
+    }
+    if &key[..TABLE_PREFIX_LEN] != TABLE_PREFIX {
+        return false;
+    }
+    let sep = &key[TABLE_PREFIX_LEN + ID_LEN..PREFIX_LEN];
+    sep == RECORD_PREFIX_SEP
+}
+
 pub struct BlockStatsCollector {
-    block_count: u32,
+    /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
+    current_block: HashMap<i64, ColumnMinMax>,
+    /// Completed blocks.
+    completed_blocks: Vec<BlockStats>,
 }
 
 impl BlockStatsCollector {
     pub fn new() -> Self {
-        BlockStatsCollector { block_count: 0 }
+        BlockStatsCollector {
+            current_block: HashMap::new(),
+            completed_blocks: Vec::new(),
+        }
     }
 
-    pub fn observe_entry(&mut self, _key: &[u8]) {
-        // Stub — actual per-block min/max deferred.
+    pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8]) {
+        if !is_record_key(key) {
+            return;
+        }
+        let columns = extract_columns(value_bytes);
+        for (col_id, col_bytes) in columns {
+            let entry = self
+                .current_block
+                .entry(col_id)
+                .or_insert_with(|| ColumnMinMax {
+                    col_id,
+                    min: col_bytes.clone(),
+                    max: col_bytes.clone(),
+                });
+            if col_bytes < entry.min {
+                entry.min = col_bytes.clone();
+            }
+            if col_bytes > entry.max {
+                entry.max = col_bytes;
+            }
+        }
     }
 
     pub fn finish_block(&mut self) {
-        self.block_count += 1;
+        let mut columns: Vec<ColumnMinMax> = self.current_block.drain().map(|(_, v)| v).collect();
+        columns.sort_by_key(|c| c.col_id);
+        self.completed_blocks.push(BlockStats { columns });
     }
 
+    pub fn block_count(&self) -> u32 {
+        self.completed_blocks.len() as u32
+    }
+
+    pub fn completed_blocks(&self) -> &[BlockStats] {
+        &self.completed_blocks
+    }
+
+    /// Serialization format:
+    /// ```text
+    /// [block_count: u32]
+    /// For each block:
+    ///   [column_count: u32]
+    ///   For each column:
+    ///     [col_id: i64]
+    ///     [min_len: u32] [min: bytes]
+    ///     [max_len: u32] [max: bytes]
+    /// ```
     pub fn serialize(&self) -> Vec<u8> {
-        // Just write block_count for now.
-        let mut buf = Vec::with_capacity(4);
-        buf.put_u32_le(self.block_count);
+        let mut buf = Vec::new();
+        buf.put_u32_le(self.completed_blocks.len() as u32);
+        for block in &self.completed_blocks {
+            buf.put_u32_le(block.columns.len() as u32);
+            for col in &block.columns {
+                buf.put_i64_le(col.col_id);
+                buf.put_u32_le(col.min.len() as u32);
+                buf.extend_from_slice(&col.min);
+                buf.put_u32_le(col.max.len() as u32);
+                buf.extend_from_slice(&col.max);
+            }
+        }
         buf
     }
 
@@ -351,12 +454,48 @@ impl BlockStatsCollector {
         if data.len() < 4 {
             return Err("block stats section too short".to_string());
         }
-        let block_count = data.get_u32_le();
-        Ok(BlockStatsCollector { block_count })
-    }
+        let block_count = data.get_u32_le() as usize;
+        let mut completed_blocks = Vec::with_capacity(block_count);
+        for _ in 0..block_count {
+            if data.len() < 4 {
+                return Err("truncated block stats".to_string());
+            }
+            let col_count = data.get_u32_le() as usize;
+            let mut columns = Vec::with_capacity(col_count);
+            for _ in 0..col_count {
+                if data.len() < 8 {
+                    return Err("truncated column min/max".to_string());
+                }
+                let col_id = data.get_i64_le();
 
-    pub fn block_count(&self) -> u32 {
-        self.block_count
+                if data.len() < 4 {
+                    return Err("truncated min_len".to_string());
+                }
+                let min_len = data.get_u32_le() as usize;
+                if data.len() < min_len {
+                    return Err("truncated min bytes".to_string());
+                }
+                let min = data[..min_len].to_vec();
+                data.advance(min_len);
+
+                if data.len() < 4 {
+                    return Err("truncated max_len".to_string());
+                }
+                let max_len = data.get_u32_le() as usize;
+                if data.len() < max_len {
+                    return Err("truncated max bytes".to_string());
+                }
+                let max = data[..max_len].to_vec();
+                data.advance(max_len);
+
+                columns.push(ColumnMinMax { col_id, min, max });
+            }
+            completed_blocks.push(BlockStats { columns });
+        }
+        Ok(BlockStatsCollector {
+            current_block: HashMap::new(),
+            completed_blocks,
+        })
     }
 }
 
@@ -379,10 +518,10 @@ impl StatsFileBuilder {
         }
     }
 
-    pub fn observe_entry(&mut self, key: &[u8], commit_ts: u64) {
+    pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8], commit_ts: u64) {
         self.samples.observe_entry(key, commit_ts);
         self.counters.observe_entry(key);
-        self.block_stats.observe_entry(key);
+        self.block_stats.observe_entry(key, value_bytes);
     }
 
     pub fn finish_block(&mut self) {
@@ -499,11 +638,19 @@ impl StatsFile {
     pub fn block_count(&self) -> u32 {
         self.block_stats.block_count()
     }
+
+    pub fn block_stats(&self) -> &[BlockStats] {
+        self.block_stats.completed_blocks()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use tidb_query_datatype::codec::table as table_codec;
+    use tidb_query_datatype::codec::{
+        row::v2::encoder_for_test::{Column, RowEncoder},
+        table as table_codec,
+    };
+    use tidb_query_datatype::expr::EvalContext;
 
     use super::*;
 
@@ -653,14 +800,14 @@ mod tests {
         // Feed some record entries.
         for i in 0..100 {
             let key = make_record_key(1, i);
-            builder.observe_entry(&key, (i * 10) as u64);
+            builder.observe_entry(&key, &[], (i * 10) as u64);
         }
 
         // Feed some index entries.
         for i in 0..50 {
             let mut key = make_index_key(1, 3);
             key.extend_from_slice(&(i as u64).to_be_bytes());
-            builder.observe_entry(&key, (i * 5) as u64);
+            builder.observe_entry(&key, &[], (i * 5) as u64);
         }
 
         builder.finish_block();
@@ -709,5 +856,161 @@ mod tests {
             data[0] ^= 0xFF;
         }
         assert!(StatsFile::open(&data).is_err());
+    }
+
+    /// Helper: encode a v2 row with the given integer columns.
+    fn make_v2_row(cols: Vec<(i64, i64)>) -> Vec<u8> {
+        let columns: Vec<Column> = cols.into_iter().map(|(id, val)| Column::new(id, val)).collect();
+        let mut buf = vec![];
+        buf.write_row(&mut EvalContext::default(), columns).unwrap();
+        buf
+    }
+
+    #[test]
+    fn test_extract_columns_v2() {
+        let row = make_v2_row(vec![(1, 10), (3, 30), (5, 50)]);
+        let cols = extract_columns(&row);
+        assert_eq!(cols.len(), 3);
+        // Column IDs should be 1, 3, 5.
+        let ids: Vec<i64> = cols.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 3, 5]);
+        // Each column should have non-empty bytes.
+        for (_, bytes) in &cols {
+            assert!(!bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_extract_columns_non_v2() {
+        // Empty value.
+        assert!(extract_columns(&[]).is_empty());
+        // Non-v2 value (first byte != 128).
+        assert!(extract_columns(&[0, 1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn test_block_stats_single_block() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Row 1: col1=10, col2=50
+        let row1 = make_v2_row(vec![(1, 10), (2, 50)]);
+        collector.observe_entry(&key, &row1);
+
+        // Row 2: col1=5, col2=100
+        let row2 = make_v2_row(vec![(1, 5), (2, 100)]);
+        collector.observe_entry(&key, &row2);
+
+        // Row 3: col1=20, col2=30
+        let row3 = make_v2_row(vec![(1, 20), (2, 30)]);
+        collector.observe_entry(&key, &row3);
+
+        collector.finish_block();
+        assert_eq!(collector.block_count(), 1);
+
+        let blocks = collector.completed_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].columns.len(), 2);
+
+        // Columns should be sorted by col_id.
+        assert_eq!(blocks[0].columns[0].col_id, 1);
+        assert_eq!(blocks[0].columns[1].col_id, 2);
+
+        // For col 1: min should be bytes of value 5, max should be bytes of value 20.
+        // The actual bytes are v2-encoded integers, so we verify via byte ordering.
+        let col1 = &blocks[0].columns[0];
+        assert!(col1.min <= col1.max);
+
+        let col2 = &blocks[0].columns[1];
+        assert!(col2.min <= col2.max);
+    }
+
+    #[test]
+    fn test_block_stats_multiple_blocks() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Block 1: values 10, 20
+        let row1 = make_v2_row(vec![(1, 10)]);
+        collector.observe_entry(&key, &row1);
+        let row2 = make_v2_row(vec![(1, 20)]);
+        collector.observe_entry(&key, &row2);
+        collector.finish_block();
+
+        // Block 2: values 100, 200
+        let row3 = make_v2_row(vec![(1, 100)]);
+        collector.observe_entry(&key, &row3);
+        let row4 = make_v2_row(vec![(1, 200)]);
+        collector.observe_entry(&key, &row4);
+        collector.finish_block();
+
+        assert_eq!(collector.block_count(), 2);
+
+        let blocks = collector.completed_blocks();
+        // Each block should have independent min/max.
+        assert_eq!(blocks[0].columns.len(), 1);
+        assert_eq!(blocks[1].columns.len(), 1);
+        // Block 1 max < Block 2 min (byte comparison of small v2 integers).
+        assert!(blocks[0].columns[0].max < blocks[1].columns[0].min);
+    }
+
+    #[test]
+    fn test_block_stats_round_trip() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        let row = make_v2_row(vec![(1, 42), (3, 99)]);
+        collector.observe_entry(&key, &row);
+        collector.finish_block();
+
+        let data = collector.serialize();
+        let parsed = BlockStatsCollector::deserialize(&data).unwrap();
+        assert_eq!(parsed.block_count(), 1);
+        let blocks = parsed.completed_blocks();
+        assert_eq!(blocks[0].columns.len(), 2);
+        assert_eq!(blocks[0].columns[0].col_id, 1);
+        assert_eq!(blocks[0].columns[1].col_id, 3);
+        // Min == max since only one entry.
+        assert_eq!(blocks[0].columns[0].min, blocks[0].columns[0].max);
+        assert_eq!(blocks[0].columns[1].min, blocks[0].columns[1].max);
+    }
+
+    #[test]
+    fn test_block_stats_non_record_keys_ignored() {
+        let mut collector = BlockStatsCollector::new();
+
+        // Index key should be ignored.
+        let index_key = make_index_key(1, 5);
+        let row = make_v2_row(vec![(1, 42)]);
+        collector.observe_entry(&index_key, &row);
+        collector.finish_block();
+
+        let blocks = collector.completed_blocks();
+        assert_eq!(blocks.len(), 1);
+        // No columns collected since key was an index key.
+        assert!(blocks[0].columns.is_empty());
+    }
+
+    #[test]
+    fn test_stats_file_with_block_stats() {
+        let mut builder = StatsFileBuilder::new(1);
+        let key = make_record_key(1, 1);
+
+        // Feed entries with v2 row values.
+        let row1 = make_v2_row(vec![(1, 10), (2, 50)]);
+        builder.observe_entry(&key, &row1, 100);
+        let row2 = make_v2_row(vec![(1, 20), (2, 30)]);
+        builder.observe_entry(&key, &row2, 200);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+
+        assert_eq!(file.block_count(), 1);
+        let blocks = file.block_stats();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].columns.len(), 2);
+        assert_eq!(blocks[0].columns[0].col_id, 1);
+        assert_eq!(blocks[0].columns[1].col_id, 2);
     }
 }

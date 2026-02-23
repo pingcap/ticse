@@ -443,6 +443,10 @@ impl L0Builder {
         total_blob_size
     }
 
+    pub fn completed_block_count(&self, cf: usize) -> usize {
+        self.builders[cf].completed_block_count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
