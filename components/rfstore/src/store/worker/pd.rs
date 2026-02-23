@@ -75,9 +75,9 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key, util::KeysInfoFormatter,
-        Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg,
+        config::CmekTestKey, encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        util::KeysInfoFormatter, Callback, CasualMessage, Config as RfStoreConfig,
+        CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -814,6 +814,7 @@ pub struct PdRunner {
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
     cmek_test_encryption_data_key_rotation: u64,
+    cmek_test_keys: Vec<CmekTestKey>,
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
     cmek_test_enable_tasks: HashMap<u32, CmekTestEnableTask>,
     router: RaftRouter,
@@ -928,6 +929,7 @@ impl PdRunner {
             pd_client,
             encryption_conf_change_mgr,
             cmek_test_encryption_data_key_rotation: cfg.cmek_test_encryption_data_key_rotation,
+            cmek_test_keys: cfg.cmek_test_keys.clone(),
             cmek_auto_rotate_tasks: HashMap::default(),
             cmek_test_enable_tasks: HashMap::default(),
             router,
@@ -998,6 +1000,7 @@ impl PdRunner {
         let pd_client = self.pd_client.clone();
         let store_id = self.store_id;
         let cmek_test_encryption_data_key_rotation = self.cmek_test_encryption_data_key_rotation;
+        let cmek_test_keys = self.cmek_test_keys.clone();
 
         let join_handle = self.kv.fs.get_runtime().spawn(async move {
             run_cmek_auto_rotate_loop(
@@ -1006,6 +1009,7 @@ impl PdRunner {
                 keyspace_id,
                 store_id,
                 cmek_test_encryption_data_key_rotation,
+                cmek_test_keys,
                 cancel_rx,
             )
             .await;
@@ -1052,8 +1056,16 @@ impl PdRunner {
 
         let mgr = self.encryption_conf_change_mgr.clone();
         let pd_client = self.pd_client.clone();
+        let cmek_test_keys = self.cmek_test_keys.clone();
         let join_handle = self.kv.fs.get_runtime().spawn(async move {
-            run_cmek_test_enable_after_traffic(mgr, pd_client, keyspace_id, rotation_secs).await;
+            run_cmek_test_enable_after_traffic(
+                mgr,
+                pd_client,
+                keyspace_id,
+                rotation_secs,
+                cmek_test_keys,
+            )
+            .await;
         });
 
         self.cmek_test_enable_tasks
@@ -2254,6 +2266,7 @@ async fn run_cmek_auto_rotate_loop(
     keyspace_id: u32,
     local_store_id: u64,
     cmek_test_encryption_data_key_rotation: u64,
+    cmek_test_keys: Vec<CmekTestKey>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2426,7 +2439,26 @@ async fn run_cmek_auto_rotate_loop(
                             }
                         };
                         let vendor = cfg.vendor.as_deref().unwrap_or("");
-                        if !vendor.eq_ignore_ascii_case("test") {
+                        let current_cmek_id = cfg.cmek_id.as_deref().unwrap_or("");
+                        let cmek_id = if !cmek_test_keys.is_empty() {
+                            match pick_next_test_cmek_id(&cmek_test_keys, cfg, current_cmek_id) {
+                                Some(id) => id,
+                                None => {
+                                    debug!(
+                                        "[CMEK] auto rotate: skip change-cmek (no usable test cmek id)";
+                                        "keyspace_id" => keyspace_id,
+                                        "vendor" => vendor,
+                                        "current_cmek_id" => current_cmek_id,
+                                    );
+                                    test_rotate_step = TestRotateStep::RotateDataKey;
+                                    test_next_rotate_at =
+                                        Instant::now() + Duration::from_secs(test_rotation_secs);
+                                    continue;
+                                }
+                            }
+                        } else if vendor.eq_ignore_ascii_case("test") {
+                            format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>())
+                        } else {
                             debug!(
                                 "[CMEK] auto rotate: skip change-cmek for non-test vendor";
                                 "keyspace_id" => keyspace_id,
@@ -2436,10 +2468,8 @@ async fn run_cmek_auto_rotate_loop(
                             test_next_rotate_at =
                                 Instant::now() + Duration::from_secs(test_rotation_secs);
                             continue;
-                        }
+                        };
 
-                        let cmek_id =
-                            format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>());
                         let mode = EncryptionMetaGenMode::ChangeCmek {
                             cmek_id: cmek_id.clone(),
                             vendor: vendor.to_owned(),
@@ -2463,6 +2493,7 @@ async fn run_cmek_auto_rotate_loop(
                                         "keyspace_id" => keyspace_id,
                                         "elapsed_ms" => elapsed.as_millis() as u64,
                                         "new_cmek_id" => cmek_id,
+                                        "vendor" => vendor,
                                         "current_file_id" => gen.pd_after.current_file_id,
                                         "next_file_id" => gen.pd_after.next_file_id,
                                         "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
@@ -2636,11 +2667,172 @@ async fn run_cmek_auto_rotate_loop(
     }
 }
 
+fn pick_next_test_cmek_id(
+    keys: &[CmekTestKey],
+    current_cfg: &KeyspaceEncryptionConfig,
+    current_cmek_id: &str,
+) -> Option<String> {
+    let current_vendor = current_cfg.vendor.as_deref().unwrap_or("");
+    let current_region = current_cfg.region.as_deref().unwrap_or("");
+    let current_endpoint = current_cfg.endpoint.as_deref().unwrap_or("");
+
+    let same_scope = |k: &CmekTestKey| {
+        if k.vendor.is_empty() || k.cmek_id.is_empty() {
+            return false;
+        }
+        if !k.vendor.eq_ignore_ascii_case(current_vendor) {
+            return false;
+        }
+        if let Some(r) = k.region.as_deref() {
+            if r != current_region {
+                return false;
+            }
+        }
+        if let Some(e) = k.endpoint.as_deref() {
+            if e != current_endpoint {
+                return false;
+            }
+        }
+        true
+    };
+
+    let candidates: Vec<&CmekTestKey> = keys.iter().filter(|k| same_scope(k)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        let id = candidates[0].cmek_id.as_str();
+        return if id == current_cmek_id {
+            None
+        } else {
+            Some(id.to_owned())
+        };
+    }
+
+    if let Some(pos) = candidates
+        .iter()
+        .position(|k| k.cmek_id.as_str() == current_cmek_id)
+    {
+        for offset in 1..=candidates.len() {
+            let cand = candidates[(pos + offset) % candidates.len()]
+                .cmek_id
+                .as_str();
+            if cand != current_cmek_id {
+                return Some(cand.to_owned());
+            }
+        }
+        None
+    } else {
+        candidates
+            .iter()
+            .map(|k| k.cmek_id.as_str())
+            .find(|id| *id != current_cmek_id)
+            .map(|s| s.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod cmek_id_tests {
+    use cloud_encryption::KeyspaceEncryptionConfig;
+
+    use super::pick_next_test_cmek_id;
+    use crate::store::config::CmekTestKey;
+
+    #[test]
+    fn test_pick_next_test_cmek_id_cycles_and_skips_current() {
+        let keys = vec![
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "a".to_owned(),
+                region: Some("us-west-2".to_owned()),
+                endpoint: None,
+            },
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "b".to_owned(),
+                region: Some("us-west-2".to_owned()),
+                endpoint: None,
+            },
+        ];
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("a".to_owned()),
+            vendor: Some("aws".to_owned()),
+            region: Some("us-west-2".to_owned()),
+            endpoint: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_next_test_cmek_id(&keys, &cfg, "a").as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            pick_next_test_cmek_id(&keys, &cfg, "b").as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn test_pick_next_test_cmek_id_returns_none_when_all_same() {
+        let keys = vec![
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "a".to_owned(),
+                region: None,
+                endpoint: None,
+            },
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "a".to_owned(),
+                region: None,
+                endpoint: None,
+            },
+        ];
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("a".to_owned()),
+            vendor: Some("aws".to_owned()),
+            region: None,
+            endpoint: None,
+            ..Default::default()
+        };
+        assert_eq!(pick_next_test_cmek_id(&keys, &cfg, "a"), None);
+    }
+
+    #[test]
+    fn test_pick_next_test_cmek_id_filters_by_scope() {
+        let keys = vec![
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "a".to_owned(),
+                region: Some("us-west-2".to_owned()),
+                endpoint: None,
+            },
+            CmekTestKey {
+                vendor: "aws".to_owned(),
+                cmek_id: "b".to_owned(),
+                region: Some("us-east-1".to_owned()),
+                endpoint: None,
+            },
+        ];
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("a".to_owned()),
+            vendor: Some("aws".to_owned()),
+            region: Some("us-west-2".to_owned()),
+            endpoint: None,
+            ..Default::default()
+        };
+        assert_eq!(pick_next_test_cmek_id(&keys, &cfg, "a"), None);
+    }
+}
+
 async fn run_cmek_test_enable_after_traffic(
     mgr: EncryptionConfChangeManager,
     pd_client: Arc<dyn PdClient>,
     keyspace_id: u32,
     test_rotation_secs: u64,
+    cmek_test_keys: Vec<CmekTestKey>,
 ) {
     tokio::time::sleep(CMEK_TEST_ENABLE_AFTER_TRAFFIC_DELAY).await;
 
@@ -2709,11 +2901,37 @@ async fn run_cmek_test_enable_after_traffic(
             return;
         }
 
-        let mode = EncryptionMetaGenMode::EnableCmek {
-            cmek_id: format!("test-cmek-{}", keyspace_id),
-            vendor: "test".to_owned(),
-            region: None,
-            endpoint: None,
+        let mode = if cmek_test_keys.is_empty() {
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id: format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>()),
+                vendor: "test".to_owned(),
+                region: None,
+                endpoint: None,
+            }
+        } else {
+            let start = (keyspace_id as usize) % cmek_test_keys.len();
+            let mut chosen = None;
+            for i in 0..cmek_test_keys.len() {
+                let k = &cmek_test_keys[(start + i) % cmek_test_keys.len()];
+                if !k.vendor.is_empty() && !k.cmek_id.is_empty() {
+                    chosen = Some(k);
+                    break;
+                }
+            }
+            match chosen {
+                Some(k) => EncryptionMetaGenMode::EnableCmek {
+                    cmek_id: k.cmek_id.clone(),
+                    vendor: k.vendor.clone(),
+                    region: k.region.clone(),
+                    endpoint: k.endpoint.clone(),
+                },
+                None => EncryptionMetaGenMode::EnableCmek {
+                    cmek_id: format!("test-cmek-{}-{}", keyspace_id, rand::random::<u64>()),
+                    vendor: "test".to_owned(),
+                    region: None,
+                    endpoint: None,
+                },
+            }
         };
         let enable_start = Instant::now();
         match mgr

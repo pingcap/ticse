@@ -21,6 +21,27 @@ use tikv_util::{
 };
 use time::Duration as TimeDuration;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct CmekTestKey {
+    pub cmek_id: String,
+    pub vendor: String,
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+impl Default for CmekTestKey {
+    fn default() -> Self {
+        Self {
+            cmek_id: String::new(),
+            vendor: String::new(),
+            region: None,
+            endpoint: None,
+        }
+    }
+}
+
 /// Maximum number of peer messages processed per scheduler tick.
 ///
 /// Background:
@@ -331,6 +352,18 @@ pub struct Config {
     #[online_config(skip)]
     pub cmek_test_encryption_data_key_rotation: u64,
 
+    /// Test-only: a list of CMEK configs used by the CMEK test-enable and
+    /// auto-rotate tasks.
+    ///
+    /// - When a keyspace is auto-enabled by tests, TiKV picks one item from
+    ///   this list (if any) as the initial CMEK config; otherwise it falls back
+    ///   to `vendor=test`.
+    /// - When the `change-cmek` step triggers, TiKV cycles through items that
+    ///   match the current vendor/region/endpoint, and picks the next `cmek-id`
+    ///   that differs from the current one.
+    #[online_config(skip)]
+    pub cmek_test_keys: Vec<CmekTestKey>,
+
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -582,6 +615,7 @@ impl Default for Config {
             // Test-only: default to 5 minutes for internal platforms that want
             // auto-enable+rotation without extra configuration.
             cmek_test_encryption_data_key_rotation: 5 * 60,
+            cmek_test_keys: Vec::new(),
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
@@ -1020,11 +1054,15 @@ mod tests {
         store-max-batch-size = 128
         apply-max-batch-size = 64
 
-        ### extra config
-        raft-log-gc-no-kv-count = 55
-        cmek-test-encryption-data-key-rotation = 900
+	        ### extra config
+	        raft-log-gc-no-kv-count = 55
+	        cmek-test-encryption-data-key-rotation = 900
+	        cmek-test-keys = [
+	          { vendor = "aws", cmek-id = "cmek-a", region = "us-west-2" },
+	          { vendor = "aws", cmek-id = "cmek-b", region = "us-west-2" },
+	        ]
 
-        "#;
+	        "#;
         let cfg: Config = toml::from_str(content).unwrap();
         assert_eq!(cfg.report_region_flow_interval, ReadableDuration::secs(55));
         assert_eq!(cfg.raft_log_gc_threshold, 128);
@@ -1035,6 +1073,13 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.cmek_test_encryption_data_key_rotation, 900);
+        assert_eq!(cfg.cmek_test_keys.len(), 2);
+        assert_eq!(cfg.cmek_test_keys[0].vendor, "aws");
+        assert_eq!(cfg.cmek_test_keys[0].cmek_id, "cmek-a");
+        assert_eq!(cfg.cmek_test_keys[0].region.as_deref(), Some("us-west-2"));
+        assert_eq!(cfg.cmek_test_keys[1].vendor, "aws");
+        assert_eq!(cfg.cmek_test_keys[1].cmek_id, "cmek-b");
+        assert_eq!(cfg.cmek_test_keys[1].region.as_deref(), Some("us-west-2"));
     }
 
     #[test]
