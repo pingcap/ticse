@@ -4884,6 +4884,7 @@ dependencies = [
  "lz4",
  "maybe-async",
  "memmap2 0.9.5",
+ "mur3",
  "nix 0.24.3",
  "num_cpus",
  "papaya",

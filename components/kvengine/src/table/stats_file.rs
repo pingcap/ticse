@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 use bytes::{Buf, BufMut};
 use codec::number::NumberCodec;
+use collections::HashSet;
+use mur3::murmurhash3_x64_128;
 use tidb_query_datatype::codec::{
     row::v2::{CODEC_VERSION, RowSlice},
     table::{self, ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN},
@@ -23,9 +25,12 @@ use tidb_query_datatype::codec::{
 use crate::table::{ChecksumType, NO_COMPRESSION};
 
 pub const STATS_FILE_MAGIC: u32 = 0x53544154; // "STAT"
-pub const STATS_FILE_FORMAT_VER: u16 = 1;
-pub const SECTION_INDEX_SIZE: usize = 24; // 3 sections × 8 bytes each
+pub const STATS_FILE_FORMAT_VER: u16 = 2;
+pub const STATS_FILE_FORMAT_VER_V1: u16 = 1;
+pub const SECTION_INDEX_V1_SIZE: usize = 24; // 3 sections × 8 bytes each
+pub const SECTION_INDEX_SIZE: usize = 32; // 4 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
+pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Footer
@@ -87,9 +92,24 @@ struct SectionIndex {
     samples_length: u32,
     counters_offset: u32,
     counters_length: u32,
+    fm_sketches_offset: u32,
+    fm_sketches_length: u32,
 }
 
 impl SectionIndex {
+    fn parse_v1(mut buf: &[u8]) -> Self {
+        SectionIndex {
+            block_stats_offset: buf.get_u32_le(),
+            block_stats_length: buf.get_u32_le(),
+            samples_offset: buf.get_u32_le(),
+            samples_length: buf.get_u32_le(),
+            counters_offset: buf.get_u32_le(),
+            counters_length: buf.get_u32_le(),
+            fm_sketches_offset: 0,
+            fm_sketches_length: 0,
+        }
+    }
+
     fn parse(mut buf: &[u8]) -> Self {
         SectionIndex {
             block_stats_offset: buf.get_u32_le(),
@@ -98,6 +118,8 @@ impl SectionIndex {
             samples_length: buf.get_u32_le(),
             counters_offset: buf.get_u32_le(),
             counters_length: buf.get_u32_le(),
+            fm_sketches_offset: buf.get_u32_le(),
+            fm_sketches_length: buf.get_u32_le(),
         }
     }
 
@@ -108,6 +130,8 @@ impl SectionIndex {
         data.put_u32_le(self.samples_length);
         data.put_u32_le(self.counters_offset);
         data.put_u32_le(self.counters_length);
+        data.put_u32_le(self.fm_sketches_offset);
+        data.put_u32_le(self.fm_sketches_length);
     }
 }
 
@@ -500,6 +524,180 @@ impl BlockStatsCollector {
 }
 
 // ---------------------------------------------------------------------------
+// FM Sketch
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct FmSketch {
+    mask: u64,
+    max_size: usize,
+    hash_set: HashSet<u64>,
+}
+
+impl FmSketch {
+    pub fn new(max_size: usize) -> Self {
+        FmSketch {
+            mask: 0,
+            max_size,
+            hash_set: HashSet::with_capacity_and_hasher(max_size + 1, Default::default()),
+        }
+    }
+
+    pub fn insert(&mut self, bytes: &[u8]) {
+        let hash = murmurhash3_x64_128(bytes, 0).0;
+        self.insert_hash_value(hash);
+    }
+
+    fn insert_hash_value(&mut self, hash_val: u64) {
+        if (hash_val & self.mask) != 0 {
+            return;
+        }
+        self.hash_set.insert(hash_val);
+        if self.hash_set.len() > self.max_size {
+            let mask = (self.mask << 1) | 1;
+            self.hash_set.retain(|&x| x & mask == 0);
+            self.mask = mask;
+        }
+    }
+
+    pub fn ndv(&self) -> u64 {
+        (self.mask + 1) * (self.hash_set.len() as u64)
+    }
+
+    pub fn merge(&mut self, other: &FmSketch) {
+        if other.mask > self.mask {
+            self.hash_set.retain(|&x| x & other.mask == 0);
+            self.mask = other.mask;
+        }
+        for &hash in &other.hash_set {
+            if (hash & self.mask) == 0 {
+                self.hash_set.insert(hash);
+            }
+        }
+        while self.hash_set.len() > self.max_size {
+            let mask = (self.mask << 1) | 1;
+            self.hash_set.retain(|&x| x & mask == 0);
+            self.mask = mask;
+        }
+    }
+
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    pub fn hash_set(&self) -> &HashSet<u64> {
+        &self.hash_set
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        // Format: [mask: u64] [max_size: u32] [hash_count: u32] repeated: [hash_value: u64]
+        let mut buf = Vec::new();
+        buf.put_u64_le(self.mask);
+        buf.put_u32_le(self.max_size as u32);
+        buf.put_u32_le(self.hash_set.len() as u32);
+        for &hash in &self.hash_set {
+            buf.put_u64_le(hash);
+        }
+        buf
+    }
+
+    pub fn deserialize(mut data: &[u8]) -> Result<Self, String> {
+        if data.len() < 16 {
+            return Err("fm sketch data too short".to_string());
+        }
+        let mask = data.get_u64_le();
+        let max_size = data.get_u32_le() as usize;
+        let hash_count = data.get_u32_le() as usize;
+        if data.len() < hash_count * 8 {
+            return Err("truncated fm sketch hash values".to_string());
+        }
+        let mut hash_set =
+            HashSet::with_capacity_and_hasher(hash_count.max(max_size + 1), Default::default());
+        for _ in 0..hash_count {
+            hash_set.insert(data.get_u64_le());
+        }
+        Ok(FmSketch {
+            mask,
+            max_size,
+            hash_set,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FM Sketch Collector
+// ---------------------------------------------------------------------------
+
+pub struct FmSketchCollector {
+    max_size: usize,
+    sketches: HashMap<i64, FmSketch>,
+}
+
+impl FmSketchCollector {
+    pub fn new(max_size: usize) -> Self {
+        FmSketchCollector {
+            max_size,
+            sketches: HashMap::new(),
+        }
+    }
+
+    pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8]) {
+        if !is_record_key(key) {
+            return;
+        }
+        let columns = extract_columns(value_bytes);
+        let max_size = self.max_size;
+        for (col_id, col_bytes) in columns {
+            self.sketches
+                .entry(col_id)
+                .or_insert_with(|| FmSketch::new(max_size))
+                .insert(&col_bytes);
+        }
+    }
+
+    pub fn sketches(&self) -> &HashMap<i64, FmSketch> {
+        &self.sketches
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        // Format: [column_count: u32]
+        // For each column (sorted by col_id):
+        //   [col_id: i64]
+        //   [mask: u64] [max_size: u32] [hash_count: u32] repeated: [hash_value: u64]
+        let mut buf = Vec::new();
+        let mut sorted: Vec<_> = self.sketches.iter().collect();
+        sorted.sort_by_key(|(&col_id, _)| col_id);
+        buf.put_u32_le(sorted.len() as u32);
+        for (&col_id, sketch) in &sorted {
+            buf.put_i64_le(col_id);
+            buf.extend_from_slice(&sketch.serialize());
+        }
+        buf
+    }
+
+    pub fn deserialize(mut data: &[u8]) -> Result<Self, String> {
+        if data.len() < 4 {
+            return Err("fm sketch collector section too short".to_string());
+        }
+        let col_count = data.get_u32_le() as usize;
+        let mut sketches = HashMap::with_capacity(col_count);
+        let mut max_size = FM_SKETCH_DEFAULT_MAX_SIZE;
+        for _ in 0..col_count {
+            if data.len() < 8 {
+                return Err("truncated fm sketch collector column id".to_string());
+            }
+            let col_id = data.get_i64_le();
+            let sketch = FmSketch::deserialize(data)?;
+            let consumed = 16 + sketch.hash_set().len() * 8; // mask(8) + max_size(4) + hash_count(4) + hashes
+            data.advance(consumed);
+            max_size = sketch.max_size;
+            sketches.insert(col_id, sketch);
+        }
+        Ok(FmSketchCollector { max_size, sketches })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stats File Builder
 // ---------------------------------------------------------------------------
 
@@ -507,6 +705,7 @@ pub struct StatsFileBuilder {
     block_stats: BlockStatsCollector,
     samples: SampleCollector,
     counters: CounterCollector,
+    fm_sketches: FmSketchCollector,
 }
 
 impl StatsFileBuilder {
@@ -515,6 +714,7 @@ impl StatsFileBuilder {
             block_stats: BlockStatsCollector::new(),
             samples: SampleCollector::new(sample_denominator),
             counters: CounterCollector::new(),
+            fm_sketches: FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE),
         }
     }
 
@@ -522,6 +722,7 @@ impl StatsFileBuilder {
         self.samples.observe_entry(key, commit_ts);
         self.counters.observe_entry(key);
         self.block_stats.observe_entry(key, value_bytes);
+        self.fm_sketches.observe_entry(key, value_bytes);
     }
 
     pub fn finish_block(&mut self) {
@@ -532,6 +733,7 @@ impl StatsFileBuilder {
         let block_stats_data = self.block_stats.serialize();
         let samples_data = self.samples.serialize();
         let counters_data = self.counters.serialize();
+        let fm_sketches_data = self.fm_sketches.serialize();
 
         let mut buf = Vec::new();
 
@@ -542,6 +744,8 @@ impl StatsFileBuilder {
         buf.extend_from_slice(&samples_data);
         let counters_offset = buf.len() as u32;
         buf.extend_from_slice(&counters_data);
+        let fm_sketches_offset = buf.len() as u32;
+        buf.extend_from_slice(&fm_sketches_data);
 
         // Write section index.
         let section_index = SectionIndex {
@@ -551,6 +755,8 @@ impl StatsFileBuilder {
             samples_length: samples_data.len() as u32,
             counters_offset,
             counters_length: counters_data.len() as u32,
+            fm_sketches_offset,
+            fm_sketches_length: fm_sketches_data.len() as u32,
         };
         section_index.write_to(&mut buf);
 
@@ -571,11 +777,13 @@ pub struct StatsFile {
     samples: SampleCollector,
     counters: CounterCollector,
     block_stats: BlockStatsCollector,
+    fm_sketches: FmSketchCollector,
 }
 
 impl StatsFile {
     pub fn open(data: &[u8]) -> Result<Self, String> {
-        let min_size = SECTION_INDEX_SIZE + FOOTER_SIZE;
+        // Minimum size check with the smaller v1 index.
+        let min_size = SECTION_INDEX_V1_SIZE + FOOTER_SIZE;
         if data.len() < min_size {
             return Err(format!(
                 "stats file too small: {} bytes, need at least {}",
@@ -603,9 +811,23 @@ impl StatsFile {
             ));
         }
 
-        // Read section index (SECTION_INDEX_SIZE bytes before footer).
-        let idx_start = footer_start - SECTION_INDEX_SIZE;
-        let section_index = SectionIndex::parse(&data[idx_start..footer_start]);
+        // Read section index based on format version.
+        let section_index = if footer.format_version >= STATS_FILE_FORMAT_VER {
+            // v2+: 4 sections × 8 bytes = 32 bytes
+            if data.len() < SECTION_INDEX_SIZE + FOOTER_SIZE {
+                return Err(format!(
+                    "stats file too small for v2: {} bytes, need at least {}",
+                    data.len(),
+                    SECTION_INDEX_SIZE + FOOTER_SIZE
+                ));
+            }
+            let idx_start = footer_start - SECTION_INDEX_SIZE;
+            SectionIndex::parse(&data[idx_start..footer_start])
+        } else {
+            // v1: 3 sections × 8 bytes = 24 bytes
+            let idx_start = footer_start - SECTION_INDEX_V1_SIZE;
+            SectionIndex::parse_v1(&data[idx_start..footer_start])
+        };
 
         // Parse each section.
         let bs_start = section_index.block_stats_offset as usize;
@@ -620,10 +842,20 @@ impl StatsFile {
         let c_end = c_start + section_index.counters_length as usize;
         let counters = CounterCollector::deserialize(&data[c_start..c_end])?;
 
+        // Parse fm_sketches section (v2+), or empty for v1.
+        let fm_sketches = if section_index.fm_sketches_length > 0 {
+            let f_start = section_index.fm_sketches_offset as usize;
+            let f_end = f_start + section_index.fm_sketches_length as usize;
+            FmSketchCollector::deserialize(&data[f_start..f_end])?
+        } else {
+            FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE)
+        };
+
         Ok(StatsFile {
             samples,
             counters,
             block_stats,
+            fm_sketches,
         })
     }
 
@@ -641,6 +873,10 @@ impl StatsFile {
 
     pub fn block_stats(&self) -> &[BlockStats] {
         self.block_stats.completed_blocks()
+    }
+
+    pub fn fm_sketches(&self) -> &HashMap<i64, FmSketch> {
+        self.fm_sketches.sketches()
     }
 }
 
@@ -1030,6 +1266,8 @@ mod tests {
             samples_length: 20,
             counters_offset: 30,
             counters_length: 40,
+            fm_sketches_offset: 70,
+            fm_sketches_length: 50,
         };
         let mut buf = Vec::new();
         idx.write_to(&mut buf);
@@ -1042,6 +1280,8 @@ mod tests {
         assert_eq!(parsed.samples_length, 20);
         assert_eq!(parsed.counters_offset, 30);
         assert_eq!(parsed.counters_length, 40);
+        assert_eq!(parsed.fm_sketches_offset, 70);
+        assert_eq!(parsed.fm_sketches_length, 50);
     }
 
     #[test]
@@ -1776,5 +2016,202 @@ mod tests {
         let filter = FilterOperator::default();
         let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
         assert!(!rbf.should_skip_block(0));
+    }
+
+    // -----------------------------------------------------------------------
+    // FmSketch tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_fm_sketch_basic() {
+        let mut sketch = FmSketch::new(1024);
+        let n = 10_000;
+        for i in 0..n {
+            sketch.insert(format!("value_{}", i).as_bytes());
+        }
+        let ndv = sketch.ndv();
+        // Allow 30% tolerance for probabilistic estimate.
+        assert!(
+            ndv > (n as u64 * 7 / 10) && ndv < (n as u64 * 13 / 10),
+            "ndv {} not within 30% of {}",
+            ndv,
+            n
+        );
+    }
+
+    #[test]
+    fn test_fm_sketch_merge() {
+        // Build two sketches from disjoint value sets.
+        let mut sketch_a = FmSketch::new(1024);
+        let mut sketch_b = FmSketch::new(1024);
+        for i in 0..5_000 {
+            sketch_a.insert(format!("a_{}", i).as_bytes());
+        }
+        for i in 0..5_000 {
+            sketch_b.insert(format!("b_{}", i).as_bytes());
+        }
+        sketch_a.merge(&sketch_b);
+        let ndv = sketch_a.ndv();
+        // Expect ~10,000 distinct values.
+        assert!(
+            ndv > 7_000 && ndv < 13_000,
+            "merged ndv {} not near 10000",
+            ndv
+        );
+    }
+
+    #[test]
+    fn test_fm_sketch_merge_overlapping() {
+        // Build two sketches with overlapping values.
+        let mut sketch_a = FmSketch::new(1024);
+        let mut sketch_b = FmSketch::new(1024);
+        for i in 0..5_000 {
+            sketch_a.insert(format!("val_{}", i).as_bytes());
+        }
+        // Overlap: 0..3000 shared, 5000..7000 unique to B.
+        for i in 0..3_000 {
+            sketch_b.insert(format!("val_{}", i).as_bytes());
+        }
+        for i in 5_000..7_000 {
+            sketch_b.insert(format!("val_{}", i).as_bytes());
+        }
+        // Total distinct = 7000 (0..5000 + 5000..7000).
+        sketch_a.merge(&sketch_b);
+        let ndv = sketch_a.ndv();
+        assert!(
+            ndv > 4_900 && ndv < 9_100,
+            "merged overlapping ndv {} not near 7000",
+            ndv
+        );
+    }
+
+    #[test]
+    fn test_fm_sketch_serialization() {
+        let mut sketch = FmSketch::new(256);
+        for i in 0..1_000 {
+            sketch.insert(format!("key_{}", i).as_bytes());
+        }
+        let data = sketch.serialize();
+        let restored = FmSketch::deserialize(&data).unwrap();
+        assert_eq!(restored.mask(), sketch.mask());
+        assert_eq!(restored.hash_set().len(), sketch.hash_set().len());
+        assert_eq!(restored.ndv(), sketch.ndv());
+        // Verify hash sets contain the same values.
+        for hash in sketch.hash_set() {
+            assert!(restored.hash_set().contains(hash));
+        }
+    }
+
+    #[test]
+    fn test_fm_sketch_collector() {
+        let mut collector = FmSketchCollector::new(1024);
+        let n = 500;
+        for i in 0..n {
+            let key = make_record_key(1, i);
+            let row = make_v2_row(vec![(1, i), (2, i % 10)]);
+            collector.observe_entry(&key, &row);
+        }
+        let sketches = collector.sketches();
+        // Should have sketches for col 1 and col 2.
+        assert!(sketches.contains_key(&1));
+        assert!(sketches.contains_key(&2));
+        // Col 1 has 500 distinct values.
+        let ndv1 = sketches[&1].ndv();
+        assert!(
+            ndv1 > 350 && ndv1 < 650,
+            "col1 ndv {} not near 500",
+            ndv1
+        );
+        // Col 2 has 10 distinct values.
+        let ndv2 = sketches[&2].ndv();
+        assert!(
+            ndv2 >= 8 && ndv2 <= 15,
+            "col2 ndv {} not near 10",
+            ndv2
+        );
+    }
+
+    #[test]
+    fn test_stats_file_v2_round_trip() {
+        let mut builder = StatsFileBuilder::new(1);
+        let n = 200;
+        for i in 0..n {
+            let key = make_record_key(1, i);
+            let row = make_v2_row(vec![(1, i), (3, i % 5)]);
+            builder.observe_entry(&key, &row, (i * 10) as u64);
+        }
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+
+        // Verify existing sections still work.
+        assert_eq!(file.samples().len(), n as usize);
+        assert_eq!(file.counters().table_counters[&1].row_count, n as u64);
+        assert_eq!(file.block_count(), 1);
+
+        // Verify fm_sketches.
+        let sketches = file.fm_sketches();
+        assert!(sketches.contains_key(&1));
+        assert!(sketches.contains_key(&3));
+        let ndv1 = sketches[&1].ndv();
+        assert!(
+            ndv1 > 140 && ndv1 < 260,
+            "col1 ndv {} not near 200",
+            ndv1
+        );
+        let ndv3 = sketches[&3].ndv();
+        assert!(
+            ndv3 >= 4 && ndv3 <= 8,
+            "col3 ndv {} not near 5",
+            ndv3
+        );
+    }
+
+    #[test]
+    fn test_stats_file_v1_backward_compat() {
+        // Build a v1 stats file manually: same sections but with 3-section index
+        // and format_version=1.
+        let block_stats = BlockStatsCollector::new();
+        let samples = SampleCollector::new(100);
+        let counters = CounterCollector::new();
+
+        let block_stats_data = block_stats.serialize();
+        let samples_data = samples.serialize();
+        let counters_data = counters.serialize();
+
+        let mut buf = Vec::new();
+        let block_stats_offset = buf.len() as u32;
+        buf.extend_from_slice(&block_stats_data);
+        let samples_offset = buf.len() as u32;
+        buf.extend_from_slice(&samples_data);
+        let counters_offset = buf.len() as u32;
+        buf.extend_from_slice(&counters_data);
+
+        // Write v1 section index (3 sections × 8 bytes = 24 bytes).
+        buf.put_u32_le(block_stats_offset);
+        buf.put_u32_le(block_stats_data.len() as u32);
+        buf.put_u32_le(samples_offset);
+        buf.put_u32_le(samples_data.len() as u32);
+        buf.put_u32_le(counters_offset);
+        buf.put_u32_le(counters_data.len() as u32);
+
+        // Write footer with format_version=1.
+        let checksum = crc32fast::hash(&buf);
+        let footer = StatsFileFooter {
+            checksum,
+            checksum_type: ChecksumType::Crc32.value(),
+            compression_type: NO_COMPRESSION,
+            format_version: STATS_FILE_FORMAT_VER_V1,
+            magic: STATS_FILE_MAGIC,
+        };
+        footer.write_to(&mut buf);
+
+        // Open with v2 reader — should succeed with empty fm_sketches.
+        let file = StatsFile::open(&buf).unwrap();
+        assert_eq!(file.samples().len(), 0);
+        assert!(file.counters().table_counters.is_empty());
+        assert_eq!(file.block_count(), 0);
+        assert!(file.fm_sketches().is_empty());
     }
 }
