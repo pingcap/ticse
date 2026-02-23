@@ -2380,6 +2380,8 @@ async fn run_cmek_auto_rotate_loop(
         // 1) Make sure there's a pending encryption meta change (either pre-existing or
         //    by generating a new meta for rotation).
         let mut pending = status.meta_state.next_file_id != 0;
+        let mut owner_store_id_for_rollout = status.encryption_meta_job_owner_store_id.unwrap_or(0);
+        let mut generated_mode: Option<&'static str> = None;
 
         if !pending {
             let has_current_meta = status.meta_state.current_file_id != 0;
@@ -2403,6 +2405,9 @@ async fn run_cmek_auto_rotate_loop(
                                 let elapsed = gen_start.elapsed();
                                 if gen.pd_updated {
                                     pending = true;
+                                    owner_store_id_for_rollout =
+                                        gen.owner_store_id.unwrap_or_default();
+                                    generated_mode = Some("rotate-data-key");
                                     test_rotate_step = TestRotateStep::ChangeCmek;
                                     test_next_rotate_at =
                                         Instant::now() + Duration::from_secs(test_rotation_secs);
@@ -2410,9 +2415,11 @@ async fn run_cmek_auto_rotate_loop(
                                         "[CMEK] auto rotate: generated new encryption meta";
                                         "keyspace_id" => keyspace_id,
                                         "elapsed_ms" => elapsed.as_millis() as u64,
+                                        "mode" => "rotate-data-key",
+                                        "max_data_key_age_secs" => test_rotation_secs,
                                         "current_file_id" => gen.pd_after.current_file_id,
                                         "next_file_id" => gen.pd_after.next_file_id,
-                                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                        "owner_store_id" => owner_store_id_for_rollout,
                                     );
                                 } else {
                                     debug!(
@@ -2491,6 +2498,9 @@ async fn run_cmek_auto_rotate_loop(
                                 let elapsed = gen_start.elapsed();
                                 if gen.pd_updated {
                                     pending = true;
+                                    owner_store_id_for_rollout =
+                                        gen.owner_store_id.unwrap_or_default();
+                                    generated_mode = Some("change-cmek");
                                     test_rotate_step = TestRotateStep::RotateDataKey;
                                     test_next_rotate_at =
                                         Instant::now() + Duration::from_secs(test_rotation_secs);
@@ -2498,11 +2508,12 @@ async fn run_cmek_auto_rotate_loop(
                                         "[CMEK] auto rotate: generated new encryption meta (change-cmek)";
                                         "keyspace_id" => keyspace_id,
                                         "elapsed_ms" => elapsed.as_millis() as u64,
+                                        "mode" => "change-cmek",
                                         "new_cmek_id" => cmek_id,
                                         "vendor" => vendor,
                                         "current_file_id" => gen.pd_after.current_file_id,
                                         "next_file_id" => gen.pd_after.next_file_id,
-                                        "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                        "owner_store_id" => owner_store_id_for_rollout,
                                     );
                                 }
                             }
@@ -2546,13 +2557,17 @@ async fn run_cmek_auto_rotate_loop(
                         let elapsed = gen_start.elapsed();
                         if gen.pd_updated {
                             pending = true;
+                            owner_store_id_for_rollout = gen.owner_store_id.unwrap_or_default();
+                            generated_mode = Some("rotate-data-key");
                             info!(
                                 "[CMEK] auto rotate: generated new encryption meta";
                                 "keyspace_id" => keyspace_id,
                                 "elapsed_ms" => elapsed.as_millis() as u64,
+                                "mode" => "rotate-data-key",
+                                "max_data_key_age_secs" => max_data_key_age,
                                 "current_file_id" => gen.pd_after.current_file_id,
                                 "next_file_id" => gen.pd_after.next_file_id,
-                                "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                "owner_store_id" => owner_store_id_for_rollout,
                             );
                         } else {
                             debug!(
@@ -2588,9 +2603,13 @@ async fn run_cmek_auto_rotate_loop(
         match mgr.start_rollout_job_on_owner(keyspace_id).await {
             Ok(resp) => {
                 let elapsed = start_start.elapsed();
+                let mode = generated_mode.unwrap_or("unknown");
                 info!(
                     "[CMEK] auto rotate: requested rollout job start on owner";
                     "keyspace_id" => keyspace_id,
+                    "mode" => mode,
+                    "local_store_id" => local_store_id,
+                    "owner_store_id" => owner_store_id_for_rollout,
                     "elapsed_ms" => elapsed.as_millis() as u64,
                     "started" => resp.started,
                     "running" => resp.running,
