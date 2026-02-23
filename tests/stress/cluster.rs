@@ -95,6 +95,11 @@ impl StressCluster {
                 ReadableDuration::secs(local_file_gc_interval.as_secs());
             conf.raft_store.local_file_gc_timeout =
                 ReadableDuration::secs(local_file_gc_timeout.as_secs());
+            // Disable apply-before-persist optimization to ensure raft WAL
+            // durability matches kv_mutate acknowledgement. Without this, the
+            // pending protocol assumes kv_mutate success means data is durable,
+            // but entries applied before WAL sync are lost on SIGKILL.
+            conf.raft_store.max_apply_unpersisted_log_limit = 0;
             conf.dfs = dfs_config.clone();
             conf.coprocessor.enable_region_bucket = false;
             conf.log.file.filename = tikv_log.to_string_lossy().to_string();
