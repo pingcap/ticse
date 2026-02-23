@@ -1400,7 +1400,6 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        let finalize_start = Instant::now();
         let mut config = HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
@@ -1435,12 +1434,6 @@ impl EncryptionConfChangeManager {
                 next_file_id, final_state.current_file_id, final_state.next_file_id
             )));
         }
-        info!(
-            "[CMEK] encryption conf-change job finalize finished: keyspace_id={}, elapsed_ms={}",
-            keyspace_id,
-            finalize_start.elapsed().as_millis() as u64
-        );
-
         Ok(summary)
     }
 
