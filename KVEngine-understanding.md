@@ -330,15 +330,17 @@ Columnar files store each column separately with per-pack min-max statistics (`M
 
 ## Improvement Investigation: Row Storage Statistics & Predicate Pushdown
 
-See [KVEngine-row-storage-improvement.md](KVEngine-row-storage-improvement.md) for full findings covering:
+See [KVEngine-row-storage-improvement.md](KVEngine-row-storage-improvement.md) for the initial investigation findings covering:
 - Current row SST metadata (no column awareness)
 - Feasibility of predicate pushdown via per-block min-max
 - Compaction-time statistics collection (infrastructure 95% exists)
 - Per-column bloom filter trade-offs
 - Granularity analysis (per-SST vs per-block vs per-row-group)
-- Table vs index row data (index is higher priority, cheaper to collect)
-- Gap analysis vs current ANALYZE TABLE (most gaps are closeable)
+- Table vs index row data
+- Gap analysis vs current ANALYZE TABLE
 - Recommended phased implementation plan
+
+**Note**: The investigation file has been updated to reflect subsequent decisions (schema elimination, companion stats files, Bernoulli samples strategy). The authoritative implementation plan is in [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md).
 
 ---
 
@@ -443,22 +445,24 @@ Merging per-SST Histograms/CMSketch/FMSketch for ANALYZE has fundamental issues:
 
 ### The Bernoulli Key Samples Solution
 
-During compaction/flush, store a random sample of keys in the SST metadata:
+During compaction/flush, store a random sample of keys in the companion stats file:
 
 1. Hash each key → deterministic `random_value: u64`
-2. If `random_value % sample_denominator < sample_numerator`, store `(key, random_value)` as a sample
+2. If `random_value % sample_denominator < sample_numerator`, store `(key, random_value, commit_ts)` as a sample
 3. At ANALYZE time:
-   - Collect sampled keys from all SSTs in the region
-   - Deduplicate across SSTs (same key in multiple levels → keep one, using deterministic random_value)
-   - **Point-read each sampled key at ANALYZE `start_ts`** — this gives MVCC-consistent, schema-correct values
+   - Collect sampled `(key, random_value, commit_ts)` from companion stats files for all SSTs in the region
+   - Deduplicate across SSTs (same key in multiple levels → keep one, prefer highest `commit_ts`)
+   - **Point-read each sampled key at its `commit_ts`** — this reads the exact version that was sampled, preventing bias from later updates
    - Build Histogram, CMSketch+TopN, FMSketch, column groups from the sample set
    - Scale counts by `1/sample_rate` for cardinality estimates
+
+**Why store `commit_ts`**: Without it, a point read at ANALYZE `start_ts` would read the latest version of the key, which may be a newer value written after the compaction that selected this sample. This causes sampling bias (updated rows over-represented) and incorrect distribution. With `commit_ts`, the handler reads the exact version that was sampled.
 
 ### Why This Solves Everything
 
 | Issue | How samples + point reads solve it |
 |---|---|
-| MVCC consistency | Point reads use ANALYZE `start_ts` — identical semantics to traditional ANALYZE |
+| MVCC consistency | Point reads at stored `commit_ts` — reads exact sampled version, no bias from later updates |
 | Phantom rows | Point read returns nothing for deleted keys → naturally excluded |
 | Schema evolution | Values decoded at ANALYZE time with current schema — always correct |
 | Cold table staleness | Values read fresh; only sample set is from compaction time |
@@ -469,7 +473,7 @@ During compaction/flush, store a random sample of keys in the SST metadata:
 
 For a 100GB table with 1% sample rate: reads ~1GB via point reads instead of scanning 100GB. Point reads are random I/O, but with S3 parallelism, block cache, and prefetch this is vastly faster than full sequential scan.
 
-Storage overhead: ~3.8 KB per SST at 1% rate with 10K rows/SST — negligible.
+Storage overhead: ~4.6 KB per stats file at 1% rate with 10K rows/SST (~30 byte key + 8 byte random_value + 8 byte commit_ts per sample) — negligible.
 
 ### Implications for the Plan
 

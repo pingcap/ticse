@@ -163,8 +163,15 @@ These are cheap to collect (no encoding transforms, no complex data structures) 
 **How it works:**
 - During compaction (and flush), for each surviving row, compute a deterministic random value: `random_value = farmhash::fingerprint64(key)`
 - If `random_value % sample_denominator < sample_numerator`, store the key as a sample
-- Store per sampled key: `(key: Vec<u8>, random_value: u64)`
+- Store per sampled key: `(key: Vec<u8>, random_value: u64, commit_ts: u64)`
 - Store samples in the Samples Section of the companion stats file
+
+**Why store `commit_ts`:**
+The `commit_ts` records the exact version that was sampled during compaction. Without it, a point read at ANALYZE `start_ts` would read the **latest** version of the key — which may be a newer version written after the compaction that selected this sample. This causes two problems:
+1. **Sampling bias**: Updated rows are over-represented (sampled once for the old value, but point-read returns the new value which may also be independently sampled)
+2. **Incorrect distribution**: The sample set should reflect the data distribution at compaction time; reading newer versions skews histograms and NDV
+
+With `commit_ts`, the ANALYZE handler can point-read the **exact version** that was sampled: `snap.get(WRITE_CF, key, commit_ts)`. If that version has been GC'd (older than `safe_ts`), the sample is simply skipped — acceptable since GC'd data is no longer relevant.
 
 **Why deterministic random values matter:**
 - **Consistent sub-sampling**: to get fewer samples, filter by `random_value < lower_threshold` without re-reading SSTs
@@ -172,17 +179,17 @@ These are cheap to collect (no encoding transforms, no complex data structures) 
 - **Reproducibility**: same key always produces same sample decision
 - **Higher-level filtering**: TiDB can request a sub-sample (e.g., 0.1% from a 1% sample) by further filtering on random_value
 
-**Storage overhead** (at 1% sample rate, ~30 byte avg key + 8 byte random value):
-- 10,000 rows per SST → ~100 samples → ~3.8 KB per stats file
+**Storage overhead** (at 1% sample rate, ~30 byte avg key + 8 byte random_value + 8 byte commit_ts):
+- 10,000 rows per SST → ~100 samples → ~4.6 KB per stats file
 - 1,800 SSTs per shard → ~6.8 MB per shard — negligible
 
 **ANALYZE flow using stored samples:**
 ```
 ANALYZE TABLE t (using pre-computed samples):
-  1. Collect sampled keys from all SSTs in each region (read from companion stats files)
+  1. Collect sampled (key, random_value, commit_ts) from all SSTs in each region
   2. Deduplicate (same key in multiple SSTs → keep one, by random_value)
-  3. Point-read each sampled key at ANALYZE start_ts (MVCC consistent!)
-     - Key not found / deleted → skip (correctly handles cross-level tombstones)
+  3. Point-read each sampled key at its commit_ts (reads exact sampled version!)
+     - Key not found / GC'd / deleted → skip
      - Key found → decode full row with CURRENT schema
   4. Build Histogram, CMSketch+TopN, FMSketch, column groups from samples
      - Same algorithms as current ANALYZE
@@ -194,7 +201,7 @@ ANALYZE TABLE t (using pre-computed samples):
 
 | Issue | How samples + point reads solve it |
 |---|---|
-| MVCC snapshot consistency | Point reads at single `start_ts` — fully consistent |
+| MVCC snapshot consistency | Point reads at stored `commit_ts` — reads exact sampled version |
 | Schema evolution (new columns) | Point reads decode with current schema — new columns handled correctly |
 | Phantom rows (cross-level tombstones) | Point reads traverse all levels — tombstones correctly applied |
 | Cold table staleness | Values read fresh; only sample set is from compaction time |
@@ -420,10 +427,10 @@ TiDB sends TableScan with pushed_down_filter_conditions
 
 ```
 ANALYZE TABLE t (optimized):
-  1. TiKV: Collect sampled keys from companion stats files for all SSTs in the region
-  2. TiKV: Deduplicate (same key in multiple SSTs → keep one, by random_value)
-  3. TiKV: Point-read each sampled key at ANALYZE start_ts
-     - Key not found / deleted → skip (MVCC consistent, cross-level tombstones handled)
+  1. TiKV: Collect sampled (key, random_value, commit_ts) from companion stats files
+  2. TiKV: Deduplicate (same key in multiple SSTs → keep one, prefer highest commit_ts)
+  3. TiKV: Point-read each sampled key at its commit_ts (reads exact sampled version)
+     - Key not found / GC'd / deleted → skip
      - Key found → return key + full row value
   4. TiDB (or TiKV coprocessor): Build statistics from samples
      - Histogram, CMSketch+TopN, FMSketch, column groups
@@ -493,11 +500,11 @@ message AnalyzeSampledResp {
 **Handler algorithm:**
 1. Get snapshot at `start_ts` (same as current ANALYZE)
 2. For each SST in the shard's levels, read the Samples Section from the companion stats file
-3. Deduplicate across SSTs: same key (by random_value) → keep one
+3. Deduplicate across SSTs: same key (by random_value) → keep one (prefer highest `commit_ts`)
 4. If `target_sample_rate < stored_sample_rate`: sub-sample by filtering `random_value < target_threshold`
-5. For each sampled key, point-read at `start_ts`:
-   - `snap.get(WRITE_CF, key, start_ts)` — standard MVCC read
-   - Skip if deleted or not found
+5. For each sampled `(key, commit_ts)`, point-read at `commit_ts`:
+   - `snap.get(WRITE_CF, key, commit_ts)` — reads exact version that was sampled
+   - Skip if GC'd, deleted, or not found
    - For table records: decode full row with current schema
    - For index records: decode index key columns
 6. **Option B**: Feed decoded rows to existing ANALYZE collectors (Histogram, CMSketch, FMSketch, TopN)

@@ -69,9 +69,10 @@ The engine already reads **specific 64 KB blocks**, not whole SSTs (`sstable.rs:
 ### What's Needed for Pushdown
 
 1. Per-block (or per-row-group) min-max statistics for filterable columns
-2. Statistics stored in SST index/metadata section
+2. Statistics stored in companion stats files (`.stats`) alongside SSTs
 3. Modified iterator that checks predicates against block stats before loading
-4. Schema availability during SST construction (currently columnar-only)
+4. For v1 table values and index keys: nothing else (self-describing encodings with type flags)
+5. For v2 table values: lightweight type mapping `(column_id → datum_type)` — NOT full schema
 
 ---
 
@@ -100,28 +101,35 @@ During `compact_for_cf()` (`compaction.rs:5078-5246`), the engine iterates every
 - Full value (can decode row columns with schema)
 - MVCC version (can filter to only "current" versions)
 
-### Schema Availability — Needs Extension
+### Schema Availability — NOT Required (Updated)
 
-**Current state**: `SchemaFile` is only created when columnar storage is enabled for a table.
+**Original finding**: SchemaFile needed extension to all tables.
 
-**Required change**: Make schema available for all tables (not just columnar). The schema infrastructure exists in `kvengine/src/table/schema_file.rs` — it just needs to be activated unconditionally. This is the main prerequisite.
+**Updated finding**: Full SchemaFile is **unnecessary**. The key/value encodings are self-describing enough:
+- **Table record values (v1)**: each column encoded as `[VAR_INT_FLAG, col_id] [type_flag, value]` — column IDs and types embedded
+- **Table record values (v2)**: column IDs in `non_null_ids`/`null_ids` arrays, but values lack type flags — needs lightweight `(column_id → datum_type)` mapping for min/max (much simpler than full schema)
+- **Index keys**: each datum has self-describing type flag in memory-comparable encoding; `split_datum()` finds boundaries without schema
+- **Bernoulli key samples**: just store raw keys — zero decoding at compaction time
+
+See [KVEngine-understanding.md](KVEngine-understanding.md) "Q: Is schema needed for statistics collection?" for full analysis.
 
 ### Could Columnar File Format Be Reused?
 
 **Yes, partially.** Two options:
 
-**Option A: Stats-only metadata file (recommended)**
-- New lightweight file type that stores only statistics (no actual column data)
-- Reuses the `MinMaxIndex` structure from columnar for per-block min-max
-- Reuses Histogram/CMSketch/FMSketch from ANALYZE
-- Much less overhead than full columnar files
+**Option A: Companion stats file (chosen approach)**
+- New `.stats` file type (`FileType::Stats = 8`) alongside each SST — follows existing pattern of `.col`, `.vec`, `.schema`, `.blob` etc.
+- Stores: per-block min-max (reusing `MinMaxIndex` from columnar), Bernoulli key samples, basic counters (row count, null count, total size per column)
+- Per-SST Histogram/CMSketch/FMSketch are optional/deferred — Bernoulli samples + point reads at ANALYZE time produce better statistics
+- Tracked via `stats_file_id` on `TableCreate` in `changeset.proto`; GC'd alongside SST deletion
+- SST builder/reader code stays completely untouched — zero format risk
 
 **Option B: Full columnar files without columnar reads**
 - Build columnar files during compaction even when columnar isn't "enabled"
 - Use them only for statistics and predicate pushdown, not for columnar scan path
 - More overhead but provides a migration path to full columnar later
 
-Option A is preferred — it achieves the goal without the storage and conversion cost of full columnar files.
+Option A was chosen — it achieves the goal without the storage and conversion cost of full columnar files. See [KVEngine-understanding.md](KVEngine-understanding.md) "Q: Should statistics be stored inside the SST file or in a separate companion file?" for full analysis of why companion files are preferred over SST format changes.
 
 ---
 
@@ -146,12 +154,15 @@ Option A is preferred — it achieves the goal without the storage and conversio
 | **NULL bitmap** | Skip blocks with all NULLs for IS NOT NULL | 1 bit per block per column |
 | **Row count per block** | Cardinality estimation | 4 bytes per block |
 
-### For Sampling (Bernoulli Key Sampling)
+### For Sampling (Bernoulli Key Sampling) — Core Strategy for Optimized ANALYZE
 
-- Store sampled keys (with random Bernoulli probability) in SST metadata
-- Higher levels can re-sample from lower-level samples
-- Enables approximate statistics without full scan
-- Sample rate: ~1% would give good accuracy with low overhead
+- Store sampled keys as `(key, random_value, commit_ts)` tuples in the **Samples Section of the companion stats file**, where `random_value = farmhash::fingerprint64(key)`
+- Deterministic random values enable: cross-SST dedup, consistent sub-sampling, reproducibility
+- `commit_ts` stored per sample to enable point-reading the **exact sampled version** — prevents bias from later updates to the same key
+- At ANALYZE time: collect samples from all stats files → deduplicate → point-read each key at its `commit_ts` → build stats from exact sampled values
+- This solves all per-SST aggregate stats issues (MVCC consistency, schema evolution, phantom rows, histogram merge quality)
+- Sample rate: ~1% gives good accuracy; ~3.8 KB per stats file for 10K-row SST — negligible overhead
+- See [KVEngine-understanding.md](KVEngine-understanding.md) "Q: Can stored Bernoulli key samples enable proper sampling-based ANALYZE?" for full analysis
 
 ---
 
@@ -200,7 +211,7 @@ Per-column bloom filters answer: "Does column X contain value Y in this SST/bloc
 
 **Pros:**
 - Minimal metadata overhead
-- Simple implementation — just extend existing SST properties
+- Simple implementation — stored in companion stats file counters section
 - No changes to block format or read path
 
 **Cons:**
@@ -244,10 +255,13 @@ Per-column bloom filters answer: "Does column X contain value Y in this SST/bloc
 - Two metadata formats to maintain
 - Most complex implementation
 
-### Recommendation: **Option D (Hybrid)**
+### Recommendation: **Option D (Hybrid)** — Updated
 
-- **Per-SST**: Histogram, TopN, NDV, CMSketch, sampled keys — feeds the optimizer
+- **Per-SST counters**: Row count, null count, total size per column — for basic estimates and auto-analyze triggers
+- **Per-SST Bernoulli key samples**: Core strategy for optimized ANALYZE — point reads at ANALYZE time produce MVCC-consistent stats
 - **Per-block min-max**: For numeric/temporal columns — enables predicate pushdown and block skipping
+- Per-SST Histogram/TopN/NDV/CMSketch are **optional/deferred** — Bernoulli samples + point reads produce higher-quality stats
+- All stored in companion `.stats` files alongside SSTs (not in SST format)
 - This mirrors how columnar storage already works (pack-level min-max + file-level metadata)
 
 ### S3 I/O Consideration
@@ -301,17 +315,12 @@ S3 reads use 1 MB segments (`IA_SEGMENT_SIZE_DEF`). To save an actual S3 API cal
 
 ### Implementation Priority
 
-**Phase 1: Index row data (highest value, lowest cost)**
-- Collect per-SST: Histogram, NDV, TopN, sampled keys for indexed columns
-- Collect per-block: min-max of index keys
-- Only requires key parsing, no row value decoding
-- Directly feeds optimizer without changes to TiDB
+**Both index and table data handled in same pass** — compaction iterates all KV pairs, detecting record vs index via key prefix (`check_record_key()` / `check_index_key()`):
 
-**Phase 2: Table row data (requires schema)**
-- Collect per-block: min-max for numeric/temporal columns
-- Collect per-SST: NDV, NULL counts, row counts per column
-- Requires schema availability (extend beyond columnar-only)
-- Enables predicate pushdown in storage layer
+- **Index keys**: Self-describing datums with type flags. Collect per-block min/max and Bernoulli samples. No value decoding needed.
+- **Table records (v1)**: Self-describing with column IDs and type flags. Collect per-block min/max per column, counters, and Bernoulli samples.
+- **Table records (v2)**: Column IDs available for counters and Bernoulli samples. Per-block min/max deferred until lightweight type mapping available.
+- **Both**: Bernoulli key samples stored as raw keys — zero decoding cost.
 
 ---
 
@@ -319,37 +328,37 @@ S3 reads use 1 MB segments (`IA_SEGMENT_SIZE_DEF`). To save an actual S3 API cal
 
 ### Prerequisites
 
-1. **Make SchemaFile available for all tables** (not just columnar-enabled ones)
-2. **Extend SST metadata protobuf** (`kvenginepb/changeset.proto`) with statistics fields
-3. **Add statistics storage** in SST footer or companion metadata file
+1. **Extend ChangeSet protobuf** (`kvenginepb/changeset.proto`) — add `stats_file_id` to `TableCreate`
+2. **Add companion stats file support** — new `FileType::Stats = 8`, DFS path generation, GC lifecycle
+3. ~~Make SchemaFile available for all tables~~ — **eliminated** (self-describing encodings suffice)
 
-### Phase 1: Index Statistics During Compaction
+### Phase 1: Companion Stats File Infrastructure + Bernoulli Samples
 
-- **What**: During index SST compaction, parse keys and collect Histogram + FMSketch (NDV) + TopN + sampled keys
-- **Where**: Hook into `compact_for_cf()` in `compaction.rs`
-- **Cost**: Low — index keys are already iterated; parsing adds ~5-10% overhead
-- **Benefit**: Reduce/eliminate ANALYZE for indexes; always-fresh statistics
+- **What**: Create `.stats` file type; during compaction/flush, collect Bernoulli key samples and basic counters (row count, null count, total size per column_id/index_id)
+- **Where**: Hook into `compact_for_cf()` in `compaction.rs`; new `stats_file.rs`
+- **Cost**: Very low — sampling at 1% adds negligible CPU; counters are cheap increments
+- **Benefit**: Enables optimized ANALYZE via stored samples + point reads (core strategy)
 
-### Phase 2: Per-Block Min-Max for Row SSTs
+### Phase 2: Per-Block Min-Max in Companion Stats Files
 
-- **What**: During SST construction (flush + compaction), decode column values and track min/max per block
-- **Where**: Extend `Builder` in `sstable/builder.rs` to collect per-block stats
-- **Cost**: Medium — requires row decoding (~15-30% compaction overhead with sampling)
+- **What**: During SST construction (flush + compaction), collect per-block min/max for numeric/temporal columns
+- **Where**: `BlockStatsCollector` runs alongside SST builder in compaction pipeline; writes to companion stats file. SST `Builder` code stays untouched.
+- **Cost**: Medium — requires value parsing (~15-20% compaction overhead). V1 table values and index keys are self-describing. V2 table values deferred until lightweight type mapping is available.
 - **Benefit**: Predicate pushdown at block level; skip blocks during range scans
 
-### Phase 3: Per-Column Bloom Filters (Selective)
+### Phase 3: Per-Column Bloom Filters (Selective, Optional)
 
 - **What**: Build bloom filters for high-value columns (equality predicates)
-- **Where**: Configurable per-column, stored in SST metadata
+- **Where**: Configurable per-column, stored in companion stats file
 - **Cost**: Higher memory (50-100 MB per shard for selected columns)
 - **Benefit**: Equality predicate pushdown for non-indexed columns
 
-### Phase 4: Full Table Row Statistics
+### Phase 4: Per-SST Aggregate Stats (Optional, Deferred)
 
-- **What**: Histogram, NDV, TopN for all table columns during compaction
-- **Where**: Statistics companion file per SST or per compaction output
-- **Cost**: Highest — requires full row decoding for all columns
-- **Benefit**: Comprehensive optimizer statistics without ANALYZE
+- **What**: Histogram, NDV, TopN, CMSketch for columns/indexes during compaction
+- **Where**: Additional sections in companion stats file
+- **Cost**: Higher — requires full row decoding, encoding transforms, cross-SST merging
+- **Benefit**: Quick approximate estimates for auto-analyze triggers; NOT required for ANALYZE correctness (Bernoulli samples handle that)
 
 ### Goal: Improve ANALYZE Data Gathering (Not Replace ANALYZE)
 
@@ -392,29 +401,38 @@ The goal is NOT to replace ANALYZE but to **improve** the data gathering that AN
 | Table column Histogram | `ColumnarRowTableReader` already decodes rows |
 | Table column FMSketch | With correct encoding transforms |
 
-**Gaps that require attention:**
+**Gaps — resolved by Bernoulli samples + point reads strategy:**
 
-| Gap | Severity | Resolution |
+| Gap | Original Severity | How Resolved |
 |---|---|---|
-| **CMSketch encoding mismatch** | Closeable | Apply same transforms as ANALYZE (`INT→VARINT`, `string→collation sort key`). Codec functions already exist in codebase. |
-| **Column groups (multi-column NDV)** | Closeable | Requires decoding full rows — `ColumnarRowTableReader` already does this. Combined FMSketch on column tuples is straightforward. |
-| **Weighted reservoir sampling** | Minor | Bernoulli sampling is simpler during compaction. Reservoir sampling across multiple SSTs/compaction runs is trickier but doable with merge. |
-| **Cross-SST merging** | Infrastructure needed | Per-SST stats need merging into table-level stats. Histograms, FMSketches, CMSketches are all mergeable (combine buckets, union hash sets, sum counters). |
-| **MVCC snapshot consistency** | Not a real gap | Post-compaction output only contains "current" versions (GC'd to `safe_ts`). Functionally equivalent to a snapshot read. |
+| **CMSketch encoding mismatch** | Closeable | Encoding transforms applied at ANALYZE time from point-read values — not at compaction time |
+| **Column groups (multi-column NDV)** | Closeable | Computed at ANALYZE time from full row samples — always available |
+| **Cross-SST merging** | Infrastructure needed | Eliminated — single-pass stats building over all samples, no merging needed |
+| **MVCC snapshot consistency** | Not a real gap | Point reads at ANALYZE `start_ts` are fully consistent |
+| **Schema evolution** | Was a concern | Point reads decode with current schema — always correct |
+| **Phantom rows** | Was a concern | Point reads traverse all levels — tombstones correctly applied |
 
 **Not a gap at all (initially thought to be):**
-- **Schema availability** — `ColumnarRowTableReader` proves row decoding during compaction works
+- **Schema availability** — self-describing encodings provide column IDs and type flags; full SchemaFile unnecessary
 - **Full row access** — compaction sees complete key+value pairs
-- **MVCC consistency** — post-GC compaction output is effectively a consistent view
+- **MVCC consistency** — post-GC compaction output is effectively a consistent view; Bernoulli samples + point reads at ANALYZE time provide full MVCC consistency
 
 ### Key Files to Modify
 
 | File | Change |
 |---|---|
-| `kvengine/src/table/sstable/builder.rs` | Add per-block statistics collection during SST construction |
-| `kvengine/src/compaction.rs` | Hook statistics collection into `compact_for_cf()` |
-| `kvengine/src/table/sstable/sstable.rs` | Read per-block stats and use for predicate filtering |
-| `kvengine/src/read.rs` | Check block-level stats before loading blocks |
-| `kvengine/src/table/schema_file.rs` | Make schema available for non-columnar tables |
-| `kvenginepb/src/changeset.proto` | Extend metadata with statistics fields |
-| `src/coprocessor/statistics/` | Reuse existing Histogram/CMSketch/FMSketch collectors |
+| `kvengine/src/table/stats_file.rs` | **NEW** — `StatsFile` struct: read/write companion stats files with block stats, samples, counters sections |
+| `kvengine/src/table/stats_file/block_stats.rs` | **NEW** — `BlockStatsCollector`: per-block min/max using `MinMaxIndex` from columnar |
+| `kvengine/src/dfs/mod.rs` | Add `Stats = 8` to `FileType` enum; DFS path generation for `.stats` files |
+| `kvengine/src/compaction.rs` | Hook stats collection into `compact_for_cf()`; upload companion stats file; set `stats_file_id` |
+| `kvengine/src/flush.rs` | Same hooks during flush with latest-version-only filtering |
+| `kvengine/src/shard.rs` | Load companion stats files when opening SSTs; cache stats metadata |
+| `kvengine/src/apply.rs` | On `TableDelete`, also mark companion stats file for GC |
+| `kvengine/src/read.rs` | Check block-level stats from companion file before loading blocks |
+| `kvengine/src/table/sstable/iterator.rs` | Add optional `FilterOperator` + block stats; skip blocks on `FilterOpResult::None` |
+| `kvenginepb/src/changeset.proto` | Add `uint64 stats_file_id = 8` to `TableCreate` |
+| `src/coprocessor/statistics/sampled_analyze.rs` | **NEW** — `SampledAnalyzeHandler`: collect samples, point-read, build stats |
+
+Note: `builder.rs`, `sstable.rs`, and `schema_file.rs` are **NOT modified** — SST format stays untouched, full schema is unnecessary.
+
+See [KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md](KVEngine-add-column-predicate-push-down-and-optimized-stats-gathering.md) for the full implementation plan.
