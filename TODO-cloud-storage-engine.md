@@ -76,22 +76,15 @@ Implemented in `table/stats_compute.rs`. `compute_stats_for_sst()` and
 iterate all entries, and collect stats as a post-processing step. Called from
 `flush.rs` for both Ln SSTs and L0 tables.
 
-#### D2. Retroactive stats for pre-upgrade SSTs
+#### ~~D2. Retroactive stats for pre-upgrade SSTs~~ ✓ Done
 
-**Files**: new background worker or cse-ctl command
-
-Using the same `compute_stats()` function from D1:
-
-1. Identify SSTs without companion stats files (missing `FileType::Stats` in DFS).
-2. Download the SST from DFS.
-3. Compute stats via the same post-processing path.
-4. Upload the stats file.
-
-This enables stats coverage across the entire cluster after upgrade, without waiting
-for all SSTs to be re-compacted. Can be implemented as:
-- A background worker in the engine (automatic, gradual rollout)
-- A `cse-ctl` command (manual, operator-driven)
-- Both (background worker with cse-ctl for on-demand)
+Implemented as on-demand computation in `merge_sst_stats()` (`read.rs`). When
+TiDB triggers `TypeSstMetadata` ANALYZE, any SST lacking a companion stats file
+has its stats computed on-the-fly from the in-memory `SsTable` via
+`compute_stats_for_table()` — no DFS download needed since SSTs are already
+loaded locally. Computed stats files are uploaded to DFS in a fire-and-forget
+background task so future shard loads pick them up automatically. The DFS
+reference is injected into `SnapAccessCore` via `Engine::get_snap_access()`.
 
 ---
 
