@@ -34,6 +34,26 @@
 - `FmSketch` with insert/ndv/merge/serialize/deserialize
 - `FmSketchCollector` collects per-column sketches from v2 row entries
 - Same algorithm and hash function (`murmurhash3_x64_128`) as coprocessor FmSketch
+- `FmSketch::into_tipb_proto()` converts kvengine FmSketch to `tipb::FmSketch`
+
+### Fast ANALYZE via TypeSstMetadata (B1–B3)
+- `AnalyzeType::TypeSstMetadata = 6` added to tipb proto
+- `MergedStats` struct and `SnapAccess::merge_sst_stats()` in `read.rs` — merges
+  FM sketches and row counters from all Ln SSTs in WRITE_CF
+- `handle_sst_metadata()` coprocessor handler in `analyze.rs` — returns
+  `AnalyzeColumnsResp` with `RowSampleCollector` containing per-column FM sketches
+  and total row count (no row scanning)
+- `TypeSstMetadata` dispatch in `endpoint.rs` (reuses `ReqTag::analyze_full_sampling`)
+- Datum encoding mismatch accepted: kvengine hashes raw v2 datum bytes, coprocessor
+  hashes `datum::encode_value()` bytes — NDV estimates are still correct since all
+  SSTs use consistent encoding
+
+### Current TypeSstMetadata limitations
+- **Ln-only**: L0 tables are not included (stats files not loaded for L0 in `prepare.rs`)
+- **No samples**: Response has empty `samples` — TiDB cannot build histograms or CmSketches
+- **No null_counts / total_size**: Zeroed out (not tracked in stats files)
+- **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
+  like `TypeFullSampling` does for string columns
 
 ---
 
@@ -88,108 +108,68 @@ cross-column range predicates could be improved with composite min/max tracking.
 
 ---
 
-### B. Fast ANALYZE from SST Metadata
+### B. Fast ANALYZE from SST Metadata — Enhancements
 
-#### B1. Add kvengine API to merge stats across SSTs for a key range
+#### B4. Return samples for histogram building
 
-**Files**: new `components/kvengine/src/table/merged_stats.rs` or extend `read.rs`
+**Files**: `src/coprocessor/statistics/analyze.rs`, `components/kvengine/src/read.rs`
 
-Add a method on `Shard` (or `Engine`) that, given a key range:
+The stats files contain Bernoulli samples (raw keys with commit_ts). The current
+`TypeSstMetadata` response has empty samples, so TiDB cannot build histograms.
 
-1. Finds all overlapping L0 + Ln SSTs that have companion stats files.
-2. For each SST:
-   - Merges per-column `FmSketch` using `FmSketch::merge()` → per-column NDV
-   - Sums `CounterCollector` table/index row counts
-   - Concatenates `SampleCollector` entries (or sub-sample if too many)
-3. Returns a `MergedStats` struct containing all aggregated data.
+To include samples, the handler needs to:
+1. Collect sample entries from `MergedStats` (extend `merge_sst_stats()` to merge
+   samples across SSTs, sub-sampling if the combined set is too large).
+2. Decode each sample key from TiDB table encoding (`"t" + table_id + "_r" + handle`)
+   to extract the handle / common handle.
+3. Read the row value and decode per-column v2 datum bytes.
+4. Re-encode each column value in the format TiDB expects for `RowSample.row` bytes
+   (TiDB datum encoding with type flag prefix).
+5. Return as `RowSample` entries in the `RowSampleCollector`.
 
-```rust
-pub struct MergedStats {
-    pub fm_sketches: HashMap<i64, FmSketch>,   // col_id → merged sketch
-    pub table_counters: HashMap<i64, u64>,      // table_id → total row count
-    pub index_counters: HashMap<(i64, i64), u64>,
-    pub samples: Vec<SampleEntry>,
-    pub sst_count: u32,                         // how many SSTs contributed
-}
-```
+**Challenge**: Stats file samples store raw keys only (no row values). The row values
+would need to be point-read from the SST, or the stats file format would need to be
+extended to store sampled row values alongside keys. Storing row values in stats files
+would increase their size but avoids point-reads at ANALYZE time.
 
-This is the bridge between per-SST stats and the coprocessor ANALYZE handler.
+**Alternative**: Extend `SampleCollector` in stats files to store encoded row values
+(not just keys). This requires a stats file format change (v3) and increases flush/
+compaction write amplification, but makes the ANALYZE path simple.
 
-#### B2. New coprocessor ANALYZE handler for cached stats
-
-**Files**: `src/coprocessor/statistics/analyze.rs`
-
-Add a handler for a new `AnalyzeType` (e.g. `TypeCachedStats` — requires tipb change)
-or a flag-triggered branch in the existing `local_handle_request()`:
-
-1. Instead of scanning rows via `RangesScanner` / `BatchTableScanExecutor`, call
-   the kvengine merged stats API from B1.
-2. Convert `MergedStats` to the standard ANALYZE response format:
-   - `FmSketch` → `tipb::FmSketch` (same algorithm, can use `into_proto()`)
-   - Counters → histogram total count
-   - Samples → `tipb::SampleCollector` entries
-3. Return as `AnalyzeColumnsResp`.
-
-**Key concern — datum encoding mismatch**: The kvengine `FmSketch` hashes raw v2 datum
-bytes, while the coprocessor `FmSketch` hashes `datum::encode_value()` bytes. These
-produce different hash values for the same logical value. Options:
-- **(a)** Accept the mismatch: kvengine sketches are self-consistent (all SSTs use
-  same encoding), so merged NDV is accurate. TiDB receives correct NDV estimates.
-  The sketches just can't be incrementally merged with scan-built sketches.
-- **(b)** Re-encode in kvengine: Have `FmSketchCollector::observe_entry()` convert v2
-  datum bytes to `datum::encode_value()` format before hashing. Adds CPU during
-  flush/compaction but makes sketches compatible with the scan path.
-
-Recommendation: Start with (a). TiDB only uses NDV as a number, not the raw sketch
-hashes, so encoding mismatch doesn't matter for the fast ANALYZE use case.
-
-#### B3. Convert kvengine FmSketch to tipb proto
+#### B5. Track null counts and total sizes in stats files
 
 **Files**: `components/kvengine/src/table/stats_file.rs`
 
-Add conversion method:
-```rust
-impl FmSketch {
-    pub fn into_tipb_proto(self) -> tipb::FmSketch {
-        let mut proto = tipb::FmSketch::default();
-        proto.set_mask(self.mask);
-        proto.set_hashset(self.hash_set.into_iter().collect());
-        proto
-    }
-}
-```
+Currently `FmSketchCollector::observe_entry()` only inserts column values into FM
+sketches. Extend it to also track:
+- Per-column null count (check for absent columns in v2 row encoding)
+- Per-column total byte size (sum of value lengths)
 
-This requires adding `tipb` as a dependency to kvengine (or doing the conversion in
-the coprocessor layer).
+These can be stored alongside the FM sketches section or in the counters section.
+The `TypeSstMetadata` handler would then return accurate `null_counts` and
+`total_size` instead of zeroes.
 
-#### B4. Build histogram from samples
+#### B6. L0 stats inclusion in merge_sst_stats()
 
-**Files**: `src/coprocessor/statistics/analyze.rs` or new helper
+**Files**: `components/kvengine/src/read.rs`, `prepare.rs`
 
-The stats files contain Bernoulli samples. To produce a full `AnalyzeColumnsResp`,
-these samples need to be converted into histograms:
+Currently `merge_sst_stats()` only iterates Ln levels. L0 tables also have stats
+files (created during flush) but they aren't loaded via `set_stats_file()` in the
+prepare/apply path. Adding L0 support would improve accuracy for recently-flushed
+data.
 
-1. Collect samples from all SSTs in the range.
-2. Sort by column value.
-3. Build equal-depth histogram buckets.
-4. Return as `tipb::Histogram`.
+#### B7. Collation-aware FM sketch hashing
 
-The existing `Histogram::new()` in `src/coprocessor/statistics/histogram.rs` can be
-reused, feeding it the merged samples instead of scanned rows.
+**Files**: `components/kvengine/src/table/stats_file.rs`
 
-#### B5. Build CmSketch (Count-Min Sketch) from samples
+The coprocessor `TypeFullSampling` hashes collation sort keys for string columns,
+while kvengine hashes raw v2 datum bytes. This means FM sketch hashes differ between
+the two paths. While NDV estimates are correct within the kvengine path (all SSTs
+use consistent encoding), making them collation-aware would allow future merging
+with scan-built sketches.
 
-**Files**: `src/coprocessor/statistics/analyze.rs`
-
-CmSketch is used for point-query frequency estimation (top-N values). Two options:
-
-- **From samples**: Build CmSketch from the 1% Bernoulli samples, scaling counts by
-  the sample denominator. Less accurate but avoids scanning.
-- **Pre-compute in stats file**: Add a CmSketch section to stats files (future format
-  version bump). More accurate but increases stats file size.
-
-Recommendation: Start with building from samples. Add pre-computed CmSketch later if
-accuracy is insufficient.
+This would require `FmSketchCollector` to know column types and collations at
+flush/compaction time, which means passing schema info through the builder.
 
 ---
 
