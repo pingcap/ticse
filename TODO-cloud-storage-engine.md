@@ -98,14 +98,24 @@ filtering when stats are available and falls back to a plain iterator otherwise.
 
 #### A2. Extend type support for predicate pushdown
 
-**Files**: `table/stats_file.rs` (RowBlockFilter + helpers)
+**Files**: `table/stats_file.rs` (`RowBlockFilter`, `cmp_v2_with_literal`, `is_row_filter_support_type`)
 
-Currently only integer and temporal types are supported. Extending to:
+Currently supported types in `cmp_v2_with_literal()`:
+- **Signed integers**: `Tiny`, `Short`, `Long`, `LongLong`, `Int24`
+- **Unsigned integers**: same types with `UNSIGNED` flag
+- **Temporal (signed)**: `Year`, `Duration`
+- **Temporal (unsigned)**: `Timestamp`, `DateTime`, `Date`, `NewDate`
 
-- **Bytes/String types**: Use raw byte comparison for VarChar, Blob, etc.
-  Min/max bytes are already collected — the comparison logic just needs to be added.
-- **Decimal types**: Decode v2 decimal bytes and compare.
+Unsupported types (returns `Unknown`, no block skipping):
 - **Float/Double**: Decode v2 IEEE 754 bytes and compare (watch NaN handling).
+  Common in numeric queries — high value.
+- **Bytes/String**: `VarChar`, `VarString`, `String`, `Blob`, `TinyBlob`,
+  `MediumBlob`, `LongBlob`. Use raw byte comparison — min/max bytes are already
+  collected, the comparison logic just needs to be added. Very common in WHERE
+  clauses — high value.
+- **Decimal**: `NewDecimal`. Decode v2 decimal bytes and compare. Common in
+  financial data.
+- **Other**: `Enum`, `Set`, `Bit`, `JSON` — lower priority.
 
 This would significantly increase the fraction of queries that benefit from block skipping.
 
