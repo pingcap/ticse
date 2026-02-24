@@ -20,7 +20,8 @@ use crate::{
         CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE, CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY,
         CPU_THROTTLE_KEYSPACE_DEBT_US, CPU_THROTTLE_KEYSPACE_INFLIGHT_US,
         CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS,
-        CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
+        keyspace_label, remove_keyspace_label, CPU_TOKEN_RUNTIME_ALLOCATIONS,
+        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
     },
 };
 
@@ -76,13 +77,14 @@ fn reserve_burst_budget(
 }
 
 fn update_keyspace_inflight_metrics(keyspace_id: u32, inflight_us: u64, capacity_us: u64) {
-    let keyspace_id_str = keyspace_id.to_string();
+    let keyspace_label = keyspace_label(keyspace_id);
+    let keyspace_label = keyspace_label.as_ref();
     CPU_THROTTLE_KEYSPACE_INFLIGHT_US
-        .with_label_values(&[&keyspace_id_str])
+        .with_label_values(&[keyspace_label])
         .set(clamp_gauge_value(inflight_us));
     let debt = inflight_us.saturating_sub(capacity_us);
     CPU_THROTTLE_KEYSPACE_DEBT_US
-        .with_label_values(&[&keyspace_id_str])
+        .with_label_values(&[keyspace_label])
         .set(clamp_gauge_value(debt));
 }
 
@@ -1000,8 +1002,9 @@ impl CpuTokenHandle {
     fn update_available_metrics(&self) {
         CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
         if let Some(ref bucket) = self.keyspace_bucket {
+            let keyspace_label = keyspace_label(self.keyspace_id);
             CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-                .with_label_values(&[&self.keyspace_id.to_string()])
+                .with_label_values(&[keyspace_label.as_ref()])
                 .set(clamp_gauge_value(bucket.available()));
         }
     }
@@ -1038,7 +1041,8 @@ impl CpuTokenHandle {
     /// failure/timeout
     pub async fn allocate_more_with_wait(&self, additional_us: u64) -> Result<u64, ThrottleError> {
         let start = Instant::now();
-        let keyspace_id = self.keyspace_id.to_string();
+        let keyspace_label = keyspace_label(self.keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
 
         // Refill immediately first to maximize available tokens
         // This ensures we account for time elapsed since last refill before starting
@@ -1053,7 +1057,7 @@ impl CpuTokenHandle {
         let now = Instant::now();
         if now >= self.request_deadline {
             CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                .with_label_values(&[&keyspace_id, "timeout"])
+                .with_label_values(&[keyspace_label, "timeout"])
                 .observe(start.elapsed().as_secs_f64());
             CPU_TOKEN_RUNTIME_ALLOCATIONS
                 .with_label_values(&["timeout"])
@@ -1070,7 +1074,7 @@ impl CpuTokenHandle {
         // 1. Try immediate allocation after refilling
         if self.allocate_more(additional_us) {
             CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                .with_label_values(&[&keyspace_id, "success"])
+                .with_label_values(&[keyspace_label, "success"])
                 .observe(start.elapsed().as_secs_f64());
             CPU_TOKEN_RUNTIME_ALLOCATIONS
                 .with_label_values(&["success"])
@@ -1086,7 +1090,7 @@ impl CpuTokenHandle {
             let elapsed = wait_start.elapsed();
             if elapsed >= remaining {
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[&keyspace_id, "timeout"])
+                    .with_label_values(&[keyspace_label, "timeout"])
                     .observe(start.elapsed().as_secs_f64());
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["timeout"])
@@ -1107,7 +1111,7 @@ impl CpuTokenHandle {
             // Retry allocation
             if self.allocate_more(additional_us) {
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[&keyspace_id, "success"])
+                    .with_label_values(&[keyspace_label, "success"])
                     .observe(start.elapsed().as_secs_f64());
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["success"])
@@ -1118,7 +1122,7 @@ impl CpuTokenHandle {
             // Check deadline again
             if wait_start.elapsed() >= remaining {
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[&keyspace_id, "timeout"])
+                    .with_label_values(&[keyspace_label, "timeout"])
                     .observe(start.elapsed().as_secs_f64());
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["timeout"])
@@ -1421,16 +1425,17 @@ impl CpuThrottleManager {
         CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(global_bucket.current_refill_rate()));
 
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
-            let keyspace_id_str = keyspace_id.to_string();
+            let keyspace_label = keyspace_label(*keyspace_id);
+            let keyspace_label = keyspace_label.as_ref();
             CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY
-                .with_label_values(&[&keyspace_id_str])
+                .with_label_values(&[keyspace_label])
                 .set(clamp_gauge_value(*quota_us));
             if let Some(bucket) = keyspace_buckets.get(keyspace_id) {
                 CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-                    .with_label_values(&[&keyspace_id_str])
+                    .with_label_values(&[keyspace_label])
                     .set(clamp_gauge_value(bucket.available()));
                 CPU_THROTTLE_KEYSPACE_REFILL_RATE
-                    .with_label_values(&[&keyspace_id_str])
+                    .with_label_values(&[keyspace_label])
                     .set(clamp_gauge_value(bucket.current_refill_rate()));
             }
         }
@@ -1564,6 +1569,9 @@ impl CpuThrottleManager {
         if let Some(bucket) = self.keyspace_buckets.get(&keyspace_id) {
             bucket.refill();
         }
+
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
 
         let keyspace_burst_allowed = self.is_keyspace_burst_allowed(keyspace_id);
         let debug_enabled = self.debug_enabled.load(Ordering::Acquire);
@@ -1781,7 +1789,7 @@ impl CpuThrottleManager {
                                     .with_label_values(&["fair_share_exceeded"])
                                     .inc();
                                 CPU_THROTTLE_FAIR_ALLOCATIONS
-                                    .with_label_values(&[&keyspace_id.to_string()])
+                                    .with_label_values(&[keyspace_label])
                                     .inc();
 
                                 let should_log = if debug_enabled {
@@ -1832,10 +1840,10 @@ impl CpuThrottleManager {
                     .with_label_values(&["success"])
                     .inc();
                 CPU_THROTTLE_BURST_COUNT
-                    .with_label_values(&[&keyspace_id.to_string()])
+                    .with_label_values(&[keyspace_label])
                     .inc();
                 CPU_THROTTLE_BURST_TOKENS_USED
-                    .with_label_values(&[&keyspace_id.to_string()])
+                    .with_label_values(&[keyspace_label])
                     .inc_by(estimated_cpu_us);
 
                 let should_log = if debug_enabled {
@@ -2134,6 +2142,8 @@ impl CpuThrottleManager {
         for entry in self.keyspace_buckets.iter() {
             let keyspace_id = *entry.key();
             let bucket = entry.value();
+            let keyspace_label = keyspace_label(keyspace_id);
+            let keyspace_label = keyspace_label.as_ref();
 
             if let Some(&keyspace_ratio) = monitor.keyspace_usage_ratios.get(&keyspace_id) {
                 let quota_millicores = self
@@ -2166,7 +2176,7 @@ impl CpuThrottleManager {
                             (bucket.base_refill_rate() as f64 * (1.0 - reduction * 0.5)) as u64;
                         bucket.set_refill_rate(new_rate);
                         CPU_THROTTLE_KEYSPACE_REFILL_RATE
-                            .with_label_values(&[&keyspace_id.to_string()])
+                            .with_label_values(&[keyspace_label])
                             .set(clamp_gauge_value(new_rate));
                         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                             .with_label_values(&["keyspace", "decrease"])
@@ -2175,7 +2185,7 @@ impl CpuThrottleManager {
                         // Restore base rate when below low watermark.
                         bucket.restore_base_rate();
                         CPU_THROTTLE_KEYSPACE_REFILL_RATE
-                            .with_label_values(&[&keyspace_id.to_string()])
+                            .with_label_values(&[keyspace_label])
                             .set(clamp_gauge_value(bucket.base_refill_rate()));
                         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS
                             .with_label_values(&["keyspace", "increase"])
@@ -2273,8 +2283,9 @@ impl CpuThrottleManager {
         CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
         for entry in self.keyspace_buckets.iter() {
             entry.value().refill();
+            let keyspace_label = keyspace_label(*entry.key());
             CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-                .with_label_values(&[&entry.key().to_string()])
+                .with_label_values(&[keyspace_label.as_ref()])
                 .set(clamp_gauge_value(entry.value().available()));
         }
     }
@@ -2354,15 +2365,16 @@ impl CpuThrottleManager {
             }
         }
 
-        let keyspace_id_str = keyspace_id.to_string();
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY
-            .with_label_values(&[&keyspace_id_str])
+            .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(quota_us));
         CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE
-            .with_label_values(&[&keyspace_id_str])
+            .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.available()));
         CPU_THROTTLE_KEYSPACE_REFILL_RATE
-            .with_label_values(&[&keyspace_id_str])
+            .with_label_values(&[keyspace_label])
             .set(clamp_gauge_value(bucket.current_refill_rate()));
         update_keyspace_inflight_metrics(keyspace_id, inflight_us, quota_us);
     }
@@ -2397,12 +2409,14 @@ impl CpuThrottleManager {
         self.burst_usage_tracker.remove_keyspace(keyspace_id);
         self.keyspace_inflight_allocated_us.remove(&keyspace_id);
 
-        let keyspace_id_str = keyspace_id.to_string();
-        let _ = CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE.remove_label_values(&[&keyspace_id_str]);
-        let _ = CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY.remove_label_values(&[&keyspace_id_str]);
-        let _ = CPU_THROTTLE_KEYSPACE_REFILL_RATE.remove_label_values(&[&keyspace_id_str]);
-        let _ = CPU_THROTTLE_KEYSPACE_INFLIGHT_US.remove_label_values(&[&keyspace_id_str]);
-        let _ = CPU_THROTTLE_KEYSPACE_DEBT_US.remove_label_values(&[&keyspace_id_str]);
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        let _ = CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE.remove_label_values(&[keyspace_label]);
+        let _ = CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY.remove_label_values(&[keyspace_label]);
+        let _ = CPU_THROTTLE_KEYSPACE_REFILL_RATE.remove_label_values(&[keyspace_label]);
+        let _ = CPU_THROTTLE_KEYSPACE_INFLIGHT_US.remove_label_values(&[keyspace_label]);
+        let _ = CPU_THROTTLE_KEYSPACE_DEBT_US.remove_label_values(&[keyspace_label]);
+        remove_keyspace_label(keyspace_id);
     }
 
     /// Get the capacity cap for estimated CPU

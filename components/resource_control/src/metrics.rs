@@ -1,9 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
+use dashmap::DashMap;
 use lazy_static::*;
 use prometheus::*;
 
 lazy_static! {
+    static ref KEYSPACE_LABEL_CACHE: DashMap<u32, Arc<str>> = DashMap::new();
+
     pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntCounterVec = register_int_counter_vec!(
         "tikv_active_keyspace_read_bytes",
         "Total bytes read by active keyspace",
@@ -198,4 +203,19 @@ lazy_static! {
         &["keyspace_id"]
     )
     .unwrap();
+}
+
+pub(crate) fn keyspace_label(keyspace_id: u32) -> Arc<str> {
+    if let Some(entry) = KEYSPACE_LABEL_CACHE.get(&keyspace_id) {
+        return Arc::clone(entry.value());
+    }
+    let label: Arc<str> = Arc::from(keyspace_id.to_string());
+    let entry = KEYSPACE_LABEL_CACHE
+        .entry(keyspace_id)
+        .or_insert_with(|| Arc::clone(&label));
+    Arc::clone(entry.value())
+}
+
+pub(crate) fn remove_keyspace_label(keyspace_id: u32) {
+    KEYSPACE_LABEL_CACHE.remove(&keyspace_id);
 }

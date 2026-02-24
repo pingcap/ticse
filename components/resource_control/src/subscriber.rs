@@ -8,7 +8,7 @@ use std::{
 use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
-    metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
+    metrics::{keyspace_label, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
     usage::{KeyspaceInstantUsages, Usages},
     Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
     ACTIVE_KEYSPACE_READ_BYTES,
@@ -226,8 +226,9 @@ impl ReadSubscriberData {
                         keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
 
                         // Update CPU usage gauge metric for this keyspace
+                        let keyspace_label = keyspace_label(*keyspace_id);
                         CPU_USAGE_MONITOR_KEYSPACE
-                            .with_label_values(&[&keyspace_id.to_string()])
+                            .with_label_values(&[keyspace_label.as_ref()])
                             .set(keyspace_cpu_ratio);
                     }
 
@@ -263,8 +264,9 @@ impl ReadSubscriberData {
                 let mut active_bytes = 0u64;
                 let mut active_pos = 0usize;
                 for (keyspace_id, bytes, _) in keyspace_usages.iter() {
+                    let keyspace_label = keyspace_label(*keyspace_id);
                     ACTIVE_KEYSPACE_READ_BYTES
-                        .with_label_values(&[&keyspace_id.to_string()])
+                        .with_label_values(&[keyspace_label.as_ref()])
                         .inc_by(*bytes);
                     active_bytes += *bytes;
                     active_pos += 1;

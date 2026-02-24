@@ -13,8 +13,8 @@ use dashmap::DashMap;
 use tikv_util::{error, info};
 
 use crate::{
-    AtomicDuration, AtomicTime, Config, CpuThrottleManager, ServiceLimitFetcher, ThrottleError,
-    TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
+    metrics::keyspace_label, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
+    ServiceLimitFetcher, ThrottleError, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
@@ -102,8 +102,8 @@ impl ReadLimiter {
     pub(crate) fn clear_all_limiter(&self) {
         self.keyspace_limiters.iter().for_each(|keyspace_limiter_ref|{
             let keyspace_id = *keyspace_limiter_ref.key();
-            let keyspace_label = keyspace_id.to_string();
-            let keyspace_str = keyspace_label.as_str();
+            let keyspace_label = keyspace_label(keyspace_id);
+            let keyspace_str = keyspace_label.as_ref();
             let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
                 |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
             );
@@ -235,8 +235,8 @@ impl ReadLimiter {
 
     fn remove_limiter(&self, keyspace_id: u32) {
         self.keyspace_limiters.remove(&keyspace_id);
-        let keyspace_label = keyspace_id.to_string();
-        let keyspace_str = keyspace_label.as_str();
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_str = keyspace_label.as_ref();
         let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
             |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
         );

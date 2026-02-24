@@ -21,8 +21,9 @@ use crate::{
     cpu_config::CpuThrottleConfig,
     cpu_throttle::CpuThrottleManager,
     metrics::{
-        SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
-        SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
+        keyspace_label, remove_keyspace_label, SERVICE_LIMIT_FETCH_DURATION,
+        SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US, SERVICE_LIMIT_KEYSPACE_VALUE,
+        SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
     },
 };
 
@@ -265,8 +266,9 @@ impl ServiceLimitFetcher {
                     self.not_found_states.remove(&keyspace_id);
                     let limit = resp.service_limit.max(0.0);
                     service_limits.insert(keyspace_id, limit);
+                    let keyspace_label = keyspace_label(keyspace_id);
                     SERVICE_LIMIT_KEYSPACE_VALUE
-                        .with_label_values(&[&keyspace_id.to_string()])
+                        .with_label_values(&[keyspace_label.as_ref()])
                         .set(limit);
                     let log_interval = Duration::from_secs(60);
                     let should_log = match self.last_log_at.get(&keyspace_id) {
@@ -408,9 +410,11 @@ impl ServiceLimitFetcher {
         self.not_found_states.remove(&keyspace_id);
         self.cpu_throttle_manager.remove_keyspace(keyspace_id);
 
-        let keyspace_id_str = keyspace_id.to_string();
-        let _ = SERVICE_LIMIT_KEYSPACE_VALUE.remove_label_values(&[&keyspace_id_str]);
-        let _ = SERVICE_LIMIT_KEYSPACE_QUOTA_US.remove_label_values(&[&keyspace_id_str]);
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        let _ = SERVICE_LIMIT_KEYSPACE_VALUE.remove_label_values(&[keyspace_label]);
+        let _ = SERVICE_LIMIT_KEYSPACE_QUOTA_US.remove_label_values(&[keyspace_label]);
+        remove_keyspace_label(keyspace_id);
     }
 
     fn apply_quotas(&self, service_limits: std::collections::HashMap<u32, f64>) {
@@ -430,8 +434,9 @@ impl ServiceLimitFetcher {
             {
                 self.cpu_throttle_manager.remove_keyspace(keyspace_id);
                 self.last_quota_us.remove(&keyspace_id);
+                let keyspace_label = keyspace_label(keyspace_id);
                 SERVICE_LIMIT_KEYSPACE_QUOTA_US
-                    .with_label_values(&[&keyspace_id.to_string()])
+                    .with_label_values(&[keyspace_label.as_ref()])
                     .set(0);
             }
         }
@@ -461,7 +466,7 @@ impl ServiceLimitFetcher {
                     .unwrap_or(quota_us)
             };
             SERVICE_LIMIT_KEYSPACE_QUOTA_US
-                .with_label_values(&[&keyspace_id.to_string()])
+                .with_label_values(&[keyspace_label(keyspace_id).as_ref()])
                 .set(clamp_gauge_value(applied_quota));
 
             let should_log = match self.apply_quota_log_at.get(&keyspace_id) {
