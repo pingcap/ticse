@@ -14,13 +14,13 @@ use tikv_util::info;
 use crate::{
     cpu_config::CpuThrottleConfig,
     metrics::{
-        CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
-        CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
-        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_REFILL_RATE,
-        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE, CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY,
-        CPU_THROTTLE_KEYSPACE_DEBT_US, CPU_THROTTLE_KEYSPACE_INFLIGHT_US,
-        CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS,
-        keyspace_label, remove_keyspace_label, CPU_TOKEN_RUNTIME_ALLOCATIONS,
+        keyspace_label, remove_keyspace_label, CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT,
+        CPU_THROTTLE_BURST_TOKENS_USED, CPU_THROTTLE_FAIR_ALLOCATIONS,
+        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE, CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY,
+        CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
+        CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
+        CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
+        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_TOKEN_RUNTIME_ALLOCATIONS,
         CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
     },
 };
@@ -1296,7 +1296,8 @@ pub struct CpuThrottleManager {
     last_fair_share_exceeded_log: Arc<RwLock<Instant>>,
     /// Last time "CPU token periodic allocation succeeded" log was printed
     last_periodic_allocation_log: Arc<RwLock<Instant>>,
-    /// Last time "Switched to dynamic burst mode during execution" log was printed
+    /// Last time "Switched to dynamic burst mode during execution" log was
+    /// printed
     last_dynamic_burst_log: Arc<RwLock<Instant>>,
     /// Last time global refill rate adjustment log was printed
     last_global_refill_rate_log: Arc<RwLock<Instant>>,
@@ -3028,8 +3029,7 @@ mod tests {
     /// succeed (total reserved 800 µs ≪ cap 9 999 µs).
     #[test]
     fn test_burst_global_concurrent_window_transition() {
-        use std::sync::Barrier;
-        use std::sync::atomic::AtomicU64;
+        use std::sync::{atomic::AtomicU64, Barrier};
 
         let interval_ms: u64 = 10;
         let tracker = Arc::new(BurstUsageTracker::new(interval_ms));
@@ -3146,17 +3146,11 @@ mod tests {
             burst_cap_us(manager.global_bucket.capacity(), 0.5)
         );
         assert_eq!(
-            manager
-                .keyspace_burst_enabled
-                .get(&1)
-                .map(|v| *v.value()),
+            manager.keyspace_burst_enabled.get(&1).map(|v| *v.value()),
             Some(true)
         );
         assert_eq!(
-            manager
-                .keyspace_burst_enabled
-                .get(&2)
-                .map(|v| *v.value()),
+            manager.keyspace_burst_enabled.get(&2).map(|v| *v.value()),
             Some(false)
         );
 
@@ -3178,10 +3172,7 @@ mod tests {
         );
         assert!(manager.keyspace_burst_enabled.get(&1).is_none());
         assert_eq!(
-            manager
-                .keyspace_burst_enabled
-                .get(&2)
-                .map(|v| *v.value()),
+            manager.keyspace_burst_enabled.get(&2).map(|v| *v.value()),
             Some(true)
         );
     }
@@ -3203,16 +3194,10 @@ mod tests {
         assert!(manager.keyspace_buckets.get(&1).is_none());
         assert!(!manager.config_keyspaces.contains(&1));
 
-        assert_eq!(
-            manager.keyspace_buckets.get(&2).unwrap().capacity(),
-            30_000
-        );
+        assert_eq!(manager.keyspace_buckets.get(&2).unwrap().capacity(), 30_000);
         assert!(manager.config_keyspaces.contains(&2));
 
-        assert_eq!(
-            manager.keyspace_buckets.get(&3).unwrap().capacity(),
-            15_000
-        );
+        assert_eq!(manager.keyspace_buckets.get(&3).unwrap().capacity(), 15_000);
         assert!(manager.config_keyspaces.contains(&3));
 
         let refill_interval_ms = manager.refill_interval_ms();
