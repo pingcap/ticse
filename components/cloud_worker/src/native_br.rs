@@ -777,6 +777,7 @@ impl BrContext {
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
         max_throughput: ReadableSize,
+        restore_id: u64,
     ) -> Result<RestoredKeyspace> {
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
@@ -821,6 +822,7 @@ impl BrContext {
                         &cfg,
                         self.pd_client.clone(),
                         self.runtime.handle().clone(),
+                        restore_id,
                     )
                     .expect("create per-request rate limiter failed"),
                 ))
@@ -830,6 +832,7 @@ impl BrContext {
                         rate_cfg,
                         self.pd_client.clone(),
                         self.runtime.handle().clone(),
+                        restore_id,
                     )
                     .expect("create per-request rate limiter failed"),
                 ))
@@ -886,6 +889,7 @@ impl BrContext {
             restore_type,
             progress_reporter.clone(),
             max_throughput,
+            restore_id,
         ) {
             Ok(ret) => {
                 NATIVE_BR_COUNTER_VEC
@@ -1826,7 +1830,7 @@ pub mod v1x {
                 let mig_env =
                     MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup)
                         .await?
-                        .with_rate_limit(req.max_throughput, "copy");
+                        .with_rate_limit(req.max_throughput, "copy", req.id);
                 let mut copy_run =
                     CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
@@ -1852,7 +1856,7 @@ pub mod v1x {
 
                 let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup)
                     .await?
-                    .with_rate_limit(req.max_throughput, "unpack");
+                    .with_rate_limit(req.max_throughput, "unpack", req.id);
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -1882,6 +1886,7 @@ pub mod v1x {
                                 &cfg,
                                 pd_cli.clone(),
                                 br_cx.runtime.handle().clone(),
+                                req.id,
                             )
                             .expect("create per-request rate limiter failed"),
                         ))
@@ -1891,6 +1896,7 @@ pub mod v1x {
                                 rate_cfg,
                                 pd_cli.clone(),
                                 br_cx.runtime.handle().clone(),
+                                req.id,
                             )
                             .expect("create per-request rate limiter failed"),
                         ))

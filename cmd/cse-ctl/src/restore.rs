@@ -340,7 +340,7 @@ fn create_limiter(
             ..Default::default()
         };
         let limiter =
-            ThroughputLimiter::new(&rate_limit_cfg, pd_client.clone(), runtime.handle().clone())?;
+            ThroughputLimiter::new(&rate_limit_cfg, pd_client.clone(), runtime.handle().clone(), 0)?;
         Some(Arc::new(limiter))
     } else {
         None

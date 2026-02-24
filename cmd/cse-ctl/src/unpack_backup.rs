@@ -74,7 +74,7 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
 
         let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path)
             .await?
-            .with_rate_limit(args.max_throughput, "unpack");
+            .with_rate_limit(args.max_throughput, "unpack", 0);
         let mut unpack_run = UnpackRun::new(
             migrate_env,
             pd_client,
