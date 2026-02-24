@@ -531,7 +531,7 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 )?;
-                if fm.has_stats && fm.level > 0 {
+                if fm.has_stats {
                     self.try_load_stats_file(id, cs);
                 }
                 continue;
@@ -689,7 +689,7 @@ impl EngineCore {
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         )?;
-        if fm.has_stats && fm.level > 0 {
+        if fm.has_stats {
             self.try_load_stats_file(file_id, cs);
         }
         // _memory_guard will be dropped here, releasing the memory after file
@@ -702,7 +702,9 @@ impl EngineCore {
         match std::fs::read(&path) {
             Ok(data) => match StatsFile::open(&data) {
                 Ok(sf) => {
-                    cs.set_stats_file(id, Arc::new(sf));
+                    let sf = Arc::new(sf);
+                    cs.set_stats_file(id, sf.clone());
+                    cs.set_l0_stats_file(id, sf);
                 }
                 Err(e) => {
                     warn!("failed to parse stats file for {}: {}", id, e);

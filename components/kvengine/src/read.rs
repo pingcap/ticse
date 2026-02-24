@@ -66,6 +66,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
+        stats_file::StatsFile,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
@@ -352,38 +353,55 @@ pub struct MergedStats {
 }
 
 impl SnapAccess {
-    /// Merge companion stats files from all Ln SSTs in WRITE_CF.
+    /// Merge companion stats files from all L0 and Ln SSTs in WRITE_CF.
     pub fn merge_sst_stats(&self) -> MergedStats {
         let mut merged = MergedStats::default();
+
+        // Merge L0 stats.
+        for l0 in &self.data.l0_tbls {
+            if let Some(sst) = l0.get_cf(WRITE_CF) {
+                merged.sst_count += 1;
+                if let Some(sf) = sst.stats_file() {
+                    Self::merge_one_stats_file(&mut merged, sf);
+                }
+            }
+        }
+
+        // Merge Ln stats.
         let write_cf = self.data.get_cf(WRITE_CF);
         for level_handler in &write_cf.levels {
             for sst in level_handler.tables.iter() {
                 merged.sst_count += 1;
                 if let Some(sf) = sst.stats_file() {
-                    merged.ssts_with_stats += 1;
-                    for (col_id, sketch) in sf.fm_sketches() {
-                        merged
-                            .fm_sketches
-                            .entry(*col_id)
-                            .and_modify(|existing| existing.merge(sketch))
-                            .or_insert_with(|| sketch.clone());
-                    }
-                    for (table_id, counter) in &sf.counters().table_counters {
-                        *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
-                    }
-                    for (&col_id, cs) in sf.column_stats() {
-                        let entry = merged.column_stats.entry(col_id).or_default();
-                        entry.null_count += cs.null_count;
-                        entry.total_size += cs.total_size;
-                    }
-                    merged.samples.extend_from_slice(sf.samples());
-                    if merged.sample_denominator == 0 {
-                        merged.sample_denominator = sf.sample_denominator();
-                    }
+                    Self::merge_one_stats_file(&mut merged, sf);
                 }
             }
         }
+
         merged
+    }
+
+    fn merge_one_stats_file(merged: &mut MergedStats, sf: &StatsFile) {
+        merged.ssts_with_stats += 1;
+        for (col_id, sketch) in sf.fm_sketches() {
+            merged
+                .fm_sketches
+                .entry(*col_id)
+                .and_modify(|existing| existing.merge(sketch))
+                .or_insert_with(|| sketch.clone());
+        }
+        for (table_id, counter) in &sf.counters().table_counters {
+            *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
+        }
+        for (&col_id, cs) in sf.column_stats() {
+            let entry = merged.column_stats.entry(col_id).or_default();
+            entry.null_count += cs.null_count;
+            entry.total_size += cs.total_size;
+        }
+        merged.samples.extend_from_slice(sf.samples());
+        if merged.sample_denominator == 0 {
+            merged.sample_denominator = sf.sample_denominator();
+        }
     }
 }
 
