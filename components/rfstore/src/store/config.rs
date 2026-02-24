@@ -631,13 +631,15 @@ impl Default for Config {
             cmek_test_keys: vec![
                 CmekTestKey {
                     vendor: "aws".to_owned(),
-                    cmek_id: "b5562756-0e1a-4515-b5fb-5daa89af8914".to_owned(),
+                    cmek_id: "arn:aws:kms:us-west-2:178851224597:key/b5562756-0e1a-4515-b5fb-5daa89af8914"
+                        .to_owned(),
                     region: Some("us-west-2".to_owned()),
                     endpoint: None,
                 },
                 CmekTestKey {
                     vendor: "aws".to_owned(),
-                    cmek_id: "ee305274-0cbb-47fa-a5af-7b214199926c".to_owned(),
+                    cmek_id: "arn:aws:kms:us-west-2:178851224597:key/ee305274-0cbb-47fa-a5af-7b214199926c"
+                        .to_owned(),
                     region: Some("us-west-2".to_owned()),
                     endpoint: None,
                 },
