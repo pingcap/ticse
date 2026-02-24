@@ -3005,6 +3005,15 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.needs_update_last_leader_committed_idx() || self.fsm.peer.is_leader() {
             return;
         }
+        let retry_interval = self.ctx.cfg.raft_base_tick_interval.0
+            * self.ctx.cfg.raft_election_timeout_ticks as u32;
+        if !self
+            .fsm
+            .peer
+            .can_fetch_last_leader_committed_idx(retry_interval)
+        {
+            return;
+        }
         // Construct a MsgReadIndex message and send it to the leader to
         // fetch the latest committed index of this raft group.
         let leader_id = self.fsm.peer.leader_id();
@@ -3018,6 +3027,7 @@ impl<'a> PeerMsgHandler<'a> {
             locked: None,
         };
         self.fsm.peer.raft_group.read_index(rctx.to_bytes());
+        self.fsm.peer.mark_fetch_last_leader_committed_idx();
         debug!(
             "try to fetch committed index from leader";
             "region_id" => self.region_id(),
@@ -3040,13 +3050,11 @@ impl<'a> PeerMsgHandler<'a> {
         // No need to check the applying state if the peer is leader.
         if self.fsm.peer.is_leader() {
             self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
             // Clear it from recoding list and update the counter, to avoid
             // missing it when the peer is changed to leader.
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            meta.busy_apply_peers.remove(&peer_id);
-            if let Some(count) = meta.completed_apply_peers_count.as_mut() {
-                *count += 1;
-            }
+            meta.mark_peer_apply_completed(peer_id);
             return;
         }
 
@@ -3055,12 +3063,10 @@ impl<'a> PeerMsgHandler<'a> {
         // If the peer is newly added or created, no need to check the apply status.
         if last_idx <= RAFT_INIT_LOG_INDEX {
             self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
             // And it should be recorded in the `completed_apply_peers_count`.
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            meta.busy_apply_peers.remove(&peer_id);
-            if let Some(count) = meta.completed_apply_peers_count.as_mut() {
-                *count += 1;
-            }
+            meta.mark_peer_apply_completed(peer_id);
             debug!(
                 "no need to check uninitialized peer";
                 "last_commit_idx" => last_idx,
@@ -3083,7 +3089,7 @@ impl<'a> PeerMsgHandler<'a> {
         if last_idx >= applied_idx + self.ctx.cfg.leader_transfer_max_log_lag {
             if !self.fsm.peer.busy_on_apply.unwrap() {
                 let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-                meta.busy_apply_peers.insert(peer_id);
+                meta.insert_busy_peer(peer_id);
             }
             self.fsm.peer.busy_on_apply = Some(true);
             debug!(
@@ -3098,9 +3104,8 @@ impl<'a> PeerMsgHandler<'a> {
             let mut completed_count = 0;
             {
                 let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-                meta.busy_apply_peers.remove(&peer_id);
+                meta.mark_peer_apply_completed(peer_id);
                 if let Some(count) = meta.completed_apply_peers_count.as_mut() {
-                    *count += 1;
                     completed_count = *count;
                 }
             }
@@ -3113,6 +3118,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "completed_count" => completed_count,
             );
             self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
         }
     }
 }

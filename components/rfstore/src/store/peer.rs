@@ -548,6 +548,9 @@ pub(crate) struct Peer {
     /// this peer has raft log gaps and whether should be marked busy on
     /// apply.
     pub last_leader_committed_idx: Option<u64>,
+    /// Last time when this follower sent read index to fetch leader committed
+    /// index for busy-on-apply checking.
+    pub last_fetch_leader_committed_idx_time: Option<Instant>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
@@ -664,6 +667,7 @@ impl Peer {
             check_stale_peers: vec![],
             busy_on_apply: Some(false),
             last_leader_committed_idx: None,
+            last_fetch_leader_committed_idx_time: None,
             encryption_key,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
@@ -1497,6 +1501,13 @@ impl Peer {
                     self.heartbeat_pd(ctx);
                 }
                 StateRole::Follower => {
+                    if self.busy_on_apply.is_none() {
+                        let mut status = ctx.global.busy_apply_status.lock().unwrap();
+                        if status.rearm_peer_apply_tracking(self.peer_id()) {
+                            self.busy_on_apply = Some(false);
+                        }
+                    }
+                    self.reset_last_leader_committed_idx_tracking();
                     self.leader_lease.expire();
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
@@ -4163,6 +4174,7 @@ impl Peer {
             );
         } else {
             self.last_leader_committed_idx = Some(committed_index);
+            self.last_fetch_leader_committed_idx_time = None;
             debug!(
                 "update last committed index from leader";
                 "region_id" => self.region().get_id(),
@@ -4175,6 +4187,23 @@ impl Peer {
 
     pub fn needs_update_last_leader_committed_idx(&self) -> bool {
         self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
+    }
+
+    #[inline]
+    pub fn reset_last_leader_committed_idx_tracking(&mut self) {
+        self.last_leader_committed_idx = None;
+        self.last_fetch_leader_committed_idx_time = None;
+    }
+
+    #[inline]
+    pub fn can_fetch_last_leader_committed_idx(&self, retry_interval: Duration) -> bool {
+        self.last_fetch_leader_committed_idx_time
+            .is_none_or(|last_fetch| last_fetch.saturating_elapsed() >= retry_interval)
+    }
+
+    #[inline]
+    pub fn mark_fetch_last_leader_committed_idx(&mut self) {
+        self.last_fetch_leader_committed_idx_time = Some(Instant::now_coarse());
     }
 }
 

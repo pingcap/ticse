@@ -708,6 +708,42 @@ pub(crate) struct BusyApplyStatus {
     pub(crate) completed_apply_peers_count: Option<u64>,
 }
 
+impl BusyApplyStatus {
+    #[inline]
+    pub(crate) fn insert_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.insert(peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn remove_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.remove(&peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn mark_peer_apply_completed(&mut self, peer_id: u64) {
+        self.remove_busy_peer(peer_id);
+        if let Some(count) = self.completed_apply_peers_count.as_mut() {
+            *count += 1;
+        }
+    }
+
+    /// Rearms apply tracking for a peer that had already been counted as
+    /// completed.
+    ///
+    /// Returns true if store-level startup check is still enabled.
+    #[inline]
+    pub(crate) fn rearm_peer_apply_tracking(&mut self, peer_id: u64) -> bool {
+        self.remove_busy_peer(peer_id);
+        match self.completed_apply_peers_count.as_mut() {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
@@ -1961,10 +1997,11 @@ impl<'a> StoreMsgHandler<'a> {
         // Clear the busy apply status for this peer.
         {
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            // Ensure this peer is removed in the pending apply list.
-            meta.busy_apply_peers.remove(&peer_fsm.peer_id());
-            if let Some(count) = meta.completed_apply_peers_count.as_mut() {
-                *count += 1;
+            let peer_id = peer_fsm.peer_id();
+            if peer_fsm.peer.busy_on_apply.is_some() {
+                meta.mark_peer_apply_completed(peer_id);
+            } else {
+                meta.remove_busy_peer(peer_id);
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
@@ -2394,5 +2431,36 @@ mod tests {
                 expect.1,
             );
         }
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_and_complete() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(2),
+        };
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+        assert!(status.busy_apply_peers.is_empty());
+
+        assert!(status.rearm_peer_apply_tracking(1));
+        assert_eq!(status.completed_apply_peers_count, Some(2));
+        assert!(status.busy_apply_peers.is_empty());
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_when_check_disabled() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: None,
+        };
+
+        assert!(!status.rearm_peer_apply_tracking(1));
+        assert!(status.busy_apply_peers.is_empty());
+        assert_eq!(status.completed_apply_peers_count, None);
     }
 }
