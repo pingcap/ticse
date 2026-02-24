@@ -60,7 +60,6 @@
 - `handle_sst_metadata()` returns real `tipb::RowSample` entries for histogram building
 
 ### Current TypeSstMetadata limitations
-- **Ln-only**: L0 tables are not included (stats files not loaded for L0 in `prepare.rs`)
 - **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
   like `TypeFullSampling` does for string columns
 
@@ -179,14 +178,11 @@ cross-column range predicates could be improved with composite min/max tracking.
 
 ### B. Fast ANALYZE from SST Metadata — Enhancements
 
-#### B6. L0 stats inclusion in merge_sst_stats()
+#### ~~B6. L0 stats inclusion in merge_sst_stats()~~ ✓ Done
 
-**Files**: `components/kvengine/src/read.rs`, `prepare.rs`
-
-Currently `merge_sst_stats()` only iterates Ln levels. L0 tables also have stats
-files (created during flush) but they aren't loaded via `set_stats_file()` in the
-prepare/apply path. Adding L0 support would improve accuracy for recently-flushed
-data.
+Implemented in commit 2220f2270. Stats files are now loaded for L0 tables in
+`prepare.rs`, attached via `L0Table::set_stats_file()` /
+`ChangeSet::set_l0_stats_file()`, and `merge_sst_stats()` iterates both L0 and Ln.
 
 #### B7. Collation-aware FM sketch hashing
 
