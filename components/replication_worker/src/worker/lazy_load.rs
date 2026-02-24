@@ -270,11 +270,11 @@ impl LazyLoadState {
 }
 
 struct LazyLoadRegionInfo {
-    keyspace_id: u32,
     region_ver: u64,
     should_pin: bool,
 }
 
+#[derive(Debug)]
 enum RegionShardLoadFailure {
     Timeout(String),
     Error(String),
@@ -316,7 +316,11 @@ impl ReplicationWorker {
         conn_id: ConnId,
     ) -> Result<()> {
         let region_id = request.region_id;
+        let request_id = request.request_id;
         let request_ver = request.get_region_epoch().get_version();
+
+        let tag = self.get_region_tag(region_id, request_ver);
+        debug!("{} lazy_load: handle_register_lazy_missing_shard", tag; "conn" => ?conn_id, "request" => request_id);
 
         if !self.conns.contains_key(&conn_id) {
             // Connection has been closed.
@@ -336,6 +340,8 @@ impl ReplicationWorker {
         if !enqueued {
             return Ok(());
         }
+        info!("{} lazy_load: enqueued pending register", tag;
+            "conn" => ?conn_id, "request" => ?request_id);
         self.ensure_region_shard_load_scheduled(region_id);
         Ok(())
     }
@@ -361,7 +367,6 @@ impl ReplicationWorker {
             .lazy_state()
             .is_some_and(|state| state.pinned_policy.should_pin_region(region));
         Some(LazyLoadRegionInfo {
-            keyspace_id,
             region_ver,
             should_pin,
         })
@@ -373,6 +378,7 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request: ChangeDataRequest,
     ) -> bool {
+        let tag = self.get_region_tag(region_id, request.get_region_epoch().version);
         let per_region_limit = self.config.lazy_load.pending_registers_per_region_limit;
         let total_limit = self.config.lazy_load.pending_registers_total_limit;
         let Some(lazy_state) = self.lazy_state_mut() else {
@@ -387,7 +393,7 @@ impl ReplicationWorker {
             .iter()
             .any(|p| p.conn_id == conn_id && p.request.get_request_id() == request_id)
         {
-            info!("handle_register: duplicated pending register, skip"; "conn" => ?conn_id, "request" => request_id, "region" => region_id);
+            info!("{} lazy_load: duplicated pending register, skip", tag; "conn" => ?conn_id, "request" => request_id);
             return false;
         }
 
@@ -456,12 +462,8 @@ impl ReplicationWorker {
         if !info.should_pin {
             return Ok(());
         }
-
-        info!("ensure pinned shard load";
-            "keyspace" => info.keyspace_id,
-            "region" => region_id,
-            "trigger" => ?trigger,
-        );
+        let tag = self.get_region_tag(region_id, info.region_ver);
+        info!("{} lazy_load: ensure pinned shard load", tag; "trigger" => ?trigger);
         self.ensure_region_shard_load_scheduled(region_id);
         Ok(())
     }
@@ -636,6 +638,9 @@ impl ReplicationWorker {
         region_id: u64,
         failure: RegionShardLoadFailure,
     ) {
+        let tag = self.get_region_tag(region_id, 0);
+        warn!("{} lazy_load: shard load failure: {:?}", tag, failure);
+
         let reason = failure.message().to_string();
         let pending = self.take_pending_registers(region_id);
         for p in pending {
@@ -731,10 +736,14 @@ impl ReplicationWorker {
                         }
                         // Note: Multiple SpawnScanLocks messages can be queued, but typically only
                         // one real scan runs.
+                        let request_id = request.request_id;
+                        info!("{} lazy_load: resume register", shard.tag();
+                            "conn" => ?conn_id, "request" => request_id);
                         if let Err(err) =
                             self.handle_register_with_shard(request, conn_id, shard.clone())
                         {
-                            error!("handle_load_region_shard: resume register failed"; "region" => region_id, "conn" => ?conn_id, "err" => ?err);
+                            error!("{} lazy_load: resume register failed", shard.tag();
+                                "conn" => ?conn_id, "request" => request_id, "err" => ?err);
                         }
                     }
                     Ok(())
