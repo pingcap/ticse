@@ -10708,7 +10708,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f2bdb5147d5"
+source = "git+https://github.com/mjonss/tipb.git?branch=analyze-type-TypeSSTMetadata#4a741bd3e8de9fcccb4ebd8b291ab57b9981bf55"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

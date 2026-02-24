@@ -319,10 +319,63 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 res
             }
 
+            AnalyzeType::TypeSstMetadata => {
+                let col_req = self.req.take_col_req();
+                let storage = self.storage.take().unwrap();
+                AnalyzeContext::<_, F>::handle_sst_metadata(col_req, storage)
+            }
+
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
                 "Analyze of this kind not implemented".to_string(),
             )),
         }
+    }
+
+    fn handle_sst_metadata(
+        col_req: AnalyzeColumnsReq,
+        storage: TikvStorage<CloudStore<S>>,
+    ) -> Result<Vec<u8>> {
+        let snap = storage
+            .get_kvengine_snap()
+            .ok_or_else(|| Error::Other("No kvengine snapshot available".into()))?;
+        let mut merged = snap.merge_sst_stats();
+
+        let columns_info = col_req.get_columns_info();
+        let column_groups = col_req.get_column_groups();
+        let col_count = columns_info.len() + column_groups.len();
+
+        let total_count: u64 = merged.table_counters.values().sum();
+
+        // Build per-column FM sketches in columns_info order.
+        let mut fm_protos = Vec::with_capacity(col_count);
+        for col_info in columns_info {
+            let col_id = col_info.get_column_id();
+            if let Some(sketch) = merged.fm_sketches.remove(&col_id) {
+                fm_protos.push(sketch.into_tipb_proto());
+            } else {
+                fm_protos.push(tipb::FmSketch::default());
+            }
+        }
+        // Single-column groups: reuse the corresponding column sketch.
+        for group in column_groups {
+            let offsets = group.get_column_offsets();
+            if offsets.len() == 1 && (offsets[0] as usize) < columns_info.len() {
+                fm_protos.push(fm_protos[offsets[0] as usize].clone());
+            } else {
+                fm_protos.push(tipb::FmSketch::default());
+            }
+        }
+
+        let mut collector = tipb::RowSampleCollector::default();
+        collector.set_count(total_count as i64);
+        collector.set_fm_sketch(fm_protos.into());
+        collector.set_null_counts(vec![0; col_count]);
+        collector.set_total_size(vec![0; col_count]);
+
+        let mut resp = tipb::AnalyzeColumnsResp::default();
+        resp.set_row_collector(collector);
+        let res_data = box_try!(resp.write_to_bytes());
+        Ok(res_data)
     }
 }
 

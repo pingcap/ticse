@@ -332,6 +332,46 @@ impl SnapAccess {
     }
 }
 
+/// Pre-merged statistics from companion stats files across SSTs.
+#[derive(Default)]
+pub struct MergedStats {
+    /// Per-column merged FM sketches, keyed by column_id.
+    pub fm_sketches: HashMap<i64, crate::table::stats_file::FmSketch>,
+    /// Per-table row counts from CounterCollector.
+    pub table_counters: HashMap<i64, u64>,
+    /// Number of SSTs examined.
+    pub sst_count: u32,
+    /// Number of SSTs that had companion stats files.
+    pub ssts_with_stats: u32,
+}
+
+impl SnapAccess {
+    /// Merge companion stats files from all Ln SSTs in WRITE_CF.
+    pub fn merge_sst_stats(&self) -> MergedStats {
+        let mut merged = MergedStats::default();
+        let write_cf = self.data.get_cf(WRITE_CF);
+        for level_handler in &write_cf.levels {
+            for sst in level_handler.tables.iter() {
+                merged.sst_count += 1;
+                if let Some(sf) = sst.stats_file() {
+                    merged.ssts_with_stats += 1;
+                    for (col_id, sketch) in sf.fm_sketches() {
+                        merged
+                            .fm_sketches
+                            .entry(*col_id)
+                            .and_modify(|existing| existing.merge(sketch))
+                            .or_insert_with(|| sketch.clone());
+                    }
+                    for (table_id, counter) in &sf.counters().table_counters {
+                        *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
+                    }
+                }
+            }
+        }
+        merged
+    }
+}
+
 #[cfg(any(test, feature = "testexport"))]
 impl SnapAccess {
     pub fn display(&self) -> pb::ChangeSet {

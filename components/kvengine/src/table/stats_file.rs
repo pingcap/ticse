@@ -581,6 +581,13 @@ impl FmSketch {
         }
     }
 
+    pub fn into_tipb_proto(self) -> tipb::FmSketch {
+        let mut proto = tipb::FmSketch::default();
+        proto.set_mask(self.mask);
+        proto.set_hashset(self.hash_set.into_iter().collect());
+        proto
+    }
+
     pub fn mask(&self) -> u64 {
         self.mask
     }
@@ -2213,5 +2220,19 @@ mod tests {
         assert!(file.counters().table_counters.is_empty());
         assert_eq!(file.block_count(), 0);
         assert!(file.fm_sketches().is_empty());
+    }
+
+    #[test]
+    fn test_fm_sketch_into_tipb_proto() {
+        let mut sketch = FmSketch::new(1024);
+        for i in 0..100u64 {
+            sketch.insert(&i.to_le_bytes());
+        }
+        let mask = sketch.mask();
+        let hash_count = sketch.hash_set().len();
+        let proto = sketch.into_tipb_proto();
+        assert_eq!(proto.get_mask(), mask);
+        assert_eq!(proto.get_hashset().len(), hash_count);
+        assert!(proto.get_hashset().len() > 0);
     }
 }
