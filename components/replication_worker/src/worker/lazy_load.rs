@@ -430,7 +430,7 @@ impl ReplicationWorker {
                 attempt_token,
             },
         );
-        self.schedule_region_shard_load_attempt(region_id, Duration::ZERO);
+        self.schedule_region_shard_load_attempt(region_id);
     }
 
     pub(super) fn handle_ensure_pinned_shard_loaded(
@@ -466,7 +466,7 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn schedule_region_shard_load_attempt(&mut self, region_id: u64, delay: Duration) {
+    fn schedule_region_shard_load_attempt(&mut self, region_id: u64) {
         let Some((started_at, attempt_token, semaphore)) = self.lazy_state().and_then(|state| {
             state
                 .in_flight_shard_loads
@@ -490,10 +490,6 @@ impl ReplicationWorker {
         let raft = self.merged_engine.get_raft();
         let merged_store_id = self.merged_store_id();
         tokio::spawn(tikv_util::init_task_local(async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-
             let elapsed = started_at.saturating_elapsed();
             let Some(remaining) = timeout.checked_sub(elapsed) else {
                 let _ = tx.send(CdcMsg::LoadRegionShard {

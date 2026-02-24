@@ -194,9 +194,8 @@ fn test_random_replication() {
         try_compact_threshold: ReadableSize::kb(2),
         compact_ratio: 2.0,
     };
-    let lazy_load_shards = rng.gen_bool(0.5);
     rep_config.lazy_load = LazyLoadConfig {
-        enabled: lazy_load_shards,
+        enabled: switches.rep_lazy_load_shards,
         ..Default::default()
     };
 
