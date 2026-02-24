@@ -66,6 +66,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
+        stats_compute,
         stats_file::StatsFile,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
@@ -354,8 +355,12 @@ pub struct MergedStats {
 
 impl SnapAccess {
     /// Merge companion stats files from all L0 and Ln SSTs in WRITE_CF.
+    /// When an SST lacks a companion stats file, stats are computed on-the-fly
+    /// and the result is uploaded to DFS in the background so future loads pick
+    /// it up automatically.
     pub fn merge_sst_stats(&self) -> MergedStats {
         let mut merged = MergedStats::default();
+        let mut backfill: Vec<(u64, Vec<u8>)> = Vec::new();
 
         // Merge L0 stats.
         for l0 in &self.data.l0_tbls {
@@ -363,6 +368,12 @@ impl SnapAccess {
                 merged.sst_count += 1;
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
+                } else {
+                    let stats_data = stats_compute::compute_stats_for_table(sst);
+                    if let Ok(sf) = StatsFile::open(&stats_data) {
+                        Self::merge_one_stats_file(&mut merged, &sf);
+                    }
+                    backfill.push((sst.id(), stats_data));
                 }
             }
         }
@@ -374,7 +385,32 @@ impl SnapAccess {
                 merged.sst_count += 1;
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
+                } else {
+                    let stats_data = stats_compute::compute_stats_for_table(sst);
+                    if let Ok(sf) = StatsFile::open(&stats_data) {
+                        Self::merge_one_stats_file(&mut merged, &sf);
+                    }
+                    backfill.push((sst.id(), stats_data));
                 }
+            }
+        }
+
+        // Fire-and-forget: upload computed stats files to DFS.
+        if !backfill.is_empty() {
+            if let Some(ref fs) = self.dfs {
+                let runtime = fs.get_runtime().handle().clone();
+                let fs = fs.clone();
+                let tag = self.tag;
+                runtime.spawn(async move {
+                    let opts = dfs::Options::default()
+                        .with_shard(tag.id_ver.id, tag.id_ver.ver);
+                    for (id, data) in backfill {
+                        let stats_opts = opts.clone().with_type(dfs::FileType::Stats);
+                        if let Err(e) = fs.create(id, data.into(), stats_opts).await {
+                            warn!("backfill stats upload failed for {}: {:?}", id, e);
+                        }
+                    }
+                });
             }
         }
 
@@ -455,6 +491,7 @@ pub struct SnapAccessCore {
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
+    pub(crate) dfs: Option<Arc<dyn dfs::Dfs>>,
 }
 
 impl SnapAccessCore {
@@ -478,6 +515,7 @@ impl SnapAccessCore {
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
+            dfs: None,
         }
     }
 

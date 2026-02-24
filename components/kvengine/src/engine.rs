@@ -632,7 +632,13 @@ impl EngineCore {
     }
 
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
-        self.get_shard(id).map(|shard| shard.new_snap_access())
+        self.get_shard(id).map(|shard| {
+            let mut core = SnapAccessCore::new(&shard);
+            core.dfs = Some(self.fs.clone());
+            SnapAccess {
+                core: Arc::new(core),
+            }
+        })
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
