@@ -14,6 +14,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    convert::TryInto,
     env, fmt,
     fs::{self, File},
     net::SocketAddr,
@@ -27,7 +28,7 @@ use std::{
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
@@ -74,15 +75,17 @@ use rfstore::{
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, LogConfigManager, TikvConfig},
+    config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
-        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, config::Config as ServerConfig,
+        CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID,
+        config::{Config as ServerConfig, ServerConfigManager},
         lock_manager::LockManager,
     },
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
+        config_manager::StorageConfigManger,
         txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
@@ -352,8 +355,20 @@ impl TikvServer {
         if latest_ts.is_none() {
             panic!("failed to get timestamp from PD");
         }
-        let concurrency_manager =
-            ConcurrencyManager::new_opt(latest_ts.unwrap(), config.storage.check_backup_ts);
+        let concurrency_manager = ConcurrencyManager::new_with_config(
+            latest_ts.unwrap(),
+            (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
+            config
+                .storage
+                .max_ts
+                .action_on_invalid_update
+                .as_str()
+                .try_into()
+                .unwrap(),
+            Some(pd_client.clone().as_tso_provider()),
+            config.storage.max_ts.max_drift.0,
+            config.storage.check_backup_ts,
+        );
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
@@ -679,8 +694,13 @@ impl TikvServer {
             ))),
         );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
+        cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
+        cfg_controller.register(
+            tikv::config::Module::PessimisticTxn,
+            Box::new(lock_mgr.config_manager()),
+        );
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
@@ -795,6 +815,14 @@ impl TikvServer {
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
 
+        cfg_controller.register(
+            tikv::config::Module::Storage,
+            Box::new(StorageConfigManger::new(
+                storage.get_concurrency_manager(),
+                self.io_rate_limiter.clone(),
+            )),
+        );
+
         // Create coprocessor endpoint.
         let cop_read_pool_handle = unified_read_pool.handle();
 
@@ -864,6 +892,8 @@ impl TikvServer {
                 .0,
         );
         copr.set_resource_controller(self.resource_controller.clone());
+        let copr_config_manager = copr.config_manager();
+
         // Create server
         let server = Server::new(
             node.id(),
@@ -879,6 +909,14 @@ impl TikvServer {
             check_leader_scheduler,
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
+        cfg_controller.register(
+            tikv::config::Module::Server,
+            Box::new(ServerConfigManager::new(
+                server_config.clone(),
+                server.get_grpc_mem_quota().clone(),
+                copr_config_manager,
+            )),
+        );
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1274,6 +1312,10 @@ impl TikvServer {
             None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
             Some(c) => c.0 as usize,
         };
+        let dfs_load_memory_limit = {
+            let ratio = conf.kvengine.dfs_load_memory_ratio;
+            ((total_mem as f64) * ratio) as u64
+        };
         kv_opts.local_dirs = vec![kv_engine_path];
         for dir in &conf.kvengine.extra_dirs {
             kv_opts.local_dirs.push(PathBuf::from(dir));
@@ -1299,6 +1341,7 @@ impl TikvServer {
         // size when we increase the region_split_size.
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
+        kv_opts.dfs_load_memory_limit = dfs_load_memory_limit;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
         kv_opts.disable_safe_point_fallback_v1 = conf.gc.disable_safe_point_fallback_v1;
