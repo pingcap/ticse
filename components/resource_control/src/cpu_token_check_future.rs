@@ -9,6 +9,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use pin_project::pin_project;
 use tikv_util::{info, quota_limiter::CpuObserveFuture, warn};
 
 use crate::{CpuTokenHandle, ThrottleError};
@@ -77,8 +78,10 @@ enum CheckState {
 ///     Err(CpuTokenError::Timeout) => println!("Timed out waiting for tokens"),
 /// }
 /// ```
+#[pin_project]
 pub struct CpuTokenCheckFuture<F> {
     /// The wrapped future being executed
+    #[pin]
     observed: CpuObserveFuture<F>,
 
     /// CPU token handle for allocation
@@ -132,43 +135,40 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
     type Output = Result<F::Output, CpuTokenError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Safety: We do not move out of `self`
-        let this = unsafe { self.get_unchecked_mut() };
+        let mut this = self.project();
 
         loop {
-            match &mut this.state {
+            match this.state {
                 CheckState::Executing {
                     last_check_time,
                     last_cpu_check,
                 } => {
                     // 1. Poll the inner future
-                    // Safety: We do not move out of inner
-                    let observed_future = unsafe { Pin::new_unchecked(&mut this.observed) };
-                    match observed_future.poll(cx) {
+                    match this.observed.as_mut().poll(cx) {
                         Poll::Ready((cpu_time, result)) => {
                             // Record final CPU usage
                             this.token_handle
                                 .record_actual_usage(cpu_time.as_micros() as u64);
-                            this.state = CheckState::Completed;
+                            *this.state = CheckState::Completed;
                             return Poll::Ready(Ok(result));
                         }
                         Poll::Pending => {
                             // 2. Check if enough time has passed for a periodic check
                             let now = Instant::now();
-                            if now.duration_since(*last_check_time) >= this.check_interval {
+                            if now.duration_since(*last_check_time) >= *this.check_interval {
                                 // 3. Get current CPU usage
                                 let current_cpu_us =
                                     this.observed.total_duration().as_micros() as u64;
                                 let allocated = this.token_handle.allocated();
                                 let threshold = (allocated as f64
-                                    * this.additional_allocation_threshold)
+                                    * *this.additional_allocation_threshold)
                                     as u64;
 
                                 // 4. Check if we need more tokens
                                 if current_cpu_us > threshold {
                                     // Create allocation future
                                     let handle = this.token_handle.clone();
-                                    let per_allocation_us = this.per_allocation_us;
+                                    let per_allocation_us = *this.per_allocation_us;
                                     let allocation_future: BoxFuture<
                                         'static,
                                         Result<u64, ThrottleError>,
@@ -176,7 +176,8 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                         handle.allocate_more_with_wait(per_allocation_us).await
                                     });
 
-                                    this.state = CheckState::AllocatingTokens { allocation_future };
+                                    *this.state =
+                                        CheckState::AllocatingTokens { allocation_future };
                                     continue; // Loop to handle AllocatingTokens state
                                 }
 
@@ -189,9 +190,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                     }
                 }
 
-                CheckState::AllocatingTokens {
-                    allocation_future, ..
-                } => {
+                CheckState::AllocatingTokens { allocation_future } => {
                     // Poll the allocation future
                     match allocation_future.as_mut().poll(cx) {
                         Poll::Ready(Ok(allocated_us)) => {
@@ -223,7 +222,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 );
                             }
 
-                            this.state = CheckState::Executing {
+                            *this.state = CheckState::Executing {
                                 last_check_time: Instant::now(),
                                 last_cpu_check: this.observed.total_duration().as_micros() as u64,
                             };
@@ -242,7 +241,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 "allocated" => this.token_handle.allocated(),
                                 "current_cpu_us" => actual_cpu_us,
                             );
-                            this.state = CheckState::TimedOut;
+                            *this.state = CheckState::TimedOut;
                             return Poll::Ready(Err(CpuTokenError::Timeout));
                         }
                         Poll::Ready(Err(e)) => {
@@ -252,7 +251,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 "keyspace_id" => this.token_handle.keyspace_id,
                                 "error" => ?e,
                             );
-                            this.state = CheckState::Executing {
+                            *this.state = CheckState::Executing {
                                 last_check_time: Instant::now(),
                                 last_cpu_check: this.observed.total_duration().as_micros() as u64,
                             };
@@ -281,7 +280,6 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
 // same thread. The token_handle uses Arc and atomic operations which are
 // Send-safe. The state machine transitions happen within a single poll on a
 // single thread.
-unsafe impl<F: Future + Send> Send for CpuTokenCheckFuture<F> {}
 
 #[cfg(test)]
 mod tests {

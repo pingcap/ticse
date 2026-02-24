@@ -7366,6 +7366,7 @@ dependencies = [
  "lazy_static",
  "online_config",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
