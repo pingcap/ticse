@@ -3,7 +3,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -254,8 +254,13 @@ pub(crate) struct BurstUsageTracker {
     start_instant: Instant,
     interval_ms: u64,
     usages: DashMap<u32, BurstUsage>,
-    global_window_id: AtomicU64,
-    global_used_us: AtomicU64,
+    global_window: Mutex<GlobalBurstWindow>,
+}
+
+#[derive(Debug)]
+struct GlobalBurstWindow {
+    window_id: u64,
+    used_us: u64,
 }
 
 impl BurstUsageTracker {
@@ -264,8 +269,10 @@ impl BurstUsageTracker {
             start_instant: Instant::now(),
             interval_ms: interval_ms.max(1),
             usages: DashMap::new(),
-            global_window_id: AtomicU64::new(0),
-            global_used_us: AtomicU64::new(0),
+            global_window: Mutex::new(GlobalBurstWindow {
+                window_id: 0,
+                used_us: 0,
+            }),
         }
     }
 
@@ -306,60 +313,28 @@ impl BurstUsageTracker {
         }
     }
 
-    fn ensure_global_window(&self, window_id: u64) {
-        let current = self.global_window_id.load(Ordering::Acquire);
-        if current == window_id {
-            return;
-        }
-        if self
-            .global_window_id
-            .compare_exchange(current, window_id, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.global_used_us.store(0, Ordering::Release);
-        }
-    }
-
     fn try_reserve_global(&self, window_id: u64, amount_us: u64, cap_us: u64) -> bool {
         if cap_us == u64::MAX {
             return true;
         }
-        self.ensure_global_window(window_id);
-        loop {
-            let current = self.global_used_us.load(Ordering::Acquire);
-            if current.saturating_add(amount_us) > cap_us {
-                return false;
-            }
-            if self
-                .global_used_us
-                .compare_exchange(
-                    current,
-                    current.saturating_add(amount_us),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                return true;
-            }
+        let mut global = self.global_window.lock().unwrap();
+        if global.window_id != window_id {
+            global.window_id = window_id;
+            global.used_us = 0;
         }
+        if global.used_us.saturating_add(amount_us) > cap_us {
+            return false;
+        }
+        global.used_us = global.used_us.saturating_add(amount_us);
+        true
     }
 
     fn release_global(&self, window_id: u64, amount_us: u64) {
-        if self.global_window_id.load(Ordering::Acquire) != window_id {
+        let mut global = self.global_window.lock().unwrap();
+        if global.window_id != window_id {
             return;
         }
-        loop {
-            let current = self.global_used_us.load(Ordering::Acquire);
-            let new_value = current.saturating_sub(amount_us);
-            if self
-                .global_used_us
-                .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-        }
+        global.used_us = global.used_us.saturating_sub(amount_us);
     }
 
     fn remove_keyspace(&self, keyspace_id: u32) {
@@ -1299,6 +1274,8 @@ pub struct CpuThrottleManager {
     last_fair_share_exceeded_log: Arc<RwLock<Instant>>,
     /// Last time "CPU token periodic allocation succeeded" log was printed
     last_periodic_allocation_log: Arc<RwLock<Instant>>,
+    /// Last time "Switched to dynamic burst mode during execution" log was printed
+    last_dynamic_burst_log: Arc<RwLock<Instant>>,
     /// Last time global refill rate adjustment log was printed
     last_global_refill_rate_log: Arc<RwLock<Instant>>,
 }
@@ -1467,6 +1444,7 @@ impl CpuThrottleManager {
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
             last_fair_share_exceeded_log: Arc::new(RwLock::new(Instant::now())),
             last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
             last_global_refill_rate_log: Arc::new(RwLock::new(Instant::now())),
         }
     }
@@ -1601,7 +1579,7 @@ impl CpuThrottleManager {
                     adaptive_estimator: None,
                     burst_usage_token: None,
                     burst_usage_tracker: None,
-                    last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 },
                 false,
@@ -1673,7 +1651,7 @@ impl CpuThrottleManager {
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token: None,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                    last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 };
                 handle.inflight_add(estimated_cpu_us);
@@ -1879,7 +1857,7 @@ impl CpuThrottleManager {
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                    last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
                 };
                 handle.update_available_metrics();
@@ -1968,7 +1946,7 @@ impl CpuThrottleManager {
                 adaptive_estimator: self.adaptive_estimator.clone(),
                 burst_usage_token: None,
                 burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
                 last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
             };
             handle.update_available_metrics();
@@ -2939,5 +2917,159 @@ mod tests {
             manager.try_allocate_with_burst(2, 8000, deadline),
             Err(ThrottleError::KeyspaceFairShareExceeded)
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Concurrent tests for BurstUsageTracker::global_window (Mutex-protected)
+    // -----------------------------------------------------------------------
+
+    /// Verify that concurrent `try_reserve_global` calls never allow the
+    /// accumulated `used_us` to exceed `cap_us`, and that `used_us` exactly
+    /// matches the number of successful reservations (no lost or double
+    /// increments).
+    ///
+    /// There are no window transitions here — the focus is on the correctness
+    /// of the in-window CAS logic under contention.
+    #[test]
+    fn test_burst_global_concurrent_cap_invariant() {
+        use std::sync::atomic::AtomicU64;
+
+        // Large enough window so it never advances during the test.
+        let tracker = Arc::new(BurstUsageTracker::new(100_000));
+        let cap_us: u64 = 1_000;
+        let amount: u64 = 100;
+        // 20 threads × 100 µs = 2 000 µs > cap, so roughly half will be
+        // rejected.  The invariant is that successes × amount ≤ cap_us.
+        let n_threads = 20;
+
+        let success_count = Arc::new(AtomicU64::new(0));
+        let window_id = tracker.current_window_id();
+
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                let tracker = tracker.clone();
+                let success_count = success_count.clone();
+                thread::spawn(move || {
+                    if tracker.try_reserve_global(window_id, amount, cap_us) {
+                        success_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let successes = success_count.load(Ordering::Relaxed);
+        // At most cap_us / amount threads can succeed.
+        assert!(
+            successes <= cap_us / amount,
+            "over-reserved: {successes} threads succeeded, max allowed {}",
+            cap_us / amount,
+        );
+        // used_us must equal exactly what was reserved — no lost updates.
+        let used = tracker.global_window.lock().unwrap().used_us;
+        assert_eq!(
+            used,
+            successes * amount,
+            "used_us {used} does not match successful reservations {}",
+            successes * amount,
+        );
+    }
+
+    /// Reproduce the original non-atomic window-transition race.
+    ///
+    /// Strategy:
+    ///  1. Fill `used_us` close to `cap_us` in window N.
+    ///  2. Sleep until window N+1 begins.
+    ///  3. Release all threads simultaneously via a `Barrier`.
+    ///  4. Each thread tries to reserve a small amount in the new window.
+    ///
+    /// With the old split-atomic code a thread could observe the new
+    /// `window_id` (after the CAS) but the stale `used_us` from window N
+    /// (before the `store(0)`), causing spurious rejections even though the
+    /// new window is effectively empty.
+    ///
+    /// With the Mutex fix both fields are updated atomically, so every thread
+    /// that lands in the new window must see `used_us = 0` and therefore
+    /// succeed (total reserved 800 µs ≪ cap 9 999 µs).
+    #[test]
+    fn test_burst_global_concurrent_window_transition() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicU64;
+
+        let interval_ms: u64 = 10;
+        let tracker = Arc::new(BurstUsageTracker::new(interval_ms));
+        // cap is tight: old used_us (9 900) + one reservation (100) = 10 000
+        // which exceeds cap (9 999), so stale reads produce false rejections.
+        let cap_us: u64 = 9_999;
+        let amount: u64 = 100;
+        let n_threads: usize = 8;
+
+        // Step 1: fill window N up to 9 900 µs (99 × 100).
+        let old_window = tracker.current_window_id();
+        for _ in 0..99 {
+            assert!(
+                tracker.try_reserve_global(old_window, amount, cap_us),
+                "pre-fill should always succeed"
+            );
+        }
+        assert_eq!(
+            tracker.global_window.lock().unwrap().used_us,
+            9_900,
+            "pre-condition: old window used_us must be 9 900"
+        );
+
+        // Step 2: wait for window N+1 and capture it once.
+        let new_window = {
+            let deadline = Instant::now() + Duration::from_millis(interval_ms * 5);
+            loop {
+                let window = tracker.current_window_id();
+                if window > old_window {
+                    break window;
+                }
+                if Instant::now() >= deadline {
+                    panic!("window did not advance within expected time");
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Step 3: all threads start simultaneously.
+        let barrier = Arc::new(Barrier::new(n_threads + 1));
+        let success_count = Arc::new(AtomicU64::new(0));
+
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                let tracker = tracker.clone();
+                let barrier = barrier.clone();
+                let success_count = success_count.clone();
+                let new_window = new_window;
+                thread::spawn(move || {
+                    barrier.wait();
+                    if tracker.try_reserve_global(new_window, amount, cap_us) {
+                        success_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        barrier.wait();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Step 4: assert.
+        // Total attempted: 8 × 100 = 800 µs, cap = 9 999 µs → all must succeed.
+        // With the stale-read bug, threads seeing used_us = 9 900 would compute
+        // 9 900 + 100 = 10 000 > 9 999 and return false — a spurious rejection.
+        let successes = success_count.load(Ordering::Relaxed);
+        assert_eq!(
+            successes, n_threads as u64,
+            "all {n_threads} threads should succeed in a fresh window, \
+             but only {successes} did (likely stale used_us from old window)"
+        );
     }
 }
