@@ -129,17 +129,11 @@ for all SSTs to be re-compacted. Can be implemented as:
 
 ### A. Predicate Pushdown Improvements
 
-#### A1. Extend predicate pushdown to L0 tables
+#### ~~A1. Extend predicate pushdown to L0 tables~~ ✓ Done
 
-**Files**: `flush.rs`, `read.rs`, `table/sstable/iterator.rs`
-
-Currently block filtering only applies to Ln levels (`read.rs:856-863` skips MemTables
-and L0). L0 tables built by flush already have stats files (`has_stats = true`), but
-the read path doesn't create filtered iterators for them.
-
-- Load stats files for L0 tables (currently only loaded for Ln in `apply.rs`)
-- Create `RowBlockFilter` for L0 iteration in `new_table_iterator_with_filter()`
-- L0 tables may overlap key ranges, so each needs its own filter instance
+Implemented in commit b9de90cbb. `new_table_iterator_with_filter()` in `read.rs`
+now uses `new_iterator_with_filter()` for L0 tables, which applies block-level
+filtering when stats are available and falls back to a plain iterator otherwise.
 
 #### A2. Extend type support for predicate pushdown
 
@@ -164,15 +158,6 @@ Currently block stats track min/max but not whether nulls are present. Adding a
 - `IS NULL` / `IS NOT NULL` predicate pushdown
 - Skipping blocks that have no nulls for `IS NULL` queries
 - Skipping blocks that are all-null for value comparisons
-
-#### A4. Multi-column predicate pushdown
-
-**Files**: `table/stats_file.rs`, `table/columnar/filter.rs`
-
-The current filter evaluator handles multi-column predicates via And/Or trees, but
-each leaf only references one column. Compound predicates like
-`WHERE a = 1 AND b = 2` already work (both leaves evaluated independently), but
-cross-column range predicates could be improved with composite min/max tracking.
 
 ---
 
