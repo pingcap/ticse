@@ -471,46 +471,64 @@ impl CpuTokenBucket {
             return;
         }
 
-        let mut last_refill = self.last_refill.write().unwrap();
-        let now = Instant::now();
-        let elapsed = now.duration_since(*last_refill);
         let interval_ms = self.refill_interval.as_millis() as u64;
-
         if interval_ms == 0 {
             return;
         }
 
-        // Refill every interval
-        let elapsed_ms = elapsed.as_millis() as u64;
-        if elapsed_ms >= interval_ms {
-            let refill_rate = self.current_refill_rate_us.load(Ordering::Relaxed);
-            let capacity = self.capacity_us.load(Ordering::Acquire);
-
-            // Skip refill for unlimited quota (represented by u64::MAX)
-            // to avoid overflow issues in saturating_mul
-            if refill_rate == u64::MAX {
-                *last_refill = now;
+        // Fast-path: check with a shared read lock so concurrent callers do not
+        // serialize on a write lock when no refill is needed (the common case).
+        // Use saturating_duration_since so that if another thread refills after
+        // `now` is captured (making *last > now), we get Duration::ZERO instead
+        // of a panic.
+        let now = Instant::now();
+        {
+            let last = self.last_refill.read().unwrap();
+            if (now.saturating_duration_since(*last).as_millis() as u64) < interval_ms {
                 return;
             }
-
-            let intervals = elapsed_ms / interval_ms;
-            let tokens_to_add = refill_rate.saturating_mul(intervals);
-
-            loop {
-                let current = self.available_tokens.load(Ordering::Acquire);
-                let new_value = current.saturating_add(tokens_to_add).min(capacity);
-
-                if self
-                    .available_tokens
-                    .compare_exchange(current, new_value, Ordering::Release, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-
-            *last_refill = now;
         }
+
+        // Slow-path: acquire write lock and re-check (double-checked locking).
+        // Only one thread will actually perform the refill; the rest will find
+        // elapsed_ms < interval_ms after the first writer updates the timestamp.
+        // Re-sample `now` inside the lock: since Instant is monotonic and we
+        // hold the exclusive write lock, the fresh value is guaranteed >= *last,
+        // so duration_since is panic-free here.
+        let mut last = self.last_refill.write().unwrap();
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(*last).as_millis() as u64;
+        if elapsed_ms < interval_ms {
+            return;
+        }
+
+        let refill_rate = self.current_refill_rate_us.load(Ordering::Relaxed);
+        let capacity = self.capacity_us.load(Ordering::Acquire);
+
+        // Skip refill for unlimited quota (represented by u64::MAX)
+        // to avoid overflow issues in saturating_mul
+        if refill_rate == u64::MAX {
+            *last = now;
+            return;
+        }
+
+        let intervals = elapsed_ms / interval_ms;
+        let tokens_to_add = refill_rate.saturating_mul(intervals);
+
+        loop {
+            let current = self.available_tokens.load(Ordering::Acquire);
+            let new_value = current.saturating_add(tokens_to_add).min(capacity);
+
+            if self
+                .available_tokens
+                .compare_exchange(current, new_value, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        *last = now;
     }
 
     /// Get current available tokens
