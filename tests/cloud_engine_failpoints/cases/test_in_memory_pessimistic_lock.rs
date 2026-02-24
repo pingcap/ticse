@@ -753,5 +753,357 @@ fn test_split_pessimistic_locks_with_concurrent_prewrite() {
     split_handle.join().unwrap();
     cluster.wait_pd_region_count(before + 1);
 
+    client.clear_region_cache();
+    let left = client.get_region_by_key(&key_a);
+    let right = client.get_region_by_key(&key_c);
+    assert_ne!(left.id, right.id);
+    let left_ext = cluster.get_txn_ext(left.id).unwrap();
+    let right_ext = cluster.get_txn_ext(right.id).unwrap();
+    // Check the pessimistic locks are reset back to valid state.
+    assert!(left_ext.pessimistic_locks.read().is_writable());
+    assert!(right_ext.pessimistic_locks.read().is_writable());
+    // Check the locks are derived to the new regions.
+    assert_eq!(
+        left_ext
+            .pessimistic_locks
+            .read()
+            .get(&Key::from_raw(&key_a))
+            .map(|(_, deleted)| *deleted),
+        Some(false)
+    );
+    assert_eq!(
+        right_ext
+            .pessimistic_locks
+            .read()
+            .get(&Key::from_raw(&key_c))
+            .map(|(_, deleted)| *deleted),
+        Some(false)
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_split_pessimistic_locks_with_concurrent_rollback() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(1);
+    let split_key = i_to_key(2);
+
+    let region_id = client.get_region_id(&key);
+    let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    txn_ext
+        .pessimistic_locks
+        .write()
+        .insert(vec![(
+            Key::from_raw(&key),
+            PessimisticLock {
+                primary: key.clone().into_boxed_slice(),
+                start_ts,
+                ttl: 1000,
+                for_update_ts,
+                min_commit_ts: for_update_ts,
+                last_change_ts: start_ts.prev(),
+                versions_to_last_change: 1,
+            },
+        )])
+        .unwrap();
+
+    let ctx = client
+        .new_rpc_ctx(region_id, &key)
+        .unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut req = kvrpcpb::BatchRollbackRequest::default();
+    req.set_context(ctx);
+    req.set_start_version(start_ts.into_inner());
+    req.set_keys(vec![key.clone()].into_iter().collect());
+
+    let before = cluster.get_pd_client().get_regions_number();
+
+    let (split_fp_tx, split_fp_rx) = channel();
+    let (split_resume_tx, split_resume_rx) = channel();
+    let split_resume_rx = std::sync::Arc::new(std::sync::Mutex::new(split_resume_rx));
+    let split_resume_tx_guard = split_resume_tx.clone();
+    defer!({
+        let _ = split_resume_tx_guard.send(());
+    });
+    let split_fp_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let split_fp_hit_cb = split_fp_hit.clone();
+    let split_resume_rx_cb = split_resume_rx.clone();
+    fail::cfg_callback("on_split_invalidate_locks", move || {
+        if split_fp_hit_cb
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let _ = split_fp_tx.send(());
+            let _ = split_resume_rx_cb
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(1000));
+        }
+    })
+    .unwrap();
+    defer!(fail::remove("on_split_invalidate_locks"));
+
+    let mut split_client = cluster.new_client();
+    let split_key_clone = split_key.clone();
+    let split_handle = thread::spawn(move || split_client.split(&split_key_clone));
+
+    split_fp_rx
+        .recv_timeout(Duration::from_millis(800))
+        .expect("on_split_invalidate_locks should be hit");
+
+    let lock_key = Key::from_raw(&key);
+    let (resp_tx, resp_rx) = channel();
+    let req2 = req.clone();
+    thread::spawn(move || {
+        let resp = kv_client
+            .kv_batch_rollback_opt(
+                &req2,
+                grpcio::CallOption::default().timeout(Duration::from_millis(1000)),
+            )
+            .unwrap();
+        resp_tx.send(resp).unwrap();
+    });
+
+    assert_eq!(
+        resp_rx.try_recv().unwrap_err(),
+        std::sync::mpsc::TryRecvError::Empty
+    );
+
+    split_resume_tx.send(()).unwrap();
+    split_handle.join().unwrap();
+    cluster.wait_pd_region_count(before + 1);
+
+    let resp = resp_rx.recv_timeout(Duration::from_millis(1000)).unwrap();
+    assert!(
+        resp.get_region_error().has_epoch_not_match() || resp.get_region_error().has_stale_command(),
+        "{:?}",
+        resp
+    );
+    assert!(!resp.has_error(), "{:?}", resp);
+
+    client.clear_region_cache();
+    let new_region = client.get_region_by_key(&key);
+    assert_ne!(new_region.id, region_id);
+    let new_ext = cluster.get_txn_ext(new_region.id).unwrap();
+    assert_eq!(
+        new_ext
+            .pessimistic_locks
+            .read()
+            .get(&lock_key)
+            .map(|(_, deleted)| *deleted),
+        Some(false)
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let prewrite_key = i_to_key(1);
+    let rollback_key = i_to_key(2);
+    cluster.wait_region_replicated(&prewrite_key, 1);
+    cluster.wait_region_replicated(&rollback_key, 1);
+
+    {
+        let region_id = client.get_region_id(&prewrite_key);
+        let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        txn_ext
+            .pessimistic_locks
+            .write()
+            .insert(vec![(
+                Key::from_raw(&prewrite_key),
+                PessimisticLock {
+                    primary: prewrite_key.clone().into_boxed_slice(),
+                    start_ts,
+                    ttl: 1000,
+                    for_update_ts,
+                    min_commit_ts: for_update_ts,
+                    last_change_ts: start_ts.prev(),
+                    versions_to_last_change: 1,
+                },
+            )])
+            .unwrap();
+
+        let ctx = client
+            .new_rpc_ctx(region_id, &prewrite_key)
+            .unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+        let mut mutation = kvrpcpb::Mutation::default();
+        mutation.set_op(Op::Put);
+        mutation.set_key(prewrite_key.clone());
+        mutation.set_value(i_to_val(1));
+        let mut req = kvrpcpb::PrewriteRequest::default();
+        req.set_context(ctx);
+        req.set_mutations(vec![mutation].into());
+        req.set_pessimistic_actions(vec![
+            kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
+        ]);
+        req.set_start_version(start_ts.into_inner());
+        req.set_for_update_ts(for_update_ts.into_inner());
+        req.set_primary_lock(prewrite_key.clone());
+        req.set_lock_ttl(20000);
+
+        fail::cfg("raft_propose_pause", "pause").unwrap();
+        defer!(fail::remove("raft_propose_pause"));
+
+        let lock_key = Key::from_raw(&prewrite_key);
+        let (resp_tx, resp_rx) = channel();
+        let req2 = req.clone();
+        thread::spawn(move || {
+            let resp = kv_client
+                .kv_prewrite_opt(
+                    &req2,
+                    grpcio::CallOption::default().timeout(Duration::from_millis(1000)),
+                )
+                .unwrap();
+            resp_tx.send(resp).unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        loop {
+            let deleted = txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&lock_key)
+                .map(|(_, deleted)| *deleted)
+                .unwrap_or(false);
+            if deleted {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(800),
+                "timeout waiting for lock to be marked deleted"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            resp_rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+
+        fail::remove("raft_propose_pause");
+        let resp = resp_rx.recv_timeout(Duration::from_millis(1000)).unwrap();
+        assert!(!resp.has_region_error(), "prewrite resp: {:?}", resp);
+        assert!(resp.get_errors().is_empty(), "prewrite resp: {:?}", resp);
+
+        assert!(txn_ext.pessimistic_locks.read().get(&lock_key).is_none());
+    }
+
+    {
+        let region_id = client.get_region_id(&rollback_key);
+        let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        txn_ext
+            .pessimistic_locks
+            .write()
+            .insert(vec![(
+                Key::from_raw(&rollback_key),
+                PessimisticLock {
+                    primary: rollback_key.clone().into_boxed_slice(),
+                    start_ts,
+                    ttl: 1000,
+                    for_update_ts,
+                    min_commit_ts: for_update_ts,
+                    last_change_ts: start_ts.prev(),
+                    versions_to_last_change: 1,
+                },
+            )])
+            .unwrap();
+
+        let ctx = client
+            .new_rpc_ctx(region_id, &rollback_key)
+            .unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+        let mut req = kvrpcpb::BatchRollbackRequest::default();
+        req.set_context(ctx);
+        req.set_start_version(start_ts.into_inner());
+        req.set_keys(vec![rollback_key.clone()].into_iter().collect());
+
+        fail::cfg("raft_propose_pause", "pause").unwrap();
+        defer!(fail::remove("raft_propose_pause"));
+
+        let lock_key = Key::from_raw(&rollback_key);
+        let (resp_tx, resp_rx) = channel();
+        let req2 = req.clone();
+        thread::spawn(move || {
+            let resp = kv_client
+                .kv_batch_rollback_opt(
+                    &req2,
+                    grpcio::CallOption::default().timeout(Duration::from_millis(1000)),
+                )
+                .unwrap();
+            resp_tx.send(resp).unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        loop {
+            let deleted = txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&lock_key)
+                .map(|(_, deleted)| *deleted)
+                .unwrap_or(false);
+            if deleted {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(800),
+                "timeout waiting for lock to be marked deleted"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            resp_rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+
+        fail::remove("raft_propose_pause");
+        let resp = resp_rx.recv_timeout(Duration::from_millis(1000)).unwrap();
+        assert!(!resp.has_region_error(), "rollback resp: {:?}", resp);
+        assert!(!resp.has_error(), "rollback resp: {:?}", resp);
+
+        assert!(txn_ext.pessimistic_locks.read().get(&lock_key).is_none());
+    }
+
     cluster.stop();
 }
