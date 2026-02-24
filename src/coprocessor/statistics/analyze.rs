@@ -26,6 +26,7 @@ use tidb_query_datatype::{
             DURATION_FLAG, Datum, DatumDecoder, INT_FLAG, NIL_FLAG, UINT_FLAG, encode_value,
             split_datum,
         },
+        row::v2::{RowSlice, V1CompatibleEncoder},
         table,
     },
     def::Collation,
@@ -331,6 +332,59 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         }
     }
 
+    /// Convert a stats-file SampleEntry into a tipb::RowSample.
+    ///
+    /// For each column in `columns_info`, produces a datum-encoded bytes value:
+    /// - pk_handle columns: extract integer handle from the record key
+    /// - v2 row columns: decode via V1CompatibleEncoder::write_v2_as_datum
+    /// - absent/null columns: NIL_FLAG
+    ///
+    /// Returns None if value_bytes is empty or not a v2-encoded row.
+    fn sample_entry_to_row_sample(
+        entry: &kvengine::table::stats_file::SampleEntry,
+        columns_info: &[ColumnInfo],
+    ) -> Option<tipb::RowSample> {
+        if entry.value_bytes.is_empty() {
+            return None;
+        }
+        let row = RowSlice::from_bytes(&entry.value_bytes).ok()?;
+        let mut datum_cols: Vec<Vec<u8>> = Vec::with_capacity(columns_info.len());
+        for col_info in columns_info {
+            if col_info.get_pk_handle() {
+                // Extract integer handle from record key: key[PREFIX_LEN..]
+                if entry.key.len() >= table::PREFIX_LEN + 8 {
+                    let handle =
+                        codec::number::NumberCodec::decode_i64(&entry.key[table::PREFIX_LEN..]);
+                    let mut buf = Vec::with_capacity(9);
+                    buf.push(INT_FLAG);
+                    buf.extend_from_slice(&handle.to_be_bytes());
+                    datum_cols.push(buf);
+                } else {
+                    datum_cols.push(vec![NIL_FLAG]);
+                }
+            } else {
+                let col_id = col_info.get_column_id();
+                match row.get(col_id) {
+                    Ok(Some(bytes)) => {
+                        let mut buf = Vec::new();
+                        if buf.write_v2_as_datum(bytes, col_info).is_ok() {
+                            datum_cols.push(buf);
+                        } else {
+                            datum_cols.push(vec![NIL_FLAG]);
+                        }
+                    }
+                    _ => {
+                        datum_cols.push(vec![NIL_FLAG]);
+                    }
+                }
+            }
+        }
+        let mut pb_sample = tipb::RowSample::default();
+        pb_sample.set_row(datum_cols.into());
+        pb_sample.set_weight(1);
+        Some(pb_sample)
+    }
+
     fn handle_sst_metadata(
         col_req: AnalyzeColumnsReq,
         storage: TikvStorage<CloudStore<S>>,
@@ -393,11 +447,19 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
         }
 
+        // Convert Bernoulli-sampled entries into RowSample protos.
+        let samples: Vec<tipb::RowSample> = merged
+            .samples
+            .iter()
+            .filter_map(|entry| Self::sample_entry_to_row_sample(entry, columns_info))
+            .collect();
+
         let mut collector = tipb::RowSampleCollector::default();
         collector.set_count(total_count as i64);
         collector.set_fm_sketch(fm_protos.into());
         collector.set_null_counts(null_counts);
         collector.set_total_size(total_sizes);
+        collector.set_samples(samples.into());
 
         let mut resp = tipb::AnalyzeColumnsResp::default();
         resp.set_row_collector(collector);

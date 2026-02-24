@@ -341,6 +341,10 @@ pub struct MergedStats {
     pub table_counters: HashMap<i64, u64>,
     /// Per-column null counts and total sizes, keyed by column_id.
     pub column_stats: HashMap<i64, crate::table::stats_file::ColumnStats>,
+    /// Bernoulli-sampled entries collected from all SSTs' stats files.
+    pub samples: Vec<crate::table::stats_file::SampleEntry>,
+    /// The sample denominator used during stats collection (e.g. 100 = 1%).
+    pub sample_denominator: u64,
     /// Number of SSTs examined.
     pub sst_count: u32,
     /// Number of SSTs that had companion stats files.
@@ -371,6 +375,10 @@ impl SnapAccess {
                         let entry = merged.column_stats.entry(col_id).or_default();
                         entry.null_count += cs.null_count;
                         entry.total_size += cs.total_size;
+                    }
+                    merged.samples.extend_from_slice(sf.samples());
+                    if merged.sample_denominator == 0 {
+                        merged.sample_denominator = sf.sample_denominator();
                     }
                 }
             }

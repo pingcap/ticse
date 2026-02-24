@@ -3,7 +3,7 @@
 ## What's Done
 
 ### Companion stats files (kvengine)
-- Stats file format v2 with 4 sections: block stats, samples, counters, FM sketches
+- Stats file format v3 with 5 sections: block stats, samples, counters, FM sketches, column stats
 - `StatsFileBuilder` integrated into flush (`flush.rs`) and compaction (`compaction.rs`)
 - Stats files uploaded to DFS alongside SSTs with `FileType::Stats`
 - Stats files loaded on shard init (`prepare.rs`) and compaction apply (`apply.rs`)
@@ -48,10 +48,15 @@
   hashes `datum::encode_value()` bytes — NDV estimates are still correct since all
   SSTs use consistent encoding
 
+### Per-column null counts and total sizes (B5)
+- `ColumnStatsCollector` tracks per-column null_count and total_size from v2 rows
+- Persisted as 5th section in stats files, merged across SSTs in `merge_sst_stats()`
+- `handle_sst_metadata()` returns real values; single-column groups copy from their column
+- Backward-compatible reader for v1/v2/v3 stats files
+
 ### Current TypeSstMetadata limitations
 - **Ln-only**: L0 tables are not included (stats files not loaded for L0 in `prepare.rs`)
 - **No samples**: Response has empty `samples` — TiDB cannot build histograms or CmSketches
-- **No null_counts / total_size**: Zeroed out (not tracked in stats files)
 - **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
   like `TypeFullSampling` does for string columns
 
