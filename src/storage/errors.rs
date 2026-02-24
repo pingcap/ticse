@@ -444,7 +444,6 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
                 "existing_start_ts" => existing_start_ts.into_inner(),
                 "existing_commit_ts" => existing_commit_ts.into_inner(),
                 "assertion" => ?assertion,
-                // `log_wrappers::Value::key` is redaction-aware.
                 "key" => log_wrappers::Value::key(key),
                 "key_len" => key.len(),
             );
@@ -468,7 +467,6 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
                 "lock_ts" => lock_info.get_lock_version(),
                 "ttl" => lock_info.get_lock_ttl(),
                 "txn_size" => lock_info.get_txn_size(),
-                // `log_wrappers::Value::key` is redaction-aware.
                 "key" => log_wrappers::Value::key(lock_info.get_key()),
                 "key_len" => lock_info.get_key().len(),
             );

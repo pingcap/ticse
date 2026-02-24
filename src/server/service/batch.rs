@@ -1,8 +1,6 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use std::sync::Arc;
-
 use api_version::KvFormat;
 use kvproto::kvrpcpb::*;
 use tikv_util::{
@@ -10,10 +8,7 @@ use tikv_util::{
     mpsc::future::{Sender, WakePolicy},
     time::Instant,
 };
-use tracker::{
-    with_tls_tracker, RequestInfo, RequestType, RpcPeerFuture, Tracker, TrackerToken,
-    GLOBAL_TRACKERS,
-};
+use tracker::{with_tls_tracker, RequestInfo, RequestType, Tracker, TrackerToken, GLOBAL_TRACKERS};
 
 use crate::{
     server::{
@@ -84,21 +79,12 @@ impl ReqBatcher {
         &mut self,
         storage: &Storage<E, L, F>,
         tx: &Sender<MeasuredSingleResponse>,
-        rpc_peer: &Arc<str>,
     ) {
         if self.gets.len() >= self.batch_size {
             let gets = std::mem::take(&mut self.gets);
             let ids = std::mem::take(&mut self.get_ids);
             let trackers = std::mem::take(&mut self.get_trackers);
-            future_batch_get_command(
-                storage,
-                ids,
-                gets,
-                trackers,
-                tx.clone(),
-                self.begin_instant,
-                rpc_peer.clone(),
-            );
+            future_batch_get_command(storage, ids, gets, trackers, tx.clone(), self.begin_instant);
         }
 
         if self.raw_gets.len() >= self.batch_size {
@@ -112,7 +98,6 @@ impl ReqBatcher {
         self,
         storage: &Storage<E, L, F>,
         tx: &Sender<MeasuredSingleResponse>,
-        rpc_peer: &Arc<str>,
     ) {
         if !self.gets.is_empty() {
             future_batch_get_command(
@@ -122,7 +107,6 @@ impl ReqBatcher {
                 self.get_trackers,
                 tx.clone(),
                 self.begin_instant,
-                rpc_peer.clone(),
             );
         }
         if !self.raw_gets.is_empty() {
@@ -248,7 +232,6 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     trackers: Vec<TrackerToken>,
     tx: Sender<MeasuredSingleResponse>,
     begin_instant: tikv_util::time::Instant,
-    rpc_peer: Arc<str>,
 ) {
     REQUEST_BATCH_SIZE_HISTOGRAM_VEC
         .kv_get
@@ -258,15 +241,14 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         .zip(gets.iter())
         .map(|(id, req)| (*id, req.get_context().get_request_source().to_string()))
         .collect();
-    let storage = storage.clone();
+    let res = storage.batch_get_command(
+        gets,
+        requests,
+        trackers.clone(),
+        GetCommandResponseConsumer { tx: tx.clone() },
+        begin_instant,
+    );
     let f = async move {
-        let res = storage.batch_get_command(
-            gets,
-            requests,
-            trackers.clone(),
-            GetCommandResponseConsumer { tx: tx.clone() },
-            begin_instant,
-        );
         // This error can only cause by readpool busy.
         let res = res.await;
         for tracker in trackers {
@@ -292,7 +274,7 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
             }
         }
     };
-    poll_future_notify(RpcPeerFuture::with_rpc_peer(f, Some(rpc_peer)));
+    poll_future_notify(f);
 }
 
 fn future_batch_raw_get_command<E: Engine, L: LockManager, F: KvFormat>(
