@@ -2,7 +2,7 @@
 
 //! Companion `.stats` files alongside SSTs.
 //!
-//! Stats file format (v4):
+//! Stats file format:
 //! ```text
 //! [Block Stats Section]
 //! [Samples Section]
@@ -27,7 +27,7 @@ use tidb_query_datatype::codec::{
 use crate::table::{ChecksumType, NO_COMPRESSION};
 
 pub const STATS_FILE_MAGIC: u32 = 0x53544154; // "STAT"
-pub const STATS_FILE_FORMAT_VER: u16 = 4;
+pub const STATS_FILE_FORMAT_VER: u16 = 0;
 pub const SECTION_INDEX_SIZE: usize = 40; // 5 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
 pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;

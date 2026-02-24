@@ -3,12 +3,11 @@
 ## What's Done
 
 ### Companion stats files (kvengine)
-- Stats file format v3 with 5 sections: block stats, samples, counters, FM sketches, column stats
+- Stats file format with 5 sections: block stats, samples, counters, FM sketches, column stats
 - `StatsFileBuilder` integrated into flush (`flush.rs`) and compaction (`compaction.rs`)
 - Stats files uploaded to DFS alongside SSTs with `FileType::Stats`
 - Stats files loaded on shard init (`prepare.rs`) and compaction apply (`apply.rs`)
 - `StatsFile` attached to `SsTable` via `set_stats_file()`
-- Backward-compatible v1/v2 reader
 
 ### Per-block column min/max (block stats)
 - `BlockStatsCollector` tracks per-column min/max per SST block during build
@@ -25,7 +24,7 @@
 
 ### Bernoulli sampling
 - `SampleCollector` with deterministic 1% sampling (`farmhash % 100 == 0`)
-- Stores key, random_value, commit_ts per sample
+- Stores key, random_value, commit_ts, and raw v2 row value_bytes per sample
 
 ### Counters
 - `CounterCollector` tracks per-table row counts and per-index entry counts
@@ -52,11 +51,16 @@
 - `ColumnStatsCollector` tracks per-column null_count and total_size from v2 rows
 - Persisted as 5th section in stats files, merged across SSTs in `merge_sst_stats()`
 - `handle_sst_metadata()` returns real values; single-column groups copy from their column
-- Backward-compatible reader for v1/v2/v3 stats files
+
+### Samples for histogram building (B4)
+- `SampleEntry` stores raw v2 row `value_bytes` alongside key/commit_ts
+- Samples merged across SSTs via `MergedStats.samples`
+- `sample_entry_to_row_sample()` converts v2 values to TiDB datum format via
+  `V1CompatibleEncoder::write_v2_as_datum()`, handles pk_handle extraction
+- `handle_sst_metadata()` returns real `tipb::RowSample` entries for histogram building
 
 ### Current TypeSstMetadata limitations
 - **Ln-only**: L0 tables are not included (stats files not loaded for L0 in `prepare.rs`)
-- **No samples**: Response has empty `samples` — TiDB cannot build histograms or CmSketches
 - **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
   like `TypeFullSampling` does for string columns
 
@@ -174,40 +178,6 @@ cross-column range predicates could be improved with composite min/max tracking.
 ---
 
 ### B. Fast ANALYZE from SST Metadata — Enhancements
-
-#### B4. Return samples for histogram building
-
-**Files**: `src/coprocessor/statistics/analyze.rs`, `components/kvengine/src/read.rs`,
-`components/kvengine/src/table/stats_file.rs`
-
-The stats files contain Bernoulli samples (raw keys with commit_ts). The current
-`TypeSstMetadata` response has empty samples, so TiDB cannot build histograms.
-
-**Approach**: Extend `SampleCollector` to also store raw v2 row values alongside
-sample keys during stats computation (cheap — just copy the opaque bytes, no
-encoding conversion). At ANALYZE time in `handle_sst_metadata()`, decode the v2
-row values and re-encode each column to TiDB datum format (`INT_FLAG` + 8-byte,
-`BYTES_FLAG` + encoded bytes, etc.).
-
-This defers the v2→datum conversion to ANALYZE time (infrequent, cold path) and
-keeps flush/compaction cheap. For binary-collated string columns (the common case),
-the conversion is straightforward. Non-binary collation strings also convert at
-ANALYZE time — TiDB needs original values for samples, not sort keys.
-
-Requires a stats file format change (v3) to accommodate the larger sample entries.
-
-#### B5. Track null counts and total sizes in stats files
-
-**Files**: `components/kvengine/src/table/stats_file.rs`
-
-Currently `FmSketchCollector::observe_entry()` only inserts column values into FM
-sketches. Extend it to also track:
-- Per-column null count (check for absent columns in v2 row encoding)
-- Per-column total byte size (sum of value lengths)
-
-These can be stored alongside the FM sketches section or in the counters section.
-The `TypeSstMetadata` handler would then return accurate `null_counts` and
-`total_size` instead of zeroes.
 
 #### B6. L0 stats inclusion in merge_sst_stats()
 
