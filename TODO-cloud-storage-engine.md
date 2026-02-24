@@ -59,6 +59,66 @@
 
 ## Remaining Tasks
 
+### D. Architectural: Decouple stats collection from compaction
+
+#### D1. Post-process stats from finished SST buffer
+
+**Files**: `compaction.rs`, `flush.rs`, new `table/stats_compute.rs` or similar
+
+Currently stats are collected entry-by-entry during the compaction merge-sort loop
+via `StatsFileBuilder::observe_entry()`. This interleaves stats collection with the
+compaction hot path and requires a separate code path for retroactive stats on
+pre-upgrade SSTs.
+
+**Proposed approach**: Compute stats as a post-processing step on the finished SST:
+
+1. Compaction builds the SST normally (no stats collection during merge-sort).
+2. After `builder.finish()`, the SST is in memory as a `Vec<u8>`.
+3. Open the buffer as an `SsTable`, iterate with `TableIterator` to collect all
+   stats (block min/max, FM sketches, counters, samples).
+4. The iterator naturally visits entries block-by-block, so block boundaries come
+   for free — call `finish_block()` when the iterator crosses to a new block.
+5. Build the stats file and upload alongside the SST.
+
+**Key insight**: The compaction merge-sort does NO v2 row decoding — it treats values
+as opaque bytes. All v2 row decoding (`extract_columns()`) currently happens only
+for stats collection. Moving stats to a post-processing step means zero additional
+CPU cost for compaction, and the stats pass does exactly the same work as today, just
+from the finished SST buffer instead of inline.
+
+**Benefits**:
+- **Simpler compaction code** — no stats collection interleaved with merge-sort
+- **Same code path for new and pre-upgrade SSTs** — the function
+  `compute_stats(sst_data: &[u8]) -> StatsFile` works for both:
+  - New SSTs: called on the in-memory buffer right after compaction
+  - Pre-upgrade SSTs: download from DFS, call the same function, upload stats file
+- **No extra I/O** — the SST buffer is already in memory after `builder.finish()`
+- **Clean separation** — compaction focuses on merge-sort, stats computation is
+  an independent step
+
+**Same approach for flush**: `flush.rs` also builds L0 tables in memory before
+uploading. The same post-processing function can compute stats from the finished
+L0 buffer.
+
+#### D2. Retroactive stats for pre-upgrade SSTs
+
+**Files**: new background worker or cse-ctl command
+
+Using the same `compute_stats()` function from D1:
+
+1. Identify SSTs without companion stats files (missing `FileType::Stats` in DFS).
+2. Download the SST from DFS.
+3. Compute stats via the same post-processing path.
+4. Upload the stats file.
+
+This enables stats coverage across the entire cluster after upgrade, without waiting
+for all SSTs to be re-compacted. Can be implemented as:
+- A background worker in the engine (automatic, gradual rollout)
+- A `cse-ctl` command (manual, operator-driven)
+- Both (background worker with cse-ctl for on-demand)
+
+---
+
 ### A. Predicate Pushdown Improvements
 
 #### A1. Extend predicate pushdown to L0 tables
@@ -112,29 +172,24 @@ cross-column range predicates could be improved with composite min/max tracking.
 
 #### B4. Return samples for histogram building
 
-**Files**: `src/coprocessor/statistics/analyze.rs`, `components/kvengine/src/read.rs`
+**Files**: `src/coprocessor/statistics/analyze.rs`, `components/kvengine/src/read.rs`,
+`components/kvengine/src/table/stats_file.rs`
 
 The stats files contain Bernoulli samples (raw keys with commit_ts). The current
 `TypeSstMetadata` response has empty samples, so TiDB cannot build histograms.
 
-To include samples, the handler needs to:
-1. Collect sample entries from `MergedStats` (extend `merge_sst_stats()` to merge
-   samples across SSTs, sub-sampling if the combined set is too large).
-2. Decode each sample key from TiDB table encoding (`"t" + table_id + "_r" + handle`)
-   to extract the handle / common handle.
-3. Read the row value and decode per-column v2 datum bytes.
-4. Re-encode each column value in the format TiDB expects for `RowSample.row` bytes
-   (TiDB datum encoding with type flag prefix).
-5. Return as `RowSample` entries in the `RowSampleCollector`.
+**Approach**: Extend `SampleCollector` to also store raw v2 row values alongside
+sample keys during stats computation (cheap — just copy the opaque bytes, no
+encoding conversion). At ANALYZE time in `handle_sst_metadata()`, decode the v2
+row values and re-encode each column to TiDB datum format (`INT_FLAG` + 8-byte,
+`BYTES_FLAG` + encoded bytes, etc.).
 
-**Challenge**: Stats file samples store raw keys only (no row values). The row values
-would need to be point-read from the SST, or the stats file format would need to be
-extended to store sampled row values alongside keys. Storing row values in stats files
-would increase their size but avoids point-reads at ANALYZE time.
+This defers the v2→datum conversion to ANALYZE time (infrequent, cold path) and
+keeps flush/compaction cheap. For binary-collated string columns (the common case),
+the conversion is straightforward. Non-binary collation strings also convert at
+ANALYZE time — TiDB needs original values for samples, not sort keys.
 
-**Alternative**: Extend `SampleCollector` in stats files to store encoded row values
-(not just keys). This requires a stats file format change (v3) and increases flush/
-compaction write amplification, but makes the ANALYZE path simple.
+Requires a stats file format change (v3) to accommodate the larger sample entries.
 
 #### B5. Track null counts and total sizes in stats files
 
