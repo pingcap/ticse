@@ -727,6 +727,19 @@ impl BusyApplyStatus {
         }
     }
 
+    /// Updates busy-apply counters when a peer is being destroyed.
+    ///
+    /// `is_apply_tracking_enabled` indicates whether the peer is still in
+    /// startup busy-on-apply tracking (`busy_on_apply.is_some()`).
+    #[inline]
+    pub(crate) fn on_peer_destroyed(&mut self, peer_id: u64, is_apply_tracking_enabled: bool) {
+        if is_apply_tracking_enabled {
+            self.mark_peer_apply_completed(peer_id);
+        } else {
+            self.remove_busy_peer(peer_id);
+        }
+    }
+
     /// Rearms apply tracking for a peer that had already been counted as
     /// completed.
     ///
@@ -1998,11 +2011,7 @@ impl<'a> StoreMsgHandler<'a> {
         {
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
             let peer_id = peer_fsm.peer_id();
-            if peer_fsm.peer.busy_on_apply.is_some() {
-                meta.mark_peer_apply_completed(peer_id);
-            } else {
-                meta.remove_busy_peer(peer_id);
-            }
+            meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
         let task = PdTask::DestroyPeer {
@@ -2450,6 +2459,24 @@ mod tests {
 
         status.mark_peer_apply_completed(1);
         assert_eq!(status.completed_apply_peers_count, Some(3));
+    }
+
+    #[test]
+    fn test_busy_apply_status_destroyed_peer_counting() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(0),
+        };
+
+        // Peer is still tracked, destroy should count it as completed exactly once.
+        status.on_peer_destroyed(1, true);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+
+        // A repeated cleanup with tracking disabled must not double count.
+        status.on_peer_destroyed(1, false);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
     }
 
     #[test]
