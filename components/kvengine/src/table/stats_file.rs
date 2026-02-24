@@ -13,7 +13,7 @@
 //! [Footer: 12 bytes]
 //! ```
 
-use std::collections::HashMap;
+use std::{cmp::Ordering, collections::HashMap};
 
 use bytes::{Buf, BufMut};
 use codec::number::NumberCodec;
@@ -409,6 +409,38 @@ fn is_record_key(key: &[u8]) -> bool {
     sep == RECORD_PREFIX_SEP
 }
 
+/// Decode variable-length v2 bytes as u64 for min/max comparison at
+/// collection time (where the column type is unknown).
+///
+/// This gives correct numeric ordering for:
+/// - All unsigned integer columns
+/// - Signed columns with all-positive or all-negative values (same width)
+/// - All temporal types encoded via encode_u64 (DateTime, Timestamp, Date)
+///
+/// For signed columns with mixed positive/negative values, the ordering may
+/// be wrong (negatives appear as large positives). The filter side detects
+/// this via a min > max sanity check and falls back to Unknown (no skip).
+fn decode_v2_as_u64(bytes: &[u8]) -> Option<u64> {
+    match bytes.len() {
+        1 => Some(bytes[0] as u64),
+        2 => Some(u16::from_le_bytes([bytes[0], bytes[1]]) as u64),
+        4 => Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),
+        8 => Some(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        _ => None,
+    }
+}
+
+/// Compare two v2-encoded column values by decoding as unsigned integers.
+/// Falls back to byte comparison if decoding fails (e.g. non-integer types).
+fn cmp_v2_as_unsigned(a: &[u8], b: &[u8]) -> Ordering {
+    match (decode_v2_as_u64(a), decode_v2_as_u64(b)) {
+        (Some(va), Some(vb)) => va.cmp(&vb),
+        _ => a.cmp(b),
+    }
+}
+
 pub struct BlockStatsCollector {
     /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
     current_block: HashMap<i64, ColumnMinMax>,
@@ -438,10 +470,10 @@ impl BlockStatsCollector {
                     min: col_bytes.clone(),
                     max: col_bytes.clone(),
                 });
-            if col_bytes < entry.min {
+            if cmp_v2_as_unsigned(&col_bytes, &entry.min) == Ordering::Less {
                 entry.min = col_bytes.clone();
             }
-            if col_bytes > entry.max {
+            if cmp_v2_as_unsigned(&col_bytes, &entry.max) == Ordering::Greater {
                 entry.max = col_bytes;
             }
         }
@@ -998,7 +1030,7 @@ impl StatsFile {
 // Row Block Filter — predicate pushdown for SST row storage
 // ---------------------------------------------------------------------------
 
-use std::{cmp::Ordering, convert::TryInto};
+use std::convert::TryInto;
 
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
@@ -1212,6 +1244,25 @@ impl RowBlockFilter {
             Some(mm) => mm,
             None => return FilterOpResult::Unknown,
         };
+
+        // Sanity check: min/max were collected using unsigned decode (without
+        // knowing the column type). For signed columns with mixed positive/negative
+        // values, the unsigned ordering may not match the signed numeric ordering,
+        // causing decoded min > decoded max. In that case, fall back to Unknown.
+        let min_max_valid = if is_unsigned {
+            match (decode_v2_unsigned(min), decode_v2_unsigned(max)) {
+                (Some(mn), Some(mx)) => mn <= mx,
+                _ => false,
+            }
+        } else {
+            match (decode_v2_signed(min), decode_v2_signed(max)) {
+                (Some(mn), Some(mx)) => mn <= mx,
+                _ => false,
+            }
+        };
+        if !min_max_valid {
+            return FilterOpResult::Unknown;
+        }
 
         let result = match filter_op.op {
             FilterType::Equal => {
