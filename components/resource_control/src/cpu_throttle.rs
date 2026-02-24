@@ -3063,7 +3063,6 @@ mod tests {
                 let tracker = tracker.clone();
                 let barrier = barrier.clone();
                 let success_count = success_count.clone();
-                let new_window = new_window;
                 thread::spawn(move || {
                     barrier.wait();
                     if tracker.try_reserve_global(new_window, amount, cap_us) {
