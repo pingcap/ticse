@@ -189,6 +189,8 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
             if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
                 dest.processed_size = scan_detail_v2.processed_versions_size as usize;
                 dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
+                dest.write.total_keys = scan_detail_v2.total_versions as usize;
+                dest.total_size = scan_detail_v2.total_versions_size as usize;
             }
             return;
         }

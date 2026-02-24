@@ -11,8 +11,8 @@ use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
 use crate::{
     USER_META_SIZE, UserMeta, table,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
-        Value, encode_val_to_outer_val_owner,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, IteratorStatistics,
+        OwnedInnerKey, Result, Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
@@ -897,6 +897,10 @@ impl Iterator for SkipOpTxnFileIterator {
         self.inner.valid()
     }
 
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        self.inner.take_statistics()
+    }
+
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         format!("txn-op:{}", self.inner.file.chunk_ids().iter().join(","))
@@ -910,6 +914,7 @@ pub struct TxnFileIterator {
     chunk_idx: usize,
     val_buf: Vec<u8>,
     over_bounded: bool,
+    statistics: IteratorStatistics,
 }
 
 impl fmt::Debug for TxnFileIterator {
@@ -939,6 +944,7 @@ impl TxnFileIterator {
             chunk_idx: 0,
             val_buf,
             over_bounded: false,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -976,10 +982,15 @@ impl TxnFileIterator {
     }
 
     fn sync_val(&mut self) {
-        if !self.valid() {
+        if let Some(chunk_iter) = self.chunk_iter.as_ref() {
+            if chunk_iter.valid() {
+                self.statistics
+                    .record_key_value(chunk_iter.key().len(), chunk_iter.get_value().len());
+            }
+        } else {
             return;
         }
-        if self.sync_over_bound() {
+        if self.sync_over_bound() || !self.valid() {
             return;
         }
 
@@ -1102,6 +1113,10 @@ impl Iterator for TxnFileIterator {
                 .as_ref()
                 .map(|it| it.valid())
                 .unwrap_or_default()
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        std::mem::take(&mut self.statistics)
     }
 
     #[cfg(debug_assertions)]

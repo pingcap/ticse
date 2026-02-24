@@ -116,9 +116,11 @@ impl CloudReader {
         let raw_key = key.to_raw().unwrap();
         let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
         self.statistics.lock.get += 1;
+        self.statistics.lock.total_keys += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
         self.statistics.lock.processed_keys += 1;
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.value_len() == 0 {
             return Ok(None);
         }
@@ -136,10 +138,12 @@ impl CloudReader {
         let raw_key = key.to_raw()?;
         let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
         self.statistics.write.get += 1;
+        self.statistics.write.total_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.processed_keys += 1;
         self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.value_len() > 0 {
             return Ok(Some(item.get_value().to_vec()));
         }
@@ -201,7 +205,9 @@ impl CloudReader {
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.processed_keys += 1;
+        self.statistics.write.total_keys += 1;
         self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());
@@ -270,11 +276,12 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
             if let Some(end) = end {
                 if key >= *end {
-                    return Ok((locks, false));
+                    break;
                 }
             }
             let val = lock_iter.val();
@@ -286,12 +293,16 @@ impl CloudReader {
             if filter(&lock) {
                 locks.push((key, lock));
                 if limit > 0 && locks.len() == limit {
-                    return Ok((locks, true));
+                    is_remain = true;
+                    break;
                 }
             }
             lock_iter.next();
         }
-        Ok((locks, false))
+        let iter_stats = lock_iter.take_statistics();
+        self.statistics.total_size += iter_stats.total_size;
+        self.statistics.lock.total_keys += iter_stats.keys;
+        Ok((locks, is_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such

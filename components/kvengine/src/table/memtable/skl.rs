@@ -17,7 +17,7 @@ use crate::{
     SnapAccess,
     table::{
         InnerKey, is_deleted,
-        table::{Iterator, VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
+        table::{Iterator, IteratorStatistics, VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
     },
 };
 
@@ -215,6 +215,7 @@ impl SkipList {
             val_list: Vec::new(),
             val_list_idx: 0,
             reversed,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -796,6 +797,7 @@ pub struct SkIterator {
     val_list: Vec<ArenaAddr>,
     val_list_idx: usize,
     reversed: bool,
+    statistics: IteratorStatistics,
 }
 
 unsafe impl Send for SkIterator {}
@@ -868,6 +870,14 @@ impl SkIterator {
         self.n = n;
         self.load_node()
     }
+
+    fn record_current_key_value(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        self.statistics
+            .record_key_value(self.uk.len(), self.v.value_len());
+    }
 }
 
 impl Iterator for SkIterator {
@@ -877,11 +887,13 @@ impl Iterator for SkIterator {
         } else {
             self.next_forward()
         }
+        self.record_current_key_value();
     }
 
     fn next_version(&mut self) -> bool {
         if self.val_list_idx + 1 < self.val_list.len() {
             self.set_value_list_idx(self.val_list_idx + 1);
+            self.record_current_key_value();
             return true;
         }
         false
@@ -893,6 +905,7 @@ impl Iterator for SkIterator {
         } else {
             self.seek_to_first()
         }
+        self.record_current_key_value();
     }
 
     fn seek(&mut self, key: InnerKey<'_>) {
@@ -901,6 +914,7 @@ impl Iterator for SkIterator {
         } else {
             self.seek_for_next(key.deref())
         }
+        self.record_current_key_value();
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -913,6 +927,10 @@ impl Iterator for SkIterator {
 
     fn valid(&self) -> bool {
         !self.n.is_null()
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        std::mem::take(&mut self.statistics)
     }
 
     #[cfg(debug_assertions)]

@@ -62,6 +62,29 @@ macro_rules! next_version_async {
     }};
 }
 
+/// `IteratorStatistics` contains the interal read operation statistics data.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct IteratorStatistics {
+    /// the total visited MVCC keys.
+    pub keys: usize,
+    /// the total visited kv bytes.
+    pub total_size: usize,
+}
+
+impl IteratorStatistics {
+    #[inline]
+    pub fn add(&mut self, other: &Self) {
+        self.keys += other.keys;
+        self.total_size += other.total_size;
+    }
+
+    #[inline]
+    pub fn record_key_value(&mut self, key_len: usize, value_len: usize) {
+        self.keys += 1;
+        self.total_size += key_len + value_len;
+    }
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -110,6 +133,10 @@ pub trait Iterator: Send {
     fn value(&self) -> Value;
 
     fn valid(&self) -> bool;
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        IteratorStatistics::default()
+    }
 
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64) -> bool {

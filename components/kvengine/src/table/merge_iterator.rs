@@ -124,6 +124,12 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.valid
     }
 
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        let mut stats = self.smaller.iter.take_statistics();
+        stats.add(&self.bigger.iter.take_statistics());
+        stats
+    }
+
     #[cfg(debug_assertions)]
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
@@ -447,6 +453,14 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     fn valid(&self) -> bool {
         self.len > 0
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        let mut stats = IteratorStatistics::default();
+        for n in self.heap.iter_mut() {
+            stats.add(&n.iter.take_statistics());
+        }
+        stats
     }
 
     #[cfg(debug_assertions)]

@@ -23,6 +23,8 @@ struct SimpleIterator {
 
     latest_offsets: Vec<usize>,
     ver_idx: usize,
+
+    statistics: IteratorStatistics,
 }
 
 impl SimpleIterator {
@@ -66,6 +68,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets: latest_off,
             ver_idx: 0,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -105,6 +108,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets: last_offs,
             ver_idx: 0,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -134,6 +138,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets,
             ver_idx: 0,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -181,12 +186,21 @@ impl SimpleIterator {
     fn value_is_sync(&self) -> bool {
         self.vals_is_sync[self.entry_idx()]
     }
+
+    fn record_current_key_value(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        self.statistics
+            .record_key_value(self.key().len(), self.value().value_len());
+    }
 }
 
 #[maybe_async::async_trait]
 impl Iterator for SimpleIterator {
     fn next(&mut self) {
         self.next_inner();
+        self.record_current_key_value();
 
         if self.valid() {
             assert!(self.value_is_sync(), "next: value is async: {:?}", self);
@@ -195,6 +209,7 @@ impl Iterator for SimpleIterator {
 
     async fn next_async(&mut self) {
         self.next_inner();
+        self.record_current_key_value();
 
         if self.valid() {
             assert!(
@@ -222,6 +237,7 @@ impl Iterator for SimpleIterator {
         let ok = self.next_version_inner();
 
         if ok {
+            self.record_current_key_value();
             assert!(
                 self.value_is_sync(),
                 "next_version: value is async: {:?}",
@@ -235,6 +251,7 @@ impl Iterator for SimpleIterator {
         let ok = self.next_version_inner();
 
         if ok {
+            self.record_current_key_value();
             assert!(
                 !self.value_is_sync(),
                 "next_version_async: value is sync: {:?}",
@@ -260,6 +277,7 @@ impl Iterator for SimpleIterator {
             self.idx = self.latest_offsets.len() as i32 - 1;
             self.ver_idx = 0;
         }
+        self.record_current_key_value();
     }
 
     #[maybe_async]
@@ -271,6 +289,7 @@ impl Iterator for SimpleIterator {
         if self.reversed && (!self.valid() || self.key().cmp(&key) != Equal) {
             self.idx -= 1;
         }
+        self.record_current_key_value();
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -284,6 +303,10 @@ impl Iterator for SimpleIterator {
 
     fn valid(&self) -> bool {
         self.idx >= 0 && self.idx < self.latest_offsets.len() as i32
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        std::mem::take(&mut self.statistics)
     }
 }
 

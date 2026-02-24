@@ -389,6 +389,8 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     .write
                     .processed_keys
                     .saturating_add(scan_detail_v2.processed_versions as usize);
+                dest.write.total_keys += scan_detail_v2.total_versions as usize;
+                dest.total_size += scan_detail_v2.total_versions_size as usize;
             }
             return;
         }

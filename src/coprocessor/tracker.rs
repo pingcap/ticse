@@ -242,7 +242,8 @@ impl<E: Engine> Tracker<E> {
         let mut detail_v2 = ScanDetailV2::default();
         detail_v2.set_processed_versions(self.total_storage_stats.write.processed_keys as u64);
         detail_v2.set_processed_versions_size(self.total_storage_stats.processed_size as u64);
-        detail_v2.set_total_versions(self.total_storage_stats.write.total_op_count() as u64);
+        detail_v2.set_total_versions(self.total_storage_stats.write.total_keys as u64);
+        detail_v2.set_total_versions_size(self.total_storage_stats.total_size as u64);
         with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
         exec_details_v2.set_scan_detail_v2(detail_v2);
 
@@ -302,7 +303,8 @@ impl<E: Engine> Tracker<E> {
                     "scan.is_desc" => self.req_ctx.is_desc_scan,
                     "scan.processed" => total_storage_stats.write.processed_keys,
                     "scan.processed_size" => total_storage_stats.processed_size,
-                    "scan.total" => total_storage_stats.write.total_op_count(),
+                    "scan.total" => total_storage_stats.write.total_keys,
+                    "scan.total_size" => total_storage_stats.total_size,
                     "scan.ranges" => self.req_ctx.ranges.len(),
                     "scan.range.first" => ?first_range,
                     "perf_stats.block_cache_hit_count" => tracker.metrics.block_cache_hit_count,

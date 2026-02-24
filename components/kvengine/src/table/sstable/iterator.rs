@@ -8,7 +8,7 @@ use log_wrappers::Value as LogValue;
 
 use super::SsTable;
 use crate::table::{
-    InnerKey, Iterator, LocalAddr, search,
+    InnerKey, Iterator, IteratorStatistics, LocalAddr, search,
     sstable::{BLOCK_FORMAT_V1, Index},
     table::{self, VALUE_VERSION_LEN, Value, is_old_version},
 };
@@ -215,6 +215,7 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
+    statistics: IteratorStatistics,
 }
 
 impl fmt::Debug for TableIterator {
@@ -252,7 +253,16 @@ impl TableIterator {
             iter_state: IterState::NewVersion,
             block_buf: vec![],
             decryption_buf: vec![],
+            statistics: IteratorStatistics::default(),
         }
+    }
+
+    fn record_current_key_value(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        self.statistics
+            .record_key_value(self.key_buf.len(), self.value().value_len());
     }
 
     fn reset(&mut self) {
@@ -545,6 +555,7 @@ impl table::Iterator for TableIterator {
         } else {
             self.prev_inner().await;
         }
+        self.record_current_key_value();
     }
 
     // Note: when `is_next_sync` is true, the next `next()` must be valid (i.e.,
@@ -569,7 +580,8 @@ impl table::Iterator for TableIterator {
         if self.iter_state == IterState::OldVersioDone {
             return false;
         }
-        if self.same_old_key() {
+
+        let ok = if self.same_old_key() {
             if self.iter_state == IterState::NewVersion {
                 // If it's the first time call, and the key is the same,
                 // the old version key must be iterated by a previous key, we should not call
@@ -580,20 +592,23 @@ impl table::Iterator for TableIterator {
                 // version.
                 self.old_bi.next();
             }
-            if self.old_bi.err.is_some() {
+            if self.old_bi.err.is_some() || !self.same_old_key() {
                 self.iter_state = IterState::OldVersioDone;
-                return false;
+                false
+            } else {
+                self.iter_state = IterState::OldVersion;
+                true
             }
-            if !self.same_old_key() {
-                self.iter_state = IterState::OldVersioDone;
-                return false;
-            }
-            self.iter_state = IterState::OldVersion;
-            return true;
+        } else {
+            self.err = self.seek_old_block().await;
+            assert!(self.err.is_none());
+            true
+        };
+
+        if ok {
+            self.record_current_key_value();
         }
-        self.err = self.seek_old_block().await;
-        assert!(self.err.is_none());
-        true
+        ok
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -610,6 +625,7 @@ impl table::Iterator for TableIterator {
         } else {
             self.seek_to_last().await;
         }
+        self.record_current_key_value();
     }
 
     #[maybe_async]
@@ -619,6 +635,7 @@ impl table::Iterator for TableIterator {
         } else {
             self.seek_for_prev(key).await;
         }
+        self.record_current_key_value();
     }
 
     fn is_cf_sync(&self, cf: usize) -> bool {
@@ -641,6 +658,10 @@ impl table::Iterator for TableIterator {
 
     fn valid(&self) -> bool {
         self.err.is_none()
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        std::mem::take(&mut self.statistics)
     }
 
     #[cfg(debug_assertions)]

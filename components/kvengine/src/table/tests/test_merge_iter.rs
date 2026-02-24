@@ -64,6 +64,20 @@ async fn test_merge_more() {
 }
 
 #[maybe_async::test]
+async fn test_merge_iterator_take_statistics_includes_inner_iters() {
+    let it1 = Box::new(SimpleIterator::new(vec!["1", "3"], vec!["a1", "a3"], false, 10).await);
+    let it2 = Box::new(SimpleIterator::new(vec!["2", "3"], vec!["b2", "b3"], false, 9).await);
+    let mut merge_it = new_merge_iterator(vec![it1, it2], false).await;
+    merge_it.rewind().await;
+    while merge_it.valid() {
+        next!(merge_it).await;
+    }
+    let stats = merge_it.take_statistics();
+    assert_eq!(stats.keys, 4);
+    assert_eq!(stats.total_size, 12);
+}
+
+#[maybe_async::test]
 async fn test_merge_iterator_nested() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];

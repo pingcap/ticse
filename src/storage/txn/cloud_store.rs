@@ -233,6 +233,7 @@ impl<S: Snapshot> CloudStore<S> {
             snap.get_mem_table_snap_version().into_inner(),
         );
         statistics.lock.get += 1;
+        statistics.lock.total_keys += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
         statistics.lock.processed_keys += 1;
@@ -308,7 +309,9 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
         statistics.write.processed_keys += 1;
+        statistics.write.total_keys += 1;
         statistics.processed_size += user_key.len() + item.value_len();
+        statistics.total_size += user_key.len() + item.value_len();
         Ok(item)
     }
 
@@ -382,6 +385,7 @@ pub fn check_locks(
         let raw_key_len = raw_key.len();
         let val = lock_iter.val();
         stats.lock.next += 1;
+        stats.lock.total_keys += 1;
         stats.lock.flow_stats.read_keys += 1;
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
@@ -706,6 +710,7 @@ impl CloudDeltaScanner {
 
                 self.iter.next().await;
                 self.stats.write.next += 1;
+                self.stats.write.total_keys += 1;
                 self.stats.write.flow_stats.read_keys += 1;
                 self.stats.write.flow_stats.read_bytes += key_len + val_len;
                 let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
@@ -752,7 +757,13 @@ impl super::TxnEntryScanner for CloudDeltaScanner {
     }
 
     fn take_statistics(&mut self) -> Statistics {
-        std::mem::take(&mut self.stats)
+        let mut stats = std::mem::take(&mut self.stats);
+        let iter_stats = self.iter.take_statistics();
+        let lock_iter_stats = self.lock_iter.take_statistics();
+        stats.write.total_keys = iter_stats.keys;
+        stats.lock.total_keys = lock_iter_stats.keys;
+        stats.total_size += iter_stats.total_size + lock_iter_stats.total_size;
+        stats
     }
 }
 
@@ -843,6 +854,7 @@ impl CloudStoreScanner {
             let user_meta = UserMeta::from_slice(self.iter.user_meta());
             let val = self.iter.val();
             self.stats.write.next += 1;
+            self.stats.write.total_keys += 1;
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
             self.stats.write.processed_keys += 1;
@@ -859,6 +871,16 @@ impl CloudStoreScanner {
 
     pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         self.next_inner()
+    }
+
+    fn take_statistics_inner(&mut self) -> Statistics {
+        let mut stats = std::mem::take(&mut self.stats);
+        let iter_stats = self.iter.take_statistics();
+        let lock_iter_stats = self.lock_iter.take_statistics();
+        stats.write.total_keys = iter_stats.keys;
+        stats.lock.total_keys = lock_iter_stats.keys;
+        stats.total_size += iter_stats.total_size + lock_iter_stats.total_size;
+        stats
     }
 }
 
@@ -889,7 +911,7 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn take_statistics(&mut self) -> Statistics {
-        std::mem::take(&mut self.stats)
+        self.take_statistics_inner()
     }
 
     fn reset_range(
@@ -945,7 +967,7 @@ impl super::TxnEntryScanner for CloudStoreScanner {
     }
 
     fn take_statistics(&mut self) -> Statistics {
-        std::mem::take(&mut self.stats)
+        self.take_statistics_inner()
     }
 }
 

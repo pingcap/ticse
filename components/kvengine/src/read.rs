@@ -457,6 +457,8 @@ impl SnapAccessCore {
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
             seek_time: ENGINE_SEEK_DURATION.seek.local(),
+            total_blob_read_size: 0,
+            is_blob_value_read: false,
         }
     }
 
@@ -500,6 +502,8 @@ impl SnapAccessCore {
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
             seek_time: ENGINE_SEEK_DURATION.seek.local(),
+            total_blob_read_size: 0,
+            is_blob_value_read: false,
         }
     }
 
@@ -528,6 +532,8 @@ impl SnapAccessCore {
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
             seek_time: ENGINE_SEEK_DURATION.seek.local(),
+            total_blob_read_size: 0,
+            is_blob_value_read: false,
         }
     }
 
@@ -555,6 +561,8 @@ impl SnapAccessCore {
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
             seek_time: ENGINE_SEEK_DURATION.seek.local(),
+            total_blob_read_size: 0,
+            is_blob_value_read: false,
         }
     }
 
@@ -1260,6 +1268,8 @@ impl SnapAccessCore {
             range: None,
             next_time: ENGINE_SEEK_DURATION.next.local(),
             seek_time: ENGINE_SEEK_DURATION.seek.local(),
+            total_blob_read_size: 0,
+            is_blob_value_read: false,
         };
 
         let mut rows = vec![];
@@ -2304,11 +2314,22 @@ pub struct Iterator {
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
     next_time: LocalHistogram,
     seek_time: LocalHistogram,
+
+    is_blob_value_read: bool,
+    // extra value read size for blob value.
+    total_blob_read_size: usize,
 }
 
 impl Iterator {
     pub fn valid(&self) -> bool {
         self.val.is_valid()
+    }
+
+    pub fn take_statistics(&mut self) -> table::IteratorStatistics {
+        let mut stats = self.inner.take_statistics();
+        stats.total_size += self.total_blob_read_size;
+        self.total_blob_read_size = 0;
+        stats
     }
 
     pub fn key(&self) -> &[u8] {
@@ -2319,6 +2340,11 @@ impl Iterator {
         if !self.skip_blob && self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
+                if !self.is_blob_value_read {
+                    self.total_blob_read_size += blob_ref.original_len as usize;
+                    self.is_blob_value_read = true;
+                }
+
                 return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
                     panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
                 });
@@ -2364,6 +2390,7 @@ impl Iterator {
     }
 
     fn update_item(&mut self) {
+        self.is_blob_value_read = false;
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
         self.val = self.inner.value();
@@ -2390,6 +2417,7 @@ impl Iterator {
             .unwrap_or_else(|e| {
                 panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
             });
+        self.total_blob_read_size += blob.len();
         self.owned_blob = Some(blob);
         self.val.fill_in_blob(self.owned_blob.as_ref().unwrap());
     }

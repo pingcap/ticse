@@ -5,7 +5,7 @@ use std::{fmt, iter::Iterator as _};
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
     table::{
-        InnerKey, Iterator, Value, search,
+        InnerKey, Iterator, IteratorStatistics, Value, search,
         sstable::{SsTable, TableIterator},
     },
 };
@@ -22,6 +22,7 @@ pub(crate) struct ConcatIterator {
     reversed: bool,
     fill_cache: bool,
     is_tables_sync: bool,
+    statistics: IteratorStatistics,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -44,6 +45,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -57,6 +59,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            statistics: IteratorStatistics::default(),
         }
     }
 
@@ -72,6 +75,9 @@ impl ConcatIterator {
     async fn set_idx(&mut self, idx: i32) {
         if self.idx == idx {
             return;
+        }
+        if let Some(iter) = self.iter.as_mut() {
+            self.statistics.add(&iter.take_statistics());
         }
         self.idx = idx;
         if idx < 0 || idx as usize >= self.num_tables() {
@@ -185,6 +191,14 @@ impl Iterator for ConcatIterator {
             Some(x) => x.valid(),
             None => false,
         }
+    }
+
+    fn take_statistics(&mut self) -> IteratorStatistics {
+        let mut stats = std::mem::take(&mut self.statistics);
+        if let Some(iter) = self.iter.as_mut() {
+            stats.add(&iter.take_statistics());
+        }
+        stats
     }
 
     #[cfg(debug_assertions)]
