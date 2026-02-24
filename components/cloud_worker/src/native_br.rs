@@ -1827,12 +1827,10 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
-                let mig_env =
-                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup)
-                        .await?
-                        .with_rate_limit(req.max_throughput, "copy", req.id);
-                let mut copy_run =
-                    CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
+                let mig_env = MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup)
+                    .await?
+                    .with_rate_limit(req.max_throughput, "copy", req.id);
+                let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
             };
@@ -1904,11 +1902,7 @@ pub mod v1x {
                         None
                     }
                 };
-                let mut run = UnpackRun::new(
-                    mig_env,
-                    pd_cli.clone(),
-                    reporter.clone(),
-                );
+                let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
                 restore_cfg.restore_packed_backup = true;

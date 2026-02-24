@@ -48,11 +48,7 @@ pub struct ByteLimiter {
 }
 
 impl ByteLimiter {
-    pub fn new(
-        max_throughput_bytes_per_sec: u64,
-        source: &'static str,
-        request_id: u64,
-    ) -> Self {
+    pub fn new(max_throughput_bytes_per_sec: u64, source: &'static str, request_id: u64) -> Self {
         let limiter = <Limiter>::builder(max_throughput_bytes_per_sec as f64)
             .refill(Duration::from_millis(10))
             .build();
