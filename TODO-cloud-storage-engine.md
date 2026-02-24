@@ -69,44 +69,12 @@
 
 ### D. Architectural: Decouple stats collection from compaction
 
-#### D1. Post-process stats from finished SST buffer
+#### ~~D1. Post-process stats from finished SST buffer~~ ✓ Done
 
-**Files**: `compaction.rs`, `flush.rs`, new `table/stats_compute.rs` or similar
-
-Currently stats are collected entry-by-entry during the compaction merge-sort loop
-via `StatsFileBuilder::observe_entry()`. This interleaves stats collection with the
-compaction hot path and requires a separate code path for retroactive stats on
-pre-upgrade SSTs.
-
-**Proposed approach**: Compute stats as a post-processing step on the finished SST:
-
-1. Compaction builds the SST normally (no stats collection during merge-sort).
-2. After `builder.finish()`, the SST is in memory as a `Vec<u8>`.
-3. Open the buffer as an `SsTable`, iterate with `TableIterator` to collect all
-   stats (block min/max, FM sketches, counters, samples).
-4. The iterator naturally visits entries block-by-block, so block boundaries come
-   for free — call `finish_block()` when the iterator crosses to a new block.
-5. Build the stats file and upload alongside the SST.
-
-**Key insight**: The compaction merge-sort does NO v2 row decoding — it treats values
-as opaque bytes. All v2 row decoding (`extract_columns()`) currently happens only
-for stats collection. Moving stats to a post-processing step means zero additional
-CPU cost for compaction, and the stats pass does exactly the same work as today, just
-from the finished SST buffer instead of inline.
-
-**Benefits**:
-- **Simpler compaction code** — no stats collection interleaved with merge-sort
-- **Same code path for new and pre-upgrade SSTs** — the function
-  `compute_stats(sst_data: &[u8]) -> StatsFile` works for both:
-  - New SSTs: called on the in-memory buffer right after compaction
-  - Pre-upgrade SSTs: download from DFS, call the same function, upload stats file
-- **No extra I/O** — the SST buffer is already in memory after `builder.finish()`
-- **Clean separation** — compaction focuses on merge-sort, stats computation is
-  an independent step
-
-**Same approach for flush**: `flush.rs` also builds L0 tables in memory before
-uploading. The same post-processing function can compute stats from the finished
-L0 buffer.
+Implemented in `table/stats_compute.rs`. `compute_stats_for_sst()` and
+`compute_stats_for_l0()` open finished SST/L0 buffers as in-memory tables,
+iterate all entries, and collect stats as a post-processing step. Called from
+`flush.rs` for both Ln SSTs and L0 tables.
 
 #### D2. Retroactive stats for pre-upgrade SSTs
 
