@@ -3089,4 +3089,126 @@ mod tests {
              but only {successes} did (likely stale used_us from old window)"
         );
     }
+
+    #[test]
+    fn test_update_dynamic_adjustment() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+
+        manager.update_dynamic_adjustment(true, 0.77, 0.33);
+
+        assert!(manager.dynamic_adjustment_enabled.load(Ordering::Acquire));
+        assert_eq!(
+            f64::from_bits(manager.high_watermark_bits.load(Ordering::Acquire)),
+            0.77
+        );
+        assert_eq!(
+            f64::from_bits(manager.low_watermark_bits.load(Ordering::Acquire)),
+            0.33
+        );
+    }
+
+    #[test]
+    fn test_update_burst_settings() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 1000, std::collections::HashMap::new());
+
+        let mut keyspace_flags = std::collections::HashMap::new();
+        keyspace_flags.insert(1, true);
+        keyspace_flags.insert(2, false);
+
+        manager.update_burst_settings(true, 0.5, keyspace_flags);
+
+        assert!(manager.burst_enabled.load(Ordering::Acquire));
+        assert_eq!(
+            f64::from_bits(manager.burst_threshold_bits.load(Ordering::Acquire)),
+            0.5
+        );
+        assert_eq!(
+            manager
+                .global_bucket
+                .interval_allocation_limit
+                .load(Ordering::Acquire),
+            burst_cap_us(manager.global_bucket.capacity(), 0.5)
+        );
+        assert_eq!(
+            manager
+                .keyspace_burst_enabled
+                .get(&1)
+                .map(|v| *v.value()),
+            Some(true)
+        );
+        assert_eq!(
+            manager
+                .keyspace_burst_enabled
+                .get(&2)
+                .map(|v| *v.value()),
+            Some(false)
+        );
+
+        let mut updated_flags = std::collections::HashMap::new();
+        updated_flags.insert(2, true);
+        manager.update_burst_settings(false, 0.9, updated_flags);
+
+        assert!(!manager.burst_enabled.load(Ordering::Acquire));
+        assert_eq!(
+            f64::from_bits(manager.burst_threshold_bits.load(Ordering::Acquire)),
+            0.9
+        );
+        assert_eq!(
+            manager
+                .global_bucket
+                .interval_allocation_limit
+                .load(Ordering::Acquire),
+            burst_cap_us(manager.global_bucket.capacity(), 0.9)
+        );
+        assert!(manager.keyspace_burst_enabled.get(&1).is_none());
+        assert_eq!(
+            manager
+                .keyspace_burst_enabled
+                .get(&2)
+                .map(|v| *v.value()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn test_update_config_keyspace_quotas() {
+        let config = CpuThrottleConfig::default();
+        let mut initial_quotas = std::collections::HashMap::new();
+        initial_quotas.insert(1, 10_000);
+        initial_quotas.insert(2, 20_000);
+        let manager = CpuThrottleManager::new(config, 100_000, initial_quotas);
+
+        let mut new_quotas = std::collections::HashMap::new();
+        new_quotas.insert(2, 30_000);
+        new_quotas.insert(3, 15_000);
+
+        manager.update_config_keyspace_quotas(new_quotas);
+
+        assert!(manager.keyspace_buckets.get(&1).is_none());
+        assert!(!manager.config_keyspaces.contains(&1));
+
+        assert_eq!(
+            manager.keyspace_buckets.get(&2).unwrap().capacity(),
+            30_000
+        );
+        assert!(manager.config_keyspaces.contains(&2));
+
+        assert_eq!(
+            manager.keyspace_buckets.get(&3).unwrap().capacity(),
+            15_000
+        );
+        assert!(manager.config_keyspaces.contains(&3));
+
+        let refill_interval_ms = manager.refill_interval_ms();
+        assert_eq!(
+            manager.keyspace_quotas.get(&2).map(|v| *v.value()),
+            Some(30_000 / refill_interval_ms.max(1))
+        );
+        assert_eq!(
+            manager.keyspace_quotas.get(&3).map(|v| *v.value()),
+            Some(15_000 / refill_interval_ms.max(1))
+        );
+    }
 }
