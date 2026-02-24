@@ -124,14 +124,16 @@ impl<F: Future> Future for TrackedFuture<F> {
     }
 }
 
-/// A future wrapper that only propagates `rpc_peer` TLS across async boundaries.
+/// A future wrapper that only propagates `rpc_peer` TLS across async
+/// boundaries.
 ///
-/// This is intentionally separate from `TrackedFuture`. `TrackedFuture` restores
-/// tracker/trace_ctx from a snapshot captured at creation time, which overwrites
-/// whatever the inner future has set — making it unsafe to nest. Since `future_*`
-/// functions in the gRPC layer manage their own tracker tokens internally,
-/// wrapping them in `TrackedFuture` would clobber those per-request tokens with
-/// stale values. `RpcPeerFuture` avoids this by only touching `rpc_peer` TLS.
+/// This is intentionally separate from `TrackedFuture`. `TrackedFuture`
+/// restores tracker/trace_ctx from a snapshot captured at creation time, which
+/// overwrites whatever the inner future has set — making it unsafe to nest.
+/// Since `future_*` functions in the gRPC layer manage their own tracker tokens
+/// internally, wrapping them in `TrackedFuture` would clobber those per-request
+/// tokens with stale values. `RpcPeerFuture` avoids this by only touching
+/// `rpc_peer` TLS.
 #[pin_project]
 pub struct RpcPeerFuture<F> {
     #[pin]
