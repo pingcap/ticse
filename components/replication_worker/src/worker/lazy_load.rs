@@ -733,6 +733,8 @@ impl ReplicationWorker {
                         if !self.conns.contains_key(&conn_id) {
                             continue;
                         }
+                        // Note: Multiple SpawnScanLocks messages can be queued, but typically only
+                        // one real scan runs.
                         if let Err(err) =
                             self.handle_register_with_shard(request, conn_id, shard.clone())
                         {
