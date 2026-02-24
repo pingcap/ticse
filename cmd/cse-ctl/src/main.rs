@@ -62,8 +62,9 @@ fn main() {
     }
     init_logger();
     step_to_stdout();
-    let x: Cli = Cli::parse();
-    match x.command {
+    let cli: Cli = Cli::parse();
+    cli.apply_tls_env_overrides();
+    match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
         }
@@ -116,6 +117,28 @@ fn main() {
     }
 }
 
+impl Cli {
+    fn apply_tls_env_overrides(&self) {
+        let any = self.ca_path.is_some() || self.cert_path.is_some() || self.key_path.is_some();
+        if !any {
+            return;
+        }
+
+        let (Some(ca), Some(cert), Some(key)) = (
+            self.ca_path.as_deref(),
+            self.cert_path.as_deref(),
+            self.key_path.as_deref(),
+        ) else {
+            eprintln!("--ca-path, --cert-path, and --key-path must be set together");
+            std::process::exit(1);
+        };
+
+        env::set_var("CA_PATH", ca);
+        env::set_var("CERT_PATH", cert);
+        env::set_var("KEY_PATH", key);
+    }
+}
+
 fn init_logger() {
     let output = env::var("LOG_FILE").ok();
     let level = tikv_util::logger::get_level_by_string(
@@ -155,6 +178,18 @@ static VERSION_INFO: LazyLock<String> = LazyLock::new(|| {
 #[derive(Parser)]
 #[clap(author, version = &**VERSION_INFO, about, long_about = None)]
 pub struct Cli {
+    #[clap(long, global = true)]
+    /// Set the CA certificate path (overrides env `CA_PATH`).
+    pub ca_path: Option<String>,
+
+    #[clap(long, global = true)]
+    /// Set the certificate path (overrides env `CERT_PATH`).
+    pub cert_path: Option<String>,
+
+    #[clap(long, global = true)]
+    /// Set the private key path (overrides env `KEY_PATH`).
+    pub key_path: Option<String>,
+
     #[clap(subcommand)]
     command: Commands,
 }

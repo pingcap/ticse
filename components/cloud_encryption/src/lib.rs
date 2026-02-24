@@ -24,7 +24,7 @@ use serde_derive::{Deserialize, Serialize};
 use sha2::Digest;
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant};
+use tikv_util::{defer, info, time::Instant, warn};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
@@ -450,9 +450,21 @@ impl MasterKeyConfig {
                 kms_cfg.endpoint = self.endpoint.clone();
                 kms_cfg.region = self.region.clone();
 
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let kms = aws::AwsKms::new(conf).unwrap();
-                let key_pair = kms.generate_data_key().await?;
+                let conf = cloud::kms::Config::from_proto(kms_cfg)?;
+                let kms = aws::AwsKms::new(conf)?;
+                let cmek_id = self.key_id.clone();
+                let region = self.region.clone();
+                let endpoint = self.endpoint.clone();
+                let key_pair = kms.generate_data_key().await.map_err(|e| {
+                    warn!(
+                        "[CMEK] failed to generate master key via AWS KMS";
+                        "cmek_id" => cmek_id,
+                        "region" => region,
+                        "endpoint" => endpoint,
+                        "err" => ?e,
+                    );
+                    e
+                })?;
 
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
                 let master_key_ciphertext =
@@ -496,8 +508,8 @@ impl MasterKeyConfig {
                 kms_cfg.vendor = self.vendor.clone();
                 kms_cfg.endpoint = self.endpoint.clone();
                 kms_cfg.region = self.region.clone();
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let aws_kms = aws::AwsKms::new(conf).unwrap();
+                let conf = cloud::kms::Config::from_proto(kms_cfg)?;
+                let aws_kms = aws::AwsKms::new(conf)?;
                 let encrypted_key =
                     cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
