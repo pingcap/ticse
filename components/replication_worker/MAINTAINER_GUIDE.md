@@ -45,7 +45,7 @@
 ## Startup and recovery
 - `ReplicationWorker::new` bootstraps merged_engine and loads its keyspace
   states from the manifest.
-- When `replication_worker.lazy_load.lazy_load_shards` is enabled, it initializes
+- When `replication_worker.lazy_load.enabled` is enabled, it initializes
   merged_engine with `MergedEngineInitOpts { load_shards_mode: LoadShardsMode::Lazy { pinned_policy: Arc<dyn PinnedShardPolicy> } }`
   so kvengine eagerly loads a bounded set of pinned shards (e.g. TiDB meta
   shards) on startup while keeping the rest unloaded; non-pinned shards are
@@ -115,7 +115,7 @@
     compacted mid-load.
   - It prepares shard metas twice to cover concurrent raft updates.
   - It loads shards into merged_engine and persists keyspace states.
-- In lazy shard loading mode (`lazy-load-shards = true`):
+- In lazy shard loading mode (`replication_worker.lazy_load.enabled = true`):
   - It persists keyspace states and starts reporting regions without preparing
     or loading kvengine shards for the full keyspace.
   - Shards are materialized per-region on CDC register.
@@ -192,7 +192,8 @@
   semaphore to cap concurrency.
 
 ### Lazy shard loading (on CDC register)
-- If `lazy-load-shards = true` and the kvengine shard is missing at register:
+- If `replication_worker.lazy_load.enabled = true` and the kvengine shard is
+  missing at register:
   - The worker validates the region via rfengine and ensures the keyspace is
     active.
   - The request is recorded as pending and a per-region shard load is
@@ -481,7 +482,8 @@
   the requested `version`. Callers must not assume the results are consistent
   with the CDC event stream unless they ensure the read ts is not ahead of the
   worker's replication progress.
-- With `lazy-load-shards = true`, reads require the target shard to be loaded.
+- With `replication_worker.lazy_load.enabled = true`, reads require the target
+  shard to be loaded.
   TiDB meta shards are pinned and loaded proactively so schema/meta reads work
   without CDC `Register`, while non-meta shards remain lazy.
 
