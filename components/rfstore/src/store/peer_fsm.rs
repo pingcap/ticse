@@ -711,13 +711,15 @@ impl<'a> PeerMsgHandler<'a> {
 
         // If this peer is restarting, it may lose some logs, so it should update
         // the `last_leader_committed_idx` with the commited index of the first
-        // `MsgAppend`` message or the committed index in `MsgReadIndexResp` it received
-        // from leader.
+        // `MsgAppend` or `MsgHeartbeat` message or the committed index in
+        // `MsgReadIndexResp` it received from leader.
         if self.fsm.peer.needs_update_last_leader_committed_idx()
-            && (MessageType::MsgAppend == msg_type || MessageType::MsgReadIndexResp == msg_type)
+            && (MessageType::MsgAppend == msg_type
+                || MessageType::MsgHeartbeat == msg_type
+                || MessageType::MsgReadIndexResp == msg_type)
         {
             let committed_index = cmp::max(
-                msg.get_message().get_commit(), // from MsgAppend
+                msg.get_message().get_commit(), // from MsgAppend or MsgHeartbeat
                 msg.get_message().get_index(),  // from MsgReadIndexResp
             );
             self.fsm
