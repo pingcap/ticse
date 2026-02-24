@@ -262,8 +262,8 @@ macro_rules! txn_info {
     };
 }
 
-	#[macro_export]
-	macro_rules! txn_log_helper {
+#[macro_export]
+macro_rules! txn_log_helper {
 	    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
 	        {
 	            let __r = trace_event::flight_recorder::get_global_flight_recorder();
