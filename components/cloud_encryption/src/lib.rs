@@ -492,10 +492,6 @@ impl MasterKeyConfig {
         defer!({
             if !is_legacy {
                 let elapsed = start.saturating_elapsed().as_secs_f64();
-                info!(
-                    "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
-                    elapsed, self.key_id, self.vendor
-                );
                 MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
             }
         });
@@ -790,9 +786,11 @@ impl EncryptionKeyManager {
     /// Intended for control-plane warmups (e.g. rollout prefetch).
     pub fn decrypt_master_key_only(
         &self,
+        keyspace_id: u32,
         master_key: &kvenginepb::MasterKey,
     ) -> Result<Arc<MasterKey>> {
-        self.master_key_cache.decrypt_master_key(master_key)
+        self.master_key_cache
+            .decrypt_master_key(keyspace_id, master_key)
     }
 
     /// Registers the given `EncryptionMeta` if it's newer than the cached
@@ -1014,7 +1012,8 @@ impl KeyspaceEncryptionEntry {
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
         let master_key = m.master_key.clone().unwrap();
-        self.master_key_cache.decrypt_master_key(&master_key)
+        self.master_key_cache
+            .decrypt_master_key(m.keyspace_id, &master_key)
     }
 }
 
@@ -1034,7 +1033,11 @@ impl MasterKeyCache {
         }
     }
 
-    fn decrypt_master_key(&self, master_key: &kvenginepb::MasterKey) -> Result<Arc<MasterKey>> {
+    fn decrypt_master_key(
+        &self,
+        keyspace_id: u32,
+        master_key: &kvenginepb::MasterKey,
+    ) -> Result<Arc<MasterKey>> {
         let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
@@ -1057,6 +1060,7 @@ impl MasterKeyCache {
             endpoint: master_key.endpoint.clone(),
             cipher_text: base64::encode(&master_key.ciphertext),
         };
+        let decrypt_start = Instant::now_coarse();
         let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime, calling `block_on` directly would stall
@@ -1065,6 +1069,16 @@ impl MasterKeyCache {
         } else {
             self.runtime.block_on(fut)
         }?;
+        let elapsed = decrypt_start.saturating_elapsed();
+        info!(
+            "[CMEK] decrypted master key";
+            "keyspace_id" => keyspace_id,
+            "elapsed_us" => elapsed.as_micros() as u64,
+            "cmek_id" => master_key_config.key_id,
+            "vendor" => master_key_config.vendor,
+            "region" => master_key_config.region,
+            "endpoint" => master_key_config.endpoint,
+        );
         let arc_key = Arc::new(master_key);
         *guard = Some(arc_key.clone());
         Ok(arc_key)
@@ -1378,7 +1392,7 @@ mod tests {
         mgr.mark_keyspace_as_unencrypted(keyspace_id);
 
         let prefetched = mgr
-            .decrypt_master_key_only(meta.get_master_key())
+            .decrypt_master_key_only(keyspace_id, meta.get_master_key())
             .expect("prefetch master key should succeed");
 
         // Prefetch should not register keyspace meta nor flip unencrypted state.

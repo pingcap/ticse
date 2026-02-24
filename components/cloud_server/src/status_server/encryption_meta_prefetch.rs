@@ -87,8 +87,9 @@ impl StatusServer {
         let master_key = meta.get_master_key().clone();
 
         let encryption_key_manager = engine.get_encryption_key_manager();
+        let keyspace_id = request.keyspace_id;
         let res = match tokio::task::spawn_blocking(move || {
-            encryption_key_manager.decrypt_master_key_only(&master_key)
+            encryption_key_manager.decrypt_master_key_only(keyspace_id, &master_key)
         })
         .await
         {

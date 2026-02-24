@@ -297,7 +297,7 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
     ))
     .unwrap();
     let old_master_key_plaintext = encryption_key_manager
-        .decrypt_master_key_only(base_meta.get_master_key())
+        .decrypt_master_key_only(keyspace_id, base_meta.get_master_key())
         .unwrap();
     let old_data_key_id = base_meta.get_current().get_data_key_id();
     let old_created_at = base_meta.get_current().get_created_at();
@@ -343,7 +343,7 @@ fn test_change_cmek_success_allocates_tso_and_preserves_data_key() {
             );
 
             let new_master_key_plaintext = encryption_key_manager
-                .decrypt_master_key_only(meta.get_master_key())
+                .decrypt_master_key_only(keyspace_id, meta.get_master_key())
                 .unwrap();
             assert_eq!(
                 old_master_key_plaintext.export(),
