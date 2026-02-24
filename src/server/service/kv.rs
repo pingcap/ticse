@@ -36,8 +36,8 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    clear_tls_rpc_peer, set_tls_rpc_peer, set_tls_tracker_token, RequestInfo, RequestType, Tracker,
-    GLOBAL_TRACKERS,
+    clear_tls_rpc_peer, set_tls_rpc_peer, set_tls_tracker_token, RequestInfo, RequestType,
+    RpcPeerFuture, Tracker, GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -174,8 +174,8 @@ macro_rules! handle_request {
 
             let source = req.mut_context().take_request_source();
             // Capture RPC peer (host:port) for downstream txn_info logs in storage scheduler.
-            set_tls_rpc_peer(Some(ctx.peer().to_owned()));
-            let resp = $future_name(&self.storage, req);
+            set_tls_rpc_peer(Some(Arc::from(ctx.peer())));
+            let resp = RpcPeerFuture::new($future_name(&self.storage, req));
             clear_tls_rpc_peer();
             let task = async move {
                 let resp = resp.await?;
@@ -801,6 +801,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
 
         let ctx = Arc::new(ctx);
         let peer = ctx.peer();
+        let rpc_peer: Arc<str> = Arc::from(peer.as_str());
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let copr_v2 = self.copr_v2.clone();
@@ -824,11 +825,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                     &tx,
                 );
                 if let Some(batch) = batcher.as_mut() {
-                    batch.maybe_commit(&storage, &tx);
+                    batch.maybe_commit(&storage, &tx, &rpc_peer);
                 }
             }
             if let Some(batch) = batcher {
-                batch.commit(&storage, &tx);
+                batch.commit(&storage, &tx, &rpc_peer);
             }
             future::ok(())
         });
@@ -1043,7 +1044,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
 ) {
     // Capture RPC peer (host:port) for downstream txn_info logs in storage
     // scheduler.
-    set_tls_rpc_peer(Some(peer.to_owned()));
+    set_tls_rpc_peer(Some(Arc::from(peer)));
     // To simplify code and make the logic more clear.
     macro_rules! oneof {
         ($p:path) => {
@@ -1071,7 +1072,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
                     } else {
                        let begin_instant = Instant::now();
                        let source = req.mut_context().take_request_source();
-                       let resp = future_get(storage, req)
+                       let resp = RpcPeerFuture::new(future_get(storage, req))
                             .map_ok(oneof!(batch_commands_response::response::Cmd::Get))
                             .map_err(|_| GRPC_MSG_FAIL_COUNTER.kv_get.inc());
                         response_batch_commands_request(id, resp, tx.clone(), begin_instant, GrpcTypeKind::kv_get, source);
@@ -1085,7 +1086,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
                     } else {
                        let begin_instant = Instant::now();
                        let source = req.mut_context().take_request_source();
-                       let resp = future_raw_get(storage, req)
+                       let resp = RpcPeerFuture::new(future_raw_get(storage, req))
                             .map_ok(oneof!(batch_commands_response::response::Cmd::RawGet))
                             .map_err(|_| GRPC_MSG_FAIL_COUNTER.raw_get.inc());
                         response_batch_commands_request(id, resp, tx.clone(), begin_instant, GrpcTypeKind::raw_get, source);
@@ -1094,7 +1095,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
                 Some(batch_commands_request::request::Cmd::Coprocessor(mut req)) => {
                     let begin_instant = Instant::now();
                     let source = req.mut_context().take_request_source();
-                    let resp = future_copr(copr, Some(peer.to_string()), req)
+                    let resp = RpcPeerFuture::new(future_copr(copr, Some(peer.to_string()), req))
                         .map_ok(|resp| {
                             resp.map(oneof!(batch_commands_response::response::Cmd::Coprocessor))
                         })
@@ -1121,7 +1122,7 @@ fn handle_batch_commands_request<E: Engine, L: LockManager, F: KvFormat>(
                 $(Some(batch_commands_request::request::Cmd::$cmd(mut req)) => {
                     let begin_instant = Instant::now();
                     let source = req.mut_context().take_request_source();
-                    let resp = $future_fn($($arg,)* req)
+                    let resp = RpcPeerFuture::new($future_fn($($arg,)* req))
                         .map_ok(oneof!(batch_commands_response::response::Cmd::$cmd))
                         .map_err(|_| GRPC_MSG_FAIL_COUNTER.$metric_name.inc());
                     response_batch_commands_request(id, resp, tx.clone(), begin_instant, GrpcTypeKind::$metric_name, source);

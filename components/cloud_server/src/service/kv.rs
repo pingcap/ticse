@@ -60,7 +60,7 @@ use tikv_util::{
 };
 use tracker::{
     clear_tls_rpc_peer, set_tls_rpc_peer, set_tls_trace_ctx, set_tls_tracker_token, RequestInfo,
-    RequestType, Tracker, GLOBAL_TRACKERS,
+    RequestType, RpcPeerFuture, Tracker, GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -176,8 +176,8 @@ macro_rules! handle_request {
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
             // Capture RPC peer (host:port) for downstream txn_info logs in storage scheduler.
-            set_tls_rpc_peer(Some(ctx.peer().to_owned()));
-            let resp = $future_name(&self.storage, req);
+            set_tls_rpc_peer(Some(Arc::from(ctx.peer())));
+            let resp = RpcPeerFuture::new($future_name(&self.storage, req));
             clear_tls_rpc_peer();
             let task = async move {
                 let resp = resp.await?;
@@ -846,6 +846,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
         let ctx = Arc::new(ctx);
         let peer = ctx.peer();
+        let rpc_peer: Arc<str> = Arc::from(peer.as_str());
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let copr_v2 = self.copr_v2.clone();
@@ -875,11 +876,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     &tx,
                 );
                 if let Some(batch) = batcher.as_mut() {
-                    batch.maybe_commit(&storage, &tx);
+                    batch.maybe_commit(&storage, &tx, &rpc_peer);
                 }
             }
             if let Some(batch) = batcher {
-                batch.commit(&storage, &tx);
+                batch.commit(&storage, &tx, &rpc_peer);
             }
             future::ok(())
         });
@@ -1290,7 +1291,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
 ) {
     // Capture RPC peer (host:port) for downstream txn_info logs in storage
     // scheduler.
-    set_tls_rpc_peer(Some(peer.to_owned()));
+    set_tls_rpc_peer(Some(Arc::from(peer)));
     match req.cmd {
         None => {
             let begin_instant = Instant::now();
@@ -1311,7 +1312,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 batcher.as_mut().unwrap().add_get_request(req, id);
             } else {
                 let begin_instant = Instant::now();
-                let resp = future_get(storage, req)
+                let resp = RpcPeerFuture::new(future_get(storage, req))
                     .map_ok(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
                         ..Default::default()
@@ -1328,7 +1329,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, Some(peer.to_string()), req)
+            let resp = RpcPeerFuture::new(future_copr(copr, Some(peer.to_string()), req))
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -1346,7 +1347,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan(storage, req)
+            let resp = RpcPeerFuture::new(future_scan(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Scan(resp)),
                     ..Default::default()
@@ -1362,7 +1363,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_prewrite(storage, req)
+            let resp = RpcPeerFuture::new(future_prewrite(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Prewrite(resp)),
                     ..Default::default()
@@ -1378,7 +1379,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_commit(storage, req)
+            let resp = RpcPeerFuture::new(future_commit(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Commit(resp)),
                     ..Default::default()
@@ -1394,7 +1395,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_cleanup(storage, req)
+            let resp = RpcPeerFuture::new(future_cleanup(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Cleanup(resp)),
                     ..Default::default()
@@ -1410,7 +1411,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_get(storage, req)
+            let resp = RpcPeerFuture::new(future_batch_get(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchGet(resp)),
                     ..Default::default()
@@ -1426,7 +1427,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_rollback(storage, req)
+            let resp = RpcPeerFuture::new(future_batch_rollback(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchRollback(resp)),
                     ..Default::default()
@@ -1442,7 +1443,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_txn_heart_beat(storage, req)
+            let resp = RpcPeerFuture::new(future_txn_heart_beat(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)),
                     ..Default::default()
@@ -1458,7 +1459,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_txn_status(storage, req)
+            let resp = RpcPeerFuture::new(future_check_txn_status(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)),
                     ..Default::default()
@@ -1474,7 +1475,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_secondary_locks(storage, req)
+            let resp = RpcPeerFuture::new(future_check_secondary_locks(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(
                         resp,
@@ -1492,7 +1493,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan_lock(storage, req)
+            let resp = RpcPeerFuture::new(future_scan_lock(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ScanLock(resp)),
                     ..Default::default()
@@ -1508,7 +1509,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_resolve_lock(storage, req)
+            let resp = RpcPeerFuture::new(future_resolve_lock(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ResolveLock(resp)),
                     ..Default::default()
@@ -1524,7 +1525,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Gc(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_gc(req)
+            let resp = RpcPeerFuture::new(future_gc(req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Gc(resp)),
                     ..Default::default()
@@ -1540,7 +1541,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_delete_range(storage, req)
+            let resp = RpcPeerFuture::new(future_delete_range(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::DeleteRange(resp)),
                     ..Default::default()
@@ -1686,7 +1687,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_acquire_pessimistic_lock(storage, req)
+            let resp = RpcPeerFuture::new(future_acquire_pessimistic_lock(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
                         resp,
@@ -1704,7 +1705,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_pessimistic_rollback(storage, req)
+            let resp = RpcPeerFuture::new(future_pessimistic_rollback(storage, req))
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticRollback(
                         resp,

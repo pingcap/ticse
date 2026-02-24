@@ -264,66 +264,49 @@ macro_rules! txn_info {
 
 #[macro_export]
 macro_rules! txn_log_helper {
-	    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
-	        {
-	            let __r = trace_event::flight_recorder::get_global_flight_recorder();
-	            if let Some(__r) = __r.as_ref() {
-	                let __events = $crate::txn_log_helper!(events_vec; $($args)*,);
-	                __r.record(trace_event::types::Event {
-	                    category: $category,
-	                    name: $msg,
-	                    trace_ctx: $trace_ctx,
+    (record $trace_ctx:expr, $category:expr, $msg:expr; $($args:tt)*) => {
+        {
+            let __r = trace_event::flight_recorder::get_global_flight_recorder();
+            if let Some(__r) = __r.as_ref() {
+                let __events = $crate::txn_log_helper!(events_vec; $($args)*,);
+                __r.record(trace_event::types::Event {
+                    category: $category,
+                    name: $msg,
+                    trace_ctx: $trace_ctx,
                     time: std::time::SystemTime::now(),
                     fields: __events,
                 });
-	            }
-	        }
-	    };
+            }
+        }
+    };
 
-	    // Build Vec<EventField> without "init then push" so it stays compatible with `-D warnings`.
-	    (events_vec; $($args:tt)*) => {
-	        $crate::txn_log_helper!(@events_vec [] $($args)*)
-	    };
-	    (@events_vec [$($out:expr,)*] $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
-	        $crate::txn_log_helper!(
-	            @events_vec
-	            [
-	                $($out,)*
-	                trace_event::types::EventField::new($name, &($value)),
-	            ]
-	            $($rem)*
-	        )
-	    };
-	    (@events_vec [$($out:expr,)*] $name:expr => ?$value:expr, $($rem:tt)*) => {
-	        $crate::txn_log_helper!(
-	            @events_vec
-	            [
-	                $($out,)*
-	                trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)),
-	            ]
-	            $($rem)*
-	        )
-	    };
-	    (@events_vec [$($out:expr,)*] $(,)?) => {
-	        vec![$($out,)*]
-	    };
-
-	    // Recursively calculate the number of fields.
-	    (count_fields $($ctl:ident)? $name:expr => $(?)? $(%)? $value:expr, $($rem:tt)*) => {
-	        1 + $crate::txn_log_helper!(count_fields $($rem)*)
-	    };
-	    (count_fields $(,)?) => { 0 };
-
-	    // Recursively make EventField out from the fields.
-	    (push_events $events:ident; $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
-	        $events.push(trace_event::types::EventField::new($name, &($value)));
-	        $crate::txn_log_helper!(push_events $events; $($rem)*);
-	    };
-	    (push_events $events:ident; $name:expr => ?$value:expr, $($rem:tt)*) => {
-	        $events.push(trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)));
-	        $crate::txn_log_helper!(push_events $events; $($rem)*);
-	    };
-    (push_events $events:ident; $(,)?) => {}
+    // Build Vec<EventField> without "init then push" so it stays compatible with `-D warnings`.
+    (events_vec; $($args:tt)*) => {
+        $crate::txn_log_helper!(@events_vec [] $($args)*)
+    };
+    (@events_vec [$($out:expr,)*] $name:expr => $(%)? $value:expr, $($rem:tt)*) => {
+        $crate::txn_log_helper!(
+            @events_vec
+            [
+                $($out,)*
+                trace_event::types::EventField::new($name, &($value)),
+            ]
+            $($rem)*
+        )
+    };
+    (@events_vec [$($out:expr,)*] $name:expr => ?$value:expr, $($rem:tt)*) => {
+        $crate::txn_log_helper!(
+            @events_vec
+            [
+                $($out,)*
+                trace_event::types::EventField::new_with_owned_string($name, format!("{:?}", $value)),
+            ]
+            $($rem)*
+        )
+    };
+    (@events_vec [$($out:expr,)*] $(,)?) => {
+        vec![$($out,)*]
+    };
 }
 
 /// Macro to consume Arc runtimes and call shutdown_background() if the Arc
@@ -438,7 +421,7 @@ mod tests {
             b"id2",
             ControlFlags::ENABLE_CATEGORY_WRITE_DETAILS.bits(),
         ));
-        tracker::set_tls_rpc_peer(Some("1.2.3.4:5678".to_string()));
+        tracker::set_tls_rpc_peer(Some(std::sync::Arc::from("1.2.3.4:5678")));
         crate::set_current_region(42);
 
         set_global_flight_recorder(10);
@@ -472,5 +455,7 @@ mod tests {
         assert_eq!(collected_event.fields[2].value().to_string(), "1");
 
         set_global_flight_recorder(DEFAULT_GLOBAL_FLIGHT_RECORDER_CAPACITY);
+        tracker::clear_tls_rpc_peer();
+        crate::set_current_region(0);
     }
 }

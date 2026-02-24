@@ -158,7 +158,7 @@ pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
     pub(super) trace_ctx: TraceContext,
-    pub(super) rpc_peer: Option<String>,
+    pub(super) rpc_peer: Option<Arc<str>>,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
 }
