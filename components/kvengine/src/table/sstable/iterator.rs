@@ -586,6 +586,11 @@ impl TableIterator {
         None
     }
 
+    /// Returns the current block position (0-indexed).
+    pub fn block_position(&self) -> i32 {
+        self.b_pos
+    }
+
     pub fn set_reversed(&mut self, reversed: bool) {
         self.reversed = reversed;
     }

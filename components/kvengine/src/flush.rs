@@ -448,8 +448,6 @@ impl Engine {
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
             it.seek(start);
             let mut last_key = vec![];
-            let mut stats_builder = table::stats_file::StatsFileBuilder::new(100);
-            let mut prev_block_count: usize = 0;
             while it.valid() {
                 let key = it.key();
                 if key >= end {
@@ -464,11 +462,13 @@ impl Engine {
                     // We can not ensure the order of l0 files with the same version, so we must
                     // ensure a single key's multiple versions are stored
                     // in a single file.
-                    stats_builder.finish_block();
                     let (l0_create, data) = Self::finish_builder_for_l0(&mut write_cf_builder);
-                    l0s.push((l0_create, data, Some(stats_builder.finish())));
-                    stats_builder = table::stats_file::StatsFileBuilder::new(100);
-                    prev_block_count = 0;
+                    let stats_data = table::stats_compute::compute_stats_for_sst(
+                        data.clone(),
+                        l0_create.get_id(),
+                        task.encryption_key.clone(),
+                    );
+                    l0s.push((l0_create, data, Some(stats_data)));
                     let next_fid = match fids.pop() {
                         Some(fid) => fid,
                         None => self.id_allocator.alloc_id_async(1).await?.pop().unwrap(),
@@ -476,27 +476,17 @@ impl Engine {
                     write_cf_builder.reset(next_fid);
                 }
                 let v = it.value();
-                let commit_ts = {
-                    let um = v.user_meta();
-                    if um.len() == USER_META_SIZE {
-                        UserMeta::from_slice(um).commit_ts
-                    } else {
-                        0
-                    }
-                };
                 write_cf_builder.add(key, &v, None)?;
-                let new_block_count = write_cf_builder.completed_block_count();
-                if new_block_count > prev_block_count {
-                    stats_builder.finish_block();
-                    prev_block_count = new_block_count;
-                }
-                stats_builder.observe_entry(&key, v.get_value(), commit_ts);
                 it.next_all_version();
             }
             if !write_cf_builder.is_empty() {
-                stats_builder.finish_block();
                 let (l0_create, data) = Self::finish_builder_for_l0(&mut write_cf_builder);
-                l0s.push((l0_create, data, Some(stats_builder.finish())));
+                let stats_data = table::stats_compute::compute_stats_for_sst(
+                    data.clone(),
+                    l0_create.get_id(),
+                    task.encryption_key.clone(),
+                );
+                l0s.push((l0_create, data, Some(stats_data)));
             }
         }
         let mut l0_builder = sstable::L0Builder::new(
@@ -506,8 +496,6 @@ impl Engine {
             checksum_type,
             task.encryption_key.clone(),
         );
-        let mut l0_stats_builder = table::stats_file::StatsFileBuilder::new(100);
-        let mut l0_prev_block_count: usize = 0;
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
@@ -529,22 +517,6 @@ impl Engine {
                 } else {
                     let v = it.value();
                     l0_builder.add(cf, key, &v, None)?;
-                    if cf == WRITE_CF {
-                        let new_block_count = l0_builder.completed_block_count(WRITE_CF);
-                        if new_block_count > l0_prev_block_count {
-                            l0_stats_builder.finish_block();
-                            l0_prev_block_count = new_block_count;
-                        }
-                        let commit_ts = {
-                            let um = v.user_meta();
-                            if um.len() == USER_META_SIZE {
-                                UserMeta::from_slice(um).commit_ts
-                            } else {
-                                0
-                            }
-                        };
-                        l0_stats_builder.observe_entry(&key, v.get_value(), commit_ts);
-                    }
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(key.deref());
@@ -554,9 +526,13 @@ impl Engine {
             }
         }
         if !l0_builder.is_empty() {
-            l0_stats_builder.finish_block();
             let (l0_create, data) = l0_builder.finish();
-            l0s.push((l0_create, data, Some(l0_stats_builder.finish())));
+            let stats_data = table::stats_compute::compute_stats_for_l0(
+                data.clone(),
+                l0_create.get_id(),
+                task.encryption_key.clone(),
+            );
+            l0s.push((l0_create, data, Some(stats_data)));
         }
         if l0s.len() > 1 {
             let tag = ShardTag::new(self.get_engine_id(), task.id_ver);

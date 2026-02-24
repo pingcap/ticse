@@ -8,6 +8,7 @@ pub mod memtable;
 pub mod merge_iterator;
 pub mod schema_file;
 pub mod sstable;
+pub mod stats_compute;
 pub mod stats_file;
 pub mod table;
 pub mod tiny_meta;
