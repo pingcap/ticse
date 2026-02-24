@@ -554,9 +554,16 @@ impl ReplicationWorker {
                         merged_store_id,
                         region_id,
                     ) else {
-                        // Meta is not ready yet (e.g. the region is newly inserted but has not
+                        // Meta is not ready yet (e.g. a newly inserted split child has not
                         // been preprocessed by `sync_merged`).
-                        return Ok(());
+                        //
+                        // Tradeoff: fail this attempt early and rely on TiCDC register retry
+                        // (`server_is_busy`) instead of waiting here for internal readiness.
+                        // This keeps the pipeline simple, but can increase client retry churn
+                        // when meta lag is sustained.
+                        return Err(Error::MergedEngineError(
+                            merged_engine::Error::ShardMetaNotReady(region_id),
+                        ));
                     };
                     let mut metas = HashMap::default();
                     metas.insert(meta.id, meta);

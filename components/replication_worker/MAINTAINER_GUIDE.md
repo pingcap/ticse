@@ -200,6 +200,11 @@
     scheduled (deduplicated by region).
   - Shard prepare (remote file prefetch) runs in the background; load+recover
     runs synchronously on the worker loop.
+  - If shard meta is still unavailable during prepare (`ShardMetaNotReady`),
+    the attempt is failed immediately and pending requests get retry-oriented
+    `server_is_busy`.
+    Tradeoff: this keeps worker-side control flow simple, but can increase
+    TiCDC register retry churn during temporary meta lag windows.
   - Load concurrency, timeouts, and pending request counts are bounded by
     config to keep the system stable under client retries and DFS issues.
 - Internally, lazy-only runtime state (pinned policy, enabled keyspaces, shard
