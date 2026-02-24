@@ -925,13 +925,19 @@ impl SnapAccessCore {
                 iters.push(Box::new(skip_op_iter))
             }
         }
-        // MemTables and L0 tables: no stats available, use regular iterators.
+        // MemTables: no stats available, use regular iterators.
         for mem_tbl in &self.data.mem_tbls {
             iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
+        // L0 tables: use filtered iterators when stats are available.
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache));
+                iters.push(tbl.new_iterator_with_filter(
+                    reversed,
+                    fill_cache,
+                    &filter_op,
+                    &columns,
+                ));
             }
         }
         // Ln levels: use filtered iterators.
