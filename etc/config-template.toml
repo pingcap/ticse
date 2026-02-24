@@ -1383,8 +1383,8 @@
 
 ## Runtime check interval in microseconds.
 ## How often to check CPU consumption and allocate additional tokens.
-## Default: 2000 microseconds (2 milliseconds)
-# runtime-check-interval-us = 2000
+## Default: 1000 microseconds (1 milliseconds)
+# runtime-check-interval-us = 1000
 
 ## Additional allocation threshold (0.0 - 1.0).
 ## Allocate more tokens when used CPU exceeds this fraction of allocated tokens.
@@ -1396,8 +1396,8 @@
 ## Must satisfy: per-allocation-us >= runtime-check-interval-us * 2
 ## This constraint ensures tokens are allocated faster than they can be consumed,
 ## preventing requests from exceeding their token budget between checks.
-## Default: 4000 microseconds (4 milliseconds)
-# per-allocation-us = 4000
+## Default: 2000 microseconds (2 milliseconds)
+# per-allocation-us = 2000
 
 [import]
 ## Number of threads to handle RPC requests.

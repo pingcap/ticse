@@ -131,36 +131,7 @@ pub struct CpuThrottleConfig {
 
 impl Default for CpuThrottleConfig {
     fn default() -> Self {
-        CpuThrottleConfig {
-            enabled: false,
-            keyspace_cpu_quotas: String::new(),
-            estimated_cpu_per_request_us: 1000, // 1ms
-            keyspace_estimated_cpu_per_request_us: String::new(),
-            enable_adaptive_estimated_cpu_per_request_us: true,
-            stats_interval_ms: 1000,
-            refill_interval_ms: 100,
-            enable_dynamic_adjustment: true,
-            high_watermark: 0.8,
-            low_watermark: 0.5,
-            enable_fair_allocation: true,
-            fair_allocation_threshold: 0.7,
-            enable_burst: true,
-            burst_threshold: 0.9,
-            keyspace_burst_enabled: String::new(),
-            enable_runtime_token_management: true,
-            runtime_check_interval_us: 2000, // 2ms
-            additional_allocation_threshold: 0.5, // Allocate more when 50% used
-            per_allocation_us: 4000, // 4ms (satisfies per_allocation >= check_interval * 2)
-            debug: false,
-            enforce_global_limit: false, // Default to hard isolation via keyspace quotas
-            enable_pd_service_limit: true,
-            pd_service_limit_fetch_interval_ms: 30_000,
-            pd_service_limit_request_timeout_ms: 5_000,
-            pd_service_limit_ttl_ms: 600_000,
-            pd_service_limit_consecutive_404: 3,
-            pd_service_limit_update_threshold: 0.01,
-            pd_override_config: true,
-        }
+        crate::Config::default().to_cpu_throttle_config()
     }
 }
 
@@ -512,18 +483,18 @@ mod tests {
         assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
         assert_eq!(config.refill_interval_ms, 100);
-        assert!(config.enable_dynamic_adjustment);
+        assert!(!config.enable_dynamic_adjustment);
         assert_eq!(config.high_watermark, 0.8);
         assert_eq!(config.low_watermark, 0.5);
-        assert!(config.enable_fair_allocation);
+        assert!(!config.enable_fair_allocation);
         assert_eq!(config.fair_allocation_threshold, 0.7);
-        assert!(config.enable_burst);
+        assert!(!config.enable_burst);
         assert_eq!(config.burst_threshold, 0.9);
         assert!(config.keyspace_burst_enabled.is_empty());
         assert!(config.enable_runtime_token_management);
-        assert_eq!(config.runtime_check_interval_us, 2000);
+        assert_eq!(config.runtime_check_interval_us, 1000);
         assert_eq!(config.additional_allocation_threshold, 0.5);
-        assert_eq!(config.per_allocation_us, 4000);
+        assert_eq!(config.per_allocation_us, 2000);
         assert!(!config.enforce_global_limit);
     }
 
@@ -545,6 +516,7 @@ mod tests {
 
         // Invalid per_allocation_us (too small)
         config = CpuThrottleConfig::default();
+        config.runtime_check_interval_us = 2000;
         config.per_allocation_us = 2000; // Less than runtime_check_interval_us * 2
         assert!(config.validate().is_err());
 
