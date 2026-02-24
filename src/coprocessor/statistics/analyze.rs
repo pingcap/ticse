@@ -379,10 +379,18 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 total_sizes.push(0);
             }
         }
-        // Column groups don't have individual null counts / sizes.
-        for _ in column_groups {
-            null_counts.push(0);
-            total_sizes.push(0);
+        // Single-column groups: copy from the corresponding column (mirrors the
+        // full-scan path in collect_column_stats). Multi-column groups get 0.
+        for group in column_groups {
+            let offsets = group.get_column_offsets();
+            if offsets.len() == 1 && (offsets[0] as usize) < columns_info.len() {
+                let col_idx = offsets[0] as usize;
+                null_counts.push(null_counts[col_idx]);
+                total_sizes.push(total_sizes[col_idx]);
+            } else {
+                null_counts.push(0);
+                total_sizes.push(0);
+            }
         }
 
         let mut collector = tipb::RowSampleCollector::default();
