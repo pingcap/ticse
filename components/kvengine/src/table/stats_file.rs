@@ -2,12 +2,14 @@
 
 //! Companion `.stats` files alongside SSTs.
 //!
-//! Stats file format:
+//! Stats file format (v3):
 //! ```text
 //! [Block Stats Section]
 //! [Samples Section]
 //! [Counters Section]
-//! [Section Index: 3 × (offset: u32, length: u32) = 24 bytes]
+//! [FM Sketches Section]
+//! [Column Stats Section]
+//! [Section Index: 5 × (offset: u32, length: u32) = 40 bytes]
 //! [Footer: 12 bytes]
 //! ```
 
@@ -25,10 +27,12 @@ use tidb_query_datatype::codec::{
 use crate::table::{ChecksumType, NO_COMPRESSION};
 
 pub const STATS_FILE_MAGIC: u32 = 0x53544154; // "STAT"
-pub const STATS_FILE_FORMAT_VER: u16 = 2;
+pub const STATS_FILE_FORMAT_VER: u16 = 3;
+pub const STATS_FILE_FORMAT_VER_V2: u16 = 2;
 pub const STATS_FILE_FORMAT_VER_V1: u16 = 1;
 pub const SECTION_INDEX_V1_SIZE: usize = 24; // 3 sections × 8 bytes each
-pub const SECTION_INDEX_SIZE: usize = 32; // 4 sections × 8 bytes each
+pub const SECTION_INDEX_V2_SIZE: usize = 32; // 4 sections × 8 bytes each
+pub const SECTION_INDEX_SIZE: usize = 40; // 5 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
 pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;
 
@@ -94,6 +98,8 @@ struct SectionIndex {
     counters_length: u32,
     fm_sketches_offset: u32,
     fm_sketches_length: u32,
+    column_stats_offset: u32,
+    column_stats_length: u32,
 }
 
 impl SectionIndex {
@@ -107,6 +113,23 @@ impl SectionIndex {
             counters_length: buf.get_u32_le(),
             fm_sketches_offset: 0,
             fm_sketches_length: 0,
+            column_stats_offset: 0,
+            column_stats_length: 0,
+        }
+    }
+
+    fn parse_v2(mut buf: &[u8]) -> Self {
+        SectionIndex {
+            block_stats_offset: buf.get_u32_le(),
+            block_stats_length: buf.get_u32_le(),
+            samples_offset: buf.get_u32_le(),
+            samples_length: buf.get_u32_le(),
+            counters_offset: buf.get_u32_le(),
+            counters_length: buf.get_u32_le(),
+            fm_sketches_offset: buf.get_u32_le(),
+            fm_sketches_length: buf.get_u32_le(),
+            column_stats_offset: 0,
+            column_stats_length: 0,
         }
     }
 
@@ -120,6 +143,8 @@ impl SectionIndex {
             counters_length: buf.get_u32_le(),
             fm_sketches_offset: buf.get_u32_le(),
             fm_sketches_length: buf.get_u32_le(),
+            column_stats_offset: buf.get_u32_le(),
+            column_stats_length: buf.get_u32_le(),
         }
     }
 
@@ -132,6 +157,8 @@ impl SectionIndex {
         data.put_u32_le(self.counters_length);
         data.put_u32_le(self.fm_sketches_offset);
         data.put_u32_le(self.fm_sketches_length);
+        data.put_u32_le(self.column_stats_offset);
+        data.put_u32_le(self.column_stats_length);
     }
 }
 
@@ -705,6 +732,98 @@ impl FmSketchCollector {
 }
 
 // ---------------------------------------------------------------------------
+// Column Stats Collector
+// ---------------------------------------------------------------------------
+
+/// Per-column null count and total value size.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnStats {
+    pub null_count: u64,
+    pub total_size: u64,
+}
+
+/// Tracks per-column null counts and total value sizes across record rows.
+pub struct ColumnStatsCollector {
+    stats: HashMap<i64, ColumnStats>,
+}
+
+impl ColumnStatsCollector {
+    pub fn new() -> Self {
+        ColumnStatsCollector {
+            stats: HashMap::new(),
+        }
+    }
+
+    pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8]) {
+        if !is_record_key(key) {
+            return;
+        }
+        if value_bytes.is_empty() || value_bytes[0] != CODEC_VERSION {
+            return;
+        }
+        let row = match RowSlice::from_bytes(value_bytes) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let max_col = row.max_col_id();
+        for col_id in 1..=max_col as i64 {
+            match row.get(col_id) {
+                Ok(Some(bytes)) => {
+                    self.stats.entry(col_id).or_default().total_size += bytes.len() as u64;
+                }
+                Ok(None) => {
+                    if row.search_in_null_ids(col_id) {
+                        self.stats.entry(col_id).or_default().null_count += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn stats(&self) -> &HashMap<i64, ColumnStats> {
+        &self.stats
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        // Format: [column_count: u32]
+        // For each column (sorted by col_id):
+        //   [col_id: i64] [null_count: u64] [total_size: u64]
+        let mut buf = Vec::new();
+        let mut sorted: Vec<_> = self.stats.iter().collect();
+        sorted.sort_by_key(|(&col_id, _)| col_id);
+        buf.put_u32_le(sorted.len() as u32);
+        for (&col_id, cs) in &sorted {
+            buf.put_i64_le(col_id);
+            buf.put_u64_le(cs.null_count);
+            buf.put_u64_le(cs.total_size);
+        }
+        buf
+    }
+
+    pub fn deserialize(mut data: &[u8]) -> Result<Self, String> {
+        if data.len() < 4 {
+            return Err("column stats section too short".to_string());
+        }
+        let col_count = data.get_u32_le() as usize;
+        let mut stats = HashMap::with_capacity(col_count);
+        for _ in 0..col_count {
+            if data.len() < 24 {
+                return Err("truncated column stats entry".to_string());
+            }
+            let col_id = data.get_i64_le();
+            let null_count = data.get_u64_le();
+            let total_size = data.get_u64_le();
+            stats.insert(col_id, ColumnStats {
+                null_count,
+                total_size,
+            });
+        }
+        Ok(ColumnStatsCollector { stats })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stats File Builder
 // ---------------------------------------------------------------------------
 
@@ -713,6 +832,7 @@ pub struct StatsFileBuilder {
     samples: SampleCollector,
     counters: CounterCollector,
     fm_sketches: FmSketchCollector,
+    column_stats: ColumnStatsCollector,
 }
 
 impl StatsFileBuilder {
@@ -722,6 +842,7 @@ impl StatsFileBuilder {
             samples: SampleCollector::new(sample_denominator),
             counters: CounterCollector::new(),
             fm_sketches: FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE),
+            column_stats: ColumnStatsCollector::new(),
         }
     }
 
@@ -730,6 +851,7 @@ impl StatsFileBuilder {
         self.counters.observe_entry(key);
         self.block_stats.observe_entry(key, value_bytes);
         self.fm_sketches.observe_entry(key, value_bytes);
+        self.column_stats.observe_entry(key, value_bytes);
     }
 
     pub fn finish_block(&mut self) {
@@ -741,6 +863,7 @@ impl StatsFileBuilder {
         let samples_data = self.samples.serialize();
         let counters_data = self.counters.serialize();
         let fm_sketches_data = self.fm_sketches.serialize();
+        let column_stats_data = self.column_stats.serialize();
 
         let mut buf = Vec::new();
 
@@ -753,6 +876,8 @@ impl StatsFileBuilder {
         buf.extend_from_slice(&counters_data);
         let fm_sketches_offset = buf.len() as u32;
         buf.extend_from_slice(&fm_sketches_data);
+        let column_stats_offset = buf.len() as u32;
+        buf.extend_from_slice(&column_stats_data);
 
         // Write section index.
         let section_index = SectionIndex {
@@ -764,6 +889,8 @@ impl StatsFileBuilder {
             counters_length: counters_data.len() as u32,
             fm_sketches_offset,
             fm_sketches_length: fm_sketches_data.len() as u32,
+            column_stats_offset,
+            column_stats_length: column_stats_data.len() as u32,
         };
         section_index.write_to(&mut buf);
 
@@ -785,6 +912,7 @@ pub struct StatsFile {
     counters: CounterCollector,
     block_stats: BlockStatsCollector,
     fm_sketches: FmSketchCollector,
+    column_stats: ColumnStatsCollector,
 }
 
 impl StatsFile {
@@ -820,16 +948,27 @@ impl StatsFile {
 
         // Read section index based on format version.
         let section_index = if footer.format_version >= STATS_FILE_FORMAT_VER {
-            // v2+: 4 sections × 8 bytes = 32 bytes
+            // v3+: 5 sections × 8 bytes = 40 bytes
             if data.len() < SECTION_INDEX_SIZE + FOOTER_SIZE {
                 return Err(format!(
-                    "stats file too small for v2: {} bytes, need at least {}",
+                    "stats file too small for v3: {} bytes, need at least {}",
                     data.len(),
                     SECTION_INDEX_SIZE + FOOTER_SIZE
                 ));
             }
             let idx_start = footer_start - SECTION_INDEX_SIZE;
             SectionIndex::parse(&data[idx_start..footer_start])
+        } else if footer.format_version >= STATS_FILE_FORMAT_VER_V2 {
+            // v2: 4 sections × 8 bytes = 32 bytes
+            if data.len() < SECTION_INDEX_V2_SIZE + FOOTER_SIZE {
+                return Err(format!(
+                    "stats file too small for v2: {} bytes, need at least {}",
+                    data.len(),
+                    SECTION_INDEX_V2_SIZE + FOOTER_SIZE
+                ));
+            }
+            let idx_start = footer_start - SECTION_INDEX_V2_SIZE;
+            SectionIndex::parse_v2(&data[idx_start..footer_start])
         } else {
             // v1: 3 sections × 8 bytes = 24 bytes
             let idx_start = footer_start - SECTION_INDEX_V1_SIZE;
@@ -858,11 +997,21 @@ impl StatsFile {
             FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE)
         };
 
+        // Parse column_stats section (v3+), or empty for older versions.
+        let column_stats = if section_index.column_stats_length > 0 {
+            let cs_start = section_index.column_stats_offset as usize;
+            let cs_end = cs_start + section_index.column_stats_length as usize;
+            ColumnStatsCollector::deserialize(&data[cs_start..cs_end])?
+        } else {
+            ColumnStatsCollector::new()
+        };
+
         Ok(StatsFile {
             samples,
             counters,
             block_stats,
             fm_sketches,
+            column_stats,
         })
     }
 
@@ -884,6 +1033,10 @@ impl StatsFile {
 
     pub fn fm_sketches(&self) -> &HashMap<i64, FmSketch> {
         self.fm_sketches.sketches()
+    }
+
+    pub fn column_stats(&self) -> &HashMap<i64, ColumnStats> {
+        self.column_stats.stats()
     }
 }
 
@@ -1275,6 +1428,8 @@ mod tests {
             counters_length: 40,
             fm_sketches_offset: 70,
             fm_sketches_length: 50,
+            column_stats_offset: 120,
+            column_stats_length: 60,
         };
         let mut buf = Vec::new();
         idx.write_to(&mut buf);
@@ -1289,6 +1444,8 @@ mod tests {
         assert_eq!(parsed.counters_length, 40);
         assert_eq!(parsed.fm_sketches_offset, 70);
         assert_eq!(parsed.fm_sketches_length, 50);
+        assert_eq!(parsed.column_stats_offset, 120);
+        assert_eq!(parsed.column_stats_length, 60);
     }
 
     #[test]
@@ -2234,5 +2391,179 @@ mod tests {
         assert_eq!(proto.get_mask(), mask);
         assert_eq!(proto.get_hashset().len(), hash_count);
         assert!(proto.get_hashset().len() > 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // ColumnStatsCollector tests
+    // -----------------------------------------------------------------------
+
+    /// Helper: encode a v2 row with some columns set to null.
+    /// `non_nulls` are (col_id, value) pairs, `null_col_ids` are columns set to NULL.
+    fn make_v2_row_with_nulls(non_nulls: Vec<(i64, i64)>, null_col_ids: Vec<i64>) -> Vec<u8> {
+        let mut columns: Vec<Column> = non_nulls
+            .into_iter()
+            .map(|(id, val)| Column::new(id, val))
+            .collect();
+        for col_id in null_col_ids {
+            columns.push(Column::new(col_id, Option::<i64>::None));
+        }
+        let mut buf = vec![];
+        buf.write_row(&mut EvalContext::default(), columns).unwrap();
+        buf
+    }
+
+    #[test]
+    fn test_column_stats_collector_basic() {
+        let mut collector = ColumnStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Row with col1=10, col2=20 (both non-null).
+        let row = make_v2_row(vec![(1, 10), (2, 20)]);
+        collector.observe_entry(&key, &row);
+
+        let stats = collector.stats();
+        // Both columns should have total_size > 0, null_count = 0.
+        assert!(stats.contains_key(&1));
+        assert!(stats.contains_key(&2));
+        assert_eq!(stats[&1].null_count, 0);
+        assert_eq!(stats[&2].null_count, 0);
+        assert!(stats[&1].total_size > 0);
+        assert!(stats[&2].total_size > 0);
+    }
+
+    #[test]
+    fn test_column_stats_collector_nulls() {
+        let mut collector = ColumnStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Row 1: col1=10, col2=NULL
+        let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
+        collector.observe_entry(&key, &row1);
+
+        // Row 2: col1=NULL, col2=20
+        let row2 = make_v2_row_with_nulls(vec![(2, 20)], vec![1]);
+        collector.observe_entry(&key, &row2);
+
+        // Row 3: col1=NULL, col2=NULL
+        let row3 = make_v2_row_with_nulls(vec![], vec![1, 2]);
+        collector.observe_entry(&key, &row3);
+
+        let stats = collector.stats();
+        // col1: 1 non-null (row1) + 2 nulls (row2, row3).
+        assert_eq!(stats[&1].null_count, 2);
+        assert!(stats[&1].total_size > 0); // from row1
+        // col2: 1 non-null (row2) + 2 nulls (row1, row3).
+        assert_eq!(stats[&2].null_count, 2);
+        assert!(stats[&2].total_size > 0); // from row2
+    }
+
+    #[test]
+    fn test_column_stats_collector_ignores_index_keys() {
+        let mut collector = ColumnStatsCollector::new();
+        let index_key = make_index_key(1, 5);
+        let row = make_v2_row(vec![(1, 42)]);
+        collector.observe_entry(&index_key, &row);
+        assert!(collector.stats().is_empty());
+    }
+
+    #[test]
+    fn test_column_stats_round_trip() {
+        let mut collector = ColumnStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
+        collector.observe_entry(&key, &row1);
+        let row2 = make_v2_row(vec![(1, 20), (2, 30)]);
+        collector.observe_entry(&key, &row2);
+
+        let data = collector.serialize();
+        let parsed = ColumnStatsCollector::deserialize(&data).unwrap();
+        let stats = parsed.stats();
+
+        assert_eq!(stats[&1].null_count, collector.stats()[&1].null_count);
+        assert_eq!(stats[&1].total_size, collector.stats()[&1].total_size);
+        assert_eq!(stats[&2].null_count, collector.stats()[&2].null_count);
+        assert_eq!(stats[&2].total_size, collector.stats()[&2].total_size);
+    }
+
+    #[test]
+    fn test_stats_file_column_stats_round_trip() {
+        let mut builder = StatsFileBuilder::new(1);
+        let key = make_record_key(1, 1);
+
+        // Row 1: col1=10, col2=NULL
+        let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
+        builder.observe_entry(&key, &row1, 100);
+        // Row 2: col1=NULL, col2=20
+        let row2 = make_v2_row_with_nulls(vec![(2, 20)], vec![1]);
+        builder.observe_entry(&key, &row2, 200);
+        // Row 3: col1=30, col2=40
+        let row3 = make_v2_row(vec![(1, 30), (2, 40)]);
+        builder.observe_entry(&key, &row3, 300);
+
+        builder.finish_block();
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+
+        let cs = file.column_stats();
+        // col1: 1 null (row2), 2 non-null (row1, row3).
+        assert_eq!(cs[&1].null_count, 1);
+        assert!(cs[&1].total_size > 0);
+        // col2: 1 null (row1), 2 non-null (row2, row3).
+        assert_eq!(cs[&2].null_count, 1);
+        assert!(cs[&2].total_size > 0);
+    }
+
+    #[test]
+    fn test_stats_file_v2_backward_compat() {
+        // Build a v2 stats file manually: 4-section index with format_version=2.
+        let block_stats = BlockStatsCollector::new();
+        let samples = SampleCollector::new(100);
+        let counters = CounterCollector::new();
+        let fm_sketches = FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE);
+
+        let block_stats_data = block_stats.serialize();
+        let samples_data = samples.serialize();
+        let counters_data = counters.serialize();
+        let fm_sketches_data = fm_sketches.serialize();
+
+        let mut buf = Vec::new();
+        let block_stats_offset = buf.len() as u32;
+        buf.extend_from_slice(&block_stats_data);
+        let samples_offset = buf.len() as u32;
+        buf.extend_from_slice(&samples_data);
+        let counters_offset = buf.len() as u32;
+        buf.extend_from_slice(&counters_data);
+        let fm_sketches_offset = buf.len() as u32;
+        buf.extend_from_slice(&fm_sketches_data);
+
+        // Write v2 section index (4 sections × 8 bytes = 32 bytes).
+        buf.put_u32_le(block_stats_offset);
+        buf.put_u32_le(block_stats_data.len() as u32);
+        buf.put_u32_le(samples_offset);
+        buf.put_u32_le(samples_data.len() as u32);
+        buf.put_u32_le(counters_offset);
+        buf.put_u32_le(counters_data.len() as u32);
+        buf.put_u32_le(fm_sketches_offset);
+        buf.put_u32_le(fm_sketches_data.len() as u32);
+
+        // Write footer with format_version=2.
+        let checksum = crc32fast::hash(&buf);
+        let footer = StatsFileFooter {
+            checksum,
+            checksum_type: ChecksumType::Crc32.value(),
+            compression_type: NO_COMPRESSION,
+            format_version: STATS_FILE_FORMAT_VER_V2,
+            magic: STATS_FILE_MAGIC,
+        };
+        footer.write_to(&mut buf);
+
+        // Open with v3 reader — should succeed with empty column_stats.
+        let file = StatsFile::open(&buf).unwrap();
+        assert_eq!(file.samples().len(), 0);
+        assert!(file.counters().table_counters.is_empty());
+        assert_eq!(file.block_count(), 0);
+        assert!(file.fm_sketches().is_empty());
+        assert!(file.column_stats().is_empty());
     }
 }

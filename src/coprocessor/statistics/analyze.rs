@@ -366,11 +366,30 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
         }
 
+        // Build per-column null_counts and total_size in columns_info order.
+        let mut null_counts = Vec::with_capacity(col_count);
+        let mut total_sizes = Vec::with_capacity(col_count);
+        for col_info in columns_info {
+            let col_id = col_info.get_column_id();
+            if let Some(cs) = merged.column_stats.get(&col_id) {
+                null_counts.push(cs.null_count as i64);
+                total_sizes.push(cs.total_size as i64);
+            } else {
+                null_counts.push(0);
+                total_sizes.push(0);
+            }
+        }
+        // Column groups don't have individual null counts / sizes.
+        for _ in column_groups {
+            null_counts.push(0);
+            total_sizes.push(0);
+        }
+
         let mut collector = tipb::RowSampleCollector::default();
         collector.set_count(total_count as i64);
         collector.set_fm_sketch(fm_protos.into());
-        collector.set_null_counts(vec![0; col_count]);
-        collector.set_total_size(vec![0; col_count]);
+        collector.set_null_counts(null_counts);
+        collector.set_total_size(total_sizes);
 
         let mut resp = tipb::AnalyzeColumnsResp::default();
         resp.set_row_collector(collector);

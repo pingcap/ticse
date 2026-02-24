@@ -339,6 +339,8 @@ pub struct MergedStats {
     pub fm_sketches: HashMap<i64, crate::table::stats_file::FmSketch>,
     /// Per-table row counts from CounterCollector.
     pub table_counters: HashMap<i64, u64>,
+    /// Per-column null counts and total sizes, keyed by column_id.
+    pub column_stats: HashMap<i64, crate::table::stats_file::ColumnStats>,
     /// Number of SSTs examined.
     pub sst_count: u32,
     /// Number of SSTs that had companion stats files.
@@ -364,6 +366,11 @@ impl SnapAccess {
                     }
                     for (table_id, counter) in &sf.counters().table_counters {
                         *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
+                    }
+                    for (&col_id, cs) in sf.column_stats() {
+                        let entry = merged.column_stats.entry(col_id).or_default();
+                        entry.null_count += cs.null_count;
+                        entry.total_size += cs.total_size;
                     }
                 }
             }
