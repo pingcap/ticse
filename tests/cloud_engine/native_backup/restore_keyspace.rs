@@ -2020,7 +2020,6 @@ fn test_restore_packed_backup(
             copy_env,
             "/the-land-between",
             Arc::new(NoopReporter),
-            ReadableSize(0),
         );
         let copied = runtime.block_on(run.execute()).unwrap();
         packed_path = copied.new_exotic_path;
@@ -2054,7 +2053,6 @@ fn test_restore_packed_backup(
                 env,
                 cluster.get_pure_pd_client(),
                 Arc::new(NoopReporter),
-                ReadableSize(0),
             )
             .execute(),
         )

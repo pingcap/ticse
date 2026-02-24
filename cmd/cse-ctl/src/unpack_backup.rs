@@ -72,12 +72,13 @@ pub fn execute_unpack_backup(args: UnpackBackupArgs) {
     let load_exotic_backup = async {
         info!("Loading exotic packed backup from: {}", args.exotic_path);
 
-        let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path).await?;
+        let migrate_env = MigratePackEnv::load_exotic(s3fs.clone(), &args.exotic_path)
+            .await?
+            .with_rate_limit(args.max_throughput, "unpack");
         let mut unpack_run = UnpackRun::new(
             migrate_env,
             pd_client,
             Arc::new(NoopReporter),
-            args.max_throughput,
         );
         let result = unpack_run.execute().await?;
         Ok::<String, native_br::error::Error>(result)

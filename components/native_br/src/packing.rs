@@ -90,14 +90,6 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
     sizes
 }
 
-fn estimate_file_size(file_sizes: &HashMap<u64, u64>, file: &FileRef) -> u64 {
-    if let Some(size) = file_sizes.get(&file.file_id) {
-        return *size;
-    }
-
-    DEFAULT_UNKNOWN_FILE_SIZE_BYTES
-}
-
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
 
@@ -442,6 +434,8 @@ pub struct MigratePackEnv {
     dfs: Arc<S3Fs>,
     packed: PackedBackup,
     exotic_path: String,
+    limiter: Option<Arc<ByteLimiter>>,
+    file_sizes: HashMap<u64, u64>,
 }
 
 impl MigratePackEnv {
@@ -502,11 +496,36 @@ impl MigratePackEnv {
         if let Err(err) = s3fs.delete_object(tmp, format!("temp({uuid})")).await {
             warn!("failed to delete tempfile during loading exotic packed backup."; "err" => ?err);
         }
+        let file_sizes = build_file_size_map(&packed);
         Ok(Self {
             dfs: s3fs,
             packed,
             exotic_path: exotic_path.to_owned(),
+            limiter: None,
+            file_sizes,
         })
+    }
+
+    pub fn with_rate_limit(
+        mut self,
+        max_throughput: ReadableSize,
+        source: &'static str,
+        request_id: u64,
+    ) -> Self {
+        self.limiter = (max_throughput.0 > 0)
+            .then(|| Arc::new(ByteLimiter::new(max_throughput.0, source, request_id)));
+        self
+    }
+
+    pub fn limiter(&self) -> Option<Arc<ByteLimiter>> {
+        self.limiter.clone()
+    }
+
+    pub fn estimate_file_size(&self, file: &FileRef) -> u64 {
+        self.file_sizes
+            .get(&file.file_id)
+            .copied()
+            .unwrap_or(DEFAULT_UNKNOWN_FILE_SIZE_BYTES)
     }
 }
 
@@ -591,8 +610,6 @@ pub struct CopyPackedRun {
     target_prefix: String,
     new_name: String,
     reporter: Arc<dyn ReportCopyStepTrait>,
-    limiter: Option<Arc<ByteLimiter>>,
-    file_sizes: HashMap<u64, u64>,
 }
 
 impl CopyPackedRun {
@@ -600,17 +617,12 @@ impl CopyPackedRun {
         menv: MigratePackEnv,
         target_prefix: impl ToString,
         reporter: Arc<dyn ReportCopyStepTrait>,
-        max_throughput: ReadableSize,
     ) -> Self {
-        let file_sizes = build_file_size_map(menv.get_packed_backup());
         Self {
             menv,
             target_prefix: target_prefix.to_string(),
             new_name: Utc::now().format("_meta/%Y%d%m/%H%M%S.meta").to_string(),
             reporter,
-            limiter: (max_throughput.0 > 0)
-                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "copy"))),
-            file_sizes,
         }
     }
 
@@ -668,8 +680,8 @@ impl CopyPackedRun {
             );
             let target_key = self.prefixed(file_key);
             let mut new_file = file.clone();
-            let file_size = estimate_file_size(&self.file_sizes, file);
-            let limiter = self.limiter.clone();
+            let file_size = self.menv.estimate_file_size(file);
+            let limiter = self.menv.limiter();
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;
@@ -727,8 +739,6 @@ pub struct UnpackRun {
     pd_client: Arc<dyn PdClient>,
     id_remap: BTreeMap<u64, u64>,
     reporter: Arc<dyn ReportUnpackStepTrait>,
-    limiter: Option<Arc<ByteLimiter>>,
-    file_sizes: HashMap<u64, u64>,
 }
 
 impl UnpackRun {
@@ -736,17 +746,12 @@ impl UnpackRun {
         env: MigratePackEnv,
         pd_client: Arc<dyn PdClient>,
         reporter: Arc<dyn ReportUnpackStepTrait>,
-        max_throughput: ReadableSize,
     ) -> Self {
-        let file_sizes = build_file_size_map(env.get_packed_backup());
         Self {
             menv: env,
             pd_client,
             id_remap: BTreeMap::new(),
             reporter,
-            limiter: (max_throughput.0 > 0)
-                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "unpack"))),
-            file_sizes,
         }
     }
 
@@ -852,7 +857,7 @@ impl UnpackRun {
                 self.menv.packed.content_bucket,
                 file.get_file_abs_path()
             );
-            let file_size = estimate_file_size(&self.file_sizes, file);
+            let file_size = self.menv.estimate_file_size(file);
             let new_id = if file.file_type == FileType::Blob as u32 {
                 file.file_id
             } else {
@@ -866,7 +871,7 @@ impl UnpackRun {
                 })?,
             );
             let dfs = self.menv.dfs.as_ref();
-            let limiter = self.limiter.clone();
+            let limiter = self.menv.limiter();
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;

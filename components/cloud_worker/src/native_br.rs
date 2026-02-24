@@ -693,7 +693,6 @@ pub(crate) struct BrContext {
     #[allow(dead_code)]
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
-    limiter: Option<Arc<native_br::limiter::ThroughputLimiter>>,
 }
 
 impl BrContext {
@@ -811,22 +810,32 @@ impl BrContext {
             ),
         };
 
-        // When the HTTP request specifies max_throughput, create a per-request
-        // limiter. Otherwise fall back to the global limiter from the config file.
-        let limiter = if max_throughput.0 > 0 {
-            let mut rate_cfg = config.native_br.restore_rate_limit.clone();
-            rate_cfg.enable = true;
-            rate_cfg.max_throughput = max_throughput;
-            Some(Arc::new(
-                native_br::limiter::ThroughputLimiter::new(
-                    &rate_cfg,
-                    self.pd_client.clone(),
-                    self.runtime.handle().clone(),
-                )
-                .expect("create per-request rate limiter failed"),
-            ))
-        } else {
-            self.limiter.clone()
+        let limiter = {
+            let rate_cfg = &config.native_br.restore_rate_limit;
+            if max_throughput.0 > 0 {
+                let mut cfg = rate_cfg.clone();
+                cfg.enable = true;
+                cfg.max_throughput = max_throughput;
+                Some(Arc::new(
+                    native_br::limiter::ThroughputLimiter::new(
+                        &cfg,
+                        self.pd_client.clone(),
+                        self.runtime.handle().clone(),
+                    )
+                    .expect("create per-request rate limiter failed"),
+                ))
+            } else if rate_cfg.enable {
+                Some(Arc::new(
+                    native_br::limiter::ThroughputLimiter::new(
+                        rate_cfg,
+                        self.pd_client.clone(),
+                        self.runtime.handle().clone(),
+                    )
+                    .expect("create per-request rate limiter failed"),
+                ))
+            } else {
+                None
+            }
         };
 
         Ok(restore_keyspace_with_cfg(
@@ -1148,18 +1157,6 @@ impl NativeBrManager {
                 config.native_br.object_cache_average_item_size(),
             )
         });
-        let limiter = if config.native_br.restore_rate_limit.enable {
-            Some(Arc::new(
-                native_br::limiter::ThroughputLimiter::new(
-                    &config.native_br.restore_rate_limit,
-                    pd_client.clone(),
-                    runtime.handle().clone(),
-                )
-                .expect("create restore rate limiter failed"),
-            ))
-        } else {
-            None
-        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1172,7 +1169,6 @@ impl NativeBrManager {
             v1x_tasks: Default::default(),
             restore_concurrency,
             object_cache,
-            limiter,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1828,9 +1824,11 @@ pub mod v1x {
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
                 let mig_env =
-                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
+                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup)
+                        .await?
+                        .with_rate_limit(req.max_throughput, "copy");
                 let mut copy_run =
-                    CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone(), req.max_throughput);
+                    CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
             };
@@ -1852,7 +1850,9 @@ pub mod v1x {
                     .point_in_time
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
-                let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
+                let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup)
+                    .await?
+                    .with_rate_limit(req.max_throughput, "unpack");
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -1871,26 +1871,37 @@ pub mod v1x {
                     cx: br_cx.clone(),
                     id: req.id,
                 });
-                let limiter = if req.max_throughput.0 > 0 {
-                    let mut rate_cfg = cfg.native_br.restore_rate_limit.clone();
-                    rate_cfg.enable = true;
-                    rate_cfg.max_throughput = req.max_throughput;
-                    Some(Arc::new(
-                        native_br::limiter::ThroughputLimiter::new(
-                            &rate_cfg,
-                            pd_cli.clone(),
-                            br_cx.runtime.handle().clone(),
-                        )
-                        .expect("create per-request rate limiter failed"),
-                    ))
-                } else {
-                    br_cx.limiter.clone()
+                let limiter = {
+                    let rate_cfg = &cfg.native_br.restore_rate_limit;
+                    if req.max_throughput.0 > 0 {
+                        let mut cfg = rate_cfg.clone();
+                        cfg.enable = true;
+                        cfg.max_throughput = req.max_throughput;
+                        Some(Arc::new(
+                            native_br::limiter::ThroughputLimiter::new(
+                                &cfg,
+                                pd_cli.clone(),
+                                br_cx.runtime.handle().clone(),
+                            )
+                            .expect("create per-request rate limiter failed"),
+                        ))
+                    } else if rate_cfg.enable {
+                        Some(Arc::new(
+                            native_br::limiter::ThroughputLimiter::new(
+                                rate_cfg,
+                                pd_cli.clone(),
+                                br_cx.runtime.handle().clone(),
+                            )
+                            .expect("create per-request rate limiter failed"),
+                        ))
+                    } else {
+                        None
+                    }
                 };
                 let mut run = UnpackRun::new(
                     mig_env,
                     pd_cli.clone(),
                     reporter.clone(),
-                    req.max_throughput,
                 );
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();

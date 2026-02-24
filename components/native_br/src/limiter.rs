@@ -41,13 +41,18 @@ pub struct ByteLimiter {
     limiter: Limiter,
     max_throughput: u64,
     source: &'static str,
+    request_id: u64,
     total_consumed: AtomicU64,
     period_bytes: AtomicU64,
     period_start_ms: AtomicU64,
 }
 
 impl ByteLimiter {
-    pub fn new(max_throughput_bytes_per_sec: u64, source: &'static str) -> Self {
+    pub fn new(
+        max_throughput_bytes_per_sec: u64,
+        source: &'static str,
+        request_id: u64,
+    ) -> Self {
         let limiter = <Limiter>::builder(max_throughput_bytes_per_sec as f64)
             .refill(Duration::from_millis(10))
             .build();
@@ -59,6 +64,7 @@ impl ByteLimiter {
             limiter,
             max_throughput: max_throughput_bytes_per_sec,
             source,
+            request_id,
             total_consumed: AtomicU64::new(0),
             period_bytes: AtomicU64::new(0),
             period_start_ms: AtomicU64::new(now_ms),
@@ -93,8 +99,9 @@ impl ByteLimiter {
             let period_bytes = self.period_bytes.swap(0, Ordering::Relaxed);
             let throughput = period_bytes as f64 / elapsed_ms as f64 * 1000.0;
             info!(
-                "rate limiter [{}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
+                "rate limiter [{}][id={}]: {:.2} MB/s (total: {:.1} MB, limit: {:.1} MB/s)",
                 self.source,
+                self.request_id,
                 throughput / BYTES_PER_MIB,
                 total as f64 / BYTES_PER_MIB,
                 self.max_throughput as f64 / BYTES_PER_MIB,
@@ -154,12 +161,14 @@ impl ThroughputLimiter {
         config: &RateLimitConfig,
         pd_client: Arc<dyn PdClient>,
         runtime: tokio::runtime::Handle,
+        request_id: u64,
     ) -> Result<Self> {
         info!(
-            "create throughput limiter: {} MiB/sec",
-            config.max_throughput.as_mb_f64()
+            "create throughput limiter: {} MiB/sec, request_id: {}",
+            config.max_throughput.as_mb_f64(),
+            request_id,
         );
-        let bytes = ByteLimiter::new(config.max_throughput.0, "restore");
+        let bytes = ByteLimiter::new(config.max_throughput.0, "restore", request_id);
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
             config.store_req_timeout.0,
@@ -316,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_byte_limiter_concurrent_consume() {
-        let limiter = Arc::new(ByteLimiter::new(100 * 1024 * 1024, "test")); // 100MB/s
+        let limiter = Arc::new(ByteLimiter::new(100 * 1024 * 1024, "test", 0)); // 100MB/s
         let num_tasks = 10;
         let bytes_per_task = 1024u64;
 
@@ -339,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_byte_limiter_unconsume() {
-        let limiter = ByteLimiter::new(100 * 1024 * 1024, "test");
+        let limiter = ByteLimiter::new(100 * 1024 * 1024, "test", 0);
         limiter.consume(1000).await;
         limiter.unconsume(400);
         // total_consumed still reflects consumed amount (unconsume only returns
