@@ -1626,8 +1626,10 @@ impl SnapAccessCore {
         table_id: i64,
         columns: &[ColumnInfo],
         read_ts: u64,
-    ) -> Option<ColumnarMvccReader> {
-        let schema = self.new_schema_from_columns(table_id, columns)?;
+    ) -> Result<Option<ColumnarMvccReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
@@ -1639,7 +1641,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
@@ -1652,34 +1654,43 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
+        let mut row_reader_err: Option<table::Error> = None;
         self.data.for_each_level(|cf, lh| {
             if cf != WRITE_CF {
                 return false;
             }
             for tbl in lh.tables.iter() {
                 let iter = tbl.new_iterator(false, false);
-                let row_reader = ColumnarRowTableReader::new(
+                match ColumnarRowTableReader::new(
                     schema.clone(),
                     iter,
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
+                ) {
+                    Ok(row_reader) => readers.push(Box::new(row_reader)),
+                    Err(e) => {
+                        row_reader_err = Some(e);
+                        return true;
+                    }
+                }
             }
             false
         });
+        if let Some(e) = row_reader_err {
+            return Err(e.into());
+        }
 
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        Some(ColumnarMvccReader::new(
+        Ok(Some(ColumnarMvccReader::new(
             Box::new(merge_reader),
             &schema,
             read_ts,
-        ))
+        )))
     }
 
     /// `new_columnar_mvcc_reader` will try to construct a reader in columnar
@@ -1713,7 +1724,7 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
+        let mut readers = self.collect_column_row_readers(&schema_to_read)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1733,7 +1744,7 @@ impl SnapAccessCore {
                         schema_to_read.clone(),
                         filter_op.clone(),
                         self.encryption_key.clone(),
-                    );
+                    )?;
                     readers.push(Box::new(col_reader));
                 }
             }
@@ -1755,7 +1766,7 @@ impl SnapAccessCore {
         Ok(Some(mvcc_reader))
     }
 
-    fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
+    fn collect_column_row_readers(&self, schema: &Schema) -> Result<Vec<Box<dyn ColumnarReader>>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
 
         for mem in &self.data.mem_tbls {
@@ -1768,7 +1779,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
@@ -1786,11 +1797,11 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
-        readers
+        Ok(readers)
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -1808,7 +1819,7 @@ impl SnapAccessCore {
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
         let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
-        let mut r_row = self.collect_column_row_readers(&schema_row);
+        let mut r_row = self.collect_column_row_readers(&schema_row)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1828,7 +1839,7 @@ impl SnapAccessCore {
                         schema_row.clone(),
                         None,
                         self.encryption_key.clone(),
-                    );
+                    )?;
                     r_row.push(Box::new(col_reader));
                 }
             }
@@ -2029,7 +2040,7 @@ impl SnapAccessCore {
         // with the vector column. We wrap a distance projection transformation
         // over these column readers so that they finally produce the expected output.
         // For vector index reader, it produces the vector distance column directly.
-        let mut readers = self.collect_column_row_readers(&schema_with_vec);
+        let mut readers = self.collect_column_row_readers(&schema_with_vec)?;
         let mem_l0_readers_count = readers.len();
         if enable_distance_proj {
             readers = readers
@@ -2063,7 +2074,7 @@ impl SnapAccessCore {
                     schema_with_vec.clone(),
                     None,
                     self.encryption_key.clone(),
-                );
+                )?;
                 // The same as above, in distance projection, we wrap a distance projector over
                 // the reader who reads the vector column.
                 if enable_distance_proj {
