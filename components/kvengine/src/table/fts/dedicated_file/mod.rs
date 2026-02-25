@@ -18,7 +18,7 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, DedicatedMeta, FtsCache, FtsCacheValue, MetaKey},
+        fts::{CacheKeyRef, DedicatedMeta, FtsCache, FtsCacheValue},
     },
 };
 
@@ -265,18 +265,7 @@ impl DedicatedFile<()> {
         let footer_data = file.read_footer(FTS_DEDICATED_FILE_FOOTER_SIZE)?;
         let footer = DedicatedFileFooter::unmarshal(footer_data.as_ref())?;
         let props = if let Some(cache) = cache {
-            let footer_start = file
-                .size()
-                .saturating_sub(FTS_DEDICATED_FILE_FOOTER_SIZE as u64);
-            let meta_start = footer.metadata_offset();
-            let meta_len = footer_start.saturating_sub(meta_start);
-            let meta_key = CacheKeyRef::DedicatedMeta(MetaKey {
-                file_id: file.id(),
-                meta_start,
-                meta_len,
-                checksum_other_meta: footer.checksum_other_meta,
-                checksum_type: footer.checksum_type.value(),
-            });
+            let meta_key = CacheKeyRef::DedicatedMeta { file_id: file.id() };
             let meta = cache.get_with::<DedicatedMeta>(meta_key, || {
                 Self::validate_footer_offsets(file, &footer)?;
                 Self::verify_meta_checksum(file, &footer)?;

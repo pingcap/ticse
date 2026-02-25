@@ -24,19 +24,10 @@ use crate::table::{
     fts::{EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor},
 };
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct MetaKey {
-    pub file_id: u64,
-    pub meta_start: u64,
-    pub meta_len: u64,
-    pub checksum_other_meta: u32,
-    pub checksum_type: u8,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
-    DedicatedMeta(MetaKey),
-    PackedMeta(MetaKey),
+    DedicatedMeta { file_id: u64 },
+    PackedMeta { file_id: u64 },
     DedicatedHBlock { file_id: u64, block_idx: u64 },
     DedicatedIndex { file_id: u64 },
     PackedLp { file_id: u64, lp_key: Vec<u8> },
@@ -47,8 +38,8 @@ enum CacheKey {
 impl CacheKey {
     fn as_ref(&self) -> CacheKeyRef<'_> {
         match self {
-            CacheKey::DedicatedMeta(meta) => CacheKeyRef::DedicatedMeta(*meta),
-            CacheKey::PackedMeta(meta) => CacheKeyRef::PackedMeta(*meta),
+            CacheKey::DedicatedMeta { file_id } => CacheKeyRef::DedicatedMeta { file_id: *file_id },
+            CacheKey::PackedMeta { file_id } => CacheKeyRef::PackedMeta { file_id: *file_id },
             CacheKey::DedicatedHBlock { file_id, block_idx } => CacheKeyRef::DedicatedHBlock {
                 file_id: *file_id,
                 block_idx: *block_idx,
@@ -74,8 +65,8 @@ impl CacheKey {
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 pub enum CacheKeyRef<'a> {
-    DedicatedMeta(MetaKey),
-    PackedMeta(MetaKey),
+    DedicatedMeta { file_id: u64 },
+    PackedMeta { file_id: u64 },
     DedicatedHBlock { file_id: u64, block_idx: u64 },
     DedicatedIndex { file_id: u64 },
     PackedLp { file_id: u64, lp_key: &'a [u8] },
@@ -86,8 +77,8 @@ pub enum CacheKeyRef<'a> {
 impl CacheKeyRef<'_> {
     fn to_owned(&self) -> CacheKey {
         match self {
-            CacheKeyRef::DedicatedMeta(meta) => CacheKey::DedicatedMeta(*meta),
-            CacheKeyRef::PackedMeta(meta) => CacheKey::PackedMeta(*meta),
+            CacheKeyRef::DedicatedMeta { file_id } => CacheKey::DedicatedMeta { file_id: *file_id },
+            CacheKeyRef::PackedMeta { file_id } => CacheKey::PackedMeta { file_id: *file_id },
             CacheKeyRef::DedicatedHBlock { file_id, block_idx } => CacheKey::DedicatedHBlock {
                 file_id: *file_id,
                 block_idx: *block_idx,
@@ -125,8 +116,8 @@ impl CacheKey {
     #[inline]
     fn value_weight(&self) -> u64 {
         match self {
-            Self::DedicatedMeta(_) => size_of::<DedicatedMeta>() as u64,
-            Self::PackedMeta(_) => size_of::<PackedMeta>() as u64,
+            Self::DedicatedMeta { .. } => size_of::<DedicatedMeta>() as u64,
+            Self::PackedMeta { .. } => size_of::<PackedMeta>() as u64,
             Self::DedicatedHBlock { .. } => size_of::<HBlockAccessor<IntPk>>() as u64,
             Self::DedicatedIndex { .. } => size_of::<ClaraIndexReader>() as u64,
             Self::PackedLp { .. } => size_of::<EPackedFileLp>() as u64,
