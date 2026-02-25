@@ -141,8 +141,6 @@ pub struct SampleEntry {
     pub key: Vec<u8>,
     pub random_value: u64,
     pub commit_ts: u64,
-    /// Raw v2 row value bytes (empty for index keys).
-    pub value_bytes: Vec<u8>,
 }
 
 pub struct SampleCollector {
@@ -158,14 +156,13 @@ impl SampleCollector {
         }
     }
 
-    pub fn observe_entry(&mut self, key: &[u8], commit_ts: u64, value_bytes: &[u8]) {
+    pub fn observe_entry(&mut self, key: &[u8], commit_ts: u64) {
         let random_value = farmhash::fingerprint64(key);
         if self.sample_denominator > 0 && random_value % self.sample_denominator == 0 {
             self.samples.push(SampleEntry {
                 key: key.to_vec(),
                 random_value,
                 commit_ts,
-                value_bytes: value_bytes.to_vec(),
             });
         }
     }
@@ -181,7 +178,6 @@ impl SampleCollector {
     pub fn serialize(&self) -> Vec<u8> {
         // Format: [count: u32] [sample_denominator: u64]
         //         repeated: [key_len: u32] [key: bytes] [random_value: u64] [commit_ts: u64]
-        //                   [value_len: u32] [value: bytes]
         let mut buf = Vec::new();
         buf.put_u32_le(self.samples.len() as u32);
         buf.put_u64_le(self.sample_denominator);
@@ -190,8 +186,6 @@ impl SampleCollector {
             buf.extend_from_slice(&entry.key);
             buf.put_u64_le(entry.random_value);
             buf.put_u64_le(entry.commit_ts);
-            buf.put_u32_le(entry.value_bytes.len() as u32);
-            buf.extend_from_slice(&entry.value_bytes);
         }
         buf
     }
@@ -215,20 +209,10 @@ impl SampleCollector {
             data.advance(key_len);
             let random_value = data.get_u64_le();
             let commit_ts = data.get_u64_le();
-            if data.len() < 4 {
-                return Err("truncated sample entry value_len".to_string());
-            }
-            let value_len = data.get_u32_le() as usize;
-            if data.len() < value_len {
-                return Err("truncated sample entry value_bytes".to_string());
-            }
-            let value_bytes = data[..value_len].to_vec();
-            data.advance(value_len);
             samples.push(SampleEntry {
                 key,
                 random_value,
                 commit_ts,
-                value_bytes,
             });
         }
         Ok(SampleCollector {
@@ -965,7 +949,7 @@ impl StatsFileBuilder {
     }
 
     pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8], commit_ts: u64) {
-        self.samples.observe_entry(key, commit_ts, value_bytes);
+        self.samples.observe_entry(key, commit_ts);
         self.counters.observe_entry(key);
         self.block_stats.observe_entry(key, value_bytes);
         self.fm_sketches.observe_entry(key, value_bytes);
@@ -1558,7 +1542,7 @@ mod tests {
         let mut collector = SampleCollector::new(1); // 100% sampling
         for i in 0..100u64 {
             let key = make_record_key(1, i as i64);
-            collector.observe_entry(&key, i * 10, &[]);
+            collector.observe_entry(&key, i * 10);
         }
         assert_eq!(collector.samples().len(), 100);
 
@@ -1574,7 +1558,7 @@ mod tests {
         let mut collector = SampleCollector::new(100); // ~1% sampling
         for i in 0..10_000u64 {
             let key = make_record_key(1, i as i64);
-            collector.observe_entry(&key, i, &[]);
+            collector.observe_entry(&key, i);
         }
         // With 10,000 entries and 1% rate, expect ~100 samples.
         // Allow wide tolerance for hash distribution.
@@ -1590,29 +1574,13 @@ mod tests {
     fn test_sample_collector_round_trip() {
         let mut collector = SampleCollector::new(1);
         let key = make_record_key(1, 42);
-        collector.observe_entry(&key, 100, &[]);
+        collector.observe_entry(&key, 100);
 
         let data = collector.serialize();
         let parsed = SampleCollector::deserialize(&data).unwrap();
         assert_eq!(parsed.samples().len(), 1);
         assert_eq!(parsed.samples()[0].key, key);
         assert_eq!(parsed.samples()[0].commit_ts, 100);
-        assert!(parsed.samples()[0].value_bytes.is_empty());
-    }
-
-    #[test]
-    fn test_sample_collector_value_bytes_round_trip() {
-        let mut collector = SampleCollector::new(1);
-        let key = make_record_key(1, 42);
-        let row = make_v2_row(vec![(1, 100), (2, 200)]);
-        collector.observe_entry(&key, 50, &row);
-
-        let data = collector.serialize();
-        let parsed = SampleCollector::deserialize(&data).unwrap();
-        assert_eq!(parsed.samples().len(), 1);
-        assert_eq!(parsed.samples()[0].key, key);
-        assert_eq!(parsed.samples()[0].commit_ts, 50);
-        assert_eq!(parsed.samples()[0].value_bytes, row);
         assert_eq!(parsed.sample_denominator(), 1);
     }
 
@@ -1903,10 +1871,12 @@ mod tests {
         let data = builder.finish();
         let file = StatsFile::open(&data).unwrap();
 
-        // Verify samples carry value_bytes through the full round trip.
+        // Samples store keys only (no value_bytes).
         assert_eq!(file.samples().len(), 2);
-        assert_eq!(file.samples()[0].value_bytes, row1);
-        assert_eq!(file.samples()[1].value_bytes, row2);
+        assert_eq!(file.samples()[0].key, key1);
+        assert_eq!(file.samples()[0].commit_ts, 100);
+        assert_eq!(file.samples()[1].key, key2);
+        assert_eq!(file.samples()[1].commit_ts, 200);
         assert_eq!(file.sample_denominator(), 1);
     }
 

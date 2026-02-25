@@ -339,31 +339,37 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     /// - v2 row columns: decode via V1CompatibleEncoder::write_v2_as_datum
     /// - absent/null columns: NIL_FLAG
     ///
-    /// Returns None if value_bytes is empty or not a v2-encoded row.
-    fn sample_entry_to_row_sample(
-        entry: &kvengine::table::stats_file::SampleEntry,
+    /// Convert a sample key + its resolved v2 row value into a `tipb::RowSample`.
+    ///
+    /// `value_bytes` is the current row value obtained via point-read at ANALYZE
+    /// time (not stored in the stats file). Returns None for non-record keys,
+    /// non-v2 rows, or empty values (deleted rows).
+    #[allow(dead_code)] // Used in B12 step 4 (point-read resolution).
+    fn sample_to_row_sample(
+        key: &[u8],
+        value_bytes: &[u8],
         columns_info: &[ColumnInfo],
     ) -> Option<tipb::RowSample> {
         // Only record-key entries (`_r`) carry v2 row values.  Index entries
         // (`_i`) and other non-row data must be skipped — RowSlice::from_bytes()
         // panics (assert_eq!) if the first byte is not the v2 codec version.
-        let is_record = entry.key.len() >= table::PREFIX_LEN
-            && entry.key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN)
+        let is_record = key.len() >= table::PREFIX_LEN
+            && key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN)
                 == Some(table::RECORD_PREFIX_SEP);
         if !is_record {
             return None;
         }
-        if entry.value_bytes.is_empty() || entry.value_bytes[0] != 128 {
+        if value_bytes.is_empty() || value_bytes[0] != 128 {
             return None;
         }
-        let row = RowSlice::from_bytes(&entry.value_bytes).ok()?;
+        let row = RowSlice::from_bytes(value_bytes).ok()?;
         let mut datum_cols: Vec<Vec<u8>> = Vec::with_capacity(columns_info.len());
         for col_info in columns_info {
             if col_info.get_pk_handle() {
                 // Extract integer handle from record key: key[PREFIX_LEN..]
-                if entry.key.len() >= table::PREFIX_LEN + 8 {
+                if key.len() >= table::PREFIX_LEN + 8 {
                     let handle =
-                        codec::number::NumberCodec::decode_i64(&entry.key[table::PREFIX_LEN..]);
+                        codec::number::NumberCodec::decode_i64(&key[table::PREFIX_LEN..]);
                     let mut buf = Vec::with_capacity(9);
                     buf.push(INT_FLAG);
                     buf.extend_from_slice(&handle.to_be_bytes());
@@ -512,12 +518,10 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
         }
 
-        // Convert Bernoulli-sampled entries into RowSample protos.
-        let samples: Vec<tipb::RowSample> = merged
-            .samples
-            .iter()
-            .filter_map(|entry| Self::sample_entry_to_row_sample(entry, columns_info))
-            .collect();
+        // TODO(B12 step 4): point-read each sample key to get fresh values.
+        // For now, samples are key-only; resolution requires snap.get() which
+        // will be wired in the point-read resolution step.
+        let samples: Vec<tipb::RowSample> = Vec::new();
 
         let mut collector = tipb::RowSampleCollector::default();
         collector.set_count(table_row_count as i64);
