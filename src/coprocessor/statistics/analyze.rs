@@ -429,7 +429,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         // Handle FM sketch NDV naturally deduplicates across overlapping levels.
         let handle_ndv = merged
             .fm_sketches
-            .get(&kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL)
+            .get(&(target_table_id, kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL))
             .map(|s| s.ndv())
             .unwrap_or(0);
 
@@ -464,7 +464,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             } else {
                 col_info.get_column_id()
             };
-            if let Some(sketch) = merged.fm_sketches.remove(&lookup_id) {
+            if let Some(sketch) = merged.fm_sketches.remove(&(target_table_id, lookup_id)) {
                 fm_protos.push(sketch.into_tipb_proto());
             } else {
                 fm_protos.push(tipb::FmSketch::default());

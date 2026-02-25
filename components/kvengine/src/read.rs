@@ -337,8 +337,8 @@ impl SnapAccess {
 /// Pre-merged statistics from companion stats files across SSTs.
 #[derive(Default)]
 pub struct MergedStats {
-    /// Per-column merged FM sketches, keyed by column_id.
-    pub fm_sketches: HashMap<i64, crate::table::stats_file::FmSketch>,
+    /// Per-column merged FM sketches, keyed by (table_id, column_id).
+    pub fm_sketches: HashMap<(i64, i64), crate::table::stats_file::FmSketch>,
     /// Per-table row counts from CounterCollector.
     pub table_counters: HashMap<i64, u64>,
     /// Per-column stats keyed by (table_id, col_id).
@@ -461,10 +461,10 @@ impl SnapAccess {
 
     fn merge_one_stats_file(merged: &mut MergedStats, sf: &StatsFile) {
         merged.ssts_with_stats += 1;
-        for (col_id, sketch) in sf.fm_sketches() {
+        for (&key, sketch) in sf.fm_sketches() {
             merged
                 .fm_sketches
-                .entry(*col_id)
+                .entry(key)
                 .and_modify(|existing| existing.merge(sketch))
                 .or_insert_with(|| sketch.clone());
         }

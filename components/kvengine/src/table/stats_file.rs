@@ -676,7 +676,7 @@ impl FmSketch {
 
 pub struct FmSketchCollector {
     max_size: usize,
-    sketches: HashMap<i64, FmSketch>,
+    sketches: HashMap<(i64, i64), FmSketch>,
 }
 
 impl FmSketchCollector {
@@ -691,12 +691,13 @@ impl FmSketchCollector {
         if !is_record_key(key) {
             return;
         }
+        let table_id = extract_table_id(key);
         let max_size = self.max_size;
         // Hash integer handle from record key for PK NDV estimation.
         if key.len() >= PREFIX_LEN + 8 {
             let handle_bytes = &key[PREFIX_LEN..PREFIX_LEN + 8];
             self.sketches
-                .entry(HANDLE_COL_ID_SENTINEL)
+                .entry((table_id, HANDLE_COL_ID_SENTINEL))
                 .or_insert_with(|| FmSketch::new(max_size))
                 .insert(handle_bytes);
         }
@@ -704,26 +705,27 @@ impl FmSketchCollector {
         let columns = extract_columns(value_bytes);
         for (col_id, col_bytes) in columns {
             self.sketches
-                .entry(col_id)
+                .entry((table_id, col_id))
                 .or_insert_with(|| FmSketch::new(max_size))
                 .insert(&col_bytes);
         }
     }
 
-    pub fn sketches(&self) -> &HashMap<i64, FmSketch> {
+    pub fn sketches(&self) -> &HashMap<(i64, i64), FmSketch> {
         &self.sketches
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        // Format: [column_count: u32]
-        // For each column (sorted by col_id):
-        //   [col_id: i64]
+        // Format: [entry_count: u32]
+        // For each entry (sorted by (table_id, col_id)):
+        //   [table_id: i64] [col_id: i64]
         //   [mask: u64] [max_size: u32] [hash_count: u32] repeated: [hash_value: u64]
         let mut buf = Vec::new();
         let mut sorted: Vec<_> = self.sketches.iter().collect();
-        sorted.sort_by_key(|(&col_id, _)| col_id);
+        sorted.sort_by_key(|(&key, _)| key);
         buf.put_u32_le(sorted.len() as u32);
-        for (&col_id, sketch) in &sorted {
+        for (&(table_id, col_id), sketch) in &sorted {
+            buf.put_i64_le(table_id);
             buf.put_i64_le(col_id);
             buf.extend_from_slice(&sketch.serialize());
         }
@@ -734,19 +736,20 @@ impl FmSketchCollector {
         if data.len() < 4 {
             return Err("fm sketch collector section too short".to_string());
         }
-        let col_count = data.get_u32_le() as usize;
-        let mut sketches = HashMap::with_capacity(col_count);
+        let entry_count = data.get_u32_le() as usize;
+        let mut sketches = HashMap::with_capacity(entry_count);
         let mut max_size = FM_SKETCH_DEFAULT_MAX_SIZE;
-        for _ in 0..col_count {
-            if data.len() < 8 {
-                return Err("truncated fm sketch collector column id".to_string());
+        for _ in 0..entry_count {
+            if data.len() < 16 {
+                return Err("truncated fm sketch collector key".to_string());
             }
+            let table_id = data.get_i64_le();
             let col_id = data.get_i64_le();
             let sketch = FmSketch::deserialize(data)?;
             let consumed = 16 + sketch.hash_set().len() * 8; // mask(8) + max_size(4) + hash_count(4) + hashes
             data.advance(consumed);
             max_size = sketch.max_size;
-            sketches.insert(col_id, sketch);
+            sketches.insert((table_id, col_id), sketch);
         }
         Ok(FmSketchCollector { max_size, sketches })
     }
@@ -1101,7 +1104,7 @@ impl StatsFile {
         self.block_stats.completed_blocks()
     }
 
-    pub fn fm_sketches(&self) -> &HashMap<i64, FmSketch> {
+    pub fn fm_sketches(&self) -> &HashMap<(i64, i64), FmSketch> {
         self.fm_sketches.sketches()
     }
 
@@ -2392,18 +2395,18 @@ mod tests {
             collector.observe_entry(&key, &row);
         }
         let sketches = collector.sketches();
-        // Should have sketches for col 1 and col 2.
-        assert!(sketches.contains_key(&1));
-        assert!(sketches.contains_key(&2));
+        // Should have sketches for col 1 and col 2 under table_id=1.
+        assert!(sketches.contains_key(&(1, 1)));
+        assert!(sketches.contains_key(&(1, 2)));
         // Col 1 has 500 distinct values.
-        let ndv1 = sketches[&1].ndv();
+        let ndv1 = sketches[&(1, 1)].ndv();
         assert!(
             ndv1 > 350 && ndv1 < 650,
             "col1 ndv {} not near 500",
             ndv1
         );
         // Col 2 has 10 distinct values.
-        let ndv2 = sketches[&2].ndv();
+        let ndv2 = sketches[&(1, 2)].ndv();
         assert!(
             ndv2 >= 8 && ndv2 <= 15,
             "col2 ndv {} not near 10",
@@ -2421,16 +2424,60 @@ mod tests {
             collector.observe_entry(&key, &row);
         }
         let sketches = collector.sketches();
-        // Should have a sketch for the PK handle sentinel (col_id=0).
+        // Should have a sketch for the PK handle sentinel under table_id=1.
         assert!(
-            sketches.contains_key(&HANDLE_COL_ID_SENTINEL),
+            sketches.contains_key(&(1, HANDLE_COL_ID_SENTINEL)),
             "missing PK handle sketch"
         );
-        let handle_ndv = sketches[&HANDLE_COL_ID_SENTINEL].ndv();
+        let handle_ndv = sketches[&(1, HANDLE_COL_ID_SENTINEL)].ndv();
         assert!(
             handle_ndv > 350 && handle_ndv < 650,
             "handle ndv {} not near 500",
             handle_ndv
+        );
+    }
+
+    #[test]
+    fn test_fm_sketch_collector_multi_table_isolation() {
+        let mut collector = FmSketchCollector::new(1024);
+        // Table 10: 200 rows with handles 0..200.
+        for i in 0..200i64 {
+            let key = make_record_key(10, i);
+            let row = make_v2_row(vec![(1, i)]);
+            collector.observe_entry(&key, &row);
+        }
+        // Table 20: 50 rows with handles 0..50.
+        for i in 0..50i64 {
+            let key = make_record_key(20, i);
+            let row = make_v2_row(vec![(1, i)]);
+            collector.observe_entry(&key, &row);
+        }
+        let sketches = collector.sketches();
+        // Handle NDV for each table should be isolated.
+        let ndv10 = sketches[&(10, HANDLE_COL_ID_SENTINEL)].ndv();
+        let ndv20 = sketches[&(20, HANDLE_COL_ID_SENTINEL)].ndv();
+        assert!(
+            ndv10 > 140 && ndv10 < 260,
+            "table 10 handle ndv {} not near 200",
+            ndv10
+        );
+        assert!(
+            ndv20 > 35 && ndv20 < 70,
+            "table 20 handle ndv {} not near 50",
+            ndv20
+        );
+        // Column sketches should also be isolated.
+        let col_ndv10 = sketches[&(10, 1)].ndv();
+        let col_ndv20 = sketches[&(20, 1)].ndv();
+        assert!(
+            col_ndv10 > 140 && col_ndv10 < 260,
+            "table 10 col1 ndv {} not near 200",
+            col_ndv10
+        );
+        assert!(
+            col_ndv20 > 35 && col_ndv20 < 70,
+            "table 20 col1 ndv {} not near 50",
+            col_ndv20
         );
     }
 
@@ -2472,17 +2519,17 @@ mod tests {
         assert_eq!(file.counters().table_counters[&1].row_count, n as u64);
         assert_eq!(file.block_count(), 1);
 
-        // Verify fm_sketches.
+        // Verify fm_sketches (keyed by (table_id, col_id), table_id=1).
         let sketches = file.fm_sketches();
-        assert!(sketches.contains_key(&1));
-        assert!(sketches.contains_key(&3));
-        let ndv1 = sketches[&1].ndv();
+        assert!(sketches.contains_key(&(1, 1)));
+        assert!(sketches.contains_key(&(1, 3)));
+        let ndv1 = sketches[&(1, 1)].ndv();
         assert!(
             ndv1 > 140 && ndv1 < 260,
             "col1 ndv {} not near 200",
             ndv1
         );
-        let ndv3 = sketches[&3].ndv();
+        let ndv3 = sketches[&(1, 3)].ndv();
         assert!(
             ndv3 >= 4 && ndv3 <= 8,
             "col3 ndv {} not near 5",
