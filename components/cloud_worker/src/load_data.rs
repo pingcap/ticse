@@ -178,11 +178,21 @@ pub(crate) async fn handle_load_data(
                     }
                 }
 
-                let spawn_load_data_worker = manager.worker_scaler.is_some()
+                let mut spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size > manager.worker_scaler_conf.spawn_data_size.0
                         || (manager.running_tasks.len()
                             > manager.worker_scaler_conf.spawn_running_tasks
                             && data_size != 0));
+
+                match manager.worker_spawn_decisions.entry(task_id.clone()) {
+                    Entry::Occupied(e) => {
+                        spawn_load_data_worker = *e.get();
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(spawn_load_data_worker);
+                    }
+                }
+
                 info!("current running tasks {}", manager.running_tasks.len());
                 if spawn_load_data_worker {
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
@@ -227,6 +237,7 @@ pub(crate) async fn handle_load_data(
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
+
         Method::PUT => {
             if !manager.has_task(&task_id) {
                 return Ok(make_response(StatusCode::BAD_REQUEST, "task not found"));
@@ -287,6 +298,7 @@ pub(crate) async fn handle_load_data(
 
 pub(crate) struct LoadDataManager {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
+    worker_spawn_decisions: Arc<DashMap<String, bool>>,
     config: LoadDataConfig,
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
@@ -311,8 +323,16 @@ impl LoadDataManager {
             runtime,
             master_key,
         };
+        let worker_spawn_decisions = Arc::new(DashMap::default());
+        if let Some(worker_scaler) = &worker_scaler {
+            for task_id in worker_scaler.list_tasks() {
+                worker_spawn_decisions.insert(task_id, true);
+            }
+        }
+
         Self {
             running_tasks: Arc::new(DashMap::default()),
+            worker_spawn_decisions,
             config,
             ctx: context,
             worker_scaler,
@@ -435,7 +455,8 @@ impl LoadDataManager {
             .unwrap();
 
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_id, scheduler);
+        self.running_tasks.insert(task_id.clone(), scheduler);
+        self.worker_spawn_decisions.insert(task_id, false);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {

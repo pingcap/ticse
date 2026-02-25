@@ -409,6 +409,10 @@ impl WorkerScaler {
         self.delete_pvc_by_names(orphan_pvcs).await;
     }
 
+    pub(crate) fn list_tasks(&self) -> Vec<String> {
+        self.pods_map.iter().map(|x| x.key().clone()).collect()
+    }
+
     pub(crate) async fn create_worker(&self, task_id: &str, data_size_gb: usize) -> Result<()> {
         if self.pods_map.len() >= self.config.worker_count_limit {
             return Err(Error::CheckError(format!(
