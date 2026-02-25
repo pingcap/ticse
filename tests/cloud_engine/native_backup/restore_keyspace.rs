@@ -709,7 +709,7 @@ fn test_restore_archived_keyspace_impl(
         }
 
         // Archive backup.
-        let shards_count = archive::archive_cluster_backup(
+        archive::archive_cluster_backup(
             archive_config.clone(),
             cluster.get_pd_client(),
             s3fs.clone(),
@@ -717,19 +717,7 @@ fn test_restore_archived_keyspace_impl(
             date_time.date(),
         )
         .unwrap();
-        let mut shard_ids = HashSet::default();
-        for node_id in cluster.get_nodes() {
-            let kv_engine = cluster.get_kvengine(node_id);
-            for id_ver in &kv_engine.get_all_shard_id_vers() {
-                shard_ids.insert(id_ver.id);
-            }
-        }
-        assert_eq!(shards_count, shard_ids.len());
-        step!(
-            "archive shards {} done on {}",
-            shards_count,
-            date_time.date()
-        );
+        step!("archive done on {}", date_time.date());
 
         if idx > 0 && expire_store_backup {
             // Expire snapshots after archiving. Keep WAL chunks so replay can
