@@ -22,7 +22,8 @@ fn test_disk_usage_checker() {
         100,
         1000,
     );
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 1000);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 1000).unwrap();
     assert_eq!(disk_status, disk::DiskUsage::AlreadyFull);
     assert_eq!(kvdb_status, disk::DiskUsage::AlreadyFull);
     assert_eq!(raft_status, disk::DiskUsage::Normal);
@@ -38,11 +39,13 @@ fn test_disk_usage_checker() {
         100,
         4100,
     );
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 1000);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 1000).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::AlmostFull);
     assert_eq!(disk_status, disk::DiskUsage::AlmostFull);
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(3999, 1000);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(3999, 1000).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
@@ -62,7 +65,7 @@ fn test_disk_usage_checker() {
         0,
     );
     let (disk_status, kvdb_status, raft_status, capacity, available) =
-        disk_usage_checker.inspect(3500, 1000);
+        disk_usage_checker.inspect(3500, 1000).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
@@ -87,15 +90,18 @@ fn test_disk_usage_checker() {
         100,
         6000,
     );
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 450);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 450).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::AlreadyFull);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::AlreadyFull);
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 400);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 400).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::AlmostFull);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::AlmostFull);
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 399);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 399).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
@@ -117,15 +123,18 @@ fn test_disk_usage_checker() {
         100,
         6000,
     );
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 450);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 450).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 500);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 500).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4900, 500);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4900, 500).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::AlmostFull);
     assert_eq!(disk_status, disk::DiskUsage::AlmostFull);
@@ -150,9 +159,33 @@ fn test_disk_usage_checker() {
         100,
         6000,
     );
-    let (disk_status, kvdb_status, raft_status, ..) = disk_usage_checker.inspect(4000, 450);
+    let (disk_status, kvdb_status, raft_status, ..) =
+        disk_usage_checker.inspect(4000, 450).unwrap();
     assert_eq!(raft_status, disk::DiskUsage::Normal);
     assert_eq!(kvdb_status, disk::DiskUsage::Normal);
     assert_eq!(disk_status, disk::DiskUsage::Normal);
     fail::remove("mock_disk_space_stats");
+}
+
+#[test]
+fn test_disk_usage_checker_returns_none_when_stat_failed() {
+    fail::remove("mock_disk_space_stats");
+    let missing_kv_path = PathBuf::from(format!(
+        "/tmp/tikv-disk-usage-checker-missing-kv-path-for-test-{}/no-such-dir",
+        std::process::id()
+    ));
+
+    let disk_usage_checker = DiskUsageChecker::new(
+        vec![missing_kv_path],
+        PathBuf::from("/tmp/tikv-raft"),
+        Some(PathBuf::from("/tmp/tikv-raft/spill")),
+        false,
+        true,
+        false,
+        100,
+        100,
+        0,
+    );
+
+    assert!(disk_usage_checker.inspect(0, 0).is_none());
 }

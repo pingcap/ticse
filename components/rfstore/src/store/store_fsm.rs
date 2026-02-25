@@ -520,6 +520,9 @@ impl RaftBatchSystem {
             config_disk_capacity,
         );
         let router = self.router.clone();
+        let mut last_disk_status = disk::get_disk_status(0);
+        let mut last_capacity = disk::get_disk_capacity();
+        let mut last_available = disk::get_disk_available_size();
         bg_worker
             .spawn_interval_task(get_update_storage_stats_interval(), move || {
                 // Get statistics of all shards.
@@ -535,33 +538,46 @@ impl RaftBatchSystem {
                     .get_engine_stats().disk_size;
                 let used_size = kv_size + raft_size;
                 // Check the disk usage and update the disk usage status.
-                let (cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available) = disk_usage_checker.inspect(kv_size, raft_size);
-                let prev_disk_status = disk::get_disk_status(0); //0 no need care about failpoint.
-                if prev_disk_status != cur_disk_status {
+                if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
+                    disk_usage_checker.inspect(kv_size, raft_size)
+                {
+                    if last_disk_status != cur_disk_status {
+                        warn!(
+                            "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                            last_disk_status,
+                            cur_disk_status,
+                            raft_disk_status,
+                            cur_kv_disk_status,
+                            separated_raft_mount_path,
+                            available,
+                            kv_size,
+                            raft_size,
+                            capacity
+                        );
+                    }
+                    // Update disk status if disk space checker is enabled.
+                    if need_update_disk_status {
+                        disk::set_disk_status(cur_disk_status);
+                        // TODO: update disk full status to global context to enable the checking of disk-full.
+                    }
+                    last_disk_status = cur_disk_status;
+                    last_capacity = capacity;
+                    last_available = available;
+                } else {
                     warn!(
-                        "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
-                        prev_disk_status,
-                        cur_disk_status,
-                        raft_disk_status,
-                        cur_kv_disk_status,
-                        separated_raft_mount_path,
-                        available,
-                        kv_size,
-                        raft_size,
-                        capacity
+                        "skip updating store disk capacity/available because disk usage inspection failed";
+                        "last_capacity" => last_capacity,
+                        "last_available" => last_available,
+                        "kv" => kv_size,
+                        "raft" => raft_size,
                     );
                 }
-                // Update disk status if disk space checker is enabled.
-                if need_update_disk_status {
-                    disk::set_disk_status(cur_disk_status);
-                    // TODO: update disk full status to global context to enable the checking of disk-full.
-                }
                 // Update disk capacity, used size and available size.
-                disk::set_disk_capacity(capacity);
+                disk::set_disk_capacity(last_capacity);
                 disk::set_disk_used_size(used_size);
-                disk::set_disk_available_size(available);
+                disk::set_disk_available_size(last_available);
                 // Update the avalable size for kvengine.
-                engines.kv.set_available_space(available);
+                engines.kv.set_available_space(last_available);
                 engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
                 if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
                     mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
@@ -586,10 +602,10 @@ impl RaftBatchSystem {
                 // Update metrics of this node.
                 STORE_SIZE_GAUGE_VEC
                     .with_label_values(&["capacity", "", "", ""])
-                    .set(capacity as i64);
+                    .set(last_capacity as i64);
                 STORE_SIZE_GAUGE_VEC
                     .with_label_values(&["available", "", "", ""])
-                    .set(available as i64);
+                    .set(last_available as i64);
                 STORE_SIZE_GAUGE_VEC
                     .with_label_values(&["all_used", "", "", ""])
                     .set(used_size as i64);

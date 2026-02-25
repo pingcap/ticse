@@ -91,17 +91,19 @@ impl DiskUsageChecker {
     ///
     /// Returns the disk usage status of the whole disk, kv engine and raft
     /// engine, the whole disk capacity and available size.
+    ///
+    /// Returns `None` when any required disk stat cannot be collected.
     pub fn inspect(
         &self,
         kvdb_used_size: u64,
         raft_used_size: u64,
-    ) -> (
+    ) -> Option<(
         disk::DiskUsage, // whole disk status
         disk::DiskUsage, // kvdb disk status
         disk::DiskUsage, // raft disk status
         u64,             // whole capacity
         u64,             // whole available
-    ) {
+    )> {
         // By default, the almost full threshold of kv engine is half of the
         // configured value.
         let kvdb_already_full_thd = self.kvdb_almost_full_thd / 2;
@@ -121,13 +123,7 @@ impl DiskUsageChecker {
                             "raft_engine_path" => %self.raft_path.display(),
                             "err" => ?e
                         );
-                        return (
-                            disk::DiskUsage::Normal,
-                            disk::DiskUsage::Normal,
-                            disk::DiskUsage::Normal,
-                            0,
-                            0,
-                        );
+                        return None;
                     }
                     Ok((cap, avail)) => {
                         if !self.separated_raft_auxiliary_mount_path {
@@ -155,7 +151,7 @@ impl DiskUsageChecker {
                                             "raft_engine_path" => %self.raft_auxiliary_path.as_ref().unwrap().display(),
                                             "err" => ?e
                                         );
-                                        (0_u64, 0_u64)
+                                        return None;
                                     }
                                     Ok((total, avail)) => (total, avail),
                                 };
@@ -188,13 +184,7 @@ impl DiskUsageChecker {
                     "kv_paths" => ?self.kvdb_paths,
                     "err" => ?e
                 );
-                return (
-                    disk::DiskUsage::Normal,
-                    disk::DiskUsage::Normal,
-                    disk::DiskUsage::Normal,
-                    0,
-                    0,
-                );
+                return None;
             }
             Ok((total, avail)) => (total, avail),
         };
@@ -215,12 +205,12 @@ impl DiskUsageChecker {
             disk::DiskUsage::Normal
         };
         let cur_disk_status = calculate_disk_usage(raft_disk_status, cur_kv_disk_status);
-        (
+        Some((
             cur_disk_status,
             cur_kv_disk_status,
             raft_disk_status,
             capacity,
             available,
-        )
+        ))
     }
 }

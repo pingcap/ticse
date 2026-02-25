@@ -193,7 +193,7 @@ impl UnifiedSlowScore {
         }
 
         // To ensure that score can display complete information
-        if total_count == network_factors.len() {
+        if total_count > 0 && total_count == network_factors.len() {
             slow_score_tick_result.updated_score = Some(total_score / total_count as f64);
         }
         slow_score_tick_result
@@ -471,6 +471,17 @@ mod tests {
         assert!(network_factors.contains_key(&1));
         assert!(network_factors.contains_key(&2));
         assert!(!network_factors.contains_key(&3));
+    }
+
+    #[test]
+    fn test_unified_slow_score_tick_network_with_empty_factors() {
+        let cfg = create_test_config();
+        let mut unified_slow_score = UnifiedSlowScore::new(&cfg);
+
+        let result = unified_slow_score.tick_network();
+        assert!(result.updated_score.is_none());
+        assert!(!result.has_new_record);
+        assert_eq!(result.tick_id, 0);
     }
 
     #[test]

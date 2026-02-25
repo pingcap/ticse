@@ -478,20 +478,21 @@ fn default_collect_tick_interval() -> Duration {
 /// Max limitation of delayed store_heartbeat.
 const STORE_HEARTBEAT_DELAY_LIMIT: u64 = 5 * 60;
 
-/// Determines the minimal interval for latency inspection ticks based on raft
-/// and kvdb inspection intervals.
+/// Determines the minimal interval for latency inspection ticks based on all
+/// inspection intervals.
 ///
 /// This function handles different scenarios for latency inspection:
-/// 1. Both intervals are zero: Inspection is disabled, returns a large interval
+/// 1. All intervals are zero: Inspection is disabled, returns a large interval
 ///    (1 hour)
-/// 2. Only raft interval is zero: Uses kvdb interval (raft inspection disabled)
-/// 3. Only kvdb interval is zero: Uses raft interval (kvdb inspection disabled)
-/// 4. Both intervals non-zero: Uses the smaller of the two intervals
+/// 2. Some intervals are zero: Ignores zero intervals (inspection disabled for
+///    those factors)
+/// 3. At least one interval is non-zero: Uses the smallest non-zero interval
 ///
 /// # Arguments
 ///
 /// * `inspect_raft_latency_interval` - Interval for raft latency inspection
 /// * `inspect_kvdb_latency_interval` - Interval for kvdb latency inspection
+/// * `inspect_network_interval` - Interval for network latency inspection
 ///
 /// # Returns
 ///
@@ -499,29 +500,40 @@ const STORE_HEARTBEAT_DELAY_LIMIT: u64 = 5 * 60;
 fn get_minimal_inspect_tick_interval(
     inspect_raft_latency_interval: Duration,
     inspect_kvdb_latency_interval: Duration,
+    inspect_network_interval: Duration,
 ) -> Duration {
-    match (
-        inspect_raft_latency_interval.is_zero(),
-        inspect_kvdb_latency_interval.is_zero(),
-    ) {
-        (true, true) => {
-            // Both inspections are disabled - return a large interval to avoid misleading
-            // tick checks
-            Duration::from_secs(3600)
-        }
-        (true, false) => {
-            // raft inspection disabled - use kvdb interval
-            inspect_kvdb_latency_interval
-        }
-        (false, true) => {
-            // kvdb inspection disabled - use raft interval
-            inspect_raft_latency_interval
-        }
-        (false, false) => {
-            // Both inspections enabled - use the smaller interval
-            std::cmp::min(inspect_raft_latency_interval, inspect_kvdb_latency_interval)
+    let mut minimal = Duration::ZERO;
+    for interval in [
+        inspect_raft_latency_interval,
+        inspect_kvdb_latency_interval,
+        inspect_network_interval,
+    ] {
+        if !interval.is_zero() && (minimal.is_zero() || interval < minimal) {
+            minimal = interval;
         }
     }
+    if minimal.is_zero() {
+        // All inspections are disabled - return a large interval to avoid
+        // misleading tick checks.
+        Duration::from_secs(3600)
+    } else {
+        minimal
+    }
+}
+
+#[inline]
+fn interval_to_tick_count(interval: Duration, tick_interval: Duration) -> u64 {
+    if interval.is_zero() {
+        return 0;
+    }
+    let tick_nanos = tick_interval.as_nanos();
+    if tick_nanos == 0 {
+        return 1;
+    }
+    interval
+        .as_nanos()
+        .div_ceil(tick_nanos)
+        .min(u64::MAX as u128) as u64
 }
 
 #[inline]
@@ -632,6 +644,7 @@ where
                 get_minimal_inspect_tick_interval(
                     inspect_raft_latency_interval,
                     inspect_kvdb_latency_interval,
+                    inspect_network_interval,
                 ),
                 interval.min(default_collect_tick_interval()),
             ),
@@ -649,6 +662,7 @@ where
                 get_minimal_inspect_tick_interval(
                     self.inspect_raft_latency_interval,
                     self.inspect_kvdb_latency_interval,
+                    self.inspect_network_interval,
                 ),
                 default_collect_tick_interval(),
             )
@@ -660,21 +674,16 @@ where
         }
         let mut timer_cnt = 0; // to run functions with different intervals in a loop
         let tick_interval = self.collect_tick_interval;
-        let collect_store_infos_interval = self
-            .collect_store_infos_interval
-            .div_duration_f64(tick_interval) as u64;
-        let _load_base_split_check_interval = self
-            .load_base_split_check_interval
-            .div_duration_f64(tick_interval) as u64;
+        let collect_store_infos_interval =
+            interval_to_tick_count(self.collect_store_infos_interval, tick_interval);
+        let _load_base_split_check_interval =
+            interval_to_tick_count(self.load_base_split_check_interval, tick_interval);
         let update_raftdisk_latency_stats_interval =
-            self.inspect_raft_latency_interval
-                .div_duration_f64(tick_interval) as u64;
+            interval_to_tick_count(self.inspect_raft_latency_interval, tick_interval);
         let update_kvdisk_latency_stats_interval =
-            self.inspect_kvdb_latency_interval
-                .div_duration_f64(tick_interval) as u64;
+            interval_to_tick_count(self.inspect_kvdb_latency_interval, tick_interval);
         let update_network_latency_stats_interval =
-            self.inspect_network_interval
-                .div_duration_f64(tick_interval) as u64;
+            interval_to_tick_count(self.inspect_network_interval, tick_interval);
 
         let (timer_tx, timer_rx) = mpsc::channel();
         self.timer = Some(timer_tx);
