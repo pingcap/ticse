@@ -1,7 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-mod profile;
-
 use std::{
     borrow::Cow,
     convert::TryInto,
@@ -49,7 +47,6 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use pd_client::PdClient;
-use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -104,7 +101,7 @@ use crate::{
     tikv_util::codec::number::NumberEncoder,
 };
 
-mod metrics;
+pub(crate) mod metrics;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
@@ -333,25 +330,53 @@ impl StatusServer {
         raft_state
     }
 
+    #[cfg(not(test))]
+    fn dump_heap_profile_pprof_bytes() -> std::result::Result<Vec<u8>, String> {
+        memory_profile::dump_heap_profile_pprof()
+    }
+
+    #[cfg(test)]
+    fn dump_heap_profile_pprof_bytes() -> std::result::Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
+    #[cfg(not(test))]
+    fn dump_heap_profile_svg_bytes() -> std::result::Result<Vec<u8>, String> {
+        memory_profile::dump_heap_profile_svg()
+    }
+
+    #[cfg(test)]
+    fn dump_heap_profile_svg_bytes() -> std::result::Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
     pub fn dump_heap_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-        let use_jeprof = query_pairs.get("jeprof").map(|x| x.as_ref()) == Some("true");
-        let result = if use_jeprof {
-            Self::dump_heap_prof_to_svg_bytes()
+        let use_svg = query_pairs.get("svg").map(|x| x.as_ref()) == Some("true");
+        let result = if use_svg {
+            Self::dump_heap_profile_svg_bytes()
         } else {
-            Self::dump_heap_prof_to_bytes()
+            Self::dump_heap_profile_pprof_bytes()
         };
 
         match result {
             Ok(body) => {
                 info!("dump or get heap profile successfully");
+                let file_name = if use_svg {
+                    "profile.svg"
+                } else {
+                    "profile.raw"
+                };
                 let mut response = Response::builder()
                     .header("X-Content-Type-Options", "nosniff")
-                    .header("Content-Disposition", "attachment; filename=\"profile\"")
+                    .header(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{}\"", file_name),
+                    )
                     .header("Content-Length", body.len());
-                response = if use_jeprof {
+                response = if use_svg {
                     response.header("Content-Type", mime::IMAGE_SVG.to_string())
                 } else {
                     response.header("Content-Type", mime::APPLICATION_OCTET_STREAM.to_string())
@@ -363,46 +388,6 @@ impl StatusServer {
                 Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e))
             }
         }
-    }
-
-    /// Trigger one heap profile and return the binary profile bytes.
-    pub fn dump_heap_prof_to_bytes() -> Result<Vec<u8>, String> {
-        let file = dump_one_heap_profile()?;
-        let path = file.path().to_str().unwrap();
-        read_file(path)
-        // Note: file, which is a NamedTempFile, is supposed to be unlinked
-        // when it is dropped here.
-    }
-
-    /// Trigger one heap profile and return the symbolized svg bytes.
-    pub fn dump_heap_prof_to_svg_bytes() -> Result<Vec<u8>, String> {
-        let file = dump_one_heap_profile()?;
-        let path = file.path().to_str().unwrap();
-        jeprof_heap_profile(path)
-        // Note: file, which is a NamedTempFile, is supposed to be unlinked
-        // when it is dropped here.
-    }
-
-    /// Trigger one heap profile and return raw bytes plus optional symbolized
-    /// heap dump bytes.
-    ///
-    /// Symbolization failure does not fail the whole dump flow. Raw heap
-    /// profile bytes are still returned.
-    pub fn dump_heap_prof_to_bytes_with_optional_symbolized()
-    -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-        let file = dump_one_heap_profile()?;
-        let path = file.path().to_str().unwrap();
-        let raw = read_file(path)?;
-        let symbolized = match jeprof_heap_profile_raw(path) {
-            Ok(symbolized) => Some(symbolized),
-            Err(e) => {
-                warn!("symbolize heap profile with jeprof failed, fallback to raw profile only"; "err" => e);
-                None
-            }
-        };
-        Ok((raw, symbolized))
-        // Note: file, which is a NamedTempFile, is supposed to be unlinked
-        // when it is dropped here.
     }
 
     async fn get_config(
@@ -3569,7 +3554,10 @@ fn get_first_path_segment(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use hyper::{Body, Request, header::CONTENT_TYPE};
+
     use super::get_first_path_segment;
+    use crate::StatusServer;
 
     #[test]
     fn test_get_first_path_segment() {
@@ -3615,5 +3603,38 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[test]
+    fn test_dump_heap_profile_resp_default_returns_symbolized_pprof() {
+        let req = Request::builder()
+            .uri("/debug/pprof/heap")
+            .body(Body::empty())
+            .unwrap();
+        let resp = StatusServer::dump_heap_prof_to_resp(req).unwrap();
+
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            resp.headers().get("Content-Disposition").unwrap(),
+            "attachment; filename=\"profile.raw\""
+        );
+    }
+
+    #[test]
+    fn test_dump_heap_profile_resp_svg() {
+        let req = Request::builder()
+            .uri("/debug/pprof/heap?svg=true")
+            .body(Body::empty())
+            .unwrap();
+        let resp = StatusServer::dump_heap_prof_to_resp(req).unwrap();
+
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/svg+xml");
+        assert_eq!(
+            resp.headers().get("Content-Disposition").unwrap(),
+            "attachment; filename=\"profile.svg\""
+        );
     }
 }

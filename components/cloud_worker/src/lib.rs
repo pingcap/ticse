@@ -4,7 +4,6 @@ mod common;
 mod error;
 mod load_data;
 pub mod local_gc;
-mod memory_profile;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
@@ -29,6 +28,9 @@ use std::{
 use ::load_data::{
     metrics::LOAD_DATA_WRU_COST_COUNTER,
     task::{LoadDataConfig, ResourceGroupConfig},
+};
+use ::memory_profile::{
+    AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER, MemoryProfileAutoDumpConfig, spawn_auto_dump_observer,
 };
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
@@ -76,7 +78,6 @@ use crate::{
     common::{Running, RunningController},
     load_data::LoadDataManager,
     local_gc::{LocalGcConfig, LocalGcRunner},
-    memory_profile::MemoryProfileAutoDumpConfig,
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
@@ -467,7 +468,11 @@ fn start_server_impl(
         info!("remote cop server started");
     }
 
-    memory_profile::spawn_memory_usage_observer(ctx.clone());
+    spawn_auto_dump_observer(
+        AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER,
+        ctx.config.memory_profile_auto_dump.clone(),
+        ctx.dfs.clone(),
+    );
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);

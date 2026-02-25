@@ -6913,6 +6913,25 @@ def Memory() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Memory Profile Auto Dump Actions",
+                description="Auto dump action rates grouped by component and action",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_memory_profile_auto_dump_total",
+                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            by_labels=["component", "action"],
+                        ),
+                        legend_format=r"{{component}}-{{action}}",
+                    )
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 

@@ -157,12 +157,10 @@ Key categories and why they exist:
   - `thread_pool_size_factor` scales worker runtime threads.
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
-    auto-dump is triggered (default 60%).
-  - `memory_profile_auto_dump.upload_symbolized_heap_dump` controls whether to
-    upload a symbolized heap dump together with raw heap profile (default
-    true, best-effort).
+    auto-dump is triggered (default 80%).
+  - Auto dump uploads one symbolized heap pprof object (`.heap.raw`) per dump.
   - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
-    re-armed after one trigger (default 50%).
+    re-armed after one trigger (default 60%).
   - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high
     usage before trigger (default 10s).
   - `memory_profile_auto_dump.min_dump_interval` enforces cooldown between
@@ -1008,9 +1006,9 @@ The worker has several loops:
 - Memory usage loop
   - Records global memory usage into metrics.
   - Triggers one heap profile dump per high-water period and uploads it to
-    `diagnostics/memory-profile/tikv-worker/` under DFS prefix.
-  - Uploads raw `.heap` profile always, and uploads symbolized `.heap.raw`
-    profile when enabled and symbolization succeeds.
+    `diagnostics/memory-profile/` under DFS prefix, using a `cloud_worker-*`
+    object name prefix.
+  - Uploads one symbolized heap pprof object with `.heap.raw` suffix.
   - Uses hysteresis (`usage_threshold` and `rearm_usage_threshold`) and
     cooldown (`min_dump_interval`) to avoid repeated dumps due to usage
     fluctuation.
@@ -1073,6 +1071,7 @@ Key metric groups:
 - Worker scaler query failures.
 - Schema manager loop counts and errors.
 - Memory limiter current usage.
+- Shared memory profile auto-dump counter with `component` + `action` labels.
 
 Metrics are served at `/metrics` and can be pushed
 to a pushgateway if configured.
@@ -1097,6 +1096,8 @@ The worker exposes pprof endpoints:
 - `/debug/pprof/symbol`
 
 These are enabled by default in the HTTP server.
+Auto-dump decision, heap dump, and DFS upload key generation logic are shared
+in `components/memory_profile/src/lib.rs`.
 
 --------------------------------------------------------------------------
 ## Error Handling and Retry Semantics

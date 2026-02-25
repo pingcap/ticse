@@ -28,6 +28,7 @@
 - Update the MAINTAINER_GUIDE.md after your changes if necessary.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Always ensure format and lint is ok (`make format` and `make clippy`) before you finish your work.
+- When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate the generated dashboards with `./scripts/gen-tikv-details-dashboard` and commit the resulting `.json` and `.json.sha256` files. Do not hand-edit generated dashboard JSON unless explicitly instructed.
 - **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
 ## Engineering Rules
