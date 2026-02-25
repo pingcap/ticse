@@ -23,8 +23,11 @@
 - `ConcatIterator::new_with_filter()` propagates filter across multi-SST scans
 
 ### Bernoulli sampling
-- `SampleCollector` with deterministic 1% sampling (`farmhash % 100 == 0`)
-- Stores key, random_value, commit_ts, and raw v2 row value_bytes per sample
+- `SampleCollector` with adaptive sampling rate targeting ~110K samples per shard
+  (denominator = `estimated_shard_entries / 110,000`, or 1 for small shards)
+- Stores key, random_value, and commit_ts per sample (key-only; no value_bytes)
+- At ANALYZE time, each sample key is resolved via `snap.get()` point-read to
+  fetch the current v2 row value, ensuring samples reflect the latest data
 
 ### Counters
 - `CounterCollector` tracks per-table row counts and per-index entry counts
@@ -56,12 +59,16 @@
 - Target table identified as largest table in `table_counters`; row count uses target only
 - Single-column groups copy from their column
 
-### Samples for histogram building (B4)
-- `SampleEntry` stores raw v2 row `value_bytes` alongside key/commit_ts
+### Samples for histogram building (B4 + B12)
+- `SampleEntry` stores key, random_value, and commit_ts (key-only since B12)
 - Samples merged across SSTs via `MergedStats.samples`
-- `sample_entry_to_row_sample()` converts v2 values to TiDB datum format via
+- At ANALYZE time, each sample key is point-read via `snap.get(WRITE_CF, key, MAX)`
+  to resolve the current v2 row value
+- `sample_to_row_sample()` converts v2 values to TiDB datum format via
   `V1CompatibleEncoder::write_v2_as_datum()`, handles pk_handle extraction
-- `handle_sst_metadata()` returns real `tipb::RowSample` entries for histogram building
+- Deleted, non-record, and non-v2 entries are skipped gracefully
+- `handle_sst_metadata()` returns real `tipb::RowSample` entries for TiDB's
+  `BuildHistAndTopN()` (histograms + TopN values)
 
 ### Current TypeSstMetadata limitations
 - **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
@@ -215,6 +222,24 @@ as `table_row_count` — FM sketches naturally deduplicate since the same key ha
 to the same value regardless of level. A `dedup_ratio` (handle_ndv / summed_count,
 capped at 1.0) scales `non_null_count` and `total_size` proportionally. When fully
 compacted (no overlap), the ratio is ~1.0 and the correction is a no-op.
+
+#### B12. Adaptive sampling with point-read resolution
+
+**Status**: Done
+**Files**: `table/stats_file.rs`, `table/stats_compute.rs`, `flush.rs`,
+`compaction.rs`, `read.rs`, `src/coprocessor/statistics/analyze.rs`
+
+Four-part implementation:
+1. **Key-only samples** (step 1): Removed `value_bytes` from `SampleEntry` — samples
+   now store only key, random_value, and commit_ts, reducing stats file size.
+2. **Adaptive sample denominator** (step 2): Replaced hardcoded 1% rate with
+   `sample_denominator_for_shard(estimated_shard_entries)` targeting ~110K samples
+   per shard (matching TiDB's `DefRowsForSampleRate`). Shard estimated entry count
+   is threaded through `FlushTask` and `CompactionRequest`.
+3. **Point-read resolution** (step 4): At ANALYZE time, each sample key is resolved
+   via `snap.get(WRITE_CF, key, u64::MAX)` to fetch the current v2 row value.
+   This ensures samples always reflect the latest committed data, even if the
+   original SST entry has been updated or deleted since collection.
 
 #### B7. Collation-aware FM sketch hashing
 
