@@ -31,13 +31,13 @@ shared-idle-pod-expire-sec = 600
 
 [worker-scaler.shared-sts-config]
 # Optional dedicated sts config for ldw-shared.
-# If not set, worker-scaler reuses sts-configs profile at data_size=0.
-# request-cpu = 1
-# limit-cpu = 1
+# If not set (or invalid), worker-scaler uses built-in shared defaults.
+# request-cpu = 4
+# limit-cpu = 4
 # worker-num = 1
-# storage-size-gb = 20
-# request-memory = 4
-# limit-memory = 4
+# storage-size-gb = 64
+# request-memory = 15
+# limit-memory = 15
 # node-group = ""
 # node-selector-key = ""
 # node-selector-value = ""
@@ -58,7 +58,7 @@ shared-idle-pod-expire-sec = 600
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
 - The `shared-max-tasks-per-pod` is the hard cap for tasks per pod; pods at the cap stop accepting new tasks.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
-- The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted, the scaler falls back to `sts-configs` with `min_data_size_gb=0`.
+- The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted (or invalid), the scaler falls back to built-in shared defaults (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`, `storage-size-gb=64`, `worker-num=1`).
 
 ## Implementation
 

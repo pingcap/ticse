@@ -548,7 +548,9 @@ Shared pool specifics:
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity.
 - `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
-  If it is unset, shared pool creation reuses the `sts_configs` profile at `min_data_size_gb=0`.
+  If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
+  (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
+  `storage-size-gb=64`, `worker-num=1`).
 - Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
 
 ### Per-task volume layout
