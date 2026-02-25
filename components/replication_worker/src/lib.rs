@@ -27,7 +27,7 @@ use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
-use cdc::{Conn, ConnId, MemoryQuota};
+use cdc::{Conn, ConnId};
 pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
@@ -58,7 +58,9 @@ use tikv_client::{
     Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
-use tikv_util::{box_err, box_try, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{
+    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
+};
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::ReplicationWorker;
@@ -324,7 +326,7 @@ pub enum Deregister {
 struct ReplicationService {
     kv: kvengine::Engine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
-    memory_quota: MemoryQuota,
+    memory_quota: Arc<MemoryQuota>,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
     enable_resolve_lock: bool,
@@ -364,7 +366,7 @@ impl ReplicationService {
         Ok(Self {
             kv,
             scheduler,
-            memory_quota: MemoryQuota::new(1024 * 1024 * 1024),
+            memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
             runtime,
             txn_client: Arc::new(txn_client),
             enable_resolve_lock,
@@ -551,11 +553,11 @@ impl ReplicationService {
 
         // TODO: parse header for event_feed_v2.
 
+        let conn_id = ConnId::new();
         let (event_sink, mut event_drain) =
-            cdc::channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
+            cdc::channel(conn_id, CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
-        let conn = Conn::new(event_sink, peer);
-        let conn_id = conn.get_id();
+        let conn = Conn::new(conn_id, event_sink, peer);
 
         if let Err(status) = self.scheduler.send(CdcMsg::OpenConn(conn)).map_err(|e| {
             RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{:?}", e))
@@ -598,7 +600,7 @@ impl ReplicationService {
         let scheduler = self.scheduler.clone();
 
         ctx.spawn(async move {
-            let res = event_drain.forward(&mut sink).await;
+            let res = event_drain.forward(&mut sink, None).await;
             // Unregister this downstream only.
             if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
                 error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);

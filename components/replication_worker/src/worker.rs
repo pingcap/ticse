@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -268,8 +268,11 @@ impl ReplicationWorker {
             runtime.handle().clone(),
             keyspaces_feeds,
         ));
-        let mut apply_ctx =
-            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
+        let mut apply_ctx = ApplyContext::new(
+            merged_engine.get_kv(),
+            Some(merged_engine.get_router()),
+            None,
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
@@ -2507,7 +2510,8 @@ impl RegisterHandler {
         };
 
         // Use `send_all` for back-pressure.
-        if let Err(e) = self.sink.send_all(events).await {
+        let truncated = Arc::new(AtomicBool::new(false));
+        if let Err(e) = self.sink.send_all(events, truncated).await {
             return Err(Error::CdcError(cdc::Error::Sink(e)));
         }
 

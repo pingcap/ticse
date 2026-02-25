@@ -65,6 +65,7 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
+        backup::BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
@@ -227,7 +228,7 @@ fn update_merged_engine(
         update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
     }
     let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
+    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
     merged_engine.sync_merged(&mut apply_ctx, None).unwrap();
 }
 

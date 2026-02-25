@@ -31,11 +31,11 @@ pub use self::{
         commit::{commit, commit_async},
         prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite, prewrite_async},
     },
-    cloud_store::{CloudStore, CloudStoreScanner, check_locks},
+    cloud_store::{CloudDeltaScanner, CloudStore, CloudStoreScanner, check_locks},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},
     latch::{Latches, Lock},
     region_latch::GlobalLatches,
-    scheduler::Scheduler,
+    scheduler::{Scheduler, SchedulerPool},
     store::{
         EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, Store, TxnEntry, TxnEntryScanner,
         TxnEntryStore,

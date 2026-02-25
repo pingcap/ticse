@@ -20,7 +20,6 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
-use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use tidb_query_datatype::{
     FieldTypeFlag,
@@ -65,7 +64,7 @@ use crate::{
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
-        sstable::SsTable,
+        sstable::{L0Table, SsTable},
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
@@ -455,8 +454,6 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -498,8 +495,6 @@ impl SnapAccessCore {
             skip_blob: false,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -526,8 +521,31 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
+        }
+    }
+
+    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let blob_prefetcher = Some(BlobPrefetcher::new(
+            self.data.blob_tbl_map.clone(),
+            self.blob_table_prefetch_size,
+            self.encryption_key.clone(),
+        ));
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        Iterator {
+            all_versions: true,
+            reversed,
+            read_ts: self.get_read_ts(WRITE_CF, None),
+            key,
+            val: table::Value::new(),
+            inner: self.new_delta_write_iterator(since_ts),
+            blob_prefetcher,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: false,
+            data,
+            range: None,
         }
     }
 
@@ -568,8 +586,6 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -596,8 +612,6 @@ impl SnapAccessCore {
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -843,6 +857,30 @@ impl SnapAccessCore {
             }
         }
         Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
+        self.check_sync(cf);
+
+        for mem_tbl in &self.data.mem_tbls {
+            if !mem_tbl.get_cf(cf).is_empty() {
+                f(TableRef::Memtable(mem_tbl));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if l0.get_cf(cf).is_some() {
+                f(TableRef::L0(l0))
+            }
+        }
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.is_empty() {
+                continue;
+            }
+            for tbl in &*lh.tables {
+                f(TableRef::SsTable(tbl))
+            }
+        }
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -1207,8 +1245,6 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         };
 
         let mut rows = vec![];
@@ -1296,8 +1332,6 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -2251,8 +2285,6 @@ pub struct Iterator {
     skip_blob: bool,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
-    next_time: LocalHistogram,
-    seek_time: LocalHistogram,
 }
 
 impl Iterator {
@@ -2308,7 +2340,8 @@ impl Iterator {
         next!(self.inner).await;
         self.parse_item().await;
 
-        self.next_time
+        ENGINE_SEEK_DURATION_STATIC
+            .next
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -2380,7 +2413,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -2407,7 +2441,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -3448,6 +3483,12 @@ fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64> {
                 .into(),
         ))
     }
+}
+
+pub enum TableRef<'a> {
+    Memtable(&'a CfTable),
+    L0(&'a L0Table),
+    SsTable(&'a SsTable),
 }
 
 /// To check that the key already exists or not.

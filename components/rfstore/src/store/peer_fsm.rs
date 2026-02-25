@@ -28,14 +28,14 @@ use kvproto::{
     pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
-        StatusCmdType, StatusResponse,
+        Request, StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::util;
+use raftstore::store::{fsm::ChangeObserver, util};
 use rand::{Rng, thread_rng};
 use tikv_util::{
     box_err,
@@ -56,8 +56,8 @@ use crate::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
         PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
         PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RaftApplyState, RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter,
+        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
+        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -76,6 +76,25 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+fn new_read_index_request(
+    region_id: u64,
+    region_epoch: RegionEpoch,
+    peer: metapb::Peer,
+) -> RaftCmdRequest {
+    let mut header = RaftRequestHeader::default();
+    header.set_region_id(region_id);
+    header.set_region_epoch(region_epoch);
+    header.set_peer(peer);
+
+    let mut request = Request::default();
+    request.set_cmd_type(CmdType::ReadIndex);
+
+    let mut cmd = RaftCmdRequest::default();
+    cmd.set_header(header);
+    cmd.mut_requests().push(request);
+    cmd
+}
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,
@@ -400,6 +419,65 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
     }
 
+    fn on_leader_callback(&mut self, cb: Callback) {
+        let msg = new_read_index_request(
+            self.region_id(),
+            self.region().get_region_epoch().clone(),
+            self.fsm.peer.peer.clone(),
+        );
+        self.propose_raft_command(msg, cb, None);
+    }
+
+    fn on_capture_change(
+        &mut self,
+        cmd: ChangeObserver,
+        region_epoch: RegionEpoch,
+        cb: Callback,
+        can_apply: bool,
+    ) {
+        if can_apply {
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                cmd,
+                region_epoch,
+                cb,
+            });
+            return;
+        }
+
+        let region_id = self.region_id();
+        fail_point!("raft_on_capture_change");
+        let mut msg =
+            new_read_index_request(region_id, region_epoch.clone(), self.fsm.peer.peer.clone());
+        // Allow to capture change even is in flashback state.
+        // TODO: add a test case for this kind of situation.
+        if self.region().is_in_flashback {
+            let mut flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
+            flags.insert(WriteBatchFlags::FLASHBACK);
+            msg.mut_header().set_flags(flags.bits());
+        }
+        let raft_router = self.ctx.global.router.clone();
+        self.propose_raft_command(
+            msg,
+            Callback::Read(Box::new(move |resp| {
+                // Return the error
+                if resp.response.get_header().has_error() {
+                    cb.invoke_read(resp);
+                    return;
+                }
+                raft_router.significant_send(
+                    region_id,
+                    SignificantMsg::CaptureChange {
+                        cmd,
+                        region_epoch,
+                        callback: cb,
+                        can_apply: true,
+                    },
+                );
+            })),
+            None,
+        );
+    }
+
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
         match msg {
             SignificantMsg::StoreUnreachable { store_id } => {
@@ -408,6 +486,15 @@ impl<'a> PeerMsgHandler<'a> {
                         self.fsm.peer.raft_group.report_unreachable(peer_id);
                     }
                 }
+            }
+            SignificantMsg::CaptureChange {
+                cmd,
+                region_epoch,
+                callback,
+                can_apply,
+            } => self.on_capture_change(cmd, region_epoch, callback, can_apply),
+            SignificantMsg::LeaderCallback(cb) => {
+                self.on_leader_callback(cb);
             }
         }
     }
@@ -432,6 +519,15 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.mut_store().flush_cache_metrics();
             return;
         }
+        // Update the state whether the peer is pending on applying raft
+        // logs if necesssary.
+        self.on_check_peer_complete_apply_logs();
+        // If the peer is busy on apply and missing the last leader committed index,
+        // it should propose a read index to check whether its lag is behind the leader.
+        // It won't generate flooding fetching messages. This proposal will only be sent
+        // out before it gets response and updates the `last_leader_committed_index`.
+        self.try_to_fetch_committed_index();
+
         self.ticker.schedule(PEER_TICK_RAFT);
         let peer = &mut self.fsm.peer;
         // When having pending snapshot, if election timeout is met, it can't pass
@@ -579,8 +675,9 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "message" => %msg_debug,
         );
+        let msg_type = msg.get_message().get_msg_type();
         if !matches!(
-            msg.get_message().get_msg_type(),
+            msg_type,
             MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
         ) {
             self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
@@ -612,6 +709,24 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(());
         }
 
+        // If this peer is restarting, it may lose some logs, so it should update
+        // the `last_leader_committed_idx` with the commited index of the first
+        // `MsgAppend` or `MsgHeartbeat` message or the committed index in
+        // `MsgReadIndexResp` it received from leader.
+        if self.fsm.peer.needs_update_last_leader_committed_idx()
+            && (MessageType::MsgAppend == msg_type
+                || MessageType::MsgHeartbeat == msg_type
+                || MessageType::MsgReadIndexResp == msg_type)
+        {
+            let committed_index = cmp::max(
+                msg.get_message().get_commit(), // from MsgAppend or MsgHeartbeat
+                msg.get_message().get_index(),  // from MsgReadIndexResp
+            );
+            self.fsm
+                .peer
+                .update_last_leader_committed_idx(committed_index);
+        }
+
         if msg.has_extra_msg() {
             self.on_extra_message(msg);
             return Ok(());
@@ -623,13 +738,13 @@ impl<'a> PeerMsgHandler<'a> {
         let from_peer_id = msg.get_from_peer().get_id();
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
-        let result = if msg.get_message().get_msg_type() == MessageType::MsgTransferLeader {
+        let result = if msg_type == MessageType::MsgTransferLeader {
             self.on_transfer_leader_msg(msg.get_message());
             Ok(())
         } else {
             // This can be a message that sent when it's still a follower. Nevertheless,
             // it's meaningless to continue to handle the request as callbacks are cleared.
-            if msg.get_message().get_msg_type() == MessageType::MsgReadIndex
+            if msg_type == MessageType::MsgReadIndex
                 && self.fsm.peer.is_leader()
                 && (msg.get_message().get_from() == raft::INVALID_ID
                     || msg.get_message().get_from() == self.fsm.peer_id())
@@ -2045,6 +2160,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(req, propose_cb, None);
+        self.ctx.raft_metrics.propose.change_set.inc();
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -2881,6 +2997,130 @@ impl<'a> PeerMsgHandler<'a> {
                 .message_dropped
                 .region_tombstone_peer
                 .inc();
+        }
+    }
+
+    /// Check whether the peer should send a request to fetch the committed
+    /// index from the leader.
+    fn try_to_fetch_committed_index(&mut self) {
+        // Already completed, skip.
+        if !self.fsm.peer.needs_update_last_leader_committed_idx() || self.fsm.peer.is_leader() {
+            return;
+        }
+        let retry_interval = self.ctx.cfg.raft_base_tick_interval.0
+            * self.ctx.cfg.raft_election_timeout_ticks as u32;
+        if !self
+            .fsm
+            .peer
+            .can_fetch_last_leader_committed_idx(retry_interval)
+        {
+            return;
+        }
+        // Construct a MsgReadIndex message and send it to the leader to
+        // fetch the latest committed index of this raft group.
+        let leader_id = self.fsm.peer.leader_id();
+        if leader_id == raft::INVALID_ID {
+            // The leader is unknown, so we can't fetch the committed index.
+            return;
+        }
+        let rctx = ReadIndexContext {
+            id: uuid::Uuid::new_v4(),
+            request: None,
+            locked: None,
+        };
+        self.fsm.peer.raft_group.read_index(rctx.to_bytes());
+        self.fsm.peer.mark_fetch_last_leader_committed_idx();
+        debug!(
+            "try to fetch committed index from leader";
+            "region_id" => self.region_id(),
+            "peer_id" => self.fsm.peer_id()
+        );
+    }
+
+    /// Check whether the peer is pending on applying raft logs.
+    ///
+    /// If busy, the peer will be recorded, until the pending logs are
+    /// applied. And after it completes applying, it will be removed from
+    /// the recording list.
+    fn on_check_peer_complete_apply_logs(&mut self) {
+        // Already completed, skip.
+        if self.fsm.peer.busy_on_apply.is_none() {
+            return;
+        }
+
+        let peer_id = self.fsm.peer.peer_id();
+        // No need to check the applying state if the peer is leader.
+        if self.fsm.peer.is_leader() {
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
+            // Clear it from recoding list and update the counter, to avoid
+            // missing it when the peer is changed to leader.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.mark_peer_apply_completed(peer_id);
+            return;
+        }
+
+        let applied_idx = self.fsm.peer.get_store().applied_index();
+        let mut last_idx = self.fsm.peer.get_store().last_index();
+        // If the peer is newly added or created, no need to check the apply status.
+        if last_idx <= RAFT_INIT_LOG_INDEX {
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
+            // And it should be recorded in the `completed_apply_peers_count`.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.mark_peer_apply_completed(peer_id);
+            debug!(
+                "no need to check uninitialized peer";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+            return;
+        }
+        assert!(self.fsm.peer.busy_on_apply.is_some());
+
+        // This peer is restarted and the last leader commit index is not set, so
+        // it use `u64::MAX` as the last commit index to make it wait for the update
+        // of the `last_leader_committed_idx` until the `last_leader_committed_idx` has
+        // been updated.
+        last_idx = self.fsm.peer.last_leader_committed_idx.unwrap_or(u64::MAX);
+
+        // If the peer has large unapplied logs, this peer should be recorded until
+        // the lag is less than the given threshold.
+        if last_idx >= applied_idx + self.ctx.cfg.leader_transfer_max_log_lag {
+            if !self.fsm.peer.busy_on_apply.unwrap() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.insert_busy_peer(peer_id);
+            }
+            self.fsm.peer.busy_on_apply = Some(true);
+            debug!(
+                "peer is busy on applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+        } else {
+            // Already finish apply, remove it from recording list.
+            let mut completed_count = 0;
+            {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.mark_peer_apply_completed(peer_id);
+                if let Some(count) = meta.completed_apply_peers_count.as_mut() {
+                    completed_count = *count;
+                }
+            }
+            debug!(
+                "peer completes applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+                "completed_count" => completed_count,
+            );
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
         }
     }
 }

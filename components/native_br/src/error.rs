@@ -102,6 +102,8 @@ pub enum Error {
     Stopped,
     #[error("Dropped")]
     Dropped,
+    #[error("Incompatible dataset: {0}")]
+    Incompatible(String),
 }
 
 #[derive(Debug, thiserror::Error)]

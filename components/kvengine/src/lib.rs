@@ -54,8 +54,11 @@ extern crate slog_global;
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_engine;
+
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 #[cfg(feature = "debug-trace-mem-table")]
 pub mod debug;
@@ -85,6 +88,7 @@ pub use write::*;
 pub const NUM_CFS: usize = 3;
 // WRITE_CF, LOCK_CF, EXTRA_CF
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
+pub const CF_NAMES: [&str; NUM_CFS] = ["write", "lock", "extra"];
 const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
 
 pub const COLUMNAR_LEVELS: usize = 3;

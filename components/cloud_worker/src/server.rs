@@ -208,8 +208,8 @@ where
                         "/txn_chunk" => handle_txn_chunk(ctx, req).await,
                         "/write_sst" => handle_write_sst(ctx, req).await,
 
-                        native_br::v1x::V1X_BACKUPS_API_PATH => {
-                            native_br::v1x::serve_backup(ctx.br_manager.clone(), req).await
+                        path if path.starts_with(native_br::v1x::API_V1X) => {
+                            native_br::v1x::serve(ctx.br_manager.clone(), req).await
                         }
                         _ => http_response!(hyper::StatusCode::NOT_FOUND, "Not Found"),
                     }
@@ -620,7 +620,7 @@ async fn handle_remote_coprocessor_internal(
         }
     }
 
-    let snap = RegionSnapshot::from_snapshot(snap_access, None);
+    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
     let process_start = Instant::now_coarse();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
@@ -658,6 +658,7 @@ async fn handle_remote_coprocessor_internal(
     let handle_duration = finish_time.saturating_duration_since(handle_start);
     REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
     REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
+    REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
     REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
     let response = result.unwrap();
     info!(

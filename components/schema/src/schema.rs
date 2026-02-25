@@ -696,7 +696,12 @@ pub fn convert_column_infos_to_tipb(
         let mut ci = tipb::ColumnInfo::new();
         ci.set_column_id(column_info.id);
         ci.set_tp(column_info.field_type.tp);
-        ci.set_flag(column_info.field_type.flag);
+        let mut flag = column_info.field_type.flag;
+        // Set the VIRTUAL_GENERATED flag for virtual generated columns.
+        if !column_info.generated_expr_string.is_empty() && !column_info.generated_stored {
+            flag |= FieldTypeFlag::VIRTUAL_GENERATED.bits() as i32;
+        }
+        ci.set_flag(flag);
         ci.set_column_len(column_info.field_type.flen.min(i32::MAX as i64) as i32);
         ci.set_decimal(column_info.field_type.decimal);
         ci.set_elems(
@@ -738,7 +743,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
     }
 
     // return None if default is none.
-    let Some(default) = c.default.as_ref() else {
+    let Some(default) = c.origin_default.as_ref() else {
         return Ok(None);
     };
 
@@ -903,7 +908,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
         }
         FieldTypeTp::Null => Ok(Datum::Null),
         FieldTypeTp::Bit => {
-            let Some(value_bit) = c.default_bit.as_ref() else {
+            let Some(value_bit) = c.origin_default_bit.as_ref() else {
                 return Ok(None);
             };
             let value = base64::decode(value_bit).map_err(|e| {

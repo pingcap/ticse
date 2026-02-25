@@ -22,7 +22,7 @@ use file_system::IoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
-use tikv_util::{mpsc::Receiver, time::Instant};
+use tikv_util::{memory::MemoryLimiterGuard, mpsc::Receiver, time::Instant};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -64,6 +64,123 @@ pub struct PrepareOpts<'a> {
 }
 
 impl EngineCore {
+    #[cfg(test)]
+    #[allow(unused)]
+    pub(crate) fn new_for_test(
+        fs: Arc<dyn dfs::Dfs>,
+        dfs_load_limiter: DfsLoadLimiter,
+        opts: Arc<Options>,
+    ) -> Self {
+        use std::sync::{Mutex, atomic::AtomicBool};
+
+        use collections::HashSet;
+        use dashmap::DashMap;
+        use tikv_util::mpsc;
+
+        // Simplest possible IdAllocator for testing
+        struct TestIdAllocator;
+
+        #[async_trait::async_trait]
+        impl IdAllocator for TestIdAllocator {
+            fn alloc_id(&self, count: usize) -> Result<Vec<u64>> {
+                Ok(vec![0; count]) // Just return zeros
+            }
+
+            async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>> {
+                Ok(vec![0; count]) // Just return zeros
+            }
+        }
+
+        // For testing, we'll create a minimal EngineCore with only the fields needed
+        // for load_tables_by_ids Most fields will be initialized with dummy
+        // values or defaults
+        let (flush_tx, _) = mpsc::unbounded();
+        let (compact_tx, _) = mpsc::unbounded();
+        let (free_tx, _) = mpsc::unbounded();
+
+        // Create minimal components with default/dummy values for testing
+        let cache = table::sstable::BlockCache::new(
+            crate::table::sstable::BlockCacheType::Quick,
+            opts.max_block_cache_size as u64,
+            opts.table_builder_options.block_size,
+        );
+        let columnar_meta_cache = table::columnar::ColumnarMetaCache::default();
+        let fd_cache = FdCache::new(1024);
+
+        const FILE_LOCK_SLOTS: usize = 1024;
+        let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
+
+        // Create a dummy CompactionClient for testing
+        let test_id_allocator = Arc::new(TestIdAllocator);
+        let test_master_key = cloud_encryption::MasterKey::new(&[1u8; 32]);
+
+        // Use the provided encryption key manager
+        let test_security_mgr = Arc::new(security::SecurityManager::default());
+
+        // Clone values before moving them into the struct
+        let local_dirs = opts.local_dirs.clone();
+        let local_dirs_clone = local_dirs.clone();
+        let fs_clone_1 = fs.clone();
+        let fs_clone_2 = fs.clone();
+        let cache_clone = cache.clone();
+        let txn_file_worker_pool_size = opts.txn_file_worker_pool_size;
+
+        let comp_client = CompactionClient::new(
+            fs_clone_1,
+            "".to_string(),
+            1,
+            table::ChecksumType::Crc32,
+            true, // allow_fallback_local
+            test_id_allocator.clone(),
+            test_master_key.clone(),
+            test_security_mgr,
+            local_dirs,
+            false, // for_restore
+            columnar_meta_cache.clone(),
+        );
+
+        Self {
+            engine_id: AtomicU64::new(1),
+            shards: papaya::HashMap::new(),
+            keyspace_shards: DashMap::new(),
+            opts,
+            per_keyspace_configs: Arc::new(HashMap::new()),
+            flush_tx,
+            compact_tx,
+            fs,
+            cache,
+            comp_client,
+            id_allocator: test_id_allocator,
+            rate_limiter: Arc::new(file_system::IoRateLimiter::new_for_test()),
+            store_limiter: Arc::new(limiter::StoreLimiter::dummy()),
+            free_tx,
+            loaded: AtomicBool::new(false),
+            file_locks,
+            shutting_down: AtomicBool::new(false),
+            ks_safepoint_v2: None,
+            master_key: test_master_key,
+            txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
+                local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),
+                fs_clone_2,
+                cache_clone,
+                Some(fd_cache.clone()),
+                txn_chunk_manager::with_pool_size(txn_file_worker_pool_size),
+                txn_chunk_manager::TxnChunkManagerConfig::default(),
+            ),
+            ia_ctx: IaCtx::Disabled,
+            files_in_blacklist: Arc::new(HashSet::default()),
+            schema_files: Arc::new(DashMap::new()),
+            dfs_load_limiter,
+            fd_cache,
+            value_cache: None,
+            columnar_meta_cache,
+            managed_safe_ts: AtomicU64::new(0),
+            meta_pack_scheduler: None,
+            available_space_bytes: AtomicU64::new(0),
+            worker_handles: Default::default(),
+        }
+    }
+
     pub fn prepare_change_set(
         &self,
         cs: kvenginepb::ChangeSet,
@@ -356,6 +473,7 @@ impl EngineCore {
             } else {
                 FilePrepareType::Local
             };
+
             let tiny_meta = meta_pack_reader
                 .as_ref()
                 .and_then(|reader| reader.get(id))
@@ -462,6 +580,21 @@ impl EngineCore {
     ) {
         let task = async {
             let permit = dfs_load_limiter.acquire_permit().await;
+            let memory_guard = if matches!(&prepare_type, FilePrepareType::Local) {
+                match fs.size(id, opts.with_type(fm.file_type)).await {
+                    Ok(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
+                    Err(err) => {
+                        warn!(
+                            "failed to get dfs file size, fallback to unbounded loading";
+                            "file_id" => id,
+                            "err" => ?err
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let res = match prepare_type {
                 FilePrepareType::Local => {
                     Self::load_remote_table(id, fm.file_type, opts, fs.as_ref())
@@ -487,16 +620,19 @@ impl EngineCore {
                     .await
                 }
             };
-            (res, permit)
+            (res, permit, memory_guard)
         };
 
-        let (res, permit) = task.await;
+        let (res, permit, memory_guard) = task.await;
         let _ = tx.send(res.map(|prepared| LoadRemoteResult {
             id,
             fm,
             prepared,
             permit,
+            memory_guard,
         }));
+        // memory_guard will be passed to recv_file_data and released
+        // after file processing
     }
 
     fn recv_file_data(
@@ -511,7 +647,10 @@ impl EngineCore {
             fm,
             prepared,
             permit,
+            memory_guard: _memory_guard,
         } = result_rx.recv().unwrap()?;
+        fail_point!("doing_recv_file_data");
+        fail_point!("return_recv_file_data", |_| { Ok(()) });
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local { local_data } => self
                 .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
@@ -545,6 +684,8 @@ impl EngineCore {
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         )?;
+        // _memory_guard will be dropped here, releasing the memory after file
+        // processing is complete
         Ok(())
     }
 
@@ -1261,13 +1402,20 @@ struct LoadRemoteResult {
     fm: FileMeta,
     prepared: PreparedFileResult,
     permit: DfsLoadLimiterPermit,
+    memory_guard: Option<MemoryLimiterGuard>,
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+    #[cfg(feature = "failpoints")]
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
 
     use super::*;
+    #[cfg(feature = "failpoints")]
+    use crate::limiter::DfsLoadLimiter;
 
     #[test]
     fn test_tmp_file_path() {
@@ -1281,6 +1429,180 @@ mod tests {
             assert_eq!(segs[0], "/var/lib/tikv/db/100");
             u64::from_str(segs[1]).unwrap();
             assert_eq!(segs[2], "tmp");
+        }
+    }
+
+    /// Test load_tables_by_ids with memory limiter using 2 concurrent threads
+    /// This test verifies that memory limiter works correctly when multiple
+    /// threads concurrently call load_tables_by_ids
+    /// - 2KB memory cap
+    /// - 2KB files with 1s sleep per file
+    /// - 2 threads concurrently executing load_tables_by_ids, 2 files per
+    ///   thread
+    /// - Should take at least 2s due to memory limitation
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_load_tables_by_ids_memory_limiter() {
+        fail::cfg("doing_recv_file_data", "sleep(500)").unwrap();
+        fail::cfg("return_recv_file_data", "return").unwrap();
+
+        // Create a temporary directory for the test
+        let temp_dir = tempfile::TempDir::new().unwrap();
+
+        // Create mock components with very small memory limit
+        let config = KvEngineConfig {
+            dfs_load_memory_ratio: 0.25, // Very small ratio to get ~2KB limit
+            ..Default::default()
+        };
+
+        let mut opts = Options::default();
+        opts.local_dirs = vec![temp_dir.path().to_path_buf()];
+        opts.dfs_load_memory_limit = (config.dfs_load_memory_ratio * 10f64 * 1024f64) as u64; // 2KB memory cap
+
+        let mock_fs = Arc::new(MockDfs::new(2048)); // 2KB files with 1s sleep
+        let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
+
+        // Create Arc<Options> that will be held until test ends
+        let opts_arc = Arc::new(opts);
+        // Create EngineCore for testing
+        let engine_core = Arc::new(EngineCore::new_for_test(
+            mock_fs.clone(),
+            dfs_load_limiter,
+            opts_arc,
+        ));
+
+        // Create file metadata for testing - 4 files total, 2 per thread
+        let create_file_meta = |start_id: u64, count: usize| {
+            let mut file_ids = HashMap::new();
+            for i in 0..count {
+                let id = start_id + i as u64;
+                file_ids.insert(
+                    id,
+                    FileMeta {
+                        file_type: FileType::Sst,
+                        table_meta_off: 0,
+                        ..Default::default()
+                    },
+                );
+            }
+            file_ids
+        };
+
+        let file_ids_1 = create_file_meta(1, 2); // Files 1, 2
+        let file_ids_2 = create_file_meta(3, 2); // Files 3, 4
+
+        let start_time = std::time::Instant::now();
+
+        // Helper function to spawn a thread that calls load_tables_by_ids
+        let spawn_loading_thread =
+            |engine_core: Arc<EngineCore>, shard_id: u64, file_ids: HashMap<u64, FileMeta>| {
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    rt.block_on(async {
+                        let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
+                        let tag =
+                            ShardTag::new(engine_core.get_engine_id(), IdVer::new(shard_id, 1));
+                        engine_core.load_tables_by_ids(
+                            tag,
+                            shard_id,
+                            1, // shard_ver
+                            &file_ids,
+                            &mut cs,
+                            false, // use_direct_io
+                            FilePrepareType::Local,
+                            None, // encryption_key
+                            None, // meta_pack_reader
+                        )
+                    })
+                })
+            };
+
+        // Spawn two concurrent threads
+        let handle1 = spawn_loading_thread(engine_core.clone(), 1, file_ids_1);
+        let handle2 = spawn_loading_thread(engine_core.clone(), 2, file_ids_2);
+
+        // Wait for both threads to complete
+        let result1 = handle1.join().unwrap();
+        let result2 = handle2.join().unwrap();
+        assert!(result1.is_ok(), "result1 is not ok. result1: {:?}", result1);
+        assert!(result2.is_ok(), "result2 is not ok. result2: {:?}", result2);
+
+        let elapsed = start_time.elapsed();
+
+        // Verify memory limiting worked by checking timing
+        // With 2KB memory cap and 2KB files, only 1 file can be loaded at a time
+        // With 4 files total (2 per thread) and 1s sleep per file, it should take at
+        // least 2s because the memory limiter will serialize the file loading
+        // across both threads
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "Should take at least 2s due to memory limiting and concurrent execution, elapsed: {:?}",
+            elapsed
+        );
+    }
+
+    // Mock DFS implementation for testing
+    struct MockDfs {
+        file_size: usize,
+    }
+
+    impl MockDfs {
+        #[allow(unused)]
+        fn new(file_size: usize) -> Self {
+            Self { file_size }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dfs::Dfs for MockDfs {
+        fn get_prefix(&self) -> String {
+            "mock_dfs".to_string()
+        }
+
+        async fn size(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<u64> {
+            Ok(self.file_size as u64)
+        }
+
+        async fn read_file(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<Bytes> {
+            let data = vec![0u8; self.file_size];
+            Ok(Bytes::from(data))
+        }
+
+        async fn exists(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<bool> {
+            Ok(true)
+        }
+
+        async fn create(
+            &self,
+            _file_id: u64,
+            _data: Bytes,
+            _opts: dfs::Options,
+        ) -> dfs::Result<()> {
+            Ok(())
+        }
+
+        async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: dfs::Options) {
+            // Mock implementation - just return
+        }
+
+        async fn permanently_remove(&self, _file_id: u64, _opts: dfs::Options) -> dfs::Result<()> {
+            Ok(())
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            // Return a reference to the current runtime
+            // This is a simplified implementation for testing
+            std::thread_local! {
+                static RUNTIME: std::cell::RefCell<Option<tokio::runtime::Runtime>> = const {std::cell::RefCell::new(None)};
+            }
+
+            RUNTIME.with(|rt| {
+                let mut runtime = rt.borrow_mut();
+                if runtime.is_none() {
+                    *runtime = Some(tokio::runtime::Runtime::new().unwrap());
+                }
+                unsafe { &*(runtime.as_ref().unwrap() as *const tokio::runtime::Runtime) }
+            })
         }
     }
 }
