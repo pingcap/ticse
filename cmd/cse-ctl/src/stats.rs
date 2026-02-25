@@ -13,16 +13,15 @@ use bytes::Buf;
 use chrono::DateTime;
 use clap::Args;
 use kvengine::dfs::{
-    try_parse_all_file_id, DFSConfig, Dfs, FileType, S3Fs, OSS_STORAGE_CLASS_ARCHIVE,
-    OSS_STORAGE_CLASS_IA, OSS_STORAGE_CLASS_STANDARD, STORAGE_CLASS_GLACIER_IR,
-    STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
+    DFSConfig, Dfs, FileType, S3Fs, STORAGE_CLASS_GLACIER_IR, STORAGE_CLASS_INTELLIGENT_TIERING,
+    STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
 };
 use kvproto::metapb::Store;
 use native_br::{
-    common::create_pd_client,
+    common::{create_pd_client, get_all_stores_except_tiflash},
     error::{Error, Result},
 };
-use pd_client::{util::get_all_stores_except_tiflash, RpcClient};
+use pd_client::RpcClient;
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, error, info};
 use tokio::sync::{mpsc::Sender, Semaphore};
@@ -72,17 +71,20 @@ pub struct StatsArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
-    /// Folders, use `,` to separate multiple folders. For example,
-    /// archive,backup,col,schema,store_backup,txn,vec
-    #[clap(long)]
-    pub folders: Option<String>,
 }
 
 pub(crate) fn execute_stats(arg: StatsArgs) {
     let config = StatsConfig::from_args(&arg);
 
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let s3fs = S3Fs::new_from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
 
     let mut stats_worker = StatsWorker::new(pd_client, s3fs, arg.concurrency);
 
@@ -92,7 +94,7 @@ pub(crate) fn execute_stats(arg: StatsArgs) {
         .unwrap();
     let mut stats = || -> Result<()> {
         stats_worker.collect_valid_files()?;
-        runtime.block_on(stats_worker.stats_files(&config.folders))?;
+        runtime.block_on(stats_worker.stats_files())?;
         Ok(())
     };
     if let Err(err) = stats() {
@@ -107,7 +109,6 @@ pub struct StatsConfig {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
-    pub folders: Option<HashSet<String>>,
 }
 
 impl StatsConfig {
@@ -132,10 +133,6 @@ impl StatsConfig {
         }
         config.dfs.override_from_env();
         config.security.override_from_env();
-        config.folders = args
-            .folders
-            .as_ref()
-            .map(|folders_str| folders_str.split(',').map(|x| format!("{}/", x)).collect());
 
         config
     }
@@ -336,7 +333,7 @@ impl StatsWorker {
         Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
-    async fn stats_files(&self, folders: &Option<HashSet<String>>) -> Result<()> {
+    async fn stats_files(&self) -> Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Result<Stats>)>(self.concurrency);
         let sema = Arc::new(Semaphore::new(self.concurrency));
 
@@ -348,34 +345,10 @@ impl StatsWorker {
             .list_folders("", None)
             .await
             .map_err(|e| Error::DfsError(e))?;
-        let mut prefixes_len = prefixes.len();
+        let prefixes_len = prefixes.len();
         let strip_prefix = format!("{}/", self.s3fs.get_prefix());
         for prefix in prefixes {
             let prefix = prefix.strip_prefix(&strip_prefix).unwrap().to_owned();
-            if let Some(folders) = folders {
-                if folders.contains(&prefix) {
-                    let sub_prefixes = self
-                        .s3fs
-                        .list_folders(&prefix, None)
-                        .await
-                        .map_err(|e| Error::DfsError(e))?;
-                    let sub_prefixes_len = sub_prefixes.len();
-                    info!("prefix {}, sub prefixes {}", prefix, sub_prefixes_len);
-                    if sub_prefixes_len > 0 {
-                        prefixes_len += sub_prefixes_len - 1;
-                        for sub_prefix in sub_prefixes {
-                            let sub_prefix =
-                                sub_prefix.strip_prefix(&strip_prefix).unwrap().to_owned();
-                            self.spawn_stats_files_with_prefix(
-                                sub_prefix,
-                                tx.clone(),
-                                sema.clone(),
-                            );
-                        }
-                        continue;
-                    }
-                }
-            }
             self.spawn_stats_files_with_prefix(prefix, tx.clone(), sema.clone());
         }
         for _ in 0..prefixes_len {
@@ -445,13 +418,13 @@ impl StatsWorker {
         let start_time = Instant::now();
         info!("stats files with prefix: {}", prefix);
         loop {
-            info!("loop start: {}{}", prefix, start_after);
+            info!("loop start: {}", start_after);
             let (files, _, next_start_after) = self
                 .s3fs
                 .list(start_after.as_str(), Some(&prefix), None)
                 .await
                 .map_err(|e| Error::DfsError(e))?;
-            info!("listed {} {} files", prefix, files.len());
+            info!("listed {} files", files.len());
             for obj in files {
                 let size = obj.size;
                 let last_modified: DateTime<chrono::Utc> =
@@ -466,9 +439,6 @@ impl StatsWorker {
                     STORAGE_CLASS_STANDARD => stats.standard_stat.add(duration, size),
                     STORAGE_CLASS_STANDARD_IA => stats.standard_ia_stat.add(duration, size),
                     STORAGE_CLASS_GLACIER_IR => stats.glacier_ir_stat.add(duration, size),
-                    OSS_STORAGE_CLASS_STANDARD => stats.standard_stat.add(duration, size),
-                    OSS_STORAGE_CLASS_IA => stats.standard_ia_stat.add(duration, size),
-                    OSS_STORAGE_CLASS_ARCHIVE => stats.glacier_ir_stat.add(duration, size),
                     _ => {}
                 };
                 if obj.key.ends_with(".wal") || obj.key.ends_with(".wal.last") {
@@ -479,7 +449,7 @@ impl StatsWorker {
                     stats.meta_stat.add(duration, size);
                 } else if obj.key.ends_with(".pack") {
                     stats.pack_stat.add(duration, size);
-                } else if let Some((file_id, ftype)) = try_parse_all_file_id(&obj.key) {
+                } else if let Some((file_id, ftype)) = self.s3fs.try_parse_all_file_id(&obj.key) {
                     if self.valid_files.contains(&file_id) {
                         stats
                             .in_used_file_stat

@@ -34,7 +34,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
     context::IaCtx,
-    dfs::{DFSConfig, Dfs},
+    dfs::{DFSConfig, Dfs, S3Fs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         sstable::{BlockCache, BlockCacheType},
@@ -177,7 +177,15 @@ fn start_server(
     apply_redact_info_log(&config.security);
 
     let dfs_config = config.dfs.clone();
-    let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
+    let dfs: Arc<dyn Dfs> = s3fs.clone();
 
     init_keyspace_manager(pd.clone());
 
@@ -230,7 +238,7 @@ fn start_server(
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        dfs.clone(),
+        s3fs.clone(),
         thread_pool.clone(),
         master_key.clone(),
         worker_scaler_opt,
@@ -247,7 +255,7 @@ fn start_server(
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
-        dfs.clone(),
+        s3fs.clone(),
         native_br_data_dir,
         config.clone(),
     ));
@@ -302,7 +310,7 @@ fn start_server(
     // runtime in async context.
     let txn_chunk_manager = TxnChunkManager::new(
         None,
-        dfs.clone(),
+        s3fs.clone(),
         block_cache.clone(),
         thread_pool.handle().clone().into(),
         config.txn_chunk_manager.clone(),
@@ -311,7 +319,7 @@ fn start_server(
     let replication_scheduler = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
-            dfs.clone(),
+            s3fs.clone(),
             config.data_dir.clone(),
             config.security.clone(),
             config.replication_worker.clone(),

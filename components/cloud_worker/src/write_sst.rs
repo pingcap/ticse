@@ -7,7 +7,7 @@ use futures::StreamExt;
 use http::StatusCode;
 use hyper::{Body, Request, Response, Result};
 use kvengine::{
-    dfs::{Dfs, Options},
+    dfs::Options,
     table::{sstable::Builder, InnerKey, Value},
     UserMeta,
 };
@@ -225,7 +225,7 @@ pub async fn handle_write_sst(
         info!("finish building sst file {:?}", sst_meta);
         let opts = Options::default();
         // finish and return sst meta
-        match ctx.s3fs.create(file_id, data, opts).await {
+        match ctx.dfs.create(file_id, data, opts).await {
             Ok(_) => {
                 let body = json!({"sst_meta": sst_meta}).to_string();
                 Ok(Response::builder()

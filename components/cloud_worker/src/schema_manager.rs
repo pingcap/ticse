@@ -19,7 +19,7 @@ use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
-    dfs::{self, Dfs},
+    dfs,
     table::{
         columnar,
         columnar::{
