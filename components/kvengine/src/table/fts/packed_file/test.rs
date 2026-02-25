@@ -72,11 +72,13 @@ fn test_packed_meta_cache_skips_meta_reads() -> Result<()> {
     let file = Arc::new(CountingFile::new(inner));
     let _ = PackedFile::new(file.clone(), cache.clone())?;
     assert!(file.meta_reads() > 0);
+    assert!(file.footer_reads() > 0);
 
     let inner = Arc::new(InMemFile::new(file_id, bytes));
     let file = Arc::new(CountingFile::new(inner));
     let _ = PackedFile::new(file.clone(), cache)?;
     assert_eq!(file.meta_reads(), 0);
+    assert_eq!(file.footer_reads(), 0);
     Ok(())
 }
 #[async_trait::async_trait]

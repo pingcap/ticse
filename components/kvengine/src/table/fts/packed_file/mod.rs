@@ -273,25 +273,22 @@ impl PackedFile {
         file: &dyn File,
         cache: Option<&FtsCache>,
     ) -> Result<(PackedFileFooter, Arc<ftspb::PackedFilePropBlock>)> {
-        let footer_data = file.read_footer(FTS_PACKED_FILE_FOOTER_SIZE)?;
-        let footer = PackedFileFooter::unmarshal(footer_data.as_ref())?;
-        let props = if let Some(cache) = cache {
+        if let Some(cache) = cache {
             let meta_key = CacheKeyRef::PackedMeta { file_id: file.id() };
             let meta = cache.get_with::<PackedMeta>(meta_key, || {
-                Self::verify_meta_checksum(file, &footer)?;
-                Self::validate_footer_offsets(file, &footer)?;
+                let footer = Self::load_footer(file)?;
                 let props = Self::load_props(file, &footer)?;
                 Ok(FtsCacheValue::new(Arc::new(PackedMeta {
+                    footer,
                     props: Arc::new(props),
                 })))
             })?;
-            meta.props.clone()
+            Ok((meta.footer, meta.props.clone()))
         } else {
-            Self::verify_meta_checksum(file, &footer)?;
-            Self::validate_footer_offsets(file, &footer)?;
-            Arc::new(Self::load_props(file, &footer)?)
-        };
-        Ok((footer, props))
+            let footer = Self::load_footer(file)?;
+            let props = Arc::new(Self::load_props(file, &footer)?);
+            Ok((footer, props))
+        }
     }
 
     /// Load the properties block from the packed file.

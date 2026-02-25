@@ -52,6 +52,7 @@ use crate::{
 pub struct CountingFile {
     inner: Arc<dyn File>,
     meta_reads: Arc<AtomicUsize>,
+    footer_reads: Arc<AtomicUsize>,
 }
 
 impl CountingFile {
@@ -59,11 +60,16 @@ impl CountingFile {
         Self {
             inner,
             meta_reads: Arc::new(AtomicUsize::new(0)),
+            footer_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn meta_reads(&self) -> usize {
         self.meta_reads.load(Ordering::Relaxed)
+    }
+
+    pub fn footer_reads(&self) -> usize {
+        self.footer_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -91,6 +97,7 @@ impl File for CountingFile {
     }
 
     fn read_footer(&self, footer_length: usize) -> crate::table::Result<Bytes> {
+        self.footer_reads.fetch_add(1, Ordering::Relaxed);
         let size = self.inner.size();
         let Some(off) = size.checked_sub(footer_length as u64) else {
             return Err(Error::InvalidFileSize);

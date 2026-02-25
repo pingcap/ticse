@@ -21,7 +21,10 @@ use tikv_util::{
 
 use crate::table::{
     file::FileMmapGuard,
-    fts::{EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor},
+    fts::{
+        DedicatedFileFooter, EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor,
+        PackedFileFooter,
+    },
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -137,11 +140,15 @@ pub struct FtsCache(Option<Arc<FtsCacheCore>>);
 
 #[derive(Debug)]
 pub struct DedicatedMeta {
+    /// Dedicated-file metadata that is validated once and reused by `file_id`.
+    pub footer: DedicatedFileFooter,
     pub props: Arc<ftspb::DedFilePropBlock>,
 }
 
 #[derive(Debug)]
 pub struct PackedMeta {
+    /// Packed-file metadata that is validated once and reused by `file_id`.
+    pub footer: PackedFileFooter,
     pub props: Arc<ftspb::PackedFilePropBlock>,
 }
 
