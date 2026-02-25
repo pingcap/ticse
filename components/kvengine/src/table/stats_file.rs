@@ -967,9 +967,9 @@ impl StatsFileBuilder {
         commit_ts: u64,
         is_deleted: bool,
     ) {
-        if is_deleted {
-            // Only track which handles were deleted (for cross-level correction).
-            // value_bytes is empty for tombstones, so only the handle gets hashed.
+        if is_deleted || value_bytes.is_empty() {
+            // kvengine BIT_DELETE tombstones (set during compaction/GC) OR
+            // fresh TiDB DELETE commit records (empty value, BIT_DELETE not yet set).
             self.deleted_fm_sketches.observe_entry(key, value_bytes);
             return;
         }
@@ -1743,18 +1743,19 @@ mod tests {
     #[test]
     fn test_stats_file_round_trip() {
         let mut builder = StatsFileBuilder::new(1);
+        let dummy_value = make_v2_row(vec![(1, 0)]);
 
         // Feed some record entries.
         for i in 0..100 {
             let key = make_record_key(1, i);
-            builder.observe_entry(&key, &[], (i * 10) as u64, false);
+            builder.observe_entry(&key, &dummy_value, (i * 10) as u64, false);
         }
 
         // Feed some index entries.
         for i in 0..50 {
             let mut key = make_index_key(1, 3);
             key.extend_from_slice(&(i as u64).to_be_bytes());
-            builder.observe_entry(&key, &[], (i * 5) as u64, false);
+            builder.observe_entry(&key, &dummy_value, (i * 5) as u64, false);
         }
 
         builder.finish_block();
@@ -3099,6 +3100,44 @@ mod tests {
         assert_eq!(cs[&(1, 2)].null_count, 1);
         assert_eq!(cs[&(1, 2)].non_null_count, 2);
         assert!(cs[&(1, 2)].total_size > 0);
+    }
+
+    #[test]
+    fn test_stats_builder_empty_value_is_delete() {
+        let mut builder = StatsFileBuilder::new(1); // 100% sampling
+
+        let key_del = make_record_key(1, 100); // TiDB DELETE: empty value, not BIT_DELETE
+        let key_put = make_record_key(1, 200); // TiDB PUT: non-empty v2 row value
+        let key_tomb = make_record_key(1, 300); // kvengine tombstone: BIT_DELETE set
+
+        let v2_row = make_v2_row(vec![(1, 42)]);
+
+        // Observe: TiDB DELETE (empty value, is_deleted=false).
+        builder.observe_entry(&key_del, &[], 10, false);
+        // Observe: TiDB PUT (non-empty value, is_deleted=false).
+        builder.observe_entry(&key_put, &v2_row, 11, false);
+        // Observe: kvengine tombstone (empty value, is_deleted=true).
+        builder.observe_entry(&key_tomb, &[], 12, true);
+
+        // The PUT (handle=200) should be the only entry counted.
+        assert_eq!(
+            builder.counters.table_counters.get(&1).map(|c| c.row_count),
+            Some(1),
+            "only the PUT should be counted in table_counters"
+        );
+
+        // Both the empty-value DELETE (handle=100) and the tombstone (handle=300)
+        // should appear in deleted_fm_sketches.
+        assert!(
+            !builder.deleted_fm_sketches.sketches().is_empty(),
+            "deleted_fm_sketches should have entries for DELETE and tombstone"
+        );
+
+        // The PUT (handle=200) should appear in fm_sketches.
+        assert!(
+            !builder.fm_sketches.sketches().is_empty(),
+            "fm_sketches should have entries for the PUT"
+        );
     }
 
 }
