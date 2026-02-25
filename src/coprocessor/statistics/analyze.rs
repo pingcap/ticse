@@ -367,11 +367,12 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             if col_info.get_pk_handle() {
                 // Extract integer handle from record key: key[PREFIX_LEN..]
                 if key.len() >= table::PREFIX_LEN + 8 {
-                    let handle =
-                        codec::number::NumberCodec::decode_i64(&key[table::PREFIX_LEN..]);
+                    // The handle bytes in the record key are already in
+                    // comparable (memcomparable) format — copy them directly
+                    // as datum encoding expects.
                     let mut buf = Vec::with_capacity(9);
                     buf.push(INT_FLAG);
-                    buf.extend_from_slice(&handle.to_be_bytes());
+                    buf.extend_from_slice(&key[table::PREFIX_LEN..table::PREFIX_LEN + 8]);
                     datum_cols.push(buf);
                 } else {
                     datum_cols.push(vec![NIL_FLAG]);
@@ -433,7 +434,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             .map(|s| s.ndv())
             .unwrap_or(0);
 
-        let (table_row_count, dedup_ratio) = if handle_ndv > 0 && summed_row_count > 0 {
+        let (mut table_row_count, dedup_ratio) = if handle_ndv > 0 && summed_row_count > 0 {
             let ratio = (handle_ndv as f64 / summed_row_count as f64).min(1.0);
             (handle_ndv, ratio)
         } else {
@@ -524,6 +525,16 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let mut sample_resolved = 0u64;
         let mut sample_skipped = 0u64;
         for entry in &merged.samples {
+            // Only include samples belonging to the target table.
+            if entry.key.len() >= table::TABLE_PREFIX_KEY_LEN {
+                let sample_tid = codec::number::NumberCodec::decode_i64(
+                    &entry.key[table::TABLE_PREFIX_LEN..table::TABLE_PREFIX_KEY_LEN],
+                );
+                if sample_tid != target_table_id {
+                    sample_skipped += 1;
+                    continue;
+                }
+            }
             let item = snap.get(kvengine::WRITE_CF, &entry.key, u64::MAX);
             if let Some(row_sample) =
                 Self::sample_to_row_sample(&entry.key, item.get_value(), columns_info)
@@ -540,6 +551,18 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             sample_resolved,
             sample_skipped,
         );
+
+        // Defensive: ensure table_row_count >= sample count so that TiDB's
+        // sampleFactor (count / len(samples)) never drops below 1.0, which
+        // would cause NaN in the TopN pruning hypergeometric formula.
+        let sample_count = samples.len() as u64;
+        if sample_count > table_row_count && sample_count > 0 {
+            info!(
+                "handle_sst_metadata: clamping table_row_count from {} to {} (sample_count)",
+                table_row_count, sample_count,
+            );
+            table_row_count = sample_count;
+        }
 
         let mut collector = tipb::RowSampleCollector::default();
         collector.set_count(table_row_count as i64);
