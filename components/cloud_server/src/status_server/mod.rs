@@ -116,6 +116,31 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+// NOTE: We must set a non-empty session_id_context when mTLS is enabled.
+//
+// OpenSSL requires this to safely support TLS session resumption on the server
+// when client certificate verification is enabled (SSL_VERIFY_PEER /
+// FAIL_IF_NO_PEER_CERT). Otherwise session resumption may fail with:
+//
+//     "session id context uninitialized"
+//
+// or the server may reject resumed handshakes with an internal TLS error.
+//
+// The session_id_context acts as a *namespace for resumable sessions*. It
+// prevents a session created under one TLS authentication policy from being
+// resumed under another policy (e.g. different listener, different client CA
+// set, different verification mode).
+//
+// Because TiKV never share TLS session across different TiKV instances and
+// never share the same listener for gRPC and http services), it's sufficient to
+// use a static string that is non-empty and different from gRPC listener's
+// session_id_context which is "grpc".
+//
+// Strategy:
+//   * One constant value.
+//   * Independent of hostname / pod / store id
+//   * Short (OpenSSL requires <= 32 bytes)
+const STATUS_SERVER_TLS_SESSION_ID_CONTEXT: &[u8] = b"tikv-status-server";
 
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Default thread pool size for DFS::s3.
@@ -2667,6 +2692,7 @@ impl StatusServer {
             acceptor.set_ca_file(&self.security_config.ca_path)?;
             acceptor.set_certificate_chain_file(&self.security_config.cert_path)?;
             acceptor.set_private_key_file(&self.security_config.key_path, SslFiletype::PEM)?;
+            acceptor.set_session_id_context(STATUS_SERVER_TLS_SESSION_ID_CONTEXT)?;
             if !self.security_config.cert_allowed_cn.is_empty() {
                 acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
             }
