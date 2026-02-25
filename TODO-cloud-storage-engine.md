@@ -186,6 +186,24 @@ Implemented in commit 2220f2270. Stats files are now loaded for L0 tables in
 `prepare.rs`, attached via `L0Table::set_stats_file()` /
 `ChangeSet::set_l0_stats_file()`, and `merge_sst_stats()` iterates both L0 and Ln.
 
+#### B10. Include memtable data in merge_sst_stats()
+
+**Status**: Not started
+**Files**: `read.rs` (`merge_sst_stats`), possibly `table/stats_file.rs`
+
+`merge_sst_stats()` only covers flushed L0 and Ln SSTs. Data still in the
+active memtable is invisible, which causes row_count (and all derived stats)
+to be undercounted. In testing with 1.6M rows across 2 regions, exactly half
+the data was in memtable, producing row_count=800,000 instead of 1,600,000.
+
+For production workloads where tables are large and most data has been flushed,
+the gap is small. But for freshly-loaded or write-heavy tables the error can
+be significant. Options:
+- Scan the WRITE_CF memtable during `merge_sst_stats()` and feed entries
+  through the same collectors (counters, FM sketches, column stats, samples).
+- Trigger a flush before ANALYZE (e.g. via raft command or admin request).
+- Accept the approximation and document the limitation.
+
 #### B7. Collation-aware FM sketch hashing
 
 **Files**: `components/kvengine/src/table/stats_file.rs`
