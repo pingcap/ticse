@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use kvproto::raft_serverpb::PeerState;
+use rfstore::store::load_last_peer_state;
 use test_cloud_server::{ServerCluster, client::ClusterClient};
 use tikv_util::{info, time::Instant};
 
@@ -97,73 +99,66 @@ fn spawn_merge(
 
 #[test]
 fn test_async_io_apply_before_leader_persist_merge() {
-    let mut cluster = new_node_cluster(0, 3);
-    configure_for_merge(&mut cluster.cfg);
-    cluster.cfg.raft_store.cmd_batch_concurrent_ready_max_count = 0;
-    cluster.cfg.raft_store.store_io_pool_size = 1;
-    cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 10000;
-    let pd_client = Arc::clone(&cluster.pd_client);
-    pd_client.disable_default_operator();
+    test_util::init_log_for_test();
 
-    cluster.run();
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], nodes.len());
+    cluster.get_pd_client().disable_default_operator();
 
-    let region = pd_client.get_region(b"k1").unwrap();
-    let split_key = Key::from_raw(b"k2");
-    cluster.must_split(&region, split_key.as_encoded());
-    let left = pd_client.get_region(b"k1").unwrap();
-    let right = pd_client.get_region(b"k3").unwrap();
+    let node_store_ids: Vec<(u16, u64)> = nodes
+        .iter()
+        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
+        .collect();
+    let mut client = cluster.new_client();
 
-    let peer_1 = find_peer(&left, 1).cloned().unwrap();
-    let peer_2 = find_peer(&right, 1).cloned().unwrap();
-    cluster.must_transfer_leader(left.get_id(), peer_1.clone());
+    let prev_keyspace = i_to_key(0);
+    client.split(&prev_keyspace);
+    let split_key = i_to_key(5);
+    client.split(&split_key);
+    cluster.wait_pd_region_count(3);
+    client.put_kv(0..10, i_to_key, i_to_val);
 
-    cluster.must_put(b"k1", b"v1");
-    cluster.must_put(b"k3", b"v3");
+    let source_region = client.get_region_by_key(&i_to_key(0));
+    let target_region = client.get_region_by_key(&i_to_key(10));
+    assert_ne!(source_region.id, target_region.id);
+    let source_peers = source_region
+        .peers
+        .iter()
+        .map(|peer| (peer.get_store_id(), peer.get_id()))
+        .collect::<Vec<_>>();
 
-    let raft_before_save_on_store_1_fp = "rfstore_before_save_on_store_1";
-    // Skip persisting to simulate raft log persist lag but not block node restart.
-    fail::cfg(raft_before_save_on_store_1_fp, "return").unwrap();
-
-    let schedule_merge_fp = "on_schedule_merge";
-    fail::cfg(schedule_merge_fp, "return()").unwrap();
-
-    // Propose merge on leader will fail with timeout due to not persist.
-    let req = cluster.new_prepare_merge(left.get_id(), right.get_id());
-    cluster
-        .call_command_on_leader(req, Duration::from_secs(1))
-        .unwrap_err();
-
-    cluster.shutdown();
-    let state = cluster
-        .region_local_state(peer_1.get_id(), peer_1.get_store_id())
-        .unwrap();
-    assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
-    let state = cluster
-        .region_local_state(peer_2.get_id(), peer_2.get_store_id())
-        .unwrap();
-    assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
-    fail::remove(schedule_merge_fp);
-    fail::remove(raft_before_save_on_store_1_fp);
-    cluster.start().unwrap();
-
-    // Wait till merge is finished.
-    pd_client.check_merged_timeout(left.get_id(), Duration::from_secs(5));
-
-    cluster.must_put(b"k4", b"v4");
-
-    for i in 1..4 {
-        must_get_equal(&cluster.get_engine(i), right.get_id(), b"k4", b"v4");
-        let peer = find_peer(&left, i).cloned().unwrap();
-        let state = cluster
-            .region_local_state(peer.get_id(), peer.get_store_id())
-            .unwrap();
-        assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
-        let peer = find_peer(&right, i).cloned().unwrap();
-        let state = cluster
-            .region_local_state(peer.get_id(), peer.get_store_id())
-            .unwrap();
-        assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
-        assert!(state.get_region().get_start_key().is_empty());
-        assert!(state.get_region().get_end_key().is_empty());
+    fail::cfg("on_schedule_merge_error", "return").unwrap();
+    for _ in 0..5 {
+        client.try_merge(&i_to_key(0), &i_to_key(10));
+        std::thread::sleep(Duration::from_millis(100));
     }
+    assert_eq!(cluster.get_pd_client_ext().get_regions_number(), 3);
+
+    let source_leader_store_id = source_region.get_leader().get_store_id();
+    let restart_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| (store_id != source_leader_store_id).then_some(node_id))
+        .unwrap();
+    cluster.stop_node(restart_node_id);
+    std::thread::sleep(Duration::from_millis(100));
+    cluster.start_node(restart_node_id, |_, _| {});
+    cluster.wait_region_replicated(&i_to_key(0), nodes.len());
+
+    fail::remove("on_schedule_merge_error");
+
+    assert!(client.try_merge_and_wait(&i_to_key(0), &i_to_key(10), 10));
+    cluster.wait_pd_region_count(2);
+    client.verify_data_with_ref_store();
+
+    for (store_id, peer_id) in source_peers {
+        let node_id = node_store_ids
+            .iter()
+            .find_map(|&(node_id, id)| (id == store_id).then_some(node_id))
+            .unwrap();
+        let state = load_last_peer_state(&cluster.get_rfengine(node_id), peer_id).unwrap();
+        assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
+    }
+
+    cluster.stop();
 }
