@@ -119,6 +119,10 @@ impl CacheKey {
     #[inline]
     fn value_weight(&self) -> u64 {
         match self {
+            // Approximate weight: we only count the wrapper object size and do
+            // not include heap-allocated protobuf payload inside `props`
+            // (for example repeated/bytes fields). This keeps weighing cheap,
+            // but may under-estimate actual memory usage.
             Self::DedicatedMeta { .. } => size_of::<DedicatedMeta>() as u64,
             Self::PackedMeta { .. } => size_of::<PackedMeta>() as u64,
             Self::DedicatedHBlock { .. } => size_of::<HBlockAccessor<IntPk>>() as u64,

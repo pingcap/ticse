@@ -269,6 +269,7 @@ impl PackedFile {
         Ok(footer)
     }
 
+    /// Load the footer and props from cache if cache is enabled.
     fn load_footer_and_props_with_cache(
         file: &dyn File,
         cache: Option<&FtsCache>,
