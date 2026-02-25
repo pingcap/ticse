@@ -9,7 +9,7 @@ aliyun = { workspace = true }
 aws = { workspace = true }
 base64 = "0.13"
 bstr = "0.2"
-bytes = "1.0"
+bytes = "1.11"
 cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }

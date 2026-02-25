@@ -19,7 +19,7 @@ cloud-azure = ["sst_importer/cloud-azure"]
 batch-system = { workspace = true }
 bitflags = "1.0.1"
 byteorder = "1.2"
-bytes = "1.0"
+bytes = "1.11"
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32fast = "1.2"

@@ -14,7 +14,7 @@ failpoints = ["fail/failpoints"]
 api_version = { path = "../api_version" }
 arc-swap = "1.7"
 byteorder = "1.2"
-bytes = "1.0"
+bytes = "1.11"
 chrono = "0.4"
 crc32c = { workspace = true }
 engine_traits = { path = "../engine_traits", default-features = false }

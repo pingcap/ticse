@@ -7,7 +7,7 @@ edition = "2021"
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"
-bytes = "1.2.1"
+bytes = "1.11.1"
 http = "0.2"
 hyper = { version = "0.14", features = ["full"] }
 kvengine = { workspace = true }

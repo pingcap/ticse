@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 api_version = { path = "../api_version" }
-bytes = "1.1"
+bytes = "1.11"
 chrono = "0.4"
 cloud_encryption = { workspace = true }
 dashmap = "4.0"

@@ -10,7 +10,7 @@ testexport = ["toml", "merged_engine/testexport"]
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"
-bytes = "1.0"
+bytes = "1.11"
 cdc = { workspace = true }
 chrono = "0.4"
 cloud_server = { workspace = true }

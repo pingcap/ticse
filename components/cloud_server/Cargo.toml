@@ -28,7 +28,7 @@ async-stream = "0.2"
 backtrace = "0.3"
 backup = { path = "../backup", default-features = false }
 builtin_dfs = { path = "../builtin_dfs" }
-bytes = "1.0"
+bytes = "1.11"
 causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = "0.4"
