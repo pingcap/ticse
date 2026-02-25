@@ -770,7 +770,9 @@ impl BrContext {
             rate_cfg.max_throughput.0 as f64
         } else {
             if rate_cfg.enable && rate_cfg.max_throughput.0 == 0 {
-                warn!("native_br: restore_rate_limit.enable=true but max_throughput=0, treating as disabled");
+                warn!(
+                    "native_br: restore_rate_limit.enable=true but max_throughput=0, treating as disabled"
+                );
             }
             f64::INFINITY
         };
@@ -1279,7 +1281,8 @@ impl NativeBrManager {
                 "Update native br config from {:?} to {:?}",
                 ori_config.native_br, config
             );
-            self.context.update_global_limiter(&config.restore_rate_limit);
+            self.context
+                .update_global_limiter(&config.restore_rate_limit);
             ori_config.native_br = config;
         }
     }
@@ -1945,13 +1948,11 @@ pub mod v1x {
                     .point_in_time
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
-                let mig_env =
-                    MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
-                let mig_env =
-                    match br_cx.make_byte_limiter(req.max_throughput, "unpack", req.id) {
-                        Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
-                        None => mig_env,
-                    };
+                let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
+                let mig_env = match br_cx.make_byte_limiter(req.max_throughput, "unpack", req.id) {
+                    Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                    None => mig_env,
+                };
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -2153,8 +2154,10 @@ pub mod v1x {
         point_in_time: Option<DateTime<Utc>>,
         /// Max throughput for the restore process, e.g. "500MiB".
         ///
-        /// - `0` (default): follow the global shared `restore_rate_limit` config (if enabled).
-        /// - `>0`: use an independent token bucket for this request (does not consume the global bucket).
+        /// - `0` (default): follow the global shared `restore_rate_limit`
+        ///   config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not
+        ///   consume the global bucket).
         #[serde(default)]
         max_throughput: ReadableSize,
     }
@@ -2174,8 +2177,10 @@ pub mod v1x {
         copy_to: String,
         /// Max throughput for the copy process, e.g. "500MiB".
         ///
-        /// - `0` (default): follow the global shared `restore_rate_limit` config (if enabled).
-        /// - `>0`: use an independent token bucket for this request (does not consume the global bucket).
+        /// - `0` (default): follow the global shared `restore_rate_limit`
+        ///   config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not
+        ///   consume the global bucket).
         #[serde(default)]
         max_throughput: ReadableSize,
     }
