@@ -344,7 +344,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     /// `value_bytes` is the current row value obtained via point-read at ANALYZE
     /// time (not stored in the stats file). Returns None for non-record keys,
     /// non-v2 rows, or empty values (deleted rows).
-    #[allow(dead_code)] // Used in B12 step 4 (point-read resolution).
     fn sample_to_row_sample(
         key: &[u8],
         value_bytes: &[u8],
@@ -518,10 +517,29 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
         }
 
-        // TODO(B12 step 4): point-read each sample key to get fresh values.
-        // For now, samples are key-only; resolution requires snap.get() which
-        // will be wired in the point-read resolution step.
-        let samples: Vec<tipb::RowSample> = Vec::new();
+        // Point-read each sample key to resolve current row values.
+        // Samples are key-only (collected at flush/compaction time); we do
+        // a snapshot point-read here to get the fresh v2 row bytes.
+        let mut samples: Vec<tipb::RowSample> = Vec::new();
+        let mut sample_resolved = 0u64;
+        let mut sample_skipped = 0u64;
+        for entry in &merged.samples {
+            let item = snap.get(kvengine::WRITE_CF, &entry.key, u64::MAX);
+            if let Some(row_sample) =
+                Self::sample_to_row_sample(&entry.key, item.get_value(), columns_info)
+            {
+                samples.push(row_sample);
+                sample_resolved += 1;
+            } else {
+                sample_skipped += 1;
+            }
+        }
+        info!(
+            "handle_sst_metadata: samples: total={}, resolved={}, skipped={}",
+            merged.samples.len(),
+            sample_resolved,
+            sample_skipped,
+        );
 
         let mut collector = tipb::RowSampleCollector::default();
         collector.set_count(table_row_count as i64);
