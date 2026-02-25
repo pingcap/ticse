@@ -206,21 +206,15 @@ be significant. Options:
 
 #### B11. L0/L1 overlap causes row count inflation in merge_sst_stats()
 
-**Status**: Not started
-**Files**: `read.rs` (`merge_sst_stats`)
+**Status**: Done (dedup via handle FM sketch NDV)
+**Files**: `src/coprocessor/statistics/analyze.rs` (`handle_sst_metadata`)
 
-`merge_sst_stats()` sums per-SST row counters across all levels. L0 SSTs are
-flushed memtables that haven't been compacted into Ln yet, so the same keys
-can exist in both L0 and Ln. Summing naively double-counts these overlapping
-rows. In testing: shard 20 had 3 L0 SSTs (738K rows) + 1 L1 SST (400K rows)
-= 1,138K counted, but only ~810K unique rows — ~328K overcounted.
-
-The error disappears after compaction merges L0 into Ln. Options:
-- Trigger compaction before ANALYZE.
-- Only count Ln SSTs (undercounts data that's only in L0).
-- Use a deduplicating merge iterator for counters (defeats the purpose of
-  metadata-only ANALYZE).
-- Accept as a known approximation — accuracy improves as compaction progresses.
+`merge_sst_stats()` sums per-SST row counters across all levels, double-counting
+overlapping keys across memtable/L0/Ln. Fix: use the handle (PK) FM sketch's NDV
+as `table_row_count` — FM sketches naturally deduplicate since the same key hashes
+to the same value regardless of level. A `dedup_ratio` (handle_ndv / summed_count,
+capped at 1.0) scales `non_null_count` and `total_size` proportionally. When fully
+compacted (no overlap), the ratio is ~1.0 and the correction is a no-op.
 
 #### B7. Collation-aware FM sketch hashing
 

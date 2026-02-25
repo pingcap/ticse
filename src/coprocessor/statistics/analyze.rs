@@ -415,11 +415,25 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             .max_by_key(|(_, &count)| count)
             .map(|(&tid, _)| tid)
             .unwrap_or(0);
-        let table_row_count = merged
+        let summed_row_count = merged
             .table_counters
             .get(&target_table_id)
             .copied()
             .unwrap_or(0);
+
+        // Handle FM sketch NDV naturally deduplicates across overlapping levels.
+        let handle_ndv = merged
+            .fm_sketches
+            .get(&kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL)
+            .map(|s| s.ndv())
+            .unwrap_or(0);
+
+        let (table_row_count, dedup_ratio) = if handle_ndv > 0 && summed_row_count > 0 {
+            let ratio = (handle_ndv as f64 / summed_row_count as f64).min(1.0);
+            (handle_ndv, ratio)
+        } else {
+            (summed_row_count, 1.0)
+        };
 
         for (&tid, &count) in &merged.table_counters {
             info!(
@@ -429,9 +443,11 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             );
         }
         info!(
-            "handle_sst_metadata: target_table_id={}, table_row_count={}, \
+            "handle_sst_metadata: target_table_id={}, summed_row_count={}, \
+             handle_ndv={}, table_row_count={}, dedup_ratio={:.4}, \
              sst_count={}, ssts_with_stats={}, memtable_count={}",
-            target_table_id, table_row_count,
+            target_table_id, summed_row_count,
+            handle_ndv, table_row_count, dedup_ratio,
             merged.sst_count, merged.ssts_with_stats, merged.memtable_count,
         );
 
@@ -472,9 +488,11 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 col_info.get_column_id()
             };
             if let Some(cs) = merged.column_stats.get(&(target_table_id, lookup_id)) {
-                let null_count = table_row_count.saturating_sub(cs.non_null_count);
+                let corrected_non_null = (cs.non_null_count as f64 * dedup_ratio) as u64;
+                let null_count = table_row_count.saturating_sub(corrected_non_null);
                 null_counts.push(null_count as i64);
-                total_sizes.push(cs.total_size as i64);
+                let corrected_total_size = (cs.total_size as f64 * dedup_ratio) as u64;
+                total_sizes.push(corrected_total_size as i64);
             } else {
                 null_counts.push(0);
                 total_sizes.push(0);
