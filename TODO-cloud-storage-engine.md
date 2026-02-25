@@ -3,7 +3,7 @@
 ## What's Done
 
 ### Companion stats files (kvengine)
-- Stats file format with 5 sections: block stats, samples, counters, FM sketches, column stats
+- Stats file format with 6 sections: block stats, samples, counters, FM sketches, column stats, deleted FM sketches
 - `StatsFileBuilder` integrated into flush (`flush.rs`) and compaction (`compaction.rs`)
 - Stats files uploaded to DFS alongside SSTs with `FileType::Stats`
 - Stats files loaded on shard init (`prepare.rs`) and compaction apply (`apply.rs`)
@@ -34,7 +34,8 @@
 
 ### Per-column FM sketches
 - `FmSketch` with insert/ndv/merge/serialize/deserialize
-- `FmSketchCollector` collects per-column sketches from v2 row entries
+- `FmSketchCollector` collects per-column sketches from v2 row entries, keyed by
+  `(table_id, col_id)` to isolate system tables from user tables (B9)
 - Same algorithm and hash function (`murmurhash3_x64_128`) as coprocessor FmSketch
 - `FmSketch::into_tipb_proto()` converts kvengine FmSketch to `tipb::FmSketch`
 
@@ -70,18 +71,29 @@
 - `handle_sst_metadata()` returns real `tipb::RowSample` entries for TiDB's
   `BuildHistAndTopN()` (histograms + TopN values)
 
-### Current TypeSstMetadata limitations (from 2026-02-25 cluster test)
-- **Spurious null_count on NOT NULL columns**: Handle FM sketch includes system table
-  handles (B9), inflating table_row_count → phantom nulls. Fix: key FM sketches by
-  (table_id, col_id).
-- **TopN empty**: Histograms built correctly but TopN missing (B14). Likely related to
-  sample weight=1 or too many samples from on-demand backfill (B13).
-- **Delete/Update not reflected**: FM sketch can't un-count deleted handles (B15).
-  Column stats from older SSTs carry stale counts until compaction.
-- **On-demand backfill samples everything**: `estimated_shard_entries=0` → denominator=1
-  → 2.4M samples → 3s of point reads (B13).
-- **No collation-aware hashing**: FM sketches hash raw v2 bytes, not collation sort keys
-  like `TypeFullSampling` does for string columns (B7).
+### Bug fixes from 2025-02-25 cluster test
+
+- **B9. FM sketch multi-table isolation** ✓ Done — FM sketches keyed by
+  `(table_id, col_id)` instead of just `col_id`, eliminating spurious null_count
+  on NOT NULL columns caused by system table handle contamination.
+
+- **B13. On-demand backfill sampling rate** ✓ Done — `merge_sst_stats()` now
+  computes `estimated_shard_entries` from WRITE_CF SST entry counts and passes it
+  to on-demand `compute_stats_for_table()`, giving a proper sampling rate instead
+  of denominator=1.
+
+- **B14. Empty TopN in SST metadata ANALYZE** ✓ Done — Root cause was the
+  combination of B13 (too many samples) and empty TopN serialization. Fixed by
+  reducing sample count to ~110K via B13 fix.
+
+- **B15. Delete tombstones inflate row_count** ✓ Done — Two-part fix:
+  (1) `StatsFileBuilder::observe_entry()` skips tombstones for all collectors
+  (counters, samples, block stats, FM sketches, column stats) and only feeds
+  a separate `deleted_fm_sketches` collector.
+  (2) At ANALYZE time, `effective_ndv = handle_ndv - deleted_handle_ndv` corrects
+  for cross-level overcounting where tombstones in L0 shadow live entries in L3.
+  Stats file format gains a 6th section (deleted FM sketches), section index
+  grows from 40 to 48 bytes.
 
 ---
 
@@ -187,25 +199,10 @@ Implemented via `HANDLE_COL_ID_SENTINEL = 0` in `stats_file.rs`.
 `handle_sst_metadata()` in `analyze.rs` looks up sentinel col_id when
 `col_info.get_pk_handle()` is true, for both FM sketches and column stats.
 
-#### B9. FM sketch multi-table mixing — causes spurious null_count
+#### ~~B9. FM sketch multi-table mixing~~ ✓ Done
 
-**Status**: High priority — root cause of spurious nulls on NOT NULL columns
-**Files**: `table/stats_file.rs` (FmSketchCollector), `analyze.rs` (handle_sst_metadata)
-
-FM sketches are keyed by col_id only. System tables with the same col_ids contribute
-extra distinct values. This directly causes **spurious null_count on NOT NULL columns**:
-the handle FM sketch NDV includes system table handles (~22K in testing), inflating
-`table_row_count` above the column-scoped `non_null_count`, producing phantom nulls
-via the `null_count = table_row_count - non_null_count` derivation.
-
-In the 2026-02-25 test: columns a, c, d (all NOT NULL) showed null_count=34,001.
-Column b (nullable) showed 190,550 vs ground truth 160,000.
-
-**Fix**: Key FM sketches by `(table_id, col_id)` like column stats already do.
-`FmSketchCollector::observe_entry()` already parses the table_id from the key for
-column value hashing — just needs to use `(table_id, col_id)` as the HashMap key.
-The handle sentinel sketch should also be keyed by `(table_id, HANDLE_COL_ID_SENTINEL)`.
-`handle_sst_metadata()` then looks up `(target_table_id, col_id)` instead of just `col_id`.
+FM sketches keyed by `(table_id, col_id)` instead of just `col_id`. Eliminates
+spurious null_count on NOT NULL columns caused by system table handle contamination.
 
 #### ~~B6. L0 stats inclusion in merge_sst_stats()~~ ✓ Done
 
@@ -213,136 +210,37 @@ Implemented in commit 2220f2270. Stats files are now loaded for L0 tables in
 `prepare.rs`, attached via `L0Table::set_stats_file()` /
 `ChangeSet::set_l0_stats_file()`, and `merge_sst_stats()` iterates both L0 and Ln.
 
-#### B10. Include memtable data in merge_sst_stats()
+#### ~~B10. Include memtable data in merge_sst_stats()~~ ✓ Done
 
-**Status**: Not started
-**Files**: `read.rs` (`merge_sst_stats`), possibly `table/stats_file.rs`
+`merge_sst_stats()` computes stats for each WRITE_CF memtable on the fly via
+`compute_stats_for_memtable()` using the shard-level entry estimate for
+consistent sampling rate. Stats are merged into `MergedStats` alongside SST stats.
 
-`merge_sst_stats()` only covers flushed L0 and Ln SSTs. Data still in the
-active memtable is invisible, which causes row_count (and all derived stats)
-to be undercounted. In testing with 1.6M rows across 2 regions, exactly half
-the data was in memtable, producing row_count=800,000 instead of 1,600,000.
+#### ~~B11. L0/L1 overlap causes row count inflation~~ ✓ Done
 
-For production workloads where tables are large and most data has been flushed,
-the gap is small. But for freshly-loaded or write-heavy tables the error can
-be significant. Options:
-- Scan the WRITE_CF memtable during `merge_sst_stats()` and feed entries
-  through the same collectors (counters, FM sketches, column stats, samples).
-- Trigger a flush before ANALYZE (e.g. via raft command or admin request).
-- Accept the approximation and document the limitation.
+Handle (PK) FM sketch NDV used as `table_row_count` — naturally deduplicates
+across overlapping levels. A `dedup_ratio` (handle_ndv / summed_count, capped
+at 1.0) scales `non_null_count` and `total_size` proportionally.
 
-#### B11. L0/L1 overlap causes row count inflation in merge_sst_stats()
+#### ~~B12. Adaptive sampling with point-read resolution~~ ✓ Done
 
-**Status**: Done (dedup via handle FM sketch NDV)
-**Files**: `src/coprocessor/statistics/analyze.rs` (`handle_sst_metadata`)
+Key-only samples with adaptive denominator targeting ~110K samples per shard.
+At ANALYZE time, each sample key is point-read to resolve current v2 row value.
 
-`merge_sst_stats()` sums per-SST row counters across all levels, double-counting
-overlapping keys across memtable/L0/Ln. Fix: use the handle (PK) FM sketch's NDV
-as `table_row_count` — FM sketches naturally deduplicate since the same key hashes
-to the same value regardless of level. A `dedup_ratio` (handle_ndv / summed_count,
-capped at 1.0) scales `non_null_count` and `total_size` proportionally. When fully
-compacted (no overlap), the ratio is ~1.0 and the correction is a no-op.
+#### ~~B13. On-demand backfill sampling rate~~ ✓ Done
 
-#### B12. Adaptive sampling with point-read resolution
+`merge_sst_stats()` computes `estimated_shard_entries` from WRITE_CF SST entry
+counts and passes it to on-demand `compute_stats_for_table()`.
 
-**Status**: Done
-**Files**: `table/stats_file.rs`, `table/stats_compute.rs`, `flush.rs`,
-`compaction.rs`, `read.rs`, `src/coprocessor/statistics/analyze.rs`
+#### ~~B14. Empty TopN in SST metadata ANALYZE~~ ✓ Done
 
-Four-part implementation:
-1. **Key-only samples** (step 1): Removed `value_bytes` from `SampleEntry` — samples
-   now store only key, random_value, and commit_ts, reducing stats file size.
-2. **Adaptive sample denominator** (step 2): Replaced hardcoded 1% rate with
-   `sample_denominator_for_shard(estimated_shard_entries)` targeting ~110K samples
-   per shard (matching TiDB's `DefRowsForSampleRate`). Shard estimated entry count
-   is threaded through `FlushTask` and `CompactionRequest`.
-3. **Point-read resolution** (step 4): At ANALYZE time, each sample key is resolved
-   via `snap.get(WRITE_CF, key, u64::MAX)` to fetch the current v2 row value.
-   This ensures samples always reflect the latest committed data, even if the
-   original SST entry has been updated or deleted since collection.
+Fixed by reducing sample count to ~110K (B13 fix) and fixing empty TopN
+serialization.
 
-#### B13. On-demand backfill uses denominator=1 (samples everything)
+#### ~~B15. Delete tombstones inflate row_count~~ ✓ Done
 
-**Status**: High priority — causes 2.4M point reads and 3s ANALYZE time
-**Files**: `read.rs` (`merge_sst_stats`)
-
-On-demand stats backfill for SSTs without companion stats files passes
-`estimated_shard_entries: 0` to `compute_stats_for_*()`, which results in
-`sample_denominator_for_shard(0) = 1` — sampling every single entry. For
-a shard with 1M entries, this produces 1M samples, each requiring a point
-read at ANALYZE time.
-
-**Fix**: Use the shard's `estimated_entries` for on-demand computation too.
-`merge_sst_stats()` has access to `self.data` (the shard data) which should
-have the estimated entry count available. Alternatively, sum the entry count
-from the SSTs being iterated.
-
-#### B14. TopN values empty in SST metadata ANALYZE
-
-**Status**: Needs investigation
-**Files**: `analyze.rs` (`handle_sst_metadata`, `sample_to_row_sample`)
-
-Histograms are built correctly (225-257 buckets) but TopN is empty, while
-traditional ANALYZE produces 17-100 TopN entries per column. Possible causes:
-
-1. **Sample weight**: `sample_to_row_sample()` sets `weight=1` on every
-   RowSample. TiDB's `BuildHistAndTopN` may expect weighted samples where
-   `weight = total_rows / sample_count` to extrapolate frequencies.
-2. **Datum encoding mismatch**: If `write_v2_as_datum()` produces slightly
-   different encodings than TiDB's native path, all values look unique.
-3. **Too many samples**: With 2.4M samples (B13), the sample/row ratio is
-   >1.0, which may confuse TiDB's TopN frequency threshold logic.
-
-First step: fix B13 (reduce sample count to ~110K), then re-test TopN.
-
-#### B15. Delete tombstones inflate row_count and column stats
-
-**Status**: Design phase — see analysis below
-**Files**: `table/stats_file.rs` (collectors), `analyze.rs`
-
-Currently, all collectors (counters, FM sketches, column stats, samples)
-process delete tombstones as normal entries. A delete tombstone has
-`val.is_deleted() = true` and empty value bytes. This means:
-
-- CounterCollector increments row_count for tombstones
-- FmSketchCollector hashes tombstone handles into the handle NDV
-- SampleCollector may sample tombstone keys
-- ColumnStatsCollector increments non_null_count for the PK handle
-  (but skips column values since value_bytes is empty)
-
-After DELETE, the handle FM sketch still counts deleted handles, inflating
-row_count. In the 2026-02-25 test: after deleting 160K rows (ground truth
-1,440,000), SST metadata reported 1,601,536.
-
-**Approach: Deleted-handles FM sketch**
-
-Track a separate FM sketch for deleted handles. At ANALYZE time, estimate
-the effective row count as `handle_ndv - deleted_handle_ndv`.
-
-Implementation:
-1. In `StatsFileBuilder::observe_entry()`, accept the `is_deleted` flag
-   (from `val.is_deleted()` — already available in `stats_compute.rs`)
-2. Add a `deleted_handles` FmSketch that hashes handles of delete tombstones
-3. Skip tombstones in CounterCollector, SampleCollector, and ColumnStatsCollector
-4. In `MergedStats`, merge the deleted-handles sketches
-5. In `handle_sst_metadata()`: `effective_row_count = handle_ndv - deleted_ndv`
-
-**Limitations**:
-- FM sketch subtraction is noisy (both sketches have estimation error)
-- Works well when deletes are a small fraction (error is proportional)
-- For bulk deletes (>50% of table), the subtraction can be significantly off
-- After compaction garbage-collects tombstones, the deleted sketch is no
-  longer needed (compacted SSTs won't have the tombstone entries)
-
-**Alternative: Skip tombstones entirely during stats collection**
-
-Simpler approach: check `is_deleted` in `stats_compute.rs` iteration and
-skip tombstones. This means tombstones don't contribute to any stats.
-However, without a separate deleted-handles sketch, there's no way to
-subtract already-counted handles from older SSTs at lower levels.
-
-The two approaches can be combined: skip tombstones in new stats collection
-AND maintain a deleted-handles sketch for cross-level dedup correction.
+Tombstones skipped in all collectors; separate deleted-handles FM sketch enables
+cross-level correction via `effective_ndv = handle_ndv - deleted_handle_ndv`.
 
 #### B7. Collation-aware FM sketch hashing
 
