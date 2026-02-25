@@ -39,7 +39,6 @@ const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
 /// A generic bytes throughput limiter based on a token bucket.
 pub struct ByteLimiter {
     limiter: Limiter,
-    max_throughput: u64,
     source: &'static str,
     request_id: u64,
     total_consumed: AtomicU64,
@@ -48,17 +47,23 @@ pub struct ByteLimiter {
 }
 
 impl ByteLimiter {
+    /// Creates a ByteLimiter with its own independent token bucket.
     pub fn new(max_throughput_bytes_per_sec: u64, source: &'static str, request_id: u64) -> Self {
         let limiter = <Limiter>::builder(max_throughput_bytes_per_sec as f64)
             .refill(Duration::from_millis(10))
             .build();
+        Self::from_limiter(limiter, source, request_id)
+    }
+
+    /// Creates a ByteLimiter wrapping an existing Limiter (e.g. cloned from a
+    /// global shared instance) with its own per-operation metrics/logging.
+    pub fn from_limiter(limiter: Limiter, source: &'static str, request_id: u64) -> Self {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
         Self {
             limiter,
-            max_throughput: max_throughput_bytes_per_sec,
             source,
             request_id,
             total_consumed: AtomicU64::new(0),
@@ -100,7 +105,7 @@ impl ByteLimiter {
                 self.request_id,
                 throughput / BYTES_PER_MIB,
                 total as f64 / BYTES_PER_MIB,
-                self.max_throughput as f64 / BYTES_PER_MIB,
+                self.limiter.speed_limit() / BYTES_PER_MIB,
             );
         }
     }
@@ -165,6 +170,17 @@ impl ThroughputLimiter {
             request_id,
         );
         let bytes = ByteLimiter::new(config.max_throughput.0, "restore", request_id);
+        Self::with_byte_limiter(bytes, config, pd_client, runtime)
+    }
+
+    /// Creates a ThroughputLimiter using a pre-built ByteLimiter (which may
+    /// share a global token bucket).
+    pub fn with_byte_limiter(
+        bytes: ByteLimiter,
+        config: &RateLimitConfig,
+        pd_client: Arc<dyn PdClient>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self> {
         let stores_files = box_try!(StoresFiles::new(
             config.store_cache_ttl.0,
             config.store_req_timeout.0,

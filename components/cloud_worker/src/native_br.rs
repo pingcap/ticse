@@ -40,7 +40,7 @@ use tikv_util::{
     errors::Context as _,
     info,
     sys::SysQuota,
-    time::Instant,
+    time::{Instant, Limiter},
     warn, HandyRwLock,
 };
 use tokio::runtime::Runtime;
@@ -693,9 +693,91 @@ pub(crate) struct BrContext {
     #[allow(dead_code)]
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
+    /// Global rate limiter token bucket shared across all operations.
+    /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
+    global_limiter: Limiter,
 }
 
 impl BrContext {
+    fn make_byte_limiter(
+        &self,
+        max_throughput: ReadableSize,
+        source: &'static str,
+        request_id: u64,
+    ) -> Option<native_br::limiter::ByteLimiter> {
+        if max_throughput.0 > 0 {
+            info!(
+                "native_br: create per-request {} limiter: {:.1} MiB/s, request_id: {}",
+                source,
+                max_throughput.as_mb_f64(),
+                request_id,
+            );
+            Some(native_br::limiter::ByteLimiter::new(
+                max_throughput.0,
+                source,
+                request_id,
+            ))
+        } else {
+            let speed = self.global_limiter.speed_limit();
+            if speed.is_finite() {
+                info!(
+                    "native_br: create shared {} limiter: {:.1} MiB/s, request_id: {}",
+                    source,
+                    speed / (1024.0 * 1024.0),
+                    request_id,
+                );
+                Some(native_br::limiter::ByteLimiter::from_limiter(
+                    self.global_limiter.clone(),
+                    source,
+                    request_id,
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn make_throughput_limiter(
+        &self,
+        rate_cfg: &native_br::limiter::RateLimitConfig,
+        max_throughput: ReadableSize,
+        request_id: u64,
+    ) -> Option<Arc<native_br::limiter::ThroughputLimiter>> {
+        let byte_limiter = self.make_byte_limiter(max_throughput, "restore", request_id)?;
+        match native_br::limiter::ThroughputLimiter::with_byte_limiter(
+            byte_limiter,
+            rate_cfg,
+            self.pd_client.clone(),
+            self.runtime.handle().clone(),
+        ) {
+            Ok(limiter) => Some(Arc::new(limiter)),
+            Err(e) => {
+                error!("native_br: failed to create throughput limiter: {:?}", e);
+                None
+            }
+        }
+    }
+
+    fn update_global_limiter(&self, rate_cfg: &native_br::limiter::RateLimitConfig) {
+        let new_speed = if rate_cfg.enable && rate_cfg.max_throughput.0 > 0 {
+            rate_cfg.max_throughput.0 as f64
+        } else {
+            if rate_cfg.enable && rate_cfg.max_throughput.0 == 0 {
+                warn!("native_br: restore_rate_limit.enable=true but max_throughput=0, treating as disabled");
+            }
+            f64::INFINITY
+        };
+        let old_speed = self.global_limiter.speed_limit();
+        if new_speed != old_speed {
+            info!(
+                "native_br: update global rate limiter: {:.1} -> {:.1} MiB/s",
+                old_speed / (1024.0 * 1024.0),
+                new_speed / (1024.0 * 1024.0),
+            );
+            self.global_limiter.set_speed_limit(new_speed);
+        }
+    }
+
     // Return false if the state is falling back.
     fn change_restore_state(
         &self,
@@ -811,35 +893,11 @@ impl BrContext {
             ),
         };
 
-        let limiter = {
-            let rate_cfg = &config.native_br.restore_rate_limit;
-            if max_throughput.0 > 0 {
-                let mut cfg = rate_cfg.clone();
-                cfg.enable = true;
-                cfg.max_throughput = max_throughput;
-                Some(Arc::new(
-                    native_br::limiter::ThroughputLimiter::new(
-                        &cfg,
-                        self.pd_client.clone(),
-                        self.runtime.handle().clone(),
-                        restore_id,
-                    )
-                    .expect("create per-request rate limiter failed"),
-                ))
-            } else if rate_cfg.enable {
-                Some(Arc::new(
-                    native_br::limiter::ThroughputLimiter::new(
-                        rate_cfg,
-                        self.pd_client.clone(),
-                        self.runtime.handle().clone(),
-                        restore_id,
-                    )
-                    .expect("create per-request rate limiter failed"),
-                ))
-            } else {
-                None
-            }
-        };
+        let limiter = self.make_throughput_limiter(
+            &config.native_br.restore_rate_limit,
+            max_throughput,
+            restore_id,
+        );
 
         Ok(restore_keyspace_with_cfg(
             config.to_restore_config(),
@@ -1067,6 +1125,9 @@ pub struct NativeBrConfig {
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
 
+    /// Global rate limit shared across all native_br operations (restore,
+    /// copy, unpack). Per-request `max_throughput` overrides this with an
+    /// independent token bucket.
     pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
@@ -1161,6 +1222,21 @@ impl NativeBrManager {
                 config.native_br.object_cache_average_item_size(),
             )
         });
+        let global_limiter = {
+            let rate_cfg = &config.native_br.restore_rate_limit;
+            let speed = if rate_cfg.enable && rate_cfg.max_throughput.0 > 0 {
+                info!(
+                    "native_br: global rate limiter enabled: {:.1} MiB/s",
+                    rate_cfg.max_throughput.as_mb_f64()
+                );
+                rate_cfg.max_throughput.0 as f64
+            } else {
+                f64::INFINITY
+            };
+            <Limiter>::builder(speed)
+                .refill(Duration::from_millis(10))
+                .build()
+        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1173,6 +1249,7 @@ impl NativeBrManager {
             v1x_tasks: Default::default(),
             restore_concurrency,
             object_cache,
+            global_limiter,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1190,6 +1267,7 @@ impl NativeBrManager {
                 "Update native br config from {:?} to {:?}",
                 ori_config.native_br, config
             );
+            self.context.update_global_limiter(&config.restore_rate_limit);
             ori_config.native_br = config;
         }
     }
@@ -1827,9 +1905,12 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
-                let mig_env = MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup)
-                    .await?
-                    .with_rate_limit(req.max_throughput, "copy", req.id);
+                let mig_env =
+                    MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
+                let mig_env = match br_cx.make_byte_limiter(req.max_throughput, "copy", req.id) {
+                    Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                    None => mig_env,
+                };
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
@@ -1852,9 +1933,13 @@ pub mod v1x {
                     .point_in_time
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
-                let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup)
-                    .await?
-                    .with_rate_limit(req.max_throughput, "unpack", req.id);
+                let mig_env =
+                    MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
+                let mig_env =
+                    match br_cx.make_byte_limiter(req.max_throughput, "unpack", req.id) {
+                        Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                        None => mig_env,
+                    };
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -1873,35 +1958,11 @@ pub mod v1x {
                     cx: br_cx.clone(),
                     id: req.id,
                 });
-                let limiter = {
-                    let rate_cfg = &cfg.native_br.restore_rate_limit;
-                    if req.max_throughput.0 > 0 {
-                        let mut cfg = rate_cfg.clone();
-                        cfg.enable = true;
-                        cfg.max_throughput = req.max_throughput;
-                        Some(Arc::new(
-                            native_br::limiter::ThroughputLimiter::new(
-                                &cfg,
-                                pd_cli.clone(),
-                                br_cx.runtime.handle().clone(),
-                                req.id,
-                            )
-                            .expect("create per-request rate limiter failed"),
-                        ))
-                    } else if rate_cfg.enable {
-                        Some(Arc::new(
-                            native_br::limiter::ThroughputLimiter::new(
-                                rate_cfg,
-                                pd_cli.clone(),
-                                br_cx.runtime.handle().clone(),
-                                req.id,
-                            )
-                            .expect("create per-request rate limiter failed"),
-                        ))
-                    } else {
-                        None
-                    }
-                };
+                let limiter = br_cx.make_throughput_limiter(
+                    &cfg.native_br.restore_rate_limit,
+                    req.max_throughput,
+                    req.id,
+                );
                 let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
@@ -2078,6 +2139,8 @@ pub mod v1x {
         keyspace: String,
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
+        /// Max throughput for the restore process, e.g. "500MiB".
+        /// 0 (default) means follow the global `restore_rate_limit` config.
         #[serde(default)]
         max_throughput: ReadableSize,
     }
@@ -2095,8 +2158,8 @@ pub mod v1x {
         exotic_backup: String,
         /// Copy the backup to the specified prefix.
         copy_to: String,
-        /// Max throughput for the copy process, e.g. 500MiB. 0 to disable the
-        /// limit.
+        /// Max throughput for the copy process, e.g. "500MiB".
+        /// 0 (default) means follow the global `restore_rate_limit` config.
         #[serde(default)]
         max_throughput: ReadableSize,
     }

@@ -517,6 +517,13 @@ impl MigratePackEnv {
         self
     }
 
+    /// Sets an externally-created ByteLimiter (e.g. one sharing a global token
+    /// bucket).
+    pub fn with_byte_limiter(mut self, limiter: Arc<ByteLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
+    }
+
     pub fn limiter(&self) -> Option<Arc<ByteLimiter>> {
         self.limiter.clone()
     }
