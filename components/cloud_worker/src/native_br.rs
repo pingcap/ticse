@@ -693,7 +693,14 @@ pub(crate) struct BrContext {
     #[allow(dead_code)]
     restore_concurrency: usize,
     object_cache: Option<ObjectCache>,
-    /// Global rate limiter token bucket shared across all operations.
+    /// Global/shared rate limiter token bucket for native_br operations.
+    ///
+    /// Selection rules (mutually exclusive, NOT hierarchical):
+    /// - If per-request `max_throughput > 0`, the request uses an independent
+    ///   token bucket (does not consume this global bucket).
+    /// - If per-request `max_throughput == 0`, the request follows this global
+    ///   shared bucket (if enabled).
+    ///
     /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
     global_limiter: Limiter,
 }
@@ -1125,9 +1132,14 @@ pub struct NativeBrConfig {
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
 
-    /// Global rate limit shared across all native_br operations (restore,
-    /// copy, unpack). Per-request `max_throughput` overrides this with an
-    /// independent token bucket.
+    /// Default/global rate limit shared across all native_br operations
+    /// (restore/copy/unpack).
+    ///
+    /// Selection rules (mutually exclusive, NOT hierarchical):
+    /// - If per-request `max_throughput > 0`, the request uses an independent
+    ///   token bucket (does not consume this global bucket).
+    /// - If per-request `max_throughput == 0`, the request follows this global
+    ///   shared bucket (if enabled).
     pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
@@ -2140,7 +2152,9 @@ pub mod v1x {
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
         /// Max throughput for the restore process, e.g. "500MiB".
-        /// 0 (default) means follow the global `restore_rate_limit` config.
+        ///
+        /// - `0` (default): follow the global shared `restore_rate_limit` config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not consume the global bucket).
         #[serde(default)]
         max_throughput: ReadableSize,
     }
@@ -2159,7 +2173,9 @@ pub mod v1x {
         /// Copy the backup to the specified prefix.
         copy_to: String,
         /// Max throughput for the copy process, e.g. "500MiB".
-        /// 0 (default) means follow the global `restore_rate_limit` config.
+        ///
+        /// - `0` (default): follow the global shared `restore_rate_limit` config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not consume the global bucket).
         #[serde(default)]
         max_throughput: ReadableSize,
     }
