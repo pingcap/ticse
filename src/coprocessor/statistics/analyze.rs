@@ -434,9 +434,19 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             .map(|s| s.ndv())
             .unwrap_or(0);
 
+        // Deleted-handles FM sketch: tracks which handles had tombstones.
+        // Subtracting deleted NDV corrects for cross-level overcounting
+        // (e.g. tombstone in L0, live entry still counted in L3's stats).
+        let deleted_handle_ndv = merged
+            .deleted_fm_sketches
+            .get(&(target_table_id, kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL))
+            .map(|s| s.ndv())
+            .unwrap_or(0);
+
         let (mut table_row_count, dedup_ratio) = if handle_ndv > 0 && summed_row_count > 0 {
-            let ratio = (handle_ndv as f64 / summed_row_count as f64).min(1.0);
-            (handle_ndv, ratio)
+            let effective_ndv = handle_ndv.saturating_sub(deleted_handle_ndv).max(1);
+            let ratio = (effective_ndv as f64 / summed_row_count as f64).min(1.0);
+            (effective_ndv, ratio)
         } else {
             (summed_row_count, 1.0)
         };
@@ -450,10 +460,10 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         }
         info!(
             "handle_sst_metadata: target_table_id={}, summed_row_count={}, \
-             handle_ndv={}, table_row_count={}, dedup_ratio={:.4}, \
+             handle_ndv={}, deleted_handle_ndv={}, table_row_count={}, dedup_ratio={:.4}, \
              sst_count={}, ssts_with_stats={}, memtable_count={}",
             target_table_id, summed_row_count,
-            handle_ndv, table_row_count, dedup_ratio,
+            handle_ndv, deleted_handle_ndv, table_row_count, dedup_ratio,
             merged.sst_count, merged.ssts_with_stats, merged.memtable_count,
         );
 

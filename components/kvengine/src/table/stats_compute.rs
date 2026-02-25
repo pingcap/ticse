@@ -83,7 +83,8 @@ pub fn compute_stats_for_table(sst: &SsTable, estimated_shard_entries: u64) -> V
                 0
             }
         };
-        stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts);
+        let is_deleted = val.is_deleted();
+        stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts, is_deleted);
 
         next!(it);
     }
@@ -111,7 +112,8 @@ pub fn compute_stats_for_memtable(skl: &SkipListExt, estimated_shard_entries: u6
                 0
             }
         };
-        stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts);
+        let is_deleted = val.is_deleted();
+        stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts, is_deleted);
         it.next();
     }
     stats_builder.finish_block();

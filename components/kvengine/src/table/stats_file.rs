@@ -9,7 +9,8 @@
 //! [Counters Section]
 //! [FM Sketches Section]
 //! [Column Stats Section]
-//! [Section Index: 5 × (offset: u32, length: u32) = 40 bytes]
+//! [Deleted FM Sketches Section]
+//! [Section Index: 6 × (offset: u32, length: u32) = 48 bytes]
 //! [Footer: 12 bytes]
 //! ```
 
@@ -28,7 +29,7 @@ use crate::table::{ChecksumType, NO_COMPRESSION};
 
 pub const STATS_FILE_MAGIC: u32 = 0x53544154; // "STAT"
 pub const STATS_FILE_FORMAT_VER: u16 = 0;
-pub const SECTION_INDEX_SIZE: usize = 40; // 5 sections × 8 bytes each
+pub const SECTION_INDEX_SIZE: usize = 48; // 6 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
 pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;
 
@@ -100,6 +101,8 @@ struct SectionIndex {
     fm_sketches_length: u32,
     column_stats_offset: u32,
     column_stats_length: u32,
+    deleted_fm_sketches_offset: u32,
+    deleted_fm_sketches_length: u32,
 }
 
 impl SectionIndex {
@@ -115,6 +118,8 @@ impl SectionIndex {
             fm_sketches_length: buf.get_u32_le(),
             column_stats_offset: buf.get_u32_le(),
             column_stats_length: buf.get_u32_le(),
+            deleted_fm_sketches_offset: buf.get_u32_le(),
+            deleted_fm_sketches_length: buf.get_u32_le(),
         }
     }
 
@@ -129,6 +134,8 @@ impl SectionIndex {
         data.put_u32_le(self.fm_sketches_length);
         data.put_u32_le(self.column_stats_offset);
         data.put_u32_le(self.column_stats_length);
+        data.put_u32_le(self.deleted_fm_sketches_offset);
+        data.put_u32_le(self.deleted_fm_sketches_length);
     }
 }
 
@@ -938,6 +945,7 @@ pub struct StatsFileBuilder {
     counters: CounterCollector,
     fm_sketches: FmSketchCollector,
     column_stats: ColumnStatsCollector,
+    deleted_fm_sketches: FmSketchCollector,
 }
 
 impl StatsFileBuilder {
@@ -948,10 +956,23 @@ impl StatsFileBuilder {
             counters: CounterCollector::new(),
             fm_sketches: FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE),
             column_stats: ColumnStatsCollector::new(),
+            deleted_fm_sketches: FmSketchCollector::new(FM_SKETCH_DEFAULT_MAX_SIZE),
         }
     }
 
-    pub fn observe_entry(&mut self, key: &[u8], value_bytes: &[u8], commit_ts: u64) {
+    pub fn observe_entry(
+        &mut self,
+        key: &[u8],
+        value_bytes: &[u8],
+        commit_ts: u64,
+        is_deleted: bool,
+    ) {
+        if is_deleted {
+            // Only track which handles were deleted (for cross-level correction).
+            // value_bytes is empty for tombstones, so only the handle gets hashed.
+            self.deleted_fm_sketches.observe_entry(key, value_bytes);
+            return;
+        }
         self.samples.observe_entry(key, commit_ts);
         self.counters.observe_entry(key);
         self.block_stats.observe_entry(key, value_bytes);
@@ -969,6 +990,7 @@ impl StatsFileBuilder {
         let counters_data = self.counters.serialize();
         let fm_sketches_data = self.fm_sketches.serialize();
         let column_stats_data = self.column_stats.serialize();
+        let deleted_fm_sketches_data = self.deleted_fm_sketches.serialize();
 
         let mut buf = Vec::new();
 
@@ -983,6 +1005,8 @@ impl StatsFileBuilder {
         buf.extend_from_slice(&fm_sketches_data);
         let column_stats_offset = buf.len() as u32;
         buf.extend_from_slice(&column_stats_data);
+        let deleted_fm_sketches_offset = buf.len() as u32;
+        buf.extend_from_slice(&deleted_fm_sketches_data);
 
         // Write section index.
         let section_index = SectionIndex {
@@ -996,6 +1020,8 @@ impl StatsFileBuilder {
             fm_sketches_length: fm_sketches_data.len() as u32,
             column_stats_offset,
             column_stats_length: column_stats_data.len() as u32,
+            deleted_fm_sketches_offset,
+            deleted_fm_sketches_length: deleted_fm_sketches_data.len() as u32,
         };
         section_index.write_to(&mut buf);
 
@@ -1018,6 +1044,7 @@ pub struct StatsFile {
     block_stats: BlockStatsCollector,
     fm_sketches: FmSketchCollector,
     column_stats: ColumnStatsCollector,
+    deleted_fm_sketches: FmSketchCollector,
 }
 
 impl StatsFile {
@@ -1050,7 +1077,7 @@ impl StatsFile {
             ));
         }
 
-        // Read section index (5 sections × 8 bytes = 40 bytes).
+        // Read section index (6 sections × 8 bytes = 48 bytes).
         let idx_start = footer_start - SECTION_INDEX_SIZE;
         let section_index = SectionIndex::parse(&data[idx_start..footer_start]);
 
@@ -1075,12 +1102,17 @@ impl StatsFile {
         let cs_end = cs_start + section_index.column_stats_length as usize;
         let column_stats = ColumnStatsCollector::deserialize(&data[cs_start..cs_end])?;
 
+        let df_start = section_index.deleted_fm_sketches_offset as usize;
+        let df_end = df_start + section_index.deleted_fm_sketches_length as usize;
+        let deleted_fm_sketches = FmSketchCollector::deserialize(&data[df_start..df_end])?;
+
         Ok(StatsFile {
             samples,
             counters,
             block_stats,
             fm_sketches,
             column_stats,
+            deleted_fm_sketches,
         })
     }
 
@@ -1110,6 +1142,10 @@ impl StatsFile {
 
     pub fn column_stats(&self) -> &HashMap<(i64, i64), ColumnStats> {
         self.column_stats.stats()
+    }
+
+    pub fn deleted_fm_sketches(&self) -> &HashMap<(i64, i64), FmSketch> {
+        self.deleted_fm_sketches.sketches()
     }
 }
 
@@ -1522,6 +1558,8 @@ mod tests {
             fm_sketches_length: 50,
             column_stats_offset: 120,
             column_stats_length: 60,
+            deleted_fm_sketches_offset: 180,
+            deleted_fm_sketches_length: 70,
         };
         let mut buf = Vec::new();
         idx.write_to(&mut buf);
@@ -1538,6 +1576,8 @@ mod tests {
         assert_eq!(parsed.fm_sketches_length, 50);
         assert_eq!(parsed.column_stats_offset, 120);
         assert_eq!(parsed.column_stats_length, 60);
+        assert_eq!(parsed.deleted_fm_sketches_offset, 180);
+        assert_eq!(parsed.deleted_fm_sketches_length, 70);
     }
 
     #[test]
@@ -1643,14 +1683,14 @@ mod tests {
         // Feed some record entries.
         for i in 0..100 {
             let key = make_record_key(1, i);
-            builder.observe_entry(&key, &[], (i * 10) as u64);
+            builder.observe_entry(&key, &[], (i * 10) as u64, false);
         }
 
         // Feed some index entries.
         for i in 0..50 {
             let mut key = make_index_key(1, 3);
             key.extend_from_slice(&(i as u64).to_be_bytes());
-            builder.observe_entry(&key, &[], (i * 5) as u64);
+            builder.observe_entry(&key, &[], (i * 5) as u64, false);
         }
 
         builder.finish_block();
@@ -1841,9 +1881,9 @@ mod tests {
 
         // Feed entries with v2 row values.
         let row1 = make_v2_row(vec![(1, 10), (2, 50)]);
-        builder.observe_entry(&key, &row1, 100);
+        builder.observe_entry(&key, &row1, 100, false);
         let row2 = make_v2_row(vec![(1, 20), (2, 30)]);
-        builder.observe_entry(&key, &row2, 200);
+        builder.observe_entry(&key, &row2, 200, false);
         builder.finish_block();
 
         let data = builder.finish();
@@ -1864,11 +1904,11 @@ mod tests {
         // Feed entries with v2 row values.
         let key1 = make_record_key(1, 1);
         let row1 = make_v2_row(vec![(1, 10), (2, 50)]);
-        builder.observe_entry(&key1, &row1, 100);
+        builder.observe_entry(&key1, &row1, 100, false);
 
         let key2 = make_record_key(1, 2);
         let row2 = make_v2_row(vec![(1, 20), (2, 30)]);
-        builder.observe_entry(&key2, &row2, 200);
+        builder.observe_entry(&key2, &row2, 200, false);
 
         builder.finish_block();
         let data = builder.finish();
@@ -2507,7 +2547,7 @@ mod tests {
         for i in 0..n {
             let key = make_record_key(1, i);
             let row = make_v2_row(vec![(1, i), (3, i % 5)]);
-            builder.observe_entry(&key, &row, (i * 10) as u64);
+            builder.observe_entry(&key, &row, (i * 10) as u64, false);
         }
         builder.finish_block();
 
@@ -2731,13 +2771,13 @@ mod tests {
 
         // Row 1: col1=10, col2=NULL
         let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
-        builder.observe_entry(&key, &row1, 100);
+        builder.observe_entry(&key, &row1, 100, false);
         // Row 2: col1=NULL, col2=20
         let row2 = make_v2_row_with_nulls(vec![(2, 20)], vec![1]);
-        builder.observe_entry(&key, &row2, 200);
+        builder.observe_entry(&key, &row2, 200, false);
         // Row 3: col1=30, col2=40
         let row3 = make_v2_row(vec![(1, 30), (2, 40)]);
-        builder.observe_entry(&key, &row3, 300);
+        builder.observe_entry(&key, &row3, 300, false);
 
         builder.finish_block();
         let data = builder.finish();

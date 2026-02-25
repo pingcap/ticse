@@ -353,6 +353,8 @@ pub struct MergedStats {
     pub ssts_with_stats: u32,
     /// Number of memtables examined.
     pub memtable_count: u32,
+    /// FM sketches tracking deleted handles, for cross-level tombstone correction.
+    pub deleted_fm_sketches: HashMap<(i64, i64), crate::table::stats_file::FmSketch>,
 }
 
 impl SnapAccess {
@@ -499,6 +501,13 @@ impl SnapAccess {
             entry.non_null_count += cs.non_null_count;
             entry.null_count += cs.null_count;
             entry.total_size += cs.total_size;
+        }
+        for (&key, sketch) in sf.deleted_fm_sketches() {
+            merged
+                .deleted_fm_sketches
+                .entry(key)
+                .and_modify(|existing| existing.merge(sketch))
+                .or_insert_with(|| sketch.clone());
         }
         merged.samples.extend_from_slice(sf.samples());
         if merged.sample_denominator == 0 {
