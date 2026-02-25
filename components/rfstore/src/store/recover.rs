@@ -227,7 +227,9 @@ impl RecoverHandler {
             ctx.exec_log_index = e.get_index();
             ctx.exec_log_term = e.get_term();
             let req = applier.parse_cmd(e);
-            if req.get_header().get_region_epoch().version != shard.ver {
+            let entry_epoch = req.get_header().get_region_epoch().version;
+            if entry_epoch != shard.ver {
+                info!("recover: skip entry epoch mismatch"; "tag" => %tag, "log_index" => ctx.exec_log_index, "entry_epoch" => entry_epoch, "shard_ver" => shard.ver);
                 continue;
             }
             if req.has_admin_request() {

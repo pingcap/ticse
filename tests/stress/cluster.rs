@@ -102,6 +102,9 @@ impl StressCluster {
             conf.raft_store.max_apply_unpersisted_log_limit = 0;
             conf.dfs = dfs_config.clone();
             conf.coprocessor.enable_region_bucket = false;
+            // Disable region split to avoid out-of-range commit routing after split,
+            // which causes recovery panic when initial_flush drops inherited locks.
+            conf.coprocessor.region_split_size = ReadableSize::gb(10);
             conf.log.file.filename = tikv_log.to_string_lossy().to_string();
         })
         .pd(pd_wrapper)

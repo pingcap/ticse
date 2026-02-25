@@ -32,7 +32,7 @@ use crate::{
     cluster::StressCluster,
     config::StressConfig,
     oracle::{clear_pending_dir, RefStore},
-    validator::{validate_all, ValidationResult},
+    validator::{canary_check, validate_all, ValidationResult},
 };
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
@@ -160,14 +160,54 @@ fn kill_worker(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-fn validate_once(config: &StressConfig) -> Result<ValidationResult> {
+fn validate_once(config: &StressConfig, iteration: u64) -> Result<ValidationResult> {
     let refstore = RefStore::open(&config.refstore_dir())?;
     let mut cluster = StressCluster::new(config)?;
     cluster.start_for_restart()?;
     let result = validate_all(&refstore, &cluster, &config.pending_dir())?;
+    // Reconcile RefStore with TiKV actual values for pending keys before
+    // clearing pending markers. Without this, stale RefStore data from
+    // partial WAL recovery would cause false mismatches in the next
+    // iteration.
+    reconcile_pending_keys(&refstore, &result.pending_resolved)?;
+    // H5: Canary check — point-GET early keys after successful validation
+    // to catch data loss that the merge-join scan might miss.
+    if result.mismatches.is_empty() {
+        canary_check(&refstore, &cluster, &config.pending_dir(), iteration)?;
+    }
     cluster.stop();
     clear_pending_dir(&config.pending_dir());
     Ok(result)
+}
+
+/// Write TiKV actual values for pending keys into RefStore.
+///
+/// The validation scan already read these values — this just persists them
+/// so RefStore matches TiKV before we clear the pending markers.
+fn reconcile_pending_keys(
+    refstore: &RefStore,
+    resolved: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Result<()> {
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let mut puts = Vec::new();
+    let mut deletes = Vec::new();
+    for (key, value) in resolved {
+        match value {
+            Some(v) => puts.push((key.clone(), v.clone())),
+            None => deletes.push(key.clone()),
+        }
+    }
+    if !puts.is_empty() {
+        refstore.put_batch(&puts)?;
+    }
+    if !deletes.is_empty() {
+        refstore.delete_batch(&deletes)?;
+    }
+    refstore.sync()?;
+    info!("pending keys reconciled"; "put" => puts.len(), "delete" => deletes.len());
+    Ok(())
 }
 
 fn format_mismatch(validation: &ValidationResult) -> String {
@@ -209,7 +249,7 @@ fn run_no_fault(config: &StressConfig) -> Result<RunReport> {
     if !status.success() {
         return Err(anyhow::anyhow!("worker exited with status {:?}", status));
     }
-    let validation = validate_once(config)?;
+    let validation = validate_once(config, 1)?;
     if !validation.mismatches.is_empty() {
         return Err(anyhow::anyhow!("{}", format_mismatch(&validation)));
     }
@@ -279,7 +319,7 @@ fn run_blackbox(config: &StressConfig) -> Result<RunReport> {
         std::thread::sleep(crash_after);
         kill_worker(&mut worker)?;
 
-        let validation = validate_once(config)?;
+        let validation = validate_once(config, iterations)?;
         if !validation.mismatches.is_empty() {
             return Err(anyhow::anyhow!(
                 "iteration {}: {}",

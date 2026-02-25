@@ -34,6 +34,11 @@ pub struct ValidationResult {
     pub extra_keys_checked: usize,
     /// Key mismatches found.
     pub mismatches: Vec<KeyMismatch>,
+    /// TiKV actual values for pending keys, collected during the validation
+    /// scan. Used to reconcile RefStore before clearing pending markers.
+    /// None value means TiKV does not have the key (should delete from
+    /// RefStore).
+    pub pending_resolved: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
 /// A key mismatch between RefStore and TiKV.
@@ -45,6 +50,10 @@ pub struct KeyMismatch {
 
 const SCAN_BATCH: usize = 1024;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+// Lock resolution after crash can be slow when TiKV is busy with recovery.
+// Each timeout attempt partially resolves locks, so more retries help.
+const RESOLVE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+const RESOLVE_LOCK_MAX_RETRIES: usize = 10;
 
 struct TikvUserScanIter {
     ctx: ScanContext,
@@ -53,6 +62,8 @@ struct TikvUserScanIter {
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
     done: bool,
     extra_keys_checked: usize,
+    /// TiKV values for pending keys encountered during scan.
+    pending_tikv_values: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl TikvUserScanIter {
@@ -65,6 +76,7 @@ impl TikvUserScanIter {
             buf: VecDeque::new(),
             done: false,
             extra_keys_checked: 0,
+            pending_tikv_values: Vec::new(),
         })
     }
 
@@ -112,6 +124,7 @@ impl TikvUserScanIter {
             }
             self.extra_keys_checked += 1;
             if pending_keys.contains(key.as_slice()) {
+                self.pending_tikv_values.push((key, value));
                 continue;
             }
             return Ok(Some((key, value)));
@@ -218,6 +231,8 @@ impl ScanContext {
     ///
     /// After crash, committed 2PC transactions may leave stale locks.
     /// A normal scan (with lock resolution) triggers TiKV to resolve them.
+    /// Each batch retries on timeout because prior attempts partially resolve
+    /// locks, making subsequent attempts faster.
     fn resolve_stale_locks(&mut self) -> Result<()> {
         let (start_key, end_key) = ApiV2::get_txn_keyspace_range(DEFAULT_KEYSPACE_ID);
         let mut cursor = start_key;
@@ -225,32 +240,52 @@ impl ScanContext {
             if cursor >= end_key {
                 break;
             }
-            let advanced = self.runtime.block_on(async {
-                let ts = self.txn_client.inner.current_timestamp().await?;
-                let mut snapshot = self
-                    .txn_client
-                    .inner
-                    .snapshot(ts, TransactionOptions::new_pessimistic());
-                let range = cursor.clone()..end_key.clone();
-                let kvs: Vec<tikv_client::KvPair> =
-                    tokio::time::timeout(SCAN_TIMEOUT, snapshot.scan(range, SCAN_BATCH as u32))
-                        .await
-                        .map_err(|e| {
-                            tikv_client::Error::StringError(format!("resolve scan timeout: {e:?}"))
-                        })??
-                        .collect();
-                if kvs.is_empty() {
-                    return Ok::<Option<Vec<u8>>, tikv_client::Error>(None);
+            let mut last_err = None;
+            for attempt in 0..RESOLVE_LOCK_MAX_RETRIES {
+                let result = self.runtime.block_on(async {
+                    let ts = self.txn_client.inner.current_timestamp().await?;
+                    let mut snapshot = self
+                        .txn_client
+                        .inner
+                        .snapshot(ts, TransactionOptions::new_pessimistic());
+                    let range = cursor.clone()..end_key.clone();
+                    let kvs: Vec<tikv_client::KvPair> = tokio::time::timeout(
+                        RESOLVE_LOCK_TIMEOUT,
+                        snapshot.scan(range, SCAN_BATCH as u32),
+                    )
+                    .await
+                    .map_err(|e| {
+                        tikv_client::Error::StringError(format!("resolve scan timeout: {e:?}"))
+                    })??
+                    .collect();
+                    if kvs.is_empty() {
+                        return Ok::<Option<Vec<u8>>, tikv_client::Error>(None);
+                    }
+                    let last_key = normalize_api_v2_txn_key(kvs.last().unwrap().0.clone().into());
+                    Ok(Some(keys::next_key(&last_key)))
+                });
+                match result {
+                    Ok(advanced) => {
+                        last_err = None;
+                        match advanced {
+                            Some(next) => cursor = next,
+                            None => return Ok(()),
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[resolve_stale_locks] batch timeout (attempt {}/{}): {:?}",
+                            attempt + 1,
+                            RESOLVE_LOCK_MAX_RETRIES,
+                            e
+                        );
+                        last_err = Some(e);
+                    }
                 }
-                let last_key = normalize_api_v2_txn_key(kvs.last().unwrap().0.clone().into());
-                Ok(Some(keys::next_key(&last_key)))
-            });
-            match advanced {
-                Ok(Some(next)) => cursor = next,
-                Ok(None) => break,
-                Err(e) => {
-                    return Err(anyhow::anyhow!("resolve_stale_locks scan failed: {:?}", e));
-                }
+            }
+            if let Some(e) = last_err {
+                return Err(anyhow::anyhow!("resolve_stale_locks scan failed: {:?}", e));
             }
         }
         Ok(())
@@ -332,11 +367,14 @@ fn validate_by_merge(
     loop {
         match (r, t) {
             (None, None) => {
+                let pending_resolved =
+                    build_pending_resolved(&tikv_iter.pending_tikv_values, pending_keys);
                 return Ok(ValidationResult {
                     checked,
                     skipped,
                     extra_keys_checked: tikv_iter.extra_keys_checked(),
                     mismatches: Vec::new(),
+                    pending_resolved,
                 });
             }
             (Some((rk, rv)), None) => {
@@ -350,6 +388,7 @@ fn validate_by_merge(
                         expected: Some(rv),
                         actual: None,
                     }],
+                    pending_resolved: Vec::new(),
                 });
             }
             (None, Some((tk, tv))) => {
@@ -362,6 +401,7 @@ fn validate_by_merge(
                         expected: None,
                         actual: Some(tv),
                     }],
+                    pending_resolved: Vec::new(),
                 });
             }
             (Some((rk, rv)), Some((tk, tv))) => match rk.cmp(&tk) {
@@ -377,6 +417,7 @@ fn validate_by_merge(
                                 expected: Some(rv),
                                 actual: Some(tv),
                             }],
+                            pending_resolved: Vec::new(),
                         });
                     }
                     r = next_refstore_non_pending_user_kv(
@@ -397,6 +438,7 @@ fn validate_by_merge(
                             expected: Some(rv),
                             actual: None,
                         }],
+                        pending_resolved: Vec::new(),
                     });
                 }
                 Ordering::Greater => {
@@ -409,6 +451,7 @@ fn validate_by_merge(
                             expected: None,
                             actual: Some(tv),
                         }],
+                        pending_resolved: Vec::new(),
                     });
                 }
             },
@@ -423,6 +466,106 @@ pub fn validate_all(
 ) -> Result<ValidationResult> {
     let pending_keys = load_pending_keys(pending_dir)?;
     validate_by_merge(refstore, cluster, &pending_keys)
+}
+
+fn fmt_opt_value(v: &Option<Vec<u8>>) -> String {
+    match v {
+        Some(data) => format!("Some({} bytes)", data.len()),
+        None => "None".to_string(),
+    }
+}
+
+fn point_get(ctx: &ScanContext, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    ctx.runtime.block_on(async {
+        let ts = ctx
+            .txn_client
+            .inner
+            .current_timestamp()
+            .await
+            .map_err(|e| anyhow::anyhow!("point_get timestamp: {:?}", e))?;
+        let mut snapshot = ctx
+            .txn_client
+            .inner
+            .snapshot(ts, TransactionOptions::new_pessimistic());
+        let result = tokio::time::timeout(SCAN_TIMEOUT, snapshot.get(key.to_vec()))
+            .await
+            .map_err(|e| anyhow::anyhow!("point_get timeout: {:?}", e))?
+            .map_err(|e| anyhow::anyhow!("point_get error: {:?}", e))?;
+        Ok(result)
+    })
+}
+
+/// H5: Canary check — point-GET a sample of early RefStore keys after
+/// successful validation. Catches data loss masked by scan bugs.
+pub fn canary_check(
+    refstore: &RefStore,
+    cluster: &StressCluster,
+    pending_dir: &Path,
+    iteration: u64,
+) -> Result<()> {
+    const CANARY_COUNT: usize = 10;
+    let pending_keys = load_pending_keys(pending_dir)?;
+    let ctx = ScanContext::new(cluster)?;
+    let mut checked = 0;
+    for (key, value) in refstore.iter() {
+        if checked >= CANARY_COUNT {
+            break;
+        }
+        if !is_user_key(&key) || pending_keys.contains(key.as_slice()) {
+            continue;
+        }
+        let tikv_value = point_get(&ctx, &key)?;
+        let key_num = crate::workload::parse_user_key_num(&key);
+        match tikv_value {
+            Some(ref tv) if tv == &value => {
+                // OK — matches
+            }
+            other => {
+                let expected_str = fmt_opt_value(&Some(value));
+                let actual_str = fmt_opt_value(&other);
+                eprintln!(
+                    "[H5-CANARY] iteration={} key_num={:?} expected={} point_get={}",
+                    iteration, key_num, expected_str, actual_str
+                );
+                return Err(anyhow::anyhow!(
+                    "canary check failed at iteration {}: key_num={:?} expected={} actual={}",
+                    iteration,
+                    key_num,
+                    expected_str,
+                    actual_str
+                ));
+            }
+        }
+        checked += 1;
+    }
+    eprintln!(
+        "[H5-CANARY] iteration={} checked={} all OK",
+        iteration, checked
+    );
+    Ok(())
+}
+
+/// Build the pending_resolved list from TiKV scan data.
+///
+/// For each pending key seen in TiKV scan, record (key, Some(value)).
+/// For each pending key NOT seen in TiKV scan, record (key, None) — meaning
+/// TiKV doesn't have it (Delete was committed or key never existed).
+fn build_pending_resolved(
+    tikv_values: &[(Vec<u8>, Vec<u8>)],
+    pending_keys: &HashSet<Vec<u8>>,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(tikv_values.len());
+    let mut resolved = Vec::with_capacity(pending_keys.len());
+    for (key, value) in tikv_values {
+        seen.insert(key.as_slice());
+        resolved.push((key.clone(), Some(value.clone())));
+    }
+    for key in pending_keys {
+        if !seen.contains(key.as_slice()) {
+            resolved.push((key.clone(), None));
+        }
+    }
+    resolved
 }
 
 fn is_user_key(key: &[u8]) -> bool {
