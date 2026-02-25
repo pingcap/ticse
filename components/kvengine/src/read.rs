@@ -364,6 +364,25 @@ impl SnapAccess {
         let mut merged = MergedStats::default();
         let mut backfill: Vec<(u64, Vec<u8>)> = Vec::new();
 
+        // Estimate total entries in shard from WRITE_CF SSTs. This is passed to
+        // on-demand backfill so that sample_denominator_for_shard() picks a
+        // reasonable sampling rate instead of denominator=1 (sample everything).
+        let estimated_shard_entries: u64 = {
+            let mut total = 0u64;
+            for l0 in self.data.l0_tbls.iter() {
+                if let Some(sst) = l0.get_cf(WRITE_CF) {
+                    total += sst.entries as u64;
+                }
+            }
+            let wf = self.data.get_cf(WRITE_CF);
+            for lh in wf.levels.iter() {
+                for sst in lh.tables.iter() {
+                    total += sst.entries as u64;
+                }
+            }
+            total
+        };
+
         let shard_start = &self.data.outer_start;
         let shard_end = &self.data.outer_end;
         info!(
@@ -377,9 +396,9 @@ impl SnapAccess {
         let mem_tbl_count = self.data.mem_tbls.len();
         for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
             let skl = mem_tbl.get_cf(WRITE_CF);
-            // estimated_shard_entries=0 → denominator=1 (sample everything).
-            // Memtables are small; subsampling happens at ANALYZE time.
-            let stats_data = stats_compute::compute_stats_for_memtable(skl, 0);
+            // Use shard-level entry estimate so the sampling rate is consistent
+            // with flush/compaction-time stats files.
+            let stats_data = stats_compute::compute_stats_for_memtable(skl, estimated_shard_entries);
             if let Ok(sf) = StatsFile::open(&stats_data) {
                 Self::merge_one_stats_file(&mut merged, &sf);
             }
@@ -399,8 +418,8 @@ impl SnapAccess {
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
-                    // On-demand backfill: estimated_shard_entries=0 → sample everything.
-                    let stats_data = stats_compute::compute_stats_for_table(sst, 0);
+                    // On-demand backfill with shard-level sampling rate.
+                    let stats_data = stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }
@@ -423,8 +442,8 @@ impl SnapAccess {
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
-                    // On-demand backfill: estimated_shard_entries=0 → sample everything.
-                    let stats_data = stats_compute::compute_stats_for_table(sst, 0);
+                    // On-demand backfill with shard-level sampling rate.
+                    let stats_data = stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }
