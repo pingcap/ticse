@@ -1,8 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::Ordering as CmpOrdering,
-    collections::HashMap,
+    cmp::{self, Ordering as CmpOrdering},
     fmt::{self, Display, Formatter},
     mem,
     sync::{
@@ -22,7 +21,6 @@ use api_version::{
 use cloud_encryption::MasterKey;
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-#[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use health_controller::{
@@ -34,8 +32,7 @@ use health_controller::{
     reporters::{Config as ReporterConfig, RfStoreReporter},
 };
 use kvengine::{
-    CF_NAMES, GLOBAL_SHARD_END_KEY, Shard,
-    context::IaCtx,
+    Shard,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
 };
@@ -64,7 +61,7 @@ use tikv_util::{
     debug, error, info,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
-    sys::{SysQuota, disk, disk::get_disks_stats, thread::StdThreadBuildWrapper},
+    sys::{SysQuota, disk, thread::StdThreadBuildWrapper},
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -80,7 +77,7 @@ use crate::{
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
         RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        raw_end_key, raw_start_key, util::KeysInfoFormatter,
+        raw_end_key, raw_start_key,
     },
 };
 
@@ -528,7 +525,7 @@ fn get_minimal_inspect_tick_interval(
 }
 
 #[inline]
-fn convert_record_pairs(m: HashMap<String, u64>) -> RecordPairVec {
+fn convert_record_pairs(m: impl IntoIterator<Item = (String, u64)>) -> RecordPairVec {
     m.into_iter()
         .map(|(k, v)| {
             let mut pair = pdpb::RecordPair::default();
@@ -848,7 +845,6 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
         health_controller: HealthController,
     ) -> PdRunner {
-        let cluster_id = pd_client.get_cluster_id().unwrap();
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
         // usage, which is used to lower down the bias when updating `SlowScore`.
         let mut store_stat = StoreStat::default();
@@ -1343,23 +1339,21 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
+        // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
+        // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
+        // marking current TiKV node in normal state.
         if let Some(store_info) = store_info {
             // Update the timestap for reporting heratbeat.
-            // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
-            // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
-            // marking current TiKV node in normal state.
             self.store_stat.last_report_ts = UnixSecs::now();
 
-            let dfs_meter = store_info.rf_engine.dfs_stats().clone();
-            let measure = dfs_meter.measure();
+            let measure = store_info.rf_engine.take_dfs_stats();
             let mut rf_dfs_stat = DfsStatItem::default();
             let scope = rf_dfs_stat.mut_scope();
             scope.set_component("rfengine".to_owned());
             scope.set_is_global(true);
-            rf_dfs_stat.set_write_requests(measure.request_count);
+            rf_dfs_stat.set_write_requests(measure.requests);
             rf_dfs_stat.set_written_bytes(measure.uploaded_bytes);
             stats.mut_dfs().push(rf_dfs_stat);
-            dfs_measure = Some(measure);
         }
 
         // Set slow score for this node.

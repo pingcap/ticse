@@ -37,6 +37,7 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
+use health_controller::HealthController;
 use kvengine::{
     IoContext,
     dfs::Dfs,
@@ -100,7 +101,7 @@ use tikv_util::{
     mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
-        SysQuota, disk, register_memory_usage_high_water,
+        SysQuota, register_memory_usage_high_water,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,

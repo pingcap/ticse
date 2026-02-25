@@ -5,14 +5,14 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        mpsc::{self, Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender},
         Arc,
+        mpsc::{self, Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender},
     },
     thread::JoinHandle,
     time::Duration,
 };
 
-use crossbeam::channel::{bounded, Receiver, Sender};
+use crossbeam::channel::{Receiver, Sender, bounded};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
     debug,

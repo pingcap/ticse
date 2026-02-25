@@ -399,12 +399,13 @@ impl Node {
             trans_idle,
             pd_client,
             pd_worker,
+            self.bg_worker.clone(),
             store_meta,
             coprocessor_host,
             importer,
+            health_controller,
             concurrency_manager,
             resource_controller,
-            health_controller,
         )?;
         Ok(())
     }

@@ -81,7 +81,7 @@ impl Debug for Engine {
 impl Engine {
     #[inline]
     pub fn db_dir(&self) -> Option<&Path> {
-        Some(&self.core.opts.local_dir)
+        self.core.opts.local_dirs.first().map(PathBuf::as_path)
     }
 
     // By default, the no WALs for KvEngine.

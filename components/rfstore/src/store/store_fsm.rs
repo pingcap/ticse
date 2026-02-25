@@ -20,7 +20,6 @@ use std::{
 
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::MiscExt;
 use fail::fail_point;
 use health_controller::{
     HealthController,
@@ -35,7 +34,10 @@ use kvproto::{
 };
 use pd_client::{
     PdClient,
-    metrics::{STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC, STORE_SIZE_GAUGE_VEC},
+    metrics::{
+        STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
+        STORE_SIZE_GAUGE_VEC,
+    },
 };
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
@@ -71,7 +73,6 @@ use super::{Config, *};
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        config_manager::RfstoreConfigManager,
         metrics::*,
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
@@ -159,12 +160,11 @@ impl RaftBatchSystem {
 
         // Optimize Rfstore configurations if necessary.
         {
-            self.conf
-                .update(|conf| {
-                    conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
-                    Ok::<(), ()>(())
-                })
-                .unwrap();
+            cfg.update(|conf| {
+                conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
         let mut disk_check_schedulers = HashMap::new();
@@ -232,7 +232,7 @@ impl RaftBatchSystem {
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
-            cfg,
+            cfg: cfg.clone(),
             engines: engines.clone(),
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
@@ -361,7 +361,7 @@ impl RaftBatchSystem {
         }
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
-        self.init_store_usage_stats_task(engines, background_worker, &self.conf.value());
+        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
         Ok(())
     }
 
@@ -504,7 +504,14 @@ impl RaftBatchSystem {
         let router = self.router.clone();
         bg_worker
             .spawn_interval_task(get_update_storage_stats_interval(), move || {
-                let kv_size = engines.kv.get_engine_used_size().expect("kvengine");
+                // Get statistics of all shards.
+                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
+                kvengine::Engine::update_region_huge_table_bytes_metrics(
+                    &kv_all_shard_stats,
+                    engines.kv.opts.max_mem_table_size,
+                );
+                let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
+                let kv_size = kv_engine_stats.kv_size;
                 let raft_size = engines
                     .raft
                     .get_engine_stats().disk_size;
@@ -537,14 +544,6 @@ impl RaftBatchSystem {
                 disk::set_disk_available_size(available);
                 // Update the avalable size for kvengine.
                 engines.kv.set_available_space(available);
-
-                // Get statistics of all shards.
-                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-                kvengine::Engine::update_region_huge_table_bytes_metrics(
-                    &kv_all_shard_stats,
-                    engines.kv.opts.max_mem_table_size,
-                );
-                let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
                 engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
                 if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
                     mgr.notify_total_data_size(kv_engine_stats.ia.data_size);

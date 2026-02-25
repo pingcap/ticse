@@ -30,8 +30,6 @@
 //!   that are specific to different modules, increasing the complexity and
 //!   possibility to misuse of `HealthController`.
 
-#![feature(div_duration)]
-
 pub mod metrics;
 pub mod reporters;
 pub mod slow_score;
@@ -41,8 +39,8 @@ pub mod types;
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };

@@ -73,7 +73,7 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{RaftRouter, errors::*};
+use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;

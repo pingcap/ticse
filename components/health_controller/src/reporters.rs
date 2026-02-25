@@ -9,9 +9,9 @@ use std::{
 use collections::HashMap;
 
 use crate::{
+    HealthController, HealthControllerInner,
     slow_score::*,
     types::{InspectDuration, InspectFactor},
-    HealthController, HealthControllerInner,
 };
 
 /// The parameters for building a [`RfStoreReporter`].

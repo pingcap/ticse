@@ -409,7 +409,8 @@ mod tests {
 
     use futures::executor::block_on;
     use grpcio::{ChannelBuilder, ConnectivityState, EnvBuilder, ServerBuilder};
-    use grpcio_health::{HealthClient, HealthService, create_health, proto::HealthCheckRequest};
+    use grpcio_health::{HealthClient, create_health, proto::HealthCheckRequest};
+    use health_controller::HealthController;
 
     use super::duration_to_i32_ms;
 

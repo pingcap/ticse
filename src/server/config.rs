@@ -234,6 +234,12 @@ pub struct Config {
     #[online_config(skip)]
     pub push_metrics_interval: ReadableDuration,
 
+    #[doc(hidden)]
+    #[online_config(skip)]
+    /// Minimum interval to send health feedback information in each
+    /// `BatchCommands` gRPC stream. 0 to disable sending health feedback.
+    pub health_feedback_interval: ReadableDuration,
+
     // Server labels to specify some attributes about this server.
     #[online_config(skip)]
     pub labels: HashMap<String, String>,
@@ -255,12 +261,6 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
-
-    #[doc(hidden)]
-    #[online_config(skip)]
-    /// Minimum interval to send health feedback information in each
-    /// `BatchCommands` gRPC stream. 0 to disable sending health feedback.
-    pub health_feedback_interval: ReadableDuration,
 }
 
 impl Default for Config {
