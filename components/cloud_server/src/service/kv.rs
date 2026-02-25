@@ -1,6 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use api_version::KvFormat;
 use futures::{
@@ -48,9 +51,10 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
-    time::Instant,
+    time::{Instant, nanos_to_secs},
     worker::Scheduler,
 };
+use tracker::{TraceId, TrackedFuture, set_tls_trace_id};
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
@@ -137,7 +141,8 @@ macro_rules! handle_request {
         fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
             forward_unary!(self.proxy, $fn_name, ctx, req, sink);
             let begin_instant = Instant::now_coarse();
-
+	    // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
+	    // That's because there are batch commands, and future_xxx are the common entry for both.
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
@@ -562,22 +567,31 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let store_id = self.store_id;
         let ch = self.ch.clone();
         ctx.spawn(async move {
-            let res = stream.map_err(Error::from).try_for_each(move |mut msgs| {
-                let len = msgs.get_msgs().len();
-                RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                for msg in msgs.take_msgs().into_iter() {
-                    let to_store_id = msg.get_to_peer().get_store_id();
-                    if to_store_id != store_id {
-                        return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                            to_store_id,
-                            my_store_id: store_id,
-                        }));
+            let res = stream
+                .map_err(Error::from)
+                .try_for_each(move |mut batch_msg| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64;
+                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
+                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+                    let len = batch_msg.get_msgs().len();
+                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+                    for msg in batch_msg.take_msgs().into_iter() {
+                        let to_store_id = msg.get_to_peer().get_store_id();
+                        if to_store_id != store_id {
+                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
+                                to_store_id,
+                                my_store_id: store_id,
+                            }));
+                        }
+                        ch.send_raft_msg(msg);
                     }
-                    ch.send_raft_msg(msg);
-                }
-                future::ok(())
-            });
+                    future::ok(())
+                });
             let status = match res.await {
                 Err(e) => {
                     let msg = format!("{:?}", e);
@@ -1665,6 +1679,8 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1725,6 +1741,8 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1742,7 +1760,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_reverse(),
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1777,7 +1795,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1788,11 +1806,13 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1819,7 +1839,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1830,6 +1850,8 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1841,7 +1863,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_limit() as usize,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1853,7 +1875,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
             }
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1870,6 +1892,8 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1879,7 +1903,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         cb,
     );
 
-    async move {
+    TrackedFuture::new(async move {
         let v = match res {
             Err(e) => Err(e),
             Ok(_) => f.await?,
@@ -1891,7 +1915,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
             resp.set_error(format!("{}", e));
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1903,6 +1927,8 @@ fn future_copr<E: Engine>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let trace_id = req.get_context().get_trace_id();
+    set_tls_trace_id(TraceId::new(trace_id));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
@@ -1914,10 +1940,12 @@ macro_rules! txn_command_future {
             $req: $req_ty,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             $prelude
+            let trace_id = $req.get_context().get_trace_id();
+            set_tls_trace_id(TraceId::new(trace_id));
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
-            async move {
+            TrackedFuture::new(async move {
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,
@@ -1929,7 +1957,7 @@ macro_rules! txn_command_future {
                     $else_branch;
                 }
                 Ok($resp)
-            }
+            })
         }
     };
     ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) { $else_branch: expr }) => {

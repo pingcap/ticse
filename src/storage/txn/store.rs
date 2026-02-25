@@ -181,7 +181,7 @@ pub enum TxnEntry {
         write: KvPair,
         old_value: OldValue,
     },
-    // TOOD: Add more entry if needed.
+    // TODO: Add more entry if needed.
 }
 
 impl std::fmt::Debug for TxnEntry {

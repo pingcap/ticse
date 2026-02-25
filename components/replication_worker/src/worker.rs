@@ -2274,6 +2274,7 @@ impl ReplicationWorker {
     }
 
     fn report_metrics(&self) {
+        CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
 
         let last_update_physical = self.last_update_ts.physical();
