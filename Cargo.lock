@@ -2691,13 +2691,15 @@ dependencies = [
 
 [[package]]
 name = "dashmap"
-version = "5.1.0"
+version = "5.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0834a35a3fce649144119e18da2a4d8ed12ef3862f47183fd46f625d072d96c"
+checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
 dependencies = [
  "cfg-if 1.0.0",
- "num_cpus",
- "parking_lot 0.12.0",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core 0.9.10",
 ]
 
 [[package]]
@@ -4965,7 +4967,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#ce377754b2fde678eceab17605e78a093d7669e1"
+source = "git+https://github.com/pingcap/kvproto.git#b336a102cdb4e0e737059627c4dc03c24f07f02c"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -7630,7 +7632,7 @@ dependencies = [
  "chrono",
  "cloud_server",
  "collections",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "engine_traits",
  "futures 0.3.28",
  "grpcio",
@@ -9005,15 +9007,15 @@ dependencies = [
 
 [[package]]
 name = "slog-term"
-version = "2.9.1"
+version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6e022d0b998abfe5c3782c1f03551a596269450ccd677ea51c56f8b214610e8"
+checksum = "f3668dd2252f4381d64de0c79e6c8dc6bd509d1cab3535b35a3fc9bafd1241d5"
 dependencies = [
- "is-terminal",
+ "atty",
+ "chrono",
  "slog",
  "term",
  "thread_local",
- "time 0.3.41",
 ]
 
 [[package]]
@@ -9200,7 +9202,7 @@ version = "0.1.0"
 dependencies = [
  "api_version",
  "crc32fast",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "encryption",
  "engine_rocks",
  "engine_traits",
@@ -10330,7 +10332,7 @@ dependencies = [
  "crc32fast",
  "crc64fast",
  "crossbeam",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -12061,7 +12063,7 @@ version = "0.0.1"
 source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
 dependencies = [
  "crossbeam-deque",
- "dashmap 5.1.0",
+ "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",
  "num_cpus",

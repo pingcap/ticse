@@ -57,7 +57,7 @@ pub fn build_fts_delta_readers(
             Some(Arc::clone(&blob_tables)),
             false,
             encryption_key.clone(),
-        )));
+        )?));
     }
 
     // Unconverted row L0s.
@@ -75,7 +75,7 @@ pub fn build_fts_delta_readers(
                 Some(Arc::clone(&blob_tables)),
                 false,
                 encryption_key.clone(),
-            )));
+            )?));
             continue;
         }
 
@@ -116,7 +116,7 @@ pub fn build_fts_delta_readers(
                 read_row_schema.clone(),
                 None,
                 encryption_key.clone(),
-            )));
+            )?));
             continue;
         }
 
