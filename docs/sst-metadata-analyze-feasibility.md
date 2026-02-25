@@ -67,36 +67,85 @@ The CBO uses five key inputs. Here's how SST metadata ANALYZE performs on each:
 - **CBO impact**: Moderate — selectivity = 1/NDV, so 10% NDV error → ~10%
   selectivity error. Usually acceptable.
 
-### Histograms
+### How TiDB Uses the Samples (TopN, Histograms, CM Sketch)
 
-- **Traditional**: built from high sample rate (Bernoulli, typically ≥10%)
-- **SST metadata**: built from fixed 1% Bernoulli sample (~16K rows per 1.6M)
-- **CBO impact**: Most significant gap — see notes below
+TiDB's `BuildHistAndTopN()` (`pkg/statistics/builder.go`) receives the
+`RowSampleCollector` proto from TiKV and builds **all column-level statistics**
+from it. The samples are the raw material; the FM sketches and counters provide
+the scaling context.
 
-Histogram quality is the key concern. For a 1.6M-row table the 1% sample yields
-~16K samples — enough for a reasonable histogram, but:
-- Rare values and tail distributions may be missed
-- Highly skewed columns (e.g., status flags with 99% one value) need many
-  samples to capture the minority
-- The sample is deterministic (hash-based), so the same rows are always
-  selected — no variance across ANALYZE runs, but also no chance to "catch"
-  different rare values
+**What TiDB builds from the samples:**
 
-For most OLTP/OLAP workloads with reasonably distributed data, 16K samples
-produces histograms that are good enough for the CBO to pick the right plan.
-The risk is on pathological distributions where 1% misses important structure.
+1. **TopN** — The most frequent values. Sorted samples are scanned, consecutive
+   equal values are grouped and counted, and a bounded min-heap selects the
+   top-N groups by frequency. Each TopN entry's count is scaled by
+   `sampleFactor = count / sampleNum` (e.g., 100x for 1% sampling).
+
+2. **Histograms** — Equi-depth histogram buckets. After TopN values are removed
+   from the sample set, the remaining sorted samples are distributed into
+   buckets. Bucket boundaries, counts, and repeats are all scaled by
+   `sampleFactor`.
+
+3. **CM sketch** — **Not built in the SST metadata path.** The
+   `RowSampleCollector` proto has no `CMSketch` field (unlike the older
+   `SampleCollector` which does). In the traditional V2 path, TiKV builds the
+   CM sketch from the full scan and sends it back. In the SST metadata path,
+   TiDB receives `nil` for CM sketch and falls back to TopN + histogram for
+   point query estimation.
+
+**What comes from FM sketches (not samples):**
+
+4. **NDV** — `collector.FMSketch.NDV()` is read directly from the FM sketch
+   proto, not computed from the samples. NDV is stored as histogram metadata
+   and used for selectivity estimation (1/NDV for equality predicates).
+
+#### Current limitations of pre-computed 1% sampling
+
+The current implementation stores full row values (`value_bytes`) alongside
+each sample key at flush/compaction time, using a fixed 1% Bernoulli rate
+(`farmhash(key) % 100 == 0`). This has several issues:
+
+**Fixed rate mismatch with traditional ANALYZE.** Traditional ANALYZE uses an
+adaptive rate: `min(1.0, 110,000 / table_row_count)`. For a 1.6M-row table
+that's ~6.9% — 7x more samples than the fixed 1%. For 100M+ row tables, 1%
+actually oversamples relative to traditional. The rate can't be adaptive at
+collection time because `compute_stats_for_sst()` runs during flush/compaction,
+when the total table size across all regions is unknown.
+
+**Deterministic sampling.** `farmhash(key) % 100` always selects the same rows.
+Re-running ANALYZE on unchanged data gives identical histograms — no variance,
+but also no chance to capture different rare values.
+
+**Stale values.** Samples collected at flush time carry the row's value at that
+point. After updates, older SST samples contain pre-update values that pollute
+histograms. After deletes, samples reference rows that no longer exist.
+
+**CM sketch absence.** The `RowSampleCollector` proto has no `CMSketch` field.
+The CBO uses CM sketch for point query selectivity estimation (e.g.,
+`WHERE status = 'active'`). Without it, TiDB falls back to TopN lookup (exact
+if the value is in TopN) or histogram-based estimation (less precise for
+non-bucket-boundary values). For point-lookup heavy OLTP this is a significant
+gap.
+
+#### Planned improvement: key-only samples with point-read resolution (B12)
+
+Store only `key + commit_ts` in the stats file (not `value_bytes`). At ANALYZE
+time, resolve selected sample keys via point reads to get fresh values. See
+"B12: Adaptive sampling with point-read resolution" in the implementation plan
+below for full details.
+
+This approach:
+- Matches traditional ANALYZE's adaptive sample count (~110K samples)
+- Gets fresh values (updates reflected, deletes detected and skipped)
+- Adds ~0.5-2s of point-read latency (still 10-100x faster than full scan)
+- Shrinks stats file size (no value_bytes stored)
+- Produces different samples each ANALYZE via random subsampling from the pool
 
 ### null_count
 
 - **Traditional**: exact
 - **SST metadata**: derived (row_count − non_null_count, both approximate)
 - **CBO impact**: Low — NULL selectivity rarely drives plan choice
-
-### CM sketch (Count-Min sketch)
-
-- **Traditional**: built from all rows
-- **SST metadata**: not provided directly — TiDB builds it from the 1% sample
-- **CBO impact**: Moderate — point query estimation less accurate
 
 ### total_size
 
@@ -193,9 +242,186 @@ on tables known to have heavy deletes.
 | B8: PK (handle) stats | Done | HANDLE_COL_ID_SENTINEL = 0 |
 | B10: Memtable data inclusion | Done | On-the-fly computation in merge_sst_stats |
 | B11: L0/Ln overlap dedup | Done | Handle FM sketch NDV as row_count, dedup_ratio scaling |
+| B12: Adaptive sampling with point-read resolution | Planned | Key-only samples, point reads at ANALYZE time |
 | D1: Post-process stats from SST buffer | Done | stats_compute.rs |
 | D2: On-demand backfill for pre-upgrade SSTs | Done | Computed on-the-fly, uploaded in background |
 | B7: Collation-aware FM sketch hashing | Not started | Needed for string column NDV correctness |
 | B9: FM sketch multi-table mixing | Low priority | Error is small in practice |
 | A2b: String/binary type support | Not started | Needed for predicate pushdown on strings |
 | Index statistics | Not started | Major gap for CBO index selection |
+
+---
+
+## B12: Adaptive Sampling with Point-Read Resolution — Implementation Plan
+
+### Problem
+
+Samples are currently collected at flush/compaction time with a fixed 1%
+Bernoulli rate, storing full row values (`value_bytes`). This creates three
+issues: (1) the fixed rate doesn't match TiDB's adaptive sample count, (2)
+stored values become stale after updates/deletes, and (3) the deterministic
+hash always picks the same rows.
+
+### Design
+
+**Key insight:** split sampling into two phases:
+
+1. **Collection phase** (flush/compaction): store only `key + commit_ts` as
+   lightweight sample references. Use an adaptive rate based on the shard's
+   estimated row count to collect roughly 110K keys per shard.
+
+2. **Resolution phase** (ANALYZE time): subsample from the merged pool to
+   match TiDB's requested sample rate, then point-read each selected key to
+   get the current value. Skip keys where the row has been deleted.
+
+### Performance estimate
+
+`SnapAccess::get()` is marked `#[maybe_async::both]` and searches memtable →
+L0 → Ln, all in-memory. Typical point-get latency: ~5-20μs. For 110K lookups:
+~0.5-2 seconds total. Traditional ANALYZE of a 1.6M-row table takes many
+seconds to minutes, so this is still 10-100x faster.
+
+### Changes by file
+
+#### 1. stats_file.rs — Key-only sample storage
+
+**SampleEntry**: drop `value_bytes` field.
+
+```
+pub struct SampleEntry {
+    pub key: Vec<u8>,
+    pub random_value: u64,
+    pub commit_ts: u64,
+    // value_bytes removed — resolved at ANALYZE time via point read
+}
+```
+
+**SampleCollector::serialize/deserialize**: remove value_bytes
+serialization. This is a format change — add a version byte to the sample
+section header so old stats files (with value_bytes) can still be deserialized.
+
+**SampleCollector::observe_entry**: remove `value_bytes` parameter.
+
+#### 2. stats_compute.rs — Adaptive sample denominator
+
+**compute_stats_for_sst / compute_stats_for_l0 / compute_stats_for_memtable**:
+accept `estimated_shard_entries: u64` parameter.
+
+Compute adaptive denominator:
+```
+const TARGET_SAMPLES: u64 = 110_000;
+let denominator = if estimated_shard_entries > TARGET_SAMPLES {
+    estimated_shard_entries / TARGET_SAMPLES
+} else {
+    1 // sample everything for small shards
+};
+```
+
+#### 3. flush.rs — Pass shard row estimate
+
+**FlushTask**: add `estimated_shard_entries: u64` field, populated from
+`shard.get_estimated_entries()` in `FlushTask::new()`.
+
+Pass through to `compute_stats_for_sst()` / `compute_stats_for_l0()` calls.
+
+#### 4. compaction.rs — Pass shard row estimate
+
+**CompactionRequest**: add `estimated_shard_entries: u64` field, set from
+`shard.get_estimated_entries()` when creating the request.
+
+Pass through to `compute_stats_for_sst()` call. Must handle serialization
+for the remote compactor proto.
+
+#### 5. StatsFileBuilder — Propagate updated observe_entry signature
+
+Update `StatsFileBuilder::observe_entry()` to not pass `value_bytes` to
+`SampleCollector::observe_entry()`. The other collectors (block_stats,
+fm_sketches, column_stats) still need `value_bytes` — only the sample
+collector changes.
+
+#### 6. analyze.rs — Point-read resolution at ANALYZE time
+
+**handle_sst_metadata**: this is the core change. Currently sync `fn`, called
+from async `local_handle_request()`.
+
+After merging stats and selecting target table:
+
+a. **Compute target sample count** from TiDB's request:
+   ```
+   let sample_rate = col_req.get_sample_rate();
+   let target_samples = if sample_rate > 0.0 {
+       (table_row_count as f64 * sample_rate) as usize
+   } else {
+       110_000usize
+   };
+   ```
+
+b. **Subsample from merged pool** — filter to record keys for the target
+   table, then randomly select `min(target_samples, pool.len())` entries
+   using a time-seeded RNG. This gives different samples each ANALYZE.
+
+c. **Point-read each selected key** via `snap.get(WRITE_CF, &key, version)`:
+   - If value is valid and non-empty: extract v2 row bytes, convert to
+     datum format via existing `sample_entry_to_row_sample()` logic.
+   - If value is a tombstone / empty / not found: the row was deleted —
+     skip it.
+   - Optionally compare commit_ts: if it matches the stored commit_ts,
+     the row is unchanged since collection (optimization to skip the
+     datum conversion for known-unchanged rows, see investigation below).
+
+d. **Return resolved samples** as `tipb::RowSample` entries.
+
+### commit_ts comparison — investigation needed
+
+Two strategies for using the stored commit_ts:
+
+**Strategy A: Always point-read, ignore commit_ts.**
+- Simplest implementation — point-read all selected keys, use whatever value
+  comes back.
+- Pros: always fresh values, no stale data ever. Uniform code path.
+- Cons: pays the point-read cost even for unchanged rows. commit_ts field in
+  stats files becomes unused (could be removed in a future format version).
+
+**Strategy B: Compare commit_ts, skip changed rows.**
+- Point-read the key. If the current commit_ts matches the stored one, the
+  row is unchanged — the sample is "valid". If it differs, the row was
+  updated or deleted — skip it.
+- Pros: only "stable" rows contribute to histograms, which arguably gives a
+  more representative snapshot of the data that's been settled.
+- Cons: under heavy updates, most samples get skipped, reducing the effective
+  sample count drastically. Biases toward old/cold data. Requires reading
+  commit_ts from the WRITE_CF value encoding, adding parsing complexity.
+
+**Strategy C: Compare commit_ts, use fresh value for changed rows.**
+- Point-read the key. Use the current value regardless of whether commit_ts
+  matches. The commit_ts comparison is just a diagnostic/metric ("X% of
+  samples were stale").
+- Pros: always get full sample count, fresh values. commit_ts gives visibility
+  into data churn.
+- Cons: slightly more complex than Strategy A for the same result. The metric
+  is useful but not essential.
+
+**Recommendation: start with Strategy A** (always point-read, ignore commit_ts).
+It's the simplest and always gives fresh, complete samples. The commit_ts can
+remain in the stats file for future use or diagnostics without affecting the
+critical path. Strategy B's bias toward cold data is undesirable — the CBO
+needs statistics that reflect the *current* state of the table, including
+recently updated rows.
+
+### Backward compatibility
+
+- Old stats files (with value_bytes) must still deserialize correctly.
+  Add a version byte to the sample section header. The deserializer checks
+  the version: v0 reads value_bytes, v1 skips it.
+- Old SSTs without the new format get on-demand backfill (D2 already handles
+  this — recompute stats for SSTs without companion files).
+
+### Testing
+
+1. Unit test: SampleCollector serialize/deserialize round-trip without
+   value_bytes.
+2. Unit test: adaptive denominator computation for various shard sizes.
+3. Integration test: full ANALYZE flow with point-read resolution — verify
+   that updated/deleted rows produce correct samples.
+4. Cluster test: re-run `verify-analyze.sql` and compare histogram quality
+   against traditional ANALYZE.
