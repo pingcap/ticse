@@ -8799,7 +8799,7 @@ dashboard = Dashboard(
         # Background Tasks
         Task(),
         PD(),
-        SlowTrendStatistics(),
+        SlowNodeStatistics(),
         Snapshot(),
         # Tools
         ResolvedTS(),

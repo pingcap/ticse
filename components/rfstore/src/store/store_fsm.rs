@@ -535,7 +535,7 @@ impl RaftBatchSystem {
                     .get_engine_stats().disk_size;
                 let used_size = kv_size + raft_size;
                 // Check the disk usage and update the disk usage status.
-                let (cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available) = disk_usage_checker.inspect(used_size, raft_size);
+                let (cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available) = disk_usage_checker.inspect(kv_size, raft_size);
                 let prev_disk_status = disk::get_disk_status(0); //0 no need care about failpoint.
                 if prev_disk_status != cur_disk_status {
                     warn!(

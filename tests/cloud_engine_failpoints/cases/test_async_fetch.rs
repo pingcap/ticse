@@ -248,7 +248,7 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
     })
     .unwrap();
     cluster.start_node(stopped_node_id, |_, _| {});
-    let _ = receiver.recv_timeout(Duration::from_secs(10));
+    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
     fail::remove("on_async_fetch_return");
 
     client.put_kv(1000..1100, i_to_key, |i| format!("v{i}").into_bytes());
