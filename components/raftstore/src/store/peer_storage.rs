@@ -25,6 +25,7 @@ use fail::fail_point;
 use futures::executor::block_on;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
+use lazy_static::lazy_static;
 use kvengine::{
     dfs::Dfs,
     get_shard_property,
@@ -36,6 +37,7 @@ use kvproto::{
     metapb::{self, Region},
     raft_serverpb::{MergeState, PeerState, RaftApplyState, RaftLocalState, RegionLocalState},
 };
+use parking_lot::Mutex;
 use protobuf::Message;
 use raft::{
     self,
@@ -82,6 +84,136 @@ pub const JOB_STATUS_CANCELLING: usize = 2;
 pub const JOB_STATUS_CANCELLED: usize = 3;
 pub const JOB_STATUS_FINISHED: usize = 4;
 pub const JOB_STATUS_FAILED: usize = 5;
+
+lazy_static! {
+    // Best-effort cache of persisted keyspace encryption meta file_id to avoid frequent CF_RAFT reads.
+    // This process only has one KV engine, so a global cache is sufficient.
+    static ref KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE: Mutex<std::collections::HashMap<u32, u64>> =
+        Mutex::new(std::collections::HashMap::new());
+}
+
+fn parse_keyspace_encryption_meta_keyspace_and_file_id(
+    meta_bytes: &[u8],
+) -> std::result::Result<(u32, u64), protobuf::ProtobufError> {
+    let mut meta = kvenginepb::EncryptionMeta::default();
+    meta.merge_from_bytes(meta_bytes)?;
+    Ok((meta.get_keyspace_id(), meta.get_current().get_file_id()))
+}
+
+fn load_keyspace_encryption_meta_file_id_from_engine<EK: KvEngine>(
+    engine: &EK,
+    keyspace_id: u32,
+) -> u64 {
+    let k = keys::keyspace_encryption_meta_key(keyspace_id);
+    let existing = match engine.get_value_cf(CF_RAFT, &k) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                "[CMEK] failed to load keyspace encryption meta from CF_RAFT";
+                "keyspace_id" => keyspace_id,
+                "err" => ?e,
+            );
+            return 0;
+        }
+    };
+    let Some(existing_bytes) = existing else {
+        return 0;
+    };
+    match parse_keyspace_encryption_meta_keyspace_and_file_id(&existing_bytes) {
+        Ok((_ks, file_id)) => file_id,
+        Err(e) => {
+            warn!(
+                "[CMEK] failed to parse persisted keyspace encryption meta from CF_RAFT";
+                "keyspace_id" => keyspace_id,
+                "err" => ?e,
+            );
+            0
+        }
+    }
+}
+
+pub(crate) fn maybe_persist_keyspace_encryption_meta_to_cf_raft<EK: KvEngine>(
+    engine: &EK,
+    wb: &mut EK::WriteBatch,
+    keyspace_id: u32,
+    meta_bytes: &[u8],
+    region_id: u64,
+    log_index: u64,
+    source: &str,
+) {
+    if meta_bytes.is_empty() {
+        return;
+    }
+
+    let (meta_keyspace_id, incoming_file_id) =
+        match parse_keyspace_encryption_meta_keyspace_and_file_id(meta_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "[CMEK] failed to parse incoming keyspace encryption meta";
+                    "source" => source,
+                    "region_id" => region_id,
+                    "log_index" => log_index,
+                    "keyspace_id" => keyspace_id,
+                    "err" => ?e,
+                );
+                return;
+            }
+        };
+    if meta_keyspace_id != keyspace_id {
+        warn!(
+            "[CMEK] keyspace_id mismatch in incoming keyspace encryption meta";
+            "source" => source,
+            "region_id" => region_id,
+            "log_index" => log_index,
+            "expected_keyspace_id" => keyspace_id,
+            "meta_keyspace_id" => meta_keyspace_id,
+            "incoming_file_id" => incoming_file_id,
+        );
+        return;
+    }
+
+    // Populate cache from CF_RAFT on first use.
+    if !KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE
+        .lock()
+        .contains_key(&keyspace_id)
+    {
+        let persisted = load_keyspace_encryption_meta_file_id_from_engine(engine, keyspace_id);
+        let mut cache = KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE.lock();
+        cache.entry(keyspace_id).or_insert(persisted);
+    }
+
+    let mut cache = KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE.lock();
+    let prev_file_id = cache.get(&keyspace_id).copied().unwrap_or(0);
+    if incoming_file_id <= prev_file_id {
+        return;
+    }
+
+    let k = keys::keyspace_encryption_meta_key(keyspace_id);
+    if let Err(e) = wb.put_cf(CF_RAFT, &k, meta_bytes) {
+        warn!(
+            "[CMEK] failed to append keyspace encryption meta to CF_RAFT writebatch";
+            "source" => source,
+            "region_id" => region_id,
+            "log_index" => log_index,
+            "keyspace_id" => keyspace_id,
+            "incoming_file_id" => incoming_file_id,
+            "err" => ?e,
+        );
+        return;
+    }
+
+    cache.insert(keyspace_id, incoming_file_id);
+    info!(
+        "[CMEK] appended keyspace encryption meta to CF_RAFT writebatch";
+        "source" => source,
+        "region_id" => region_id,
+        "log_index" => log_index,
+        "keyspace_id" => keyspace_id,
+        "prev_file_id" => prev_file_id,
+        "file_id" => incoming_file_id,
+    );
+}
 
 /// Possible status returned by `check_applying_snap`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -763,11 +895,16 @@ where
         }
         if let Some(encryption_meta_property) = encryption_meta_property {
             if !encryption_meta_property.is_empty() {
-                kv_wb.put_cf(
-                    CF_RAFT,
-                    &keys::keyspace_encryption_meta_key(keyspace_id),
+                // Append keyspace encryption meta with a monotonic file_id guard.
+                maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                    &self.engines.kv,
+                    kv_wb,
+                    keyspace_id,
                     &encryption_meta_property,
-                )?;
+                    region_id,
+                    snap.get_metadata().get_index(),
+                    "apply_snapshot",
+                );
             }
         }
         let snap_index = snap.get_metadata().get_index();
@@ -1523,6 +1660,7 @@ pub mod tests {
         eraftpb::{ConfState, Entry, HardState},
         Error as RaftError, GetEntriesContext, StorageError,
     };
+    use security::GetSecurityManager;
     use tempfile::{Builder, TempDir};
     use tikv_util::{
         store::{new_peer, new_witness_peer},
@@ -1653,6 +1791,8 @@ pub mod tests {
             Err(pd_client::Error::StoreTombstone(format!("{:?}", store_id)))
         }
     }
+
+    impl GetSecurityManager for TestPdClient {}
 
     #[test]
     fn test_storage_term() {
@@ -2520,6 +2660,96 @@ pub mod tests {
         lb.put_raft_state(1, &raft_state).unwrap();
         engines.raft.consume(&mut lb, false).unwrap();
         assert!(build_storage().is_err());
+    }
+
+    #[test]
+    fn test_keyspace_encryption_meta_file_id_monotonic_persist() {
+        fn make_meta_bytes(keyspace_id: u32, file_id: u64) -> Vec<u8> {
+            let mut meta = kvenginepb::EncryptionMeta::default();
+            meta.set_keyspace_id(keyspace_id);
+            meta.mut_current().set_file_id(file_id);
+            meta.write_to_bytes().unwrap()
+        }
+
+        // Ensure the process-global cache doesn't leak across tests/engines.
+        super::KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE.lock().clear();
+
+        let keyspace_id = 42;
+
+        let td = Builder::new().prefix("tikv-store-test").tempdir().unwrap();
+        let kv = engine_test::kv::new_engine(td.path().to_str().unwrap(), ALL_CFS).unwrap();
+
+        // Store file_id=2.
+        let meta2 = make_meta_bytes(keyspace_id, 2);
+        {
+            let mut wb = kv.write_batch();
+            maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                &kv,
+                &mut wb,
+                keyspace_id,
+                &meta2,
+                1,
+                10,
+                "test",
+            );
+            wb.write().unwrap();
+        }
+
+        let stored = kv
+            .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
+            .unwrap()
+            .unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_keyspace_and_file_id(&stored).unwrap();
+        assert_eq!(stored_file_id, 2);
+
+        // Rollback should be prevented.
+        let meta1 = make_meta_bytes(keyspace_id, 1);
+        {
+            let mut wb = kv.write_batch();
+            maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                &kv,
+                &mut wb,
+                keyspace_id,
+                &meta1,
+                1,
+                11,
+                "test",
+            );
+            wb.write().unwrap();
+        }
+
+        let stored = kv
+            .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
+            .unwrap()
+            .unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_keyspace_and_file_id(&stored).unwrap();
+        assert_eq!(stored_file_id, 2);
+
+        // Forward should succeed.
+        let meta3 = make_meta_bytes(keyspace_id, 3);
+        {
+            let mut wb = kv.write_batch();
+            maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                &kv,
+                &mut wb,
+                keyspace_id,
+                &meta3,
+                1,
+                12,
+                "test",
+            );
+            wb.write().unwrap();
+        }
+
+        let stored = kv
+            .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
+            .unwrap()
+            .unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_keyspace_and_file_id(&stored).unwrap();
+        assert_eq!(stored_file_id, 3);
     }
 
     fn gen_snap_for_test(rx: Receiver<Snapshot>) -> SnapState {
